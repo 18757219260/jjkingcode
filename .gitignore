@@ -1,0 +1,9 @@
+docs/.superpowers/
+.codex/
+__pycache__/
+*.pyc
+.env
+farming.db
+.venv/
+data/
+.pytest_cache/
