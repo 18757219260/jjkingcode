@@ -7,3 +7,4 @@ farming.db
 .venv/
 data/
 .pytest_cache/
+skill_outputs/

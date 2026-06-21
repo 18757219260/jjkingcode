@@ -23,18 +23,6 @@ CROP_STAGES = {
     "wheat": {"返青期", "拔节期", "开花期", "灌浆期", "成熟期"},
     "rice":  {"育秧期", "移栽期", "拔节期", "开花期", "灌浆期", "成熟期"}
 }
-CROP_CALENDAR = {
-    "wheat": {
-        "返青期": ((2, 20), (3, 10)), "拔节期": ((3, 15), (4, 10)),
-        "开花期": ((4, 20), (5, 10)), "灌浆期": ((5, 1), (5, 31)),
-        "成熟期": ((6, 1), (6, 15))
-    },
-    "rice": {
-        "育秧期": ((5, 1), (5, 31)), "移栽期": ((6, 1), (6, 30)),
-        "拔节期": ((7, 1), (7, 31)), "开花期": ((8, 1), (8, 31)),
-        "灌浆期": ((9, 1), (9, 30)), "成熟期": ((10, 1), (10, 31))
-    }
-}
 YIELD_RANGES   = {"wheat": (400, 1200), "rice": (800, 1500)}
 SEEDING_RATES  = {"wheat": (15, 35),    "rice": (3, 10)}
 COST_RANGE     = (0, 5000)
@@ -126,7 +114,7 @@ class IrrigationRecord(BaseModel):
     date: Optional[dt.date] = None
     amount_per_mu: Optional[str] = None
     method: Optional[Literal[
-        "小白龙", "喷灌", "微喷灌", "滴管", "畦灌", "河灌", "地下水灌"
+        "小白龙", "软管灌溉", "喷灌", "微喷灌", "滴灌", "畦灌", "河灌", "地下水灌"
     ]] = None
     growth_stage: Optional[str] = None
 
@@ -190,59 +178,61 @@ class CropRecord(BaseModel):
         mode="before"
     )(clean_and_parse_float)
 
-    @field_validator("yield_jin_per_mu")
-    @classmethod
-    def validate_yield(cls, v: Optional[float], info: Any) -> Optional[float]:
-        if v is None: return None
-        crop = info.data.get("crop_type")
-        lo, hi = YIELD_RANGES.get(crop, (0, 9999))
-        if not (lo <= v <= hi):
-            raise ValueError(
-                f"亩产量 {v} 斤超出常规范围 ({lo}-{hi} 斤/亩)。"
-            )
-        return v
-
-    @field_validator("seeding_rate_jin_per_mu")
-    @classmethod
-    def validate_seeding_rate(cls, v: Optional[float], info: Any) -> Optional[float]:
-        if v is None: return None
-        crop = info.data.get("crop_type")
-        lo, hi = SEEDING_RATES.get(crop, (0, 9999))
-        if not (lo <= v <= hi):
-            raise ValueError(
-                f"播种量 {v} 斤/亩超出常规范围 ({lo}-{hi} 斤/亩)。"
-            )
-        return v
-
     @model_validator(mode="after")
-    def validate_timeline_and_stages(self) -> "CropRecord":
+    def validate_crop_business_rules(self) -> "CropRecord":
         crop = self.crop_type
-        stage_mapping = {
-            "tillering_stage": "育秧期" if crop == "rice" else "返青期",
-            "jointing_stage":  "移栽期" if crop == "rice" else "拔节期",
-            "flowering_stage": "开花期",
-            "filling_stage":   "灌浆期",
-            "maturity_stage":  "成熟期",
-        }
-        for attr, stage_name in stage_mapping.items():
-            dt_val = getattr(self, attr)
-            if dt_val:
-                cal = CROP_CALENDAR.get(crop, {}).get(stage_name)
-                if cal:
-                    (sm, sd), (em, ed) = cal
-                    m, d = dt_val.month, dt_val.day
-                    if (m, d) < (sm, sd) or (m, d) > (em, ed):
-                        raise ValueError(
-                            f"{stage_name}录入日期 {dt_val} "
-                            f"偏离江苏常规物候期（{sm}月{sd}日-{em}月{ed}日）。"
-                        )
-        # 时序检查
-        if self.harvest_date and self.planting_date and \
-           self.planting_date > self.harvest_date:
-            raise ValueError(
-                f"播种日期 ({self.planting_date}) 不能晚于收获日期"
-                f" ({self.harvest_date})。"
-            )
+
+        # 1. 冬小麦跨年播种日期"自愈"修正
+        # 冬小麦多在 10-11 月播种，次年 6 月收获。
+        # 若解析出的年份一致且播种晚于收获，自动回退播种年份。
+        if crop == "wheat" and self.planting_date and self.harvest_date:
+            if self.planting_date > self.harvest_date and \
+               self.planting_date.year == self.harvest_date.year:
+                try:
+                    self.planting_date = self.planting_date.replace(
+                        year=self.planting_date.year - 1
+                    )
+                except ValueError:
+                    pass  # 闰年 2/29 回退到非闰年时跳过
+
+        # 2. 产量 & 播种量区间校验
+        if self.yield_jin_per_mu is not None:
+            lo, hi = YIELD_RANGES.get(crop, (0, 9999))
+            if not (lo <= self.yield_jin_per_mu <= hi):
+                raise ValueError(
+                    f"【{crop}】亩产量 {self.yield_jin_per_mu} 斤"
+                    f"超出常规范围 ({lo}-{hi} 斤/亩)。"
+                )
+
+        if self.seeding_rate_jin_per_mu is not None:
+            lo, hi = SEEDING_RATES.get(crop, (0, 9999))
+            if not (lo <= self.seeding_rate_jin_per_mu <= hi):
+                raise ValueError(
+                    f"【{crop}】播种量 {self.seeding_rate_jin_per_mu} 斤/亩"
+                    f"超出常规范围 ({lo}-{hi} 斤/亩)。"
+                )
+
+        # 3. 严格时序链条校验（普适，无地域限制）
+        # 无论哪个省份，作物生长阶段的先后顺序不变
+        date_chain = [
+            ("播种日期", self.planting_date),
+            ("育秧期" if crop == "rice" else "返青期", self.tillering_stage),
+            ("移栽期" if crop == "rice" else "拔节期", self.jointing_stage),
+            ("开花期", self.flowering_stage),
+            ("灌浆期", self.filling_stage),
+            ("成熟期", self.maturity_stage),
+            ("收获日期", self.harvest_date)
+        ]
+        active_nodes = [(name, d) for name, d in date_chain if d is not None]
+        for i in range(len(active_nodes) - 1):
+            curr_name, curr_date = active_nodes[i]
+            next_name, next_date = active_nodes[i + 1]
+            if curr_date > next_date:
+                raise ValueError(
+                    f"作物时间线逻辑错误：{curr_name}（{curr_date}）"
+                    f"不能晚于 {next_name}（{next_date}）。"
+                )
+
         return self
 
 
