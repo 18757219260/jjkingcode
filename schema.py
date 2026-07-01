@@ -266,7 +266,40 @@ class CropRecord(BaseModel):
             if curr_date > next_date:
                 raise ValueError(f"作物时间线逻辑冲突：{curr_name}（{curr_date}）不能晚于 {next_name}（{next_date}）。")
 
-        # 4. 动态农事时序边界限制 (追肥、灌溉、植保)
+        # 4. 关键生育期间隔校验
+        stage_dates = {
+            "planting":   self.planting_date,
+            "tillering":  self.tillering_stage,
+            "jointing":   self.jointing_stage,
+            "flowering":  self.flowering_stage,
+            "filling":    self.filling_stage,
+            "maturity":   self.maturity_stage,
+            "harvest":    self.harvest_date,
+        }
+        MIN_STAGE_GAPS = {
+            ("planting",  "tillering"): 5,     # 播种→返青/育秧
+            ("tillering", "jointing"):  5,     # 返青/育秧→拔节/移栽
+            ("jointing",  "harvest"):  15,     # 拔节/移栽→收获
+            ("flowering", "maturity"): 10,     # 开花→成熟
+            ("filling",   "maturity"):  7,     # 灌浆→成熟
+        }
+        for (a_key, b_key), min_days in MIN_STAGE_GAPS.items():
+            date_a = stage_dates.get(a_key)
+            date_b = stage_dates.get(b_key)
+            if date_a is None or date_b is None:
+                continue
+            if (date_b - date_a).days < min_days:
+                label_a = {
+                    "planting": "播种日期", "tillering": "返青/育秧期",
+                    "jointing": "拔节/移栽期", "flowering": "开花期",
+                    "filling": "灌浆期", "maturity": "成熟期", "harvest": "收获日期"
+                }
+                raise ValueError(
+                    f"{label_a.get(a_key, a_key)}（{date_a}）到"
+                    f"{label_a.get(b_key, b_key)}（{date_b}）间隔不足 {min_days} 天。"
+                )
+
+        # 5. 动态农事时序边界限制 (追肥、灌溉、植保)
         if self.planting_date:
             for idx, item in enumerate(self.topdressings):
                 if item.date and item.date < self.planting_date:
@@ -313,7 +346,7 @@ class LLMResponse(BaseModel):
 def collect_validation_errors(e: ValidationError) -> Dict[str, str]:
     """将 Pydantic 复杂的嵌套报错转换为前端可定位的扁平化 JSON 路径 (JSON Path)。"""
     flat_errors = {}
-    for error in error.errors() if hasattr(error, 'errors') else e.errors():
+    for error in e.errors():
         # loc 通常是一个元组，形如: ('wheat', 'base_seedlings_wan_per_mu') 
         # 或 ('wheat', 'topdressings', 0, 'amount_jin_per_mu')
         path_segments = []
