@@ -1,0 +1,31 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "东区",
+        "area_mu": 5.2,
+        "center_lon": 118.78,
+        "center_lat": 32.05
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[118.77,32.04],[118.79,32.04],[118.79,32.06],[118.77,32.06],[118.77,32.04]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "西区",
+        "area_mu": 3.8,
+        "center_lon": 118.76,
+        "center_lat": 32.05
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[118.75,32.04],[118.77,32.04],[118.77,32.06],[118.75,32.06],[118.75,32.04]]]
+      }
+    }
+  ]
+}

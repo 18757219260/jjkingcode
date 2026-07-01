@@ -1,4 +1,3 @@
-# schema.py
 """Pydantic 校验模型 — 对齐《水稻小麦施肥及产量调查表》。
 
 6 个模型:
@@ -7,12 +6,13 @@
   IrrigationRecord    — 单次灌溉
   CropRecord          — 单一作物完整记录
   FarmerSurveyRecord  — 顶层模型（wheat + rice）
-  LLMResponse         — AI 提取结果的结构化 schema
+  LLMResponse         — AI 提取结果的结构化 schema（升级支持网页端 Native 表单卡片交互）
 """
 import re
+import uuid
 import datetime as dt
 from typing import Optional, List, Literal, Any
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator, ValidationError
 
 # --- 常量定义 ---
 
@@ -26,6 +26,19 @@ CROP_STAGES = {
 YIELD_RANGES   = {"wheat": (400, 1200), "rice": (800, 1500)}
 SEEDING_RATES  = {"wheat": (15, 35),    "rice": (3, 10)}
 COST_RANGE     = (0, 5000)
+
+DEFAULT_VALUES = {
+    "wheat": {
+        "seeding_rate_jin_per_mu":      25.0,   # 江淮麦区常规播量中点
+        "base_seedlings_wan_per_mu":    30.0,   # 江淮稻茬麦常规基本苗中点
+        "moisture_content":             13.0,   # 小麦标准收购含水量
+    },
+    "rice": {
+        "seeding_rate_jin_per_mu":       6.5,   # 江苏粳稻常规播量中点
+        "base_seedlings_wan_per_mu":    20.0,   # 江苏粳稻常规基本苗中点
+        "moisture_content":             14.5,   # 水稻标准收购含水量
+    },
+}
 
 # --- 清洗函数 ---
 
@@ -85,6 +98,7 @@ class FieldBlock(BaseModel):
 
 class FertilizationRecord(BaseModel):
     """单次追肥 / 底肥记录。"""
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
     fertilizer_type: Optional[Literal["底肥", "追肥"]] = None
     fertilizer_name: Optional[str] = None
@@ -100,17 +114,25 @@ class FertilizationRecord(BaseModel):
     def validate_limits(self) -> "FertilizationRecord":
         if self.amount_jin_per_mu is not None and self.fertilizer_name:
             name = self.fertilizer_name
-            lo, hi = AMOUNT_THRESHOLDS.get(name, AMOUNT_THRESHOLDS["default"])
+           
+            lo, hi = AMOUNT_THRESHOLDS["default"]
+            for k in sorted(
+                [k for k in AMOUNT_THRESHOLDS if k != "default"],
+                key=len, reverse=True
+            ):
+                if k in name:
+                    lo, hi = AMOUNT_THRESHOLDS[k]
+                    break
             if not (lo <= self.amount_jin_per_mu <= hi):
                 raise ValueError(
-                    f"{name} 亩用量为 {self.amount_jin_per_mu} 斤，"
-                    f"超出合理区间 {lo}-{hi} 斤。"
+                    f"用量为 {self.amount_jin_per_mu} 斤，超出合理区间 {lo}-{hi} 斤/亩。"
                 )
         return self
 
 
 class IrrigationRecord(BaseModel):
     """单次灌溉记录。"""
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
     amount_per_mu: Optional[str] = None
     method: Optional[Literal[
@@ -127,7 +149,7 @@ class CropRecord(BaseModel):
     """单一作物完整记录 — 对齐调查表 20+ 字段。"""
     crop_type: Literal["wheat", "rice"]
 
-    # 地块关联（步骤 1 自动填入）
+    # 地块关联
     field_block: Optional[FieldBlock] = None
 
     # 基本信息
@@ -183,37 +205,43 @@ class CropRecord(BaseModel):
         crop = self.crop_type
 
         # 1. 冬小麦跨年播种日期"自愈"修正
-        # 冬小麦多在 10-11 月播种，次年 6 月收获。
-        # 若解析出的年份一致且播种晚于收获，自动回退播种年份。
-        if crop == "wheat" and self.planting_date and self.harvest_date:
-            if self.planting_date > self.harvest_date and \
-               self.planting_date.year == self.harvest_date.year:
-                try:
-                    self.planting_date = self.planting_date.replace(
-                        year=self.planting_date.year - 1
-                    )
-                except ValueError:
-                    pass  # 闰年 2/29 回退到非闰年时跳过
+        if crop == "wheat" and self.planting_date:
+            later_dates = [d for d in [
+                self.tillering_stage, self.jointing_stage, self.flowering_stage,
+                self.filling_stage, self.maturity_stage, self.harvest_date
+            ] if d is not None]
+            if later_dates:
+                earliest_later = min(later_dates)
+                if self.planting_date > earliest_later and self.planting_date.year == earliest_later.year:
+                    try:
+                        self.planting_date = self.planting_date.replace(
+                            year=self.planting_date.year - 1
+                        )
+                    except ValueError:
+                        pass
 
-        # 2. 产量 & 播种量区间校验
+        # 2. 产量 & 播种量 & 基本苗 & 含水量区间校验
         if self.yield_jin_per_mu is not None:
             lo, hi = YIELD_RANGES.get(crop, (0, 9999))
             if not (lo <= self.yield_jin_per_mu <= hi):
-                raise ValueError(
-                    f"【{crop}】亩产量 {self.yield_jin_per_mu} 斤"
-                    f"超出常规范围 ({lo}-{hi} 斤/亩)。"
-                )
+                raise ValueError(f"产量 {self.yield_jin_per_mu} 斤，超出常规范围 {lo}-{hi} 斤/亩。")
 
         if self.seeding_rate_jin_per_mu is not None:
             lo, hi = SEEDING_RATES.get(crop, (0, 9999))
             if not (lo <= self.seeding_rate_jin_per_mu <= hi):
-                raise ValueError(
-                    f"【{crop}】播种量 {self.seeding_rate_jin_per_mu} 斤/亩"
-                    f"超出常规范围 ({lo}-{hi} 斤/亩)。"
-                )
+                raise ValueError(f"播种量 {self.seeding_rate_jin_per_mu} 斤，超出常规范围 {lo}-{hi} 斤/亩。")
 
-        # 3. 严格时序链条校验（普适，无地域限制）
-        # 无论哪个省份，作物生长阶段的先后顺序不变
+        if self.base_seedlings_wan_per_mu is not None:
+            lo, hi = (25, 35) if crop == "wheat" else (15, 25)
+            if not (lo <= self.base_seedlings_wan_per_mu <= hi):
+                raise ValueError(f"基本苗 {self.base_seedlings_wan_per_mu} 万株，超出常规范围 {lo}-{hi} 万株/亩。")
+
+        if self.moisture_content is not None:
+            lo, hi = (10, 16) if crop == "wheat" else (12, 18)
+            if not (lo <= self.moisture_content <= hi):
+                raise ValueError(f"含水量 {self.moisture_content}%，超出常规范围 {lo}-{hi}%。")
+
+        # 3. 严格时序链条校验
         date_chain = [
             ("播种日期", self.planting_date),
             ("育秧期" if crop == "rice" else "返青期", self.tillering_stage),
@@ -228,9 +256,38 @@ class CropRecord(BaseModel):
             curr_name, curr_date = active_nodes[i]
             next_name, next_date = active_nodes[i + 1]
             if curr_date > next_date:
+                raise ValueError(f"{curr_name}({curr_date}) 不能晚于 {next_name}({next_date})。")
+
+        # 4. 关键生育期间隔校验
+        stage_dates = {
+            "planting":   self.planting_date,
+            "tillering":  self.tillering_stage,
+            "jointing":   self.jointing_stage,
+            "flowering":  self.flowering_stage,
+            "filling":    self.filling_stage,
+            "maturity":   self.maturity_stage,
+            "harvest":    self.harvest_date,
+        }
+        MIN_STAGE_GAPS = {
+            ("planting",  "tillering"): 5,
+            ("tillering", "jointing"):  5,
+            ("jointing",  "harvest"):  15,
+            ("flowering", "maturity"): 10,
+            ("filling",   "maturity"):  7,
+        }
+        for (a_key, b_key), min_days in MIN_STAGE_GAPS.items():
+            date_a = stage_dates.get(a_key)
+            date_b = stage_dates.get(b_key)
+            if date_a is None or date_b is None:
+                continue
+            if (date_b - date_a).days < min_days:
+                label_a = {
+                    "planting": "播种日期", "tillering": "返青/育秧期",
+                    "jointing": "拔节/移栽期", "flowering": "开花期",
+                    "filling": "灌浆期", "maturity": "成熟期", "harvest": "收获日期"
+                }
                 raise ValueError(
-                    f"作物时间线逻辑错误：{curr_name}（{curr_date}）"
-                    f"不能晚于 {next_name}（{next_date}）。"
+                    f"{label_a.get(a_key, a_key)}({date_a})到{label_a.get(b_key, b_key)}({date_b})间隔不足 {min_days} 天。"
                 )
 
         return self
@@ -239,7 +296,7 @@ class CropRecord(BaseModel):
 # --- 顶层 & AI 响应 ---
 
 class FarmerSurveyRecord(BaseModel):
-    """顶层模型 — 一份调查表。wheat 和 rice 均为可选。"""
+    """顶层数据模型 — 一份调查表。"""
     farmer_name: Optional[str] = None
     phone: Optional[str] = None
     field_location: Optional[str] = None
@@ -248,9 +305,38 @@ class FarmerSurveyRecord(BaseModel):
 
 
 class LLMResponse(BaseModel):
-    """AI 提取结果 — 含提取内容、修正建议、擦除标记和下一轮追问。"""
+    """AI 提取结果 — 映射至网页端 Native 交互式卡片。
+
+    通过 json_path 映射将校验错误绑定至具体的输入框，前端通过 `ui_type` 实现渲染分支。
+    """
+    ui_type: Literal["agri_interactive_form_card"] = "agri_interactive_form_card"
     extracted: Optional[FarmerSurveyRecord] = None
-    corrections: Optional[FarmerSurveyRecord] = None
+    
+    # 字段校验异常映射：
+    # 例如：{"wheat.base_seedlings_wan_per_mu": "基本苗 40 万株，超出常规范围 25-35 万株/亩。"}
+    validation_errors: dict[str, str] = Field(
+        default_factory=dict, 
+        description="各字段名或子属性路径到具体校验错误信息的映射字典"
+    )
+    
     erased: Optional[List[str]] = Field(default_factory=list)
     next_question: str = ""
     user_wants_to_stop: bool = False
+
+
+# --- 校验错误展平辅助器 ---
+
+def collect_validation_errors(record: FarmerSurveyRecord) -> dict[str, str]:
+    """对 FarmerSurveyRecord 运行单步 Pydantic 校验并展平字段错误。
+    
+    常用于后端 API 在重校验用户修改时，向网页前端卡片返回精确的“红线”定位。
+    """
+    errors = {}
+    try:
+        FarmerSurveyRecord.model_validate(record.model_dump())
+    except ValidationError as e:
+        for err in e.errors():
+            # 将 loc tuple 转换为扁平的 json_path 字符串。例如: ("wheat", "base_seedlings_wan_per_mu") -> "wheat.base_seedlings_wan_per_mu"
+            path = ".".join([str(item) for item in err["loc"]])
+            errors[path] = err["msg"]
+    return errors
