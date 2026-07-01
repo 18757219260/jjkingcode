@@ -17,6 +17,7 @@ Parse farmer speech:
 - Field matching: fuzzy-match name against Step 0 directory, auto-fill FieldBlock
 - Crop ID: wheat or rice, create CropRecord
 - Dialect normalize: dadibottom, er'an-DAP, feifang-drone
+- Protect terms: spray/drug/pesticide/catch insects -> map to ProtectionRecord (target, chemical_name, amount_per_mu, method, growth_stage)
 - Non-standard units: ask conversion for bucket/bag/cart - NEVER GUESS
 - Missing fields: list ALL in next_question at once, not one-by-one
 
@@ -52,6 +53,7 @@ Write to skill_outputs/{farmer}_{crop}_{date}.json with geojson_ref.
 | rent/selling price | land_rent/selling_price | float |
 | topdressing #N | topdressings[N-1] | record |
 | irrigation #N | irrigations[N-1] | record |
+| protection #N | protections[N-1] | record |
 
 ## Defaults
 - NEVER auto-fill defaults - they are placeholder suggestions only
@@ -72,6 +74,7 @@ skill_outputs/ to structured JSON with geojson_ref
 | Skip GeoJSON, parse speech raw | Always run Step 0 first |
 | Accept non-standard units silently | Ask for conversion rule |
 | Accept dialect as-is | Normalize farmer slang |
+| Accept protect terms as-is | Map spray/drug to ProtectionRecord fields |
 | Save without geojson_ref | Always include for traceability |
 | Auto-fill defaults | Only fill after confirmation |
 | Recite all data after validation | Short colloquial confirmation |
