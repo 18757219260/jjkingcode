@@ -86,11 +86,20 @@ def clean_and_parse_date(v: Any) -> Optional[dt.date]:
 
 
 def clean_and_parse_float(v: Any) -> Optional[float]:
-    """清洗数值"""
+    """清洗数值，支持常见农事单位自动换算"""
     if v is None or v == "": return None
     if isinstance(v, (int, float)): return float(v)
     if isinstance(v, str):
-        try: return float(v.strip())
+        val_str = v.strip().replace(" ", "")
+        # 自动转换 公斤/kg 为 斤
+        m_kg = re.match(r"^([\d\.]+)(?:公斤|kg|KG)$", val_str)
+        if m_kg:
+            return float(m_kg.group(1)) * 2.0
+        # 去除"斤"或"/亩"等常规后缀
+        m_jin = re.match(r"^([\d\.]+)(?:斤)?(?:/亩|每亩)?$", val_str)
+        if m_jin:
+            return float(m_jin.group(1))
+        try: return float(val_str)
         except ValueError:
             raise ValueError(
                 f"包含非标单位 '{v}'，请提供具体数字。"
@@ -156,8 +165,19 @@ class IrrigationRecord(BaseModel):
     ]] = None
     growth_stage: Optional[str] = None
 
-    _val_date   = field_validator("date", mode="before")(clean_and_parse_date)
-    _val_amount = field_validator("amount_mm", mode="before")(clean_and_parse_float)
+    _val_date = field_validator("date", mode="before")(clean_and_parse_date)
+
+    @field_validator("amount_mm", mode="before")
+    @classmethod
+    def parse_irrigation_amount(cls, v: Any) -> Any:
+        """解析灌溉量，支持'方'到'mm'的自动折算"""
+        if isinstance(v, str):
+            val_str = v.strip().replace(" ", "")
+            m_fang = re.match(r"^([\d\.]+)(?:方|立方米|立方)?(?:/亩|每亩)?$", val_str)
+            if m_fang:
+                # 1方/亩 ≈ 1.5mm 自动转换
+                return float(m_fang.group(1)) * 1.5
+        return clean_and_parse_float(v)
 
     @model_validator(mode="after")
     def validate_amount(self) -> "IrrigationRecord":
@@ -252,7 +272,7 @@ class CropRecord(BaseModel):
         "area_mu", "seeding_rate_jin_per_mu", "base_seedlings_wan_per_mu",
         "yield_jin_per_mu", "moisture_content",
         "soil_organic_matter", "soil_available_n", "soil_available_p",
-        "soil_available_k", "soil_ph",
+        "soil_available_k", "soil_ph", "base_fertilizer_amount_jin_per_mu",
         mode="before"
     )(clean_and_parse_float)
 
@@ -260,7 +280,23 @@ class CropRecord(BaseModel):
     def validate_crop_business_rules(self) -> "CropRecord":
         crop = self.crop_type
 
-        # 1. 冬小麦跨年秋播阶段全局联动自愈
+        # 1. 自动校准：如果 topdressings 中包含了"底肥"或"基肥"记录，自动合并到 base_fertilizer_amount_jin_per_mu 并清除该记录
+        cleaned_topdressings = []
+        for record in self.topdressings:
+            is_base = False
+            if record.fertilizer_type == "底肥":
+                is_base = True
+            elif record.fertilizer_name and any(k in record.fertilizer_name for k in ["底肥", "基肥", "打底"]):
+                is_base = True
+
+            if is_base and record.amount_jin_per_mu is not None:
+                current_base = self.base_fertilizer_amount_jin_per_mu or 0.0
+                self.base_fertilizer_amount_jin_per_mu = current_base + record.amount_jin_per_mu
+            else:
+                cleaned_topdressings.append(record)
+        self.topdressings = cleaned_topdressings
+
+        # 2. 冬小麦跨年秋播阶段全局联动自愈
         if crop == "winter_wheat":
             # 建立秋播段与春收段的对照矩阵，规避跨年日期解析倒挂
             autumn_winter_dates = [
@@ -303,7 +339,7 @@ class CropRecord(BaseModel):
                     if self.overwintering_date and self.overwintering_date.month >= 8:
                         self.overwintering_date = self.overwintering_date.replace(year=self.overwintering_date.year - 1)
 
-        # 2. 基本区间检查
+        # 3. 基本区间检查
         if self.yield_jin_per_mu is not None:
             lo, hi = YIELD_RANGES.get(crop, (0, 9999))
             if not (lo <= self.yield_jin_per_mu <= hi):
@@ -324,7 +360,7 @@ class CropRecord(BaseModel):
             if not (lo <= self.moisture_content <= hi):
                 raise ValueError(f"【{crop}】含水量 {self.moisture_content}%超出常规范围 ({lo}-{hi}%)。")
 
-        # 3. 严格时序校验 (分作物建立独立完整的物理发育时序轴，绝无字段混用)
+        # 4. 严格时序校验 (分作物建立独立完整的物理发育时序轴，绝无字段混用)
         if crop == "winter_wheat":
             date_chain = [
                 ("播种日期", self.planting_date),
@@ -375,7 +411,7 @@ class CropRecord(BaseModel):
             if curr_date > next_date:
                 raise ValueError(f"作物时间线逻辑冲突：{curr_name}（{curr_date}）不能晚于 {next_name}（{next_date}）。")
 
-        # 4. 关键生育期间隔校验 (生理积温物理间隔下限限制)
+        # 5. 关键生育期间隔校验 (生理积温物理间隔下限限制)
         stage_dates = {
             "planting":       self.planting_date,
             "emergence":      self.emergence_date,
@@ -450,7 +486,7 @@ class CropRecord(BaseModel):
                     f"{label_map.get(b_key, b_key)}（{date_b}）间隔不足 {min_days} 天。"
                 )
 
-        # 5. 动态农事时间锁 (必须在播种与收获区间内)
+        # 6. 动态农事时间锁 (必须在播种与收获区间内)
         if self.planting_date:
             for idx, item in enumerate(self.topdressings):
                 if item.date and item.date < self.planting_date:
@@ -470,21 +506,21 @@ class CropRecord(BaseModel):
                 if item.date and self.harvest_date and item.date > self.harvest_date:
                     raise ValueError(f"植保记录 #{idx+1} 防治时间不能晚于收获时间（{self.harvest_date}）。")
 
-        # 6. 土壤质地校验
+        # 7. 土壤质地校验
         if self.soil_texture is not None and self.soil_texture not in SOIL_TEXTURES:
             raise ValueError(
                 f"土壤质地 '{self.soil_texture}' 不在支持列表中。"
                 f"可选：{'/'.join(sorted(SOIL_TEXTURES))}。"
             )
 
-        # 7. 前茬作物校验
+        # 8. 前茬作物校验
         if self.previous_crop is not None and self.previous_crop not in PREVIOUS_CROPS:
             raise ValueError(
                 f"前茬作物 '{self.previous_crop}' 不在支持列表中。"
                 f"可选：{'/'.join(sorted(PREVIOUS_CROPS))}。"
             )
 
-        # 8. 耕作方式校验
+        # 9. 耕作方式校验
         for method in self.tillage_methods:
             if method not in TILLAGE_METHODS:
                 raise ValueError(
@@ -492,7 +528,7 @@ class CropRecord(BaseModel):
                     f"可选：{'/'.join(sorted(TILLAGE_METHODS))}。"
                 )
 
-        # 9. 土壤养分区间校验
+        # 10. 土壤养分区间校验
         nutrient_fields = {
             "soil_organic_matter": ("有机质(g/kg)", self.soil_organic_matter),
             "soil_available_n":    ("碱解氮(mg/kg)", self.soil_available_n),

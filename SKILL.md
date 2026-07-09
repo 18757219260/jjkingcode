@@ -119,7 +119,7 @@ python -c "from schema import FarmerSurveyRecord; print(FarmerSurveyRecord.model
 | 农户说"地挺肥的"不追问 | 顺势追问："有测土配方施肥建议卡吗？知道有机质/碱解氮/有效磷/速效钾/pH 吗？" |
 | 只输出新增字段 | 每轮输出完整数据（含前面轮次已确认的值） |
 | 挤牙膏式逐个追问缺失字段 | 一次性列出所有缺失字段 |
-| 灌溉量"30方"直接填 amount_mm=30 | 需换算：方/亩→mm，30方/亩≈45mm（1方/亩≈1.5mm） |
+| 灌溉量"30方"填成数字 30（丢掉"方"单位） | 保留单位字符串传 `"30方"`，schema 的 parse_irrigation_amount 会自动折算为 45mm |
 | 不问土壤和前茬 | 主动追问：土质（砂/壤/黏）？上茬种的什么？有测土报告吗？ |
 
 ## Field Mapping
