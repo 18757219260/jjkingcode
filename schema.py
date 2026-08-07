@@ -10,18 +10,12 @@ import re
 import uuid
 import datetime as dt
 from typing import Optional, List, Literal, Any, Dict
-from pydantic import BaseModel, Field, field_validator, model_validator, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, ValidationError
 
 # --- 常量定义 ---
 
 AMOUNT_THRESHOLDS = {
     "尿素": (5, 50), "复合肥": (10, 100), "磷酸二铵": (10, 60), "default": (1, 200)
-}
-
-CROP_STAGES = {
-    "winter_wheat": {"出苗期", "分蘖期", "越冬期", "返青期", "拔节期", "孕穗期", "抽穗期", "开花期", "灌浆期", "成熟期"},
-    "spring_wheat": {"出苗期", "分蘖期", "拔节期", "孕穗期", "抽穗期", "开花期", "灌浆期", "成熟期"},
-    "rice":         {"育秧期", "移栽期", "分蘖期", "拔节期", "孕穗期", "抽穗期", "开花期", "灌浆期", "成熟期"}
 }
 
 YIELD_RANGES   = {"winter_wheat": (400, 1200), "spring_wheat": (300, 1000), "rice": (800, 1500)}
@@ -38,24 +32,6 @@ SOIL_NUTRIENT_RANGES = {
 }
 PREVIOUS_CROPS = {"小麦", "水稻", "玉米", "大豆", "油菜", "休闲", "马铃薯", "甘薯", "棉花", "花生"}
 TILLAGE_METHODS = {"秸秆全量还田", "深耕翻", "深松", "旋耕", "免耕"}
-
-DEFAULT_VALUES = {
-    "winter_wheat": {
-        "seeding_rate_jin_per_mu":      25.0,
-        "base_seedlings_wan_per_mu":    30.0,
-        "moisture_content":             13.0,
-    },
-    "spring_wheat": {
-        "seeding_rate_jin_per_mu":      35.0,
-        "base_seedlings_wan_per_mu":    35.0,
-        "moisture_content":             13.0,
-    },
-    "rice": {
-        "seeding_rate_jin_per_mu":       6.5,
-        "base_seedlings_wan_per_mu":    20.0,
-        "moisture_content":             14.5,
-    },
-}
 
 # --- 清洗与安全解析器 ---
 
@@ -122,6 +98,8 @@ class FieldBlock(BaseModel):
 
 class FertilizationRecord(BaseModel):
     """单次施肥记录。"""
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
     fertilizer_type: Optional[Literal["底肥", "追肥"]] = None
@@ -136,26 +114,16 @@ class FertilizationRecord(BaseModel):
 
     @model_validator(mode="after")
     def validate_limits(self) -> "FertilizationRecord":
-        if self.amount_jin_per_mu is not None and self.fertilizer_name:
-            name = self.fertilizer_name
-            lo, hi = AMOUNT_THRESHOLDS["default"]
-            for k in sorted(
-                [k for k in AMOUNT_THRESHOLDS if k != "default"],
-                key=len, reverse=True
-            ):
-                if k in name:
-                    lo, hi = AMOUNT_THRESHOLDS[k]
-                    break
-            if not (lo <= self.amount_jin_per_mu <= hi):
-                raise ValueError(
-                    f"{name} 亩用量为 {self.amount_jin_per_mu} 斤，"
-                    f"超出合理区间 {lo}-{hi} 斤。"
-                )
+        # 仅保留负值硬错误；区间偏高/偏低改由 soft_validate() 给出软警告
+        if self.amount_jin_per_mu is not None and self.amount_jin_per_mu < 0:
+            raise ValueError(f"施肥用量不能为负值，当前为 {self.amount_jin_per_mu} 斤。")
         return self
 
 
 class IrrigationRecord(BaseModel):
     """单次灌溉记录。"""
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
     amount_mm: Optional[float] = None          # 灌水量(mm)，模型计算用。1方/亩 ≈ 1.5mm
@@ -170,28 +138,34 @@ class IrrigationRecord(BaseModel):
     @field_validator("amount_mm", mode="before")
     @classmethod
     def parse_irrigation_amount(cls, v: Any) -> Any:
-        """解析灌溉量，支持'方'到'mm'的自动折算"""
+        """解析灌溉量：仅显式带'方/立方'才×1.5折算为mm；数字与'30mm'原样作为mm。
+
+        避免同值不同类型结果不同：纯数字字符串不再被误当"30方"放大1.5倍。
+        """
         if isinstance(v, str):
             val_str = v.strip().replace(" ", "")
-            m_fang = re.match(r"^([\d\.]+)(?:方|立方米|立方)?(?:/亩|每亩)?$", val_str)
+            # 1方/亩 ≈ 1.5mm：仅显式带体积单位才折算
+            m_fang = re.match(r"^([\d\.]+)(?:方|立方米|立方)(?:/亩|每亩)?$", val_str)
             if m_fang:
-                # 1方/亩 ≈ 1.5mm 自动转换
                 return float(m_fang.group(1)) * 1.5
+            # 显式 mm/毫米 或纯数字 → 直接作为 mm，不做体积折算
+            m_mm = re.match(r"^([\d\.]+)(?:mm|毫米)?(?:/亩|每亩)?$", val_str)
+            if m_mm:
+                return float(m_mm.group(1))
         return clean_and_parse_float(v)
 
     @model_validator(mode="after")
     def validate_amount(self) -> "IrrigationRecord":
-        if self.amount_mm is not None:
-            if not (0 < self.amount_mm <= 200):
-                raise ValueError(
-                    f"灌水量 {self.amount_mm} mm 超出合理范围（0-200 mm），"
-                    f"请确认。1方/亩 ≈ 1.5mm。"
-                )
+        # 仅保留非正数硬错误；灌水量偏高改由 soft_validate() 给出软警告
+        if self.amount_mm is not None and self.amount_mm <= 0:
+            raise ValueError(f"灌水量不能为负数或零，当前为 {self.amount_mm} mm。")
         return self
 
 
 class ProtectionRecord(BaseModel):
     """单次植保防治记录（打药防虫、治病、打草）。"""
+    model_config = ConfigDict(extra="forbid")
+
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
     target: Optional[str] = None
@@ -205,6 +179,8 @@ class ProtectionRecord(BaseModel):
 
 class CropRecord(BaseModel):
     """单一作物完整农事记录。"""
+    model_config = ConfigDict(extra="forbid")
+
     crop_type: Literal["winter_wheat", "spring_wheat", "rice"]
 
     # 地块关联
@@ -234,6 +210,7 @@ class CropRecord(BaseModel):
 
     # 土壤与轮作
     soil_texture: Optional[str] = None                  # 砂土/壤土/黏土/砂壤土/黏壤土
+    soil_test_available: Optional[bool] = None          # None=未问 / True=有测土数据 / False=没测过土
     soil_organic_matter: Optional[float] = None         # 有机质 g/kg
     soil_available_n: Optional[float] = None            # 碱解氮 mg/kg
     soil_available_p: Optional[float] = None            # 有效磷 mg/kg
@@ -283,15 +260,20 @@ class CropRecord(BaseModel):
         # 1. 自动校准：如果 topdressings 中包含了"底肥"或"基肥"记录，自动合并到 base_fertilizer_amount_jin_per_mu 并清除该记录
         cleaned_topdressings = []
         for record in self.topdressings:
+            # 底肥判定：fertilizer_type 明确为"底肥"时以 type 为准；未填类型时靠肥料名含底肥字样兜底。
+            # 注意：type 明确为"追肥"的记录即使名字含"基肥"字样也按追肥保留（type 优先，不误并入底肥）。
             is_base = False
             if record.fertilizer_type == "底肥":
                 is_base = True
-            elif record.fertilizer_name and any(k in record.fertilizer_name for k in ["底肥", "基肥", "打底"]):
+            elif record.fertilizer_type is None and record.fertilizer_name and \
+                    any(k in record.fertilizer_name for k in ["底肥", "基肥", "打底"]):
                 is_base = True
 
-            if is_base and record.amount_jin_per_mu is not None:
-                current_base = self.base_fertilizer_amount_jin_per_mu or 0.0
-                self.base_fertilizer_amount_jin_per_mu = current_base + record.amount_jin_per_mu
+            if is_base:
+                # 底肥一律不进 topdressings；有用量才并入 base_fertilizer_amount_jin_per_mu
+                if record.amount_jin_per_mu is not None:
+                    current_base = self.base_fertilizer_amount_jin_per_mu or 0.0
+                    self.base_fertilizer_amount_jin_per_mu = current_base + record.amount_jin_per_mu
             else:
                 cleaned_topdressings.append(record)
         self.topdressings = cleaned_topdressings
@@ -339,26 +321,8 @@ class CropRecord(BaseModel):
                     if self.overwintering_date and self.overwintering_date.month >= 8:
                         self.overwintering_date = self.overwintering_date.replace(year=self.overwintering_date.year - 1)
 
-        # 3. 基本区间检查
-        if self.yield_jin_per_mu is not None:
-            lo, hi = YIELD_RANGES.get(crop, (0, 9999))
-            if not (lo <= self.yield_jin_per_mu <= hi):
-                raise ValueError(f"【{crop}】亩产量 {self.yield_jin_per_mu} 斤超出合理范围 ({lo}-{hi} 斤/亩)。")
-
-        if self.seeding_rate_jin_per_mu is not None:
-            lo, hi = SEEDING_RATES.get(crop, (0, 9999))
-            if not (lo <= self.seeding_rate_jin_per_mu <= hi):
-                raise ValueError(f"【{crop}】播种量 {self.seeding_rate_jin_per_mu} 斤/亩超出常规范围 ({lo}-{hi} 斤/亩)。")
-
-        if self.base_seedlings_wan_per_mu is not None:
-            lo, hi = (25, 35) if crop == "winter_wheat" else (30, 40) if crop == "spring_wheat" else (15, 25)
-            if not (lo <= self.base_seedlings_wan_per_mu <= hi):
-                raise ValueError(f"【{crop}】基本苗 {self.base_seedlings_wan_per_mu} 万株/亩超出常规范围 ({lo}-{hi} 万株/亩)。")
-
-        if self.moisture_content is not None:
-            lo, hi = (10, 16) if crop in ("winter_wheat", "spring_wheat") else (12, 18)
-            if not (lo <= self.moisture_content <= hi):
-                raise ValueError(f"【{crop}】含水量 {self.moisture_content}%超出常规范围 ({lo}-{hi}%)。")
+        # 3. 基本区间检查已移至 soft_validate() 作为软警告处理（产量/播种量/基本苗/含水量）
+        #    此处仅保留结构性硬校验。
 
         # 4. 严格时序校验 (分作物建立独立完整的物理发育时序轴，绝无字段混用)
         if crop == "winter_wheat":
@@ -486,25 +450,22 @@ class CropRecord(BaseModel):
                     f"{label_map.get(b_key, b_key)}（{date_b}）间隔不足 {min_days} 天。"
                 )
 
-        # 6. 动态农事时间锁 (必须在播种与收获区间内)
-        if self.planting_date:
-            for idx, item in enumerate(self.topdressings):
-                if item.date and item.date < self.planting_date:
-                    raise ValueError(f"追肥记录 #{idx+1} 施肥时间不能早于播种时间（{self.planting_date}）。")
-                if item.date and self.harvest_date and item.date > self.harvest_date:
-                    raise ValueError(f"追肥记录 #{idx+1} 施肥时间不能晚于收获时间（{self.harvest_date}）。")
-
-            for idx, item in enumerate(self.irrigations):
-                if item.date and item.date < self.planting_date:
-                    raise ValueError(f"灌溉记录 #{idx+1} 浇水时间不能早于播种时间（{self.planting_date}）。")
-                if item.date and self.harvest_date and item.date > self.harvest_date:
-                    raise ValueError(f"灌溉记录 #{idx+1} 浇水时间不能晚于收获时间（{self.harvest_date}）。")
-
-            for idx, item in enumerate(self.protections):
-                if item.date and item.date < self.planting_date:
-                    raise ValueError(f"植保记录 #{idx+1} 防治时间不能早于播种时间（{self.planting_date}）。")
-                if item.date and self.harvest_date and item.date > self.harvest_date:
-                    raise ValueError(f"植保记录 #{idx+1} 防治时间不能晚于收获时间（{self.harvest_date}）。")
+        # 6. 动态农事时间锁 (必须在播种与收获区间内；播种或收获缺失时，已有的一方仍独立生效)
+        lower_bound = self.planting_date
+        upper_bound = self.harvest_date
+        lock_groups = [
+            ("topdressings", "追肥记录", "施肥"),
+            ("irrigations", "灌溉记录", "浇水"),
+            ("protections", "植保记录", "防治"),
+        ]
+        for attr_name, record_label, action in lock_groups:
+            for idx, item in enumerate(getattr(self, attr_name)):
+                if not item.date:
+                    continue
+                if lower_bound and item.date < lower_bound:
+                    raise ValueError(f"{record_label} #{idx+1} {action}时间不能早于播种时间（{lower_bound}）。")
+                if upper_bound and item.date > upper_bound:
+                    raise ValueError(f"{record_label} #{idx+1} {action}时间不能晚于收获时间（{upper_bound}）。")
 
         # 7. 土壤质地校验
         if self.soil_texture is not None and self.soil_texture not in SOIL_TEXTURES:
@@ -528,21 +489,20 @@ class CropRecord(BaseModel):
                     f"可选：{'/'.join(sorted(TILLAGE_METHODS))}。"
                 )
 
-        # 10. 土壤养分区间校验
-        nutrient_fields = {
-            "soil_organic_matter": ("有机质(g/kg)", self.soil_organic_matter),
-            "soil_available_n":    ("碱解氮(mg/kg)", self.soil_available_n),
-            "soil_available_p":    ("有效磷(mg/kg)", self.soil_available_p),
-            "soil_available_k":    ("速效钾(mg/kg)", self.soil_available_k),
-            "soil_ph":             ("pH", self.soil_ph),
+        # 10. 土壤养分区间校验已移至 soft_validate() 作为软警告处理。
+        #     若 soil_test_available=False（农户没测过土），土壤养分字段将跳过校验。
+
+        # 11. 成本负值硬校验（负成本不可能，必须修正；区间软警告见 soft_validate 第 6 条）
+        cost_fields = {
+            "seed_cost_per_mu": "种子成本", "fertilizer_cost_per_mu": "肥料成本",
+            "pesticide_cost_per_mu": "农药成本", "irrigation_cost_per_mu": "灌溉成本",
+            "machinery_cost_per_mu": "机械成本", "land_rent_per_mu": "土地租金",
+            "selling_price_per_mu": "售卖价格",
         }
-        for key, (label, value) in nutrient_fields.items():
-            if value is not None:
-                lo, hi = SOIL_NUTRIENT_RANGES[key]
-                if not (lo <= value <= hi):
-                    raise ValueError(
-                        f"土壤{label} {value} 超出合理范围 ({lo}-{hi})。"
-                    )
+        for cost_field, cost_label in cost_fields.items():
+            cost_value = getattr(self, cost_field)
+            if cost_value is not None and cost_value < 0:
+                raise ValueError(f"{cost_label}不能为负值，当前为 {cost_value} 元/亩。")
 
         return self
 
@@ -550,10 +510,12 @@ class CropRecord(BaseModel):
 # --- 顶层容器 ---
 
 class FarmerSurveyRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     field_location: Optional[str] = None
     winter_wheat: Optional[CropRecord] = None
     spring_wheat: Optional[CropRecord] = None
     rice: Optional[CropRecord] = None
+    validation_warnings: List[Dict[str, Any]] = Field(default_factory=list)  # 软警告清单，随记录保存
 
 
 class LLMResponse(BaseModel):
@@ -561,6 +523,7 @@ class LLMResponse(BaseModel):
     ui_type: Literal["agri_interactive_form_card"] = "agri_interactive_form_card"
     extracted: Optional[FarmerSurveyRecord] = None
     validation_errors: Dict[str, str] = Field(default_factory=dict)
+    validation_warnings: List[Dict[str, Any]] = Field(default_factory=list)  # 软警告，农户可确认跳过
     next_question: str = ""
     user_wants_to_stop: bool = False
 
@@ -580,3 +543,115 @@ def collect_validation_errors(e: ValidationError) -> Dict[str, str]:
         flat_path = ".".join(path_segments)
         flat_errors[flat_path] = error['msg']
     return flat_errors
+
+
+# --- 软校验：范围检查（不影响入库，仅提示农户确认） ---
+
+def soft_validate(record: "CropRecord") -> List[Dict[str, Any]]:
+    """对已通过硬校验的记录做范围软检查，返回警告列表。
+
+    每个警告结构:
+      {
+        "field_path": 字段 JSON 路径,
+        "message":     面向农户的中文提示,
+        "severity":    "advisory" (略偏高/偏低，正常波动) | "suspicious" (明显异常)
+      }
+
+    硬校验(model_validator)负责不可能的值（负值、时序颠倒、时间锁、非法枚举），
+    软校验负责"超出常规范围但可能真实存在"的值（高产田、大用量等）。
+    """
+    warnings: List[Dict[str, Any]] = []
+    crop = record.crop_type
+
+    def _check(field_path: str, value: Any, label: str, lo: float, hi: float,
+               unit: str = "", over_pct_threshold: float = 20.0) -> None:
+        """通用范围检查。超出范围时不报错，仅追加警告。
+        over_pct_threshold: 超出多少百分比内算 advisory，超出更多算 suspicious。
+        """
+        if value is None:
+            return
+        if lo <= value <= hi:
+            return
+        over_pct = (value - hi) / hi * 100 if value > hi else (lo - value) / lo * 100
+        severity = "advisory" if over_pct <= over_pct_threshold else "suspicious"
+        direction = "偏高" if value > hi else "偏低"
+        warnings.append({
+            "field_path": field_path,
+            "message": f"{label} {value}{unit} {direction}于常规范围 ({lo}-{hi}{unit})，请确认无误。",
+            "severity": severity,
+        })
+
+    # 1. 产量 / 播种量 / 基本苗 / 含水量
+    if crop in YIELD_RANGES:
+        lo, hi = YIELD_RANGES[crop]
+        _check("yield_jin_per_mu", record.yield_jin_per_mu, "亩产量", lo, hi, "斤/亩")
+    if crop in SEEDING_RATES:
+        lo, hi = SEEDING_RATES[crop]
+        _check("seeding_rate_jin_per_mu", record.seeding_rate_jin_per_mu, "播种量", lo, hi, "斤/亩")
+    base_seedlings_range = (25, 35) if crop == "winter_wheat" else (30, 40) if crop == "spring_wheat" else (15, 25)
+    _check("base_seedlings_wan_per_mu", record.base_seedlings_wan_per_mu,
+           "基本苗", base_seedlings_range[0], base_seedlings_range[1], "万株/亩")
+    moisture_range = (10, 16) if crop in ("winter_wheat", "spring_wheat") else (12, 18)
+    _check("moisture_content", record.moisture_content, "含水量", moisture_range[0], moisture_range[1], "%")
+
+    # 2. 底肥用量（base 字段无肥料种类信息，用通用区间兜底）
+    _check("base_fertilizer_amount_jin_per_mu", record.base_fertilizer_amount_jin_per_mu,
+           "底肥亩用量", 1, 200, "斤/亩")
+
+    # 3. 追肥用量区间（复用 AMOUNT_THRESHOLDS，但只给警告）
+    for idx, top in enumerate(record.topdressings):
+        if top.amount_jin_per_mu is None or not top.fertilizer_name:
+            continue
+        name = top.fertilizer_name
+        lo, hi = AMOUNT_THRESHOLDS["default"]
+        for k in sorted([k for k in AMOUNT_THRESHOLDS if k != "default"], key=len, reverse=True):
+            if k in name:
+                lo, hi = AMOUNT_THRESHOLDS[k]
+                break
+        _check(f"topdressings[{idx}].amount_jin_per_mu", top.amount_jin_per_mu,
+               f"追肥#{idx+1}（{name}）亩用量", lo, hi, "斤/亩")
+
+    # 4. 灌溉量区间（每方/亩≈1.5mm 已折算）
+    for idx, irr in enumerate(record.irrigations):
+        if irr.amount_mm is not None:
+            _check(f"irrigations[{idx}].amount_mm", irr.amount_mm,
+                   f"灌溉#{idx+1}灌水量", 0, 200, "mm", over_pct_threshold=50.0)
+
+    # 5. 土壤养分区间（若农户明确没测过土，则跳过，不警告）
+    soil_measured = record.soil_test_available is not False
+    nutrient_fields = {
+        "soil_organic_matter": ("有机质", record.soil_organic_matter),
+        "soil_available_n":    ("碱解氮", record.soil_available_n),
+        "soil_available_p":    ("有效磷", record.soil_available_p),
+        "soil_available_k":    ("速效钾", record.soil_available_k),
+        "soil_ph":             ("pH", record.soil_ph),
+    }
+    if not soil_measured:
+        # 农户说没测过土，但仍填了养分值 → 数据来源可疑
+        if any(v is not None for _, v in nutrient_fields.values()):
+            warnings.append({
+                "field_path": "soil_test_available",
+                "message": "农户表示没测过土，但仍提供了土壤养分数据，请确认数据来源。",
+                "severity": "suspicious",
+            })
+    else:
+        for key, (label, value) in nutrient_fields.items():
+            if value is not None:
+                lo, hi = SOIL_NUTRIENT_RANGES[key]
+                unit = "" if key == "soil_ph" else (" g/kg" if key == "soil_organic_matter" else " mg/kg")
+                _check(key, value, f"土壤{label}", lo, hi, unit)
+
+    # 6. 各项成本区间（复用 COST_RANGE；负值已在硬校验拦截）
+    cost_fields = {
+        "seed_cost_per_mu": "种子成本", "fertilizer_cost_per_mu": "肥料成本",
+        "pesticide_cost_per_mu": "农药成本", "irrigation_cost_per_mu": "灌溉成本",
+        "machinery_cost_per_mu": "机械成本", "land_rent_per_mu": "土地租金",
+        "selling_price_per_mu": "售卖价格",
+    }
+    cost_lo, cost_hi = COST_RANGE
+    for cost_field, cost_label in cost_fields.items():
+        cost_value = getattr(record, cost_field)
+        if cost_value is not None:
+            _check(cost_field, cost_value, cost_label, cost_lo, cost_hi, "元/亩")
+
+    return warnings
