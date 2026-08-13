@@ -12,7 +12,7 @@ description: Use when the user provides colloquial Chinese farming operation des
 **核心原则：**
 - **硬校验 vs 软警告分离** — 不可能的值（负值/时序颠倒/非法枚举）报硬错误必须修正；超出常规范围的值（高产田/大用量）给软警告，农户确认即可保留。
 - **分轮追问，不挤牙膏也不一口气全问** — 必问信息第 1 轮问完，按话题分组第 2 轮逐组追问，选填项第 3 轮标注"可不答"。
-- **方言靠理解，不靠硬编码** — 口语→字段映射查 [field_mapping.md](field_mapping.md)；方言变体查 [terminology_guide.md](terminology_guide.md)，不确定直接问农户。
+- **方言靠理解，不靠硬编码** — 两步走：口语/方言先查 [terminology_guide.md](terminology_guide.md) 标准化为标准术语，再查 [field_mapping.md](field_mapping.md) 定位字段，不确定直接问农户。
 
 ## When to Use
 
@@ -35,10 +35,10 @@ description: Use when the user provides colloquial Chinese farming operation des
 从农户第一句话提取所有能确定的字段，然后输出**完整 Markdown 表格**（已提取 + 待补充）。
 
 **提取要点：**
-- 口语→字段映射：查 [field_mapping.md](field_mapping.md)
-- 方言变体：查 [terminology_guide.md](terminology_guide.md)
+- 口语→字段两步走：口语/方言词先查 [terminology_guide.md](terminology_guide.md) 标准化，再用标准术语查 [field_mapping.md](field_mapping.md) 定位字段
 - 非标单位：首次遇到"桶/袋/车"追问换算，记住换算值后本会话不再重复问
 - 农历日期：带"农历/阴历/初X/廿X/正月/腊月"强信号 → 判农历，schema.py 自动换公历；纯数字日期先追问公农历，腊月/正月跨年加问年份；表格按"公历 (农历)"展示。
+- 相对日期："今天/昨天/前天" → 按系统当前日期换算；无年份日期默认当前年（越冬期等秋冬季日期按生育期常识回退一年）。
 - 自由备注：农户口语里结构化覆盖不到的杂项（晒田/苗情/注意点等），原样逐条收进 `notes`，不强行结构化
 - 作物识别（关键决策）：
 
@@ -125,8 +125,8 @@ description: Use when the user provides colloquial Chinese farming operation des
 | 错误 | 正确 |
 |------|------|
 | "第一次追肥"→ topdressings[1] | 数组从 0 开始，"第一次"→ topdressings[0] |
-| "纯氮""氮肥"直接写入 fertilizer_name | 见 [field_mapping.md](field_mapping.md) §4 子字段：追问具体品种 |
-| "三个15"直接写入 fertilizer_name | 见 [field_mapping.md](field_mapping.md) §4 子字段：复合肥 + `npk_ratio="15-15-15"` |
+| "纯氮""氮肥"直接写入 fertilizer_name | 养分描述不是肥料名：见 [terminology_guide.md](terminology_guide.md) §2，追问具体品种 |
+| "三个15"直接写入 fertilizer_name | NPK 说法：见 [terminology_guide.md](terminology_guide.md) §1；字段填法见 [field_mapping.md](field_mapping.md) §4 |
 | 底肥放入 topdressings 数组 | 见 [field_mapping.md](field_mapping.md) §4 子字段：底肥自动合并进 `base_fertilizer_*` |
 | 农户说"地挺肥的"不追问 | 顺势问土质/前茬（第2轮），有测土报告吗（第3轮） |
 | 灌溉量"30方"填成数字 30（丢掉"方"单位） | 见 [field_mapping.md](field_mapping.md) §5 子字段：保留"方"单位自动折算为 mm |
@@ -134,7 +134,7 @@ description: Use when the user provides colloquial Chinese farming operation des
 ## 数据结构与阈值
 
 - **字段定义、阈值、校验规则、作物生育期链**：见 [schema.py](schema.py)（`CropRecord`、`AMOUNT_THRESHOLDS`、`YIELD_RANGES`、`COST_RANGE` 等）
-- **口语→字段映射**：见 [field_mapping.md](field_mapping.md)（与 schema.py 字段一一对应）
-- **方言变体、单位量词**：见 [terminology_guide.md](terminology_guide.md)
+- **标准术语→字段**：见 [field_mapping.md](field_mapping.md)（与 schema.py 字段一一对应）
+- **口语/方言→标准术语、单位量词**：见 [terminology_guide.md](terminology_guide.md)
 - **子记录结构**：`FertilizationRecord`/`IrrigationRecord`/`ProtectionRecord` 定义见 schema.py；字段填法见 field_mapping.md §4-6 子字段表
 - **动态时间锁**：所有子记录日期必须落在 `[planting_date, harvest_date]` 区间内

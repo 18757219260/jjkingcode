@@ -1,0 +1,11 @@
+{
+  "is_equivalent": false,
+  "score": 0,
+  "mismatched_fields": [
+    "crop_type",
+    "field_block",
+    "topdressings",
+    "irrigations"
+  ],
+  "reason": "实际提取结果为空对象{}，完全未提取任何信息。农户口语中明确提到的作物类型（水稻）、田块名称（二号水稻田）、施肥信息（保花肥、尿素、12斤/亩、撒施）、灌溉信息（浅水层约3公分）均未被提取。严重缺失所有关键农业事实。"
+}

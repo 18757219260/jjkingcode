@@ -1,0 +1,33 @@
+{
+  "rice": {
+    "crop_type": "rice",
+    "field_block": {
+      "name": "一号大田",
+      "geojson_ref": null,
+      "feature_index": 0
+    },
+    "variety": null,
+    "area_mu": null,
+    "planting_date": null,
+    "transplanting_date": null,
+    "soil_texture": null,
+    "previous_crop": null,
+    "tillage_methods": [],
+    "protections": [
+      {
+        "date": "2025-07-18",
+        "target": "纹枯病、卷叶螟",
+        "chemical_name": "苯醚甲环唑+甲维盐",
+        "amount_per_mu": null,
+        "method": "喷雾器",
+        "growth_stage": "孕穗期"
+      }
+    ],
+    "notes": [
+      "打药时阴天将雨，抓紧打完",
+      "穗苞刚抽出一点点",
+      "亩兑水30公斤",
+      "农户未提供：品种、面积、播种日期、移栽日期、药剂亩用量、土质、前茬、耕作方式、底肥信息"
+    ]
+  }
+}
