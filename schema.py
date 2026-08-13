@@ -4,13 +4,68 @@
 支持三种作物模式：
   winter_wheat  — 冬小麦（含出苗、分蘖、越冬、返青、拔节、孕穗、抽穗、开花、灌浆、成熟）
   spring_wheat  — 春小麦/夏小麦（含出苗、分蘖、拔节、孕穗、抽穗、开花、灌浆、成熟）
-  rice          — 水稻（含育秧、移栽、分蘖、拔节、孕穗、抽穗、开花、灌浆、成熟）
+  rice          — 水稻（含出苗、育秧、移栽、分蘖、拔节、孕穗、抽穗、开花、灌浆、成熟）
 """
 import re
 import uuid
 import datetime as dt
 from typing import Optional, List, Literal, Any, Dict
+from zhdate import ZhDate as _ZhDate
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, ValidationError
+
+_LUNAR_EXPLICIT = re.compile(r'^(农历|阴历)')
+
+_LUNAR_IMPLICIT = re.compile(r'初[一二三四五六七八九十]|廿[一二三四五六七八九]|十[一二三四五六七八九]|二十|三十(?![日号])|正月|腊月')
+
+_CHINESE_DAY = {
+    '初一': 1, '初二': 2, '初三': 3, '初四': 4, '初五': 5,
+    '初六': 6, '初七': 7, '初八': 8, '初九': 9, '初十': 10,
+    '十一': 11, '十二': 12, '十三': 13, '十四': 14, '十五': 15,
+    '十六': 16, '十七': 17, '十八': 18, '十九': 19, '二十': 20,
+    '廿一': 21, '廿二': 22, '廿三': 23, '廿四': 24, '廿五': 25,
+    '廿六': 26, '廿七': 27, '廿八': 28, '廿九': 29, '三十': 30,
+}
+_CHINESE_MONTH = {
+    '正': 1, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6,
+    '七': 7, '八': 8, '九': 9, '十': 10, '十一': 11, '十二': 12, '腊': 12,
+}
+
+
+def _try_parse_lunar(raw: str) -> 'Optional[dt.date]':
+    """将农历字符串换算为公历 date。失败返回 None。"""
+    s = _LUNAR_EXPLICIT.sub('', raw).strip()
+    year = dt.datetime.now().year
+    m_year = re.search(r'(\d{4})[-/年]', s)
+    if m_year:
+        year = int(m_year.group(1))
+        s = s[m_year.end():]
+    m_month = re.search(r'([正一二三四五六七八九十腊]{1,2})月', s)
+    if not m_month:
+        return None
+    month_ch = m_month.group(1)
+    month = _CHINESE_MONTH.get(month_ch)
+    if not month:
+        return None
+    day = None
+    for ch_day, num in sorted(_CHINESE_DAY.items(), key=lambda x: -len(x[0])):
+        if ch_day in s:
+            day = num
+            break
+    if day is None:
+        m_day = re.search(r'(\d{1,2})[日号]?', s[m_month.end():])
+        if m_day:
+            day = int(m_day.group(1))
+    if day is None:
+        day = 15
+    try:
+        return _ZhDate(year, month, day).to_datetime().date()
+    except Exception:
+        if day == 30:
+            try:
+                return _ZhDate(year, month, 29).to_datetime().date()
+            except Exception:
+                pass
+        return None
 
 # --- 常量定义 ---
 
@@ -33,6 +88,20 @@ SOIL_NUTRIENT_RANGES = {
 PREVIOUS_CROPS = {"小麦", "水稻", "玉米", "大豆", "油菜", "休闲", "马铃薯", "甘薯", "棉花", "花生"}
 TILLAGE_METHODS = {"秸秆全量还田", "深耕翻", "深松", "旋耕", "免耕"}
 
+STAGE_LABELS = {
+    "planting": "播种日期", "emergence": "出苗期", "overwintering": "越冬期", "greening": "返青期",
+    "tillering": "分蘖期", "seedling": "育秧期", "transplanting": "移栽期", "jointing": "拔节期",
+    "booting": "孕穗期", "heading": "抽穗期", "flowering": "开花期", "filling": "灌浆期",
+    "maturity": "成熟期", "harvest": "收获日期",
+}
+
+COST_FIELDS = {
+    "seed_cost_per_mu": "种子成本", "fertilizer_cost_per_mu": "肥料成本",
+    "pesticide_cost_per_mu": "农药成本", "irrigation_cost_per_mu": "灌溉成本",
+    "machinery_cost_per_mu": "机械成本", "land_rent_per_mu": "土地租金",
+    "selling_price_per_mu": "售卖价格",
+}
+
 # --- 清洗与安全解析器 ---
 
 def clean_and_parse_date(v: Any) -> Optional[dt.date]:
@@ -43,6 +112,12 @@ def clean_and_parse_date(v: Any) -> Optional[dt.date]:
         return v if isinstance(v, dt.date) else v.date()
     if isinstance(v, str):
         v = v.strip()
+        # 农历检测：明确标注"农历/阴历" 或 含初X/廿X/正月/腊月 → 自动换算为公历
+        if _LUNAR_EXPLICIT.match(v) or _LUNAR_IMPLICIT.search(v):
+            solar = _try_parse_lunar(v)
+            if solar:
+                return solar
+            # 换算失败（无法解析该农历表达式）→ 继续走普通解析
         for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
             try: return dt.datetime.strptime(v, fmt).date()
             except ValueError: continue
@@ -88,8 +163,10 @@ def clean_and_parse_float(v: Any) -> Optional[float]:
 
 class FieldBlock(BaseModel):
     """地块引用结构。"""
-    name: str
-    geojson_ref: str
+    model_config = ConfigDict(extra="forbid")
+
+    name: Optional[str] = None
+    geojson_ref: Optional[str] = None
     feature_index: int = 0
     area_mu: Optional[float] = None
     center_lon: Optional[float] = None
@@ -127,7 +204,7 @@ class IrrigationRecord(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
     amount_mm: Optional[float] = None          # 灌水量(mm)，模型计算用。1方/亩 ≈ 1.5mm
-    amount_per_mu: Optional[str] = None        # @deprecated 保留向后兼容，新代码请用 amount_mm
+
     method: Optional[Literal[
         "小白龙", "软管灌溉", "喷灌", "微喷灌", "滴灌", "畦灌", "河灌", "地下水灌"
     ]] = None
@@ -190,7 +267,7 @@ class CropRecord(BaseModel):
     area_mu: Optional[float] = None
     variety: Optional[str] = None
     planting_date: Optional[dt.date] = None                      # 播种期
-    emergence_date: Optional[dt.date] = None                     # 出苗期 (小麦适用)
+    emergence_date: Optional[dt.date] = None                     # 出苗期 (通用)
     overwintering_date: Optional[dt.date] = None                 # 越冬期 (仅 winter_wheat 适用)
     greening_date: Optional[dt.date] = None                      # 返青期 (仅 winter_wheat 适用)
     tillering_date: Optional[dt.date] = None                     # 分蘖期 (冬麦/春麦/水稻通用)
@@ -207,6 +284,7 @@ class CropRecord(BaseModel):
     seeding_rate_jin_per_mu: Optional[float] = None
     base_seedlings_wan_per_mu: Optional[float] = None
     base_fertilizer_amount_jin_per_mu: Optional[float] = None
+    base_fertilizer_name: Optional[str] = None                # 底肥种类（如"复合肥"），与底肥用量配套
 
     # 土壤与轮作
     soil_texture: Optional[str] = None                  # 砂土/壤土/黏土/砂壤土/黏壤土
@@ -223,6 +301,9 @@ class CropRecord(BaseModel):
     topdressings: List[FertilizationRecord] = Field(default_factory=list)
     irrigations:   List[IrrigationRecord]    = Field(default_factory=list)
     protections:   List[ProtectionRecord]    = Field(default_factory=list)
+
+    # 农户补充的自由文本备注（晒田/苗情/注意点等结构化覆盖不到的内容），不入硬/软校验
+    notes: List[str] = Field(default_factory=list)
 
     yield_jin_per_mu: Optional[float] = None
     moisture_content: Optional[float] = None
@@ -255,76 +336,79 @@ class CropRecord(BaseModel):
 
     @model_validator(mode="after")
     def validate_crop_business_rules(self) -> "CropRecord":
-        crop = self.crop_type
+        # 区间检查（产量/播种量/底肥用量/土壤养分/成本等）由 soft_validate() 出软警告，此处仅结构性硬校验
+        self._merge_base_fertilizer()
+        self._self_heal_winter_wheat_years()
+        self._check_date_chain()
+        self._check_stage_gaps()
+        self._check_activity_time_locks()
+        self._check_enum_fields()
+        self._check_impossible_values()
+        return self
 
-        # 1. 自动校准：如果 topdressings 中包含了"底肥"或"基肥"记录，自动合并到 base_fertilizer_amount_jin_per_mu 并清除该记录
+    def _merge_base_fertilizer(self) -> None:
+        """topdressings 里的底肥记录自动并入 base_fertilizer_*，不在追肥列表保留。"""
         cleaned_topdressings = []
         for record in self.topdressings:
             # 底肥判定：fertilizer_type 明确为"底肥"时以 type 为准；未填类型时靠肥料名含底肥字样兜底。
-            # 注意：type 明确为"追肥"的记录即使名字含"基肥"字样也按追肥保留（type 优先，不误并入底肥）。
-            is_base = False
-            if record.fertilizer_type == "底肥":
-                is_base = True
-            elif record.fertilizer_type is None and record.fertilizer_name and \
-                    any(k in record.fertilizer_name for k in ["底肥", "基肥", "打底"]):
-                is_base = True
-
+            # type 明确为"追肥"的记录即使名字含"基肥"字样也按追肥保留（type 优先，不误并入底肥）。
+            is_base = (record.fertilizer_type == "底肥") or (
+                record.fertilizer_type is None and record.fertilizer_name and
+                any(k in record.fertilizer_name for k in ["底肥", "基肥", "打底"])
+            )
             if is_base:
-                # 底肥一律不进 topdressings；有用量才并入 base_fertilizer_amount_jin_per_mu
+                # 用量并入 base_fertilizer_amount，种类并入 base_fertilizer_name
                 if record.amount_jin_per_mu is not None:
-                    current_base = self.base_fertilizer_amount_jin_per_mu or 0.0
-                    self.base_fertilizer_amount_jin_per_mu = current_base + record.amount_jin_per_mu
+                    self.base_fertilizer_amount_jin_per_mu = (
+                        self.base_fertilizer_amount_jin_per_mu or 0.0
+                    ) + record.amount_jin_per_mu
+                if record.fertilizer_name:
+                    self.base_fertilizer_name = (
+                        record.fertilizer_name if self.base_fertilizer_name is None
+                        else f"{self.base_fertilizer_name}、{record.fertilizer_name}"
+                    )
             else:
                 cleaned_topdressings.append(record)
         self.topdressings = cleaned_topdressings
 
-        # 2. 冬小麦跨年秋播阶段全局联动自愈
-        if crop == "winter_wheat":
-            # 建立秋播段与春收段的对照矩阵，规避跨年日期解析倒挂
-            autumn_winter_dates = [
-                ("planting_date", self.planting_date),
-                ("emergence_date", self.emergence_date),
-                ("tillering_date", self.tillering_date),
-                ("overwintering_date", self.overwintering_date)
-            ]
-            spring_summer_dates = [
-                ("greening_date", self.greening_date),
-                ("jointing_date", self.jointing_date),
-                ("booting_date", self.booting_date),
-                ("heading_date", self.heading_date),
-                ("flowering_date", self.flowering_date),
-                ("filling_date", self.filling_date),
-                ("maturity_stage", self.maturity_stage),
-                ("harvest_date", self.harvest_date)
-            ]
-            aw_active = {name: d for name, d in autumn_winter_dates if d is not None}
-            ss_active = {name: d for name, d in spring_summer_dates if d is not None}
-            
-            if aw_active and ss_active:
-                ss_years = [d.year for d in ss_active.values()]
-                max_ss_year = max(ss_years)
-                # 若秋播阶段有任何一笔日期的录入年份 >= 春收期年份且其月份为秋播月(8月及以后)
-                # 证明未回退年份，触发整组秋播数据年份一键退回前一年
-                need_shift = False
-                for d in aw_active.values():
-                    if d.year >= max_ss_year and d.month >= 8:
-                        need_shift = True
-                        break
-                
-                if need_shift:
-                    if self.planting_date and self.planting_date.month >= 8:
-                        self.planting_date = self.planting_date.replace(year=self.planting_date.year - 1)
-                    if self.emergence_date and self.emergence_date.month >= 8:
-                        self.emergence_date = self.emergence_date.replace(year=self.emergence_date.year - 1)
-                    if self.tillering_date and self.tillering_date.month >= 8:
-                        self.tillering_date = self.tillering_date.replace(year=self.tillering_date.year - 1)
-                    if self.overwintering_date and self.overwintering_date.month >= 8:
-                        self.overwintering_date = self.overwintering_date.replace(year=self.overwintering_date.year - 1)
+    def _self_heal_winter_wheat_years(self) -> None:
+        """冬小麦跨年秋播：秋播段年份未回退时，整组秋播日期退回前一年。"""
+        if self.crop_type != "winter_wheat":
+            return
+        # 建立秋播段与春收段的对照矩阵，规避跨年日期解析倒挂
+        autumn_winter_dates = [
+            ("planting_date", self.planting_date),
+            ("emergence_date", self.emergence_date),
+            ("tillering_date", self.tillering_date),
+            ("overwintering_date", self.overwintering_date)
+        ]
+        spring_summer_dates = [
+            ("greening_date", self.greening_date),
+            ("jointing_date", self.jointing_date),
+            ("booting_date", self.booting_date),
+            ("heading_date", self.heading_date),
+            ("flowering_date", self.flowering_date),
+            ("filling_date", self.filling_date),
+            ("maturity_stage", self.maturity_stage),
+            ("harvest_date", self.harvest_date)
+        ]
+        aw_active = {name: d for name, d in autumn_winter_dates if d is not None}
+        ss_active = {name: d for name, d in spring_summer_dates if d is not None}
+        if not (aw_active and ss_active):
+            return
+        max_ss_year = max(d.year for d in ss_active.values())
+        # 秋播段有日期年份 >= 春收段年份且月份为秋播月(8月及以后) → 未回退年份，整组退回前一年
+        need_shift = any(d.year >= max_ss_year and d.month >= 8 for d in aw_active.values())
+        if not need_shift:
+            return
+        for field_name in ("planting_date", "emergence_date", "tillering_date", "overwintering_date"):
+            d = getattr(self, field_name)
+            if d and d.month >= 8:
+                setattr(self, field_name, d.replace(year=d.year - 1))
 
-        # 3. 基本区间检查已移至 soft_validate() 作为软警告处理（产量/播种量/基本苗/含水量）
-        #    此处仅保留结构性硬校验。
-
-        # 4. 严格时序校验 (分作物建立独立完整的物理发育时序轴，绝无字段混用)
+    def _check_date_chain(self) -> None:
+        """严格时序校验：分作物建立独立完整的发育时序轴，绝无字段混用。"""
+        crop = self.crop_type
         if crop == "winter_wheat":
             date_chain = [
                 ("播种日期", self.planting_date),
@@ -353,9 +437,10 @@ class CropRecord(BaseModel):
                 ("成熟期", self.maturity_stage),
                 ("收获日期", self.harvest_date)
             ]
-        else: # rice
+        else:  # rice（含秧田出苗）
             date_chain = [
                 ("播种日期", self.planting_date),
+                ("出苗期", self.emergence_date),
                 ("育秧期", self.seedling_date),
                 ("移栽期", self.transplanting_date),
                 ("分蘖期", self.tillering_date),
@@ -375,7 +460,9 @@ class CropRecord(BaseModel):
             if curr_date > next_date:
                 raise ValueError(f"作物时间线逻辑冲突：{curr_name}（{curr_date}）不能晚于 {next_name}（{next_date}）。")
 
-        # 5. 关键生育期间隔校验 (生理积温物理间隔下限限制)
+    def _check_stage_gaps(self) -> None:
+        """关键生育期间隔校验（生理积温物理间隔下限限制）。"""
+        crop = self.crop_type
         stage_dates = {
             "planting":       self.planting_date,
             "emergence":      self.emergence_date,
@@ -419,8 +506,9 @@ class CropRecord(BaseModel):
                 ("filling", "maturity"): 15,
                 ("maturity", "harvest"): 1,
             }
-        else: # rice
+        else:  # rice（出苗进入时间链）
             MIN_STAGE_GAPS = {
+                ("planting", "emergence"): 3,
                 ("planting", "seedling"): 3,
                 ("seedling", "transplanting"): 15,
                 ("transplanting", "tillering"): 5,
@@ -439,18 +527,13 @@ class CropRecord(BaseModel):
             if date_a is None or date_b is None:
                 continue
             if (date_b - date_a).days < min_days:
-                label_map = {
-                    "planting": "播种日期", "emergence": "出苗期", "overwintering": "越冬期", "greening": "返青期",
-                    "tillering": "分蘖期", "seedling": "育秧期", "transplanting": "移栽期", "jointing": "拔节期",
-                    "booting": "孕穗期", "heading": "抽穗期", "flowering": "开花期", "filling": "灌浆期",
-                    "maturity": "成熟期", "harvest": "收获日期"
-                }
                 raise ValueError(
-                    f"{label_map.get(a_key, a_key)}（{date_a}）到"
-                    f"{label_map.get(b_key, b_key)}（{date_b}）间隔不足 {min_days} 天。"
+                    f"{STAGE_LABELS.get(a_key, a_key)}（{date_a}）到"
+                    f"{STAGE_LABELS.get(b_key, b_key)}（{date_b}）间隔不足 {min_days} 天。"
                 )
 
-        # 6. 动态农事时间锁 (必须在播种与收获区间内；播种或收获缺失时，已有的一方仍独立生效)
+    def _check_activity_time_locks(self) -> None:
+        """动态农事时间锁：子记录日期必须落在播种与收获区间内（缺失一方时另一方独立生效）。"""
         lower_bound = self.planting_date
         upper_bound = self.harvest_date
         lock_groups = [
@@ -467,21 +550,18 @@ class CropRecord(BaseModel):
                 if upper_bound and item.date > upper_bound:
                     raise ValueError(f"{record_label} #{idx+1} {action}时间不能晚于收获时间（{upper_bound}）。")
 
-        # 7. 土壤质地校验
+    def _check_enum_fields(self) -> None:
+        """土壤质地、前茬作物、耕作方式枚举校验。"""
         if self.soil_texture is not None and self.soil_texture not in SOIL_TEXTURES:
             raise ValueError(
                 f"土壤质地 '{self.soil_texture}' 不在支持列表中。"
                 f"可选：{'/'.join(sorted(SOIL_TEXTURES))}。"
             )
-
-        # 8. 前茬作物校验
         if self.previous_crop is not None and self.previous_crop not in PREVIOUS_CROPS:
             raise ValueError(
                 f"前茬作物 '{self.previous_crop}' 不在支持列表中。"
                 f"可选：{'/'.join(sorted(PREVIOUS_CROPS))}。"
             )
-
-        # 9. 耕作方式校验
         for method in self.tillage_methods:
             if method not in TILLAGE_METHODS:
                 raise ValueError(
@@ -489,22 +569,38 @@ class CropRecord(BaseModel):
                     f"可选：{'/'.join(sorted(TILLAGE_METHODS))}。"
                 )
 
-        # 10. 土壤养分区间校验已移至 soft_validate() 作为软警告处理。
-        #     若 soil_test_available=False（农户没测过土），土壤养分字段将跳过校验。
-
-        # 11. 成本负值硬校验（负成本不可能，必须修正；区间软警告见 soft_validate 第 6 条）
-        cost_fields = {
-            "seed_cost_per_mu": "种子成本", "fertilizer_cost_per_mu": "肥料成本",
-            "pesticide_cost_per_mu": "农药成本", "irrigation_cost_per_mu": "灌溉成本",
-            "machinery_cost_per_mu": "机械成本", "land_rent_per_mu": "土地租金",
-            "selling_price_per_mu": "售卖价格",
-        }
-        for cost_field, cost_label in cost_fields.items():
+    def _check_impossible_values(self) -> None:
+        """不可能值的硬校验：成本负值、产量/播种量/基本苗负值、含水量越界、面积非正、不兼容生育期字段。"""
+        # 成本负值（区间软警告见 soft_validate）
+        for cost_field, cost_label in COST_FIELDS.items():
             cost_value = getattr(self, cost_field)
             if cost_value is not None and cost_value < 0:
                 raise ValueError(f"{cost_label}不能为负值，当前为 {cost_value} 元/亩。")
 
-        return self
+        # 产量、播种量、基本苗、含水量、面积
+        if self.yield_jin_per_mu is not None and self.yield_jin_per_mu < 0:
+            raise ValueError(f"亩产量不能为负值，当前为 {self.yield_jin_per_mu} 斤/亩。")
+        if self.seeding_rate_jin_per_mu is not None and self.seeding_rate_jin_per_mu < 0:
+            raise ValueError(f"播种量不能为负值，当前为 {self.seeding_rate_jin_per_mu} 斤/亩。")
+        if self.base_seedlings_wan_per_mu is not None and self.base_seedlings_wan_per_mu < 0:
+            raise ValueError(f"基本苗不能为负值，当前为 {self.base_seedlings_wan_per_mu} 万株/亩。")
+        if self.moisture_content is not None and not 0 <= self.moisture_content <= 100:
+            raise ValueError(f"含水量必须在 0-100% 之间，当前为 {self.moisture_content} %。")
+        if self.area_mu is not None and self.area_mu <= 0:
+            raise ValueError(f"地块面积必须大于0，当前为 {self.area_mu} 亩。")
+
+        # 不兼容的生育期字段
+        crop = self.crop_type
+        if crop != "winter_wheat":
+            if self.overwintering_date is not None:
+                raise ValueError(f"{crop} 不适用越冬期 (overwintering_date)，仅冬小麦适用。")
+            if self.greening_date is not None:
+                raise ValueError(f"{crop} 不适用返青期 (greening_date)，仅冬小麦适用。")
+        if crop != "rice":
+            if self.seedling_date is not None:
+                raise ValueError(f"{crop} 不适用育秧期 (seedling_date)，仅水稻适用。")
+            if self.transplanting_date is not None:
+                raise ValueError(f"{crop} 不适用移栽期 (transplanting_date)，仅水稻适用。")
 
 
 # --- 顶层容器 ---
@@ -515,7 +611,13 @@ class FarmerSurveyRecord(BaseModel):
     winter_wheat: Optional[CropRecord] = None
     spring_wheat: Optional[CropRecord] = None
     rice: Optional[CropRecord] = None
-    validation_warnings: List[Dict[str, Any]] = Field(default_factory=list)  # 软警告清单，随记录保存
+    validation_warnings: List[Dict[str, Any]] = Field(default_factory=list)  # [持久化] Phase 4 保存时写入 JSON，事后可追溯哪些软警告被农户确认保留
+
+    @model_validator(mode="after")
+    def validate_at_least_one_crop(self) -> "FarmerSurveyRecord":
+        if not any((self.winter_wheat, self.spring_wheat, self.rice)):
+            raise ValueError("调查记录至少需要一种作物（winter_wheat/spring_wheat/rice 至少填一个）。")
+        return self
 
 
 class LLMResponse(BaseModel):
@@ -523,7 +625,7 @@ class LLMResponse(BaseModel):
     ui_type: Literal["agri_interactive_form_card"] = "agri_interactive_form_card"
     extracted: Optional[FarmerSurveyRecord] = None
     validation_errors: Dict[str, str] = Field(default_factory=dict)
-    validation_warnings: List[Dict[str, Any]] = Field(default_factory=list)  # 软警告，农户可确认跳过
+    validation_warnings: List[Dict[str, Any]] = Field(default_factory=list)  # [当次响应] 本轮返回给前端展示；Phase 4 保存时由 Agent 复制到 FarmerSurveyRecord.validation_warnings 持久化
     next_question: str = ""
     user_wants_to_stop: bool = False
 
@@ -642,14 +744,8 @@ def soft_validate(record: "CropRecord") -> List[Dict[str, Any]]:
                 _check(key, value, f"土壤{label}", lo, hi, unit)
 
     # 6. 各项成本区间（复用 COST_RANGE；负值已在硬校验拦截）
-    cost_fields = {
-        "seed_cost_per_mu": "种子成本", "fertilizer_cost_per_mu": "肥料成本",
-        "pesticide_cost_per_mu": "农药成本", "irrigation_cost_per_mu": "灌溉成本",
-        "machinery_cost_per_mu": "机械成本", "land_rent_per_mu": "土地租金",
-        "selling_price_per_mu": "售卖价格",
-    }
     cost_lo, cost_hi = COST_RANGE
-    for cost_field, cost_label in cost_fields.items():
+    for cost_field, cost_label in COST_FIELDS.items():
         cost_value = getattr(record, cost_field)
         if cost_value is not None:
             _check(cost_field, cost_value, cost_label, cost_lo, cost_hi, "元/亩")
