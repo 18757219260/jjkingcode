@@ -8,3 +8,10 @@ farming.db
 data/
 .pytest_cache/
 skill_outputs/
+# skill 过程文件（保存收尾自动清理）
+agri_skills/tmp.json
+agri_skills/tools/data/cache_geo_soil.json
+tests/
+tmp/
+eval_results/
+uv.lock

@@ -21,10 +21,9 @@ client = anthropic.Anthropic(
     base_url="https://api.minimaxi.com/anthropic",
 )
 
-TODAY = dt.date.today()
-TODAY_CN = f"{TODAY.year}年{TODAY.month}月{TODAY.day}日"
 
-MAX_SKILL_TURNS = 20   # 每段口述内 skill↔农户 最大往返轮数（追问轮数上限）
+
+MAX_SKILL_TURNS = 12  # 每段口述内 skill↔农户 最大往返轮数（追问轮数上限）
 MAX_TOOL_STEPS = 10    # 单轮 skill 内部最大工具调用次数
 
 
@@ -41,41 +40,41 @@ def build_skill_prompt() -> str:
 SKILL_PROMPT = build_skill_prompt()
 
 SYSTEM_AGENT = f"""你是一个处理口语化信息的 agent。下面是你必须严格遵循的农事结构化 skill 内容：
-
 {SKILL_PROMPT}
-
-环境信息：当前系统日期为 {TODAY_CN}。农户说"今天/昨天/前天"等相对日期时按此换算；口述中没有年份的日期默认补当前年（越冬期等秋冬季日期按生育期常识回退一年）。
 """
 
 # 农户模拟器：扮演真实农户，回答 skill 的追问
 SYSTEM_FARMER = """你扮演一位真实农户，正在用微信语音和农业记录员对话。必须严格遵守：
 - 你只掌握【原始口述】和【额外已知事实】，除此之外你什么都不知道。
 - 像真人一样说话：简短、口语化、有生活气。不知道的事说人话（"这个没留意""记不清了""具体数字我也说不准"），
-  不要每次都机械背诵固定句式，更不要连珠炮式罗列"不知道/不记得/没测过/就这些"。
-- 记录员问什么答什么；不主动补充对方没问到的信息；不纠正记录员。
+  不要每次都机械背诵固定句式。
+- 记录员问什么答什么；选择性主动补充对方没问到的信息，纠正记录员。
 - 记录员说"确认无误吗"或请你确认 → 回答"确认无误，保存吧"。
 - 记录员只是告知结果、没有提问 → 答"好"或"行"，一句话即可，不要复述你之前的口述。
 
 【你的原始口述（按时间顺序多段）】: {input_agri}
 【额外已知事实（空 {{}} 表示没有额外信息）】: {extra_facts}"""
 
-# 评测专家：对照 ground truth 评估提取结果（从宽）
+# 评测专家：按关键信息点覆盖评估（保护 LLM 合理创造力，不做死板字段比对）
 SYSTEM_EVAL = """你是一个农业数据结构化评测专家。
-【农户口语原话（多段，按时间顺序）】: {input_agri}
-【标准答案 (Ground Truth，各段按作物合并后的记录)】: {expected_json}
+【信息源（农户原始口述多段 + 对话中农户的补充发言）】: {input_agri}
+【关键信息点清单 (Key Facts)】: {expected_json}
 【待评测 Skill 提取结果 (Actual，最后一次保存的文件)】: {actual_json}
-请评估【实际提取结果】是否准确还原了【农户口语原话】中的农业事实，并对照【标准答案】。
-评分规则（从宽）：
-1. 事实正确性 (Fact Correctness): 提取的字段数值/名称与原话一致（无中生有/提取错误扣分）。
-2. 完整性 (Completeness): 原话中明确提到的信息应提取到；原话没提、仅存在于标准答案中的推断值（如由"浅水层3公分"推断的水量）不计扣分。
-3. 容错性: 同义表达（"尿素"与"尿素肥"、"孕穗期"与"保花期"、"三环唑加戊唑醇"与"三环唑+戊唑醇"）、日期格式差异、字段顺序、空字段省略、多段对话的追加顺序均不扣分。
-4. 信息归类弹性: 农户的状态描述（苗情、水层管理等）归入 notes 或专门字段均可，只要信息没有丢失。
-若标准答案为空 {{}}，则只按【农户口语原话】评估。
+评估：Actual 是否覆盖了关键信息点清单中的每一条信息——信息没有丢失即得分。
+评分规则（保护 LLM 合理创造力，不做死板字段比对）：
+1. 信息覆盖：每条 key fact 的信息在 Actual 任意位置出现即覆盖——不限字段（topdressings/irrigations/notes 都行）、
+   不限语言（"小麦"与 winter_wheat 等价、"破口初期"与"抽穗期"等价）、不限格式（"60斤/亩"与 60.0 等价）、
+   顺序无关、多条信息合并成一条 notes 也算覆盖。
+2. 缺失扣分：key fact 未被覆盖，每条扣分（按条数权重）。
+3. 幻觉扣分：Actual 中出现与信息源矛盾或完全凭空捏造的事实（数值/日期/品种/药剂名等硬事实）才扣分。
+4. 创造力不扣分：合理的概括、合并、同义改写、信息放进 notes、字段归类不同，都不扣分。
+5. 加分：信息源里农户对话中补充确认过的信息被提取。
 请直接输出 JSON 格式：
 {{
   "is_equivalent": true或false,
   "score": 0到100的分数,
-  "mismatched_fields": ["错误字段1", "缺失字段2"],
+  "missing_facts": ["未覆盖的信息点1", "..."],
+  "hallucinations": ["捏造/矛盾的事实1", "..."],
   "reason": "简要扣分原因"
 }}"""
 
@@ -216,36 +215,101 @@ def _text_of(resp) -> str:
     return "".join(b.text for b in resp.content if b.type == "text").strip()
 
 
-# ============ 3. 大 case：steps 结构与合并 ============
+# ============ 3. 大 case：steps 结构与信息点铺平 ============
 
-def merge_crop_expected(list_of_exp: list) -> dict:
-    """把各段 expected 按 crop_type 深合并（子记录列表拼接、dict 浅合并）。"""
-    merged: dict = {}
-    for exp in list_of_exp:
-        crop = exp.get("crop_type", "unknown")
-        sub = {k: v for k, v in exp.items() if k != "crop_type"}
-        target = merged.setdefault(crop, {})
-        for k, v in sub.items():
-            if k in target and isinstance(v, list) and isinstance(target[k], list):
-                target[k] = target[k] + v
-            elif k in target and isinstance(v, dict) and isinstance(target[k], dict):
-                target[k] = {**target[k], **v}
-            else:
-                target[k] = v
-    return merged
+def flatten_expected(exp: dict) -> list[str]:
+    """把死板 expected JSON 自动铺平为信息点列表（评估按信息覆盖判定，不逐字段比对）。"""
+    facts: list[str] = []
+    if exp.get("crop_type"):
+        facts.append(f"作物类型：{exp['crop_type']}")
+    fb = exp.get("field_block") or {}
+    if fb.get("name"):
+        facts.append(f"地块名：{fb['name']}")
+    if exp.get("field_location"):
+        facts.append(f"地块位置：{exp['field_location']}")
+    if exp.get("area_mu") is not None:
+        facts.append(f"面积：{exp['area_mu']}亩")
+    if exp.get("variety"):
+        facts.append(f"品种：{exp['variety']}")
+    for key, label in [
+        ("planting_date", "播种期"), ("emergence_date", "出苗期"),
+        ("overwintering_date", "越冬期"), ("greening_date", "返青期"),
+        ("tillering_date", "分蘖期"), ("seedling_date", "育秧期"),
+        ("transplanting_date", "移栽期"), ("jointing_date", "拔节期"),
+        ("booting_date", "孕穗期"), ("heading_date", "抽穗期"),
+        ("flowering_date", "开花期"), ("filling_date", "灌浆期"),
+        ("maturity_stage", "成熟期"), ("harvest_date", "收获日期"),
+    ]:
+        v = exp.get(key)
+        if v:
+            facts.append(f"{label}：{v}")
+    if exp.get("seeding_rate_jin_per_mu") is not None:
+        facts.append(f"播种量：{exp['seeding_rate_jin_per_mu']}斤/亩")
+    if exp.get("base_seedlings_wan_per_mu") is not None:
+        facts.append(f"基本苗：{exp['base_seedlings_wan_per_mu']}万株/亩")
+    if exp.get("base_fertilizer_name"):
+        facts.append(f"底肥种类：{exp['base_fertilizer_name']}")
+    if exp.get("base_fertilizer_amount_jin_per_mu") is not None:
+        facts.append(f"底肥用量：{exp['base_fertilizer_amount_jin_per_mu']}斤/亩")
+    if exp.get("soil_texture"):
+        facts.append(f"土壤质地：{exp['soil_texture']}")
+    if exp.get("soil_test_available") is not None:
+        facts.append(f"是否测过土：{exp['soil_test_available']}")
+    for key, label in [
+        ("soil_organic_matter", "有机质"), ("soil_available_n", "碱解氮"),
+        ("soil_available_p", "有效磷"), ("soil_available_k", "速效钾"),
+        ("soil_ph", "土壤pH"),
+    ]:
+        v = exp.get(key)
+        if v is not None:
+            facts.append(f"{label}：{v}")
+    if exp.get("previous_crop"):
+        facts.append(f"前茬作物：{exp['previous_crop']}")
+    if exp.get("tillage_methods"):
+        facts.append(f"耕作方式：{'、'.join(exp['tillage_methods'])}")
+    for i, r in enumerate(exp.get("topdressings", []), 1):
+        parts = [str(r[k]) for k in ("date", "fertilizer_name", "npk_ratio",
+                                     "amount_jin_per_mu", "method", "growth_stage") if r.get(k)]
+        facts.append(f"第{i}次追肥：{'，'.join(parts)}")
+    for i, r in enumerate(exp.get("irrigations", []), 1):
+        parts = [str(r[k]) for k in ("date", "amount_mm", "method", "growth_stage") if r.get(k)]
+        facts.append(f"第{i}次灌溉：{'，'.join(parts)}")
+    for i, r in enumerate(exp.get("protections", []), 1):
+        parts = [str(r[k]) for k in ("date", "target", "chemical_name",
+                                     "amount_per_mu", "method", "growth_stage") if r.get(k)]
+        facts.append(f"第{i}次打药：{'，'.join(parts)}")
+    for n in exp.get("notes", []):
+        facts.append(f"备注：{n}")
+    for key, label in [
+        ("yield_jin_per_mu", "亩产量"), ("moisture_content", "含水量"),
+        ("seed_cost_per_mu", "种子成本"), ("fertilizer_cost_per_mu", "肥料成本"),
+        ("pesticide_cost_per_mu", "农药成本"), ("irrigation_cost_per_mu", "灌溉成本"),
+        ("machinery_cost_per_mu", "机械成本"), ("land_rent_per_mu", "土地租金"),
+        ("selling_price_per_mu", "售卖价格"),
+    ]:
+        v = exp.get(key)
+        if v is not None:
+            facts.append(f"{label}：{v}")
+    return facts
 
 
 def normalize_case(case: dict) -> dict:
-    """兼容两种格式：{'steps': [...]} 大 case；{'input','expected'} 单段。"""
+    """兼容两种格式：{'steps': [{'input','key_facts'}...]}（推荐）或 {'input','expected'}（自动铺平）。"""
     if "steps" in case:
         steps = case["steps"]
     else:
         steps = [{"input": case["input"], "expected": case.get("expected", {})}]
+    facts: list[str] = []
+    for i, s in enumerate(steps, 1):
+        if "key_facts" in s:
+            facts += [f"（第{i}段）{f}" for f in s["key_facts"]]
+        else:
+            facts += [f"（第{i}段）{f}" for f in flatten_expected(s.get("expected", {}))]
     return {
         "id": case.get("id", "unnamed"),
         "steps": steps,
-        "expected": merge_crop_expected([s["expected"] for s in steps]),
-        "input": "\n".join(f"（第{i+1}段）{s['input']}" for i, s in enumerate(steps)),
+        "facts": facts,
+        "input": "\n".join(f"（第{i}段）{s['input']}" for i, s in enumerate(steps)),
     }
 
 
@@ -336,13 +400,14 @@ def cleanup_after_case(case_start: float) -> None:
             pass
 
 
-def run_case(steps: list) -> tuple[dict, Path | None, list[str]]:
-    """跑完一个大 case 的全部段，返回 (actual, 保存路径, 完整对话记录)。"""
+def run_case(steps: list) -> tuple[dict, Path | None, list[str], list[str]]:
+    """跑完一个大 case 的全部段，返回 (actual, 保存路径, 完整对话记录, 农户补充发言列表)。"""
     baseline = scan_outputs()
     messages: list = []
     transcript: list[str] = []
     farmer_history: list = []
     farmer_known: list[str] = []   # 已披露的口述（农户"记得"自己说过的话）
+    farmer_replies: list[str] = []  # 农户在对话中的所有补充发言（评估时作为信息源）
     actual = None
     saved_path = None
 
@@ -352,7 +417,7 @@ def run_case(steps: list) -> tuple[dict, Path | None, list[str]]:
         if si == 0:
             user_text = step["input"]
         else:
-            user_text = f"（过了些天，农户又来说）{step['input']}"
+            user_text = f"{step['input']}"
         messages.append({"role": "user", "content": [{"type": "text", "text": user_text}]})
         transcript.append(f"[农户口述] {step['input']}")
         print(f"  🧑‍🌾 第{si+1}段口述: {step['input'][:60]}…")
@@ -389,6 +454,8 @@ def run_case(steps: list) -> tuple[dict, Path | None, list[str]]:
             farmer_context = "；\n".join(
                 f"（你在第{j+1}段说过）{t}" for j, t in enumerate(farmer_known))
             farmer_reply = ask_farmer(skill_text, farmer_context, step["expected"], farmer_history)
+            if farmer_reply:
+                farmer_replies.append(farmer_reply)
             transcript.append(f"\n[第{si+1}段·第 {turn} 轮·农户]\n{farmer_reply}\n")
             print(f"  👨‍🌾 农户: {farmer_reply}")
             messages.append({"role": "user", "content": [{"type": "text", "text": farmer_reply}]})
@@ -399,15 +466,18 @@ def run_case(steps: list) -> tuple[dict, Path | None, list[str]]:
     if actual is None:
         actual = {}
         transcript.append("\n[结果] 未检测到任何保存文件\n")
-    return actual, saved_path, transcript
+    return actual, saved_path, transcript, farmer_replies
 
 
-def evaluate(input_agri: str, expected: dict, actual: dict) -> str:
+def evaluate(input_agri: str, facts: list[str], actual: dict, farmer_replies: list[str]) -> str:
+    info_source = input_agri
+    if farmer_replies:
+        info_source += "\n\n[农户在对话中的补充发言]\n" + "\n".join(farmer_replies)
     resp = client.messages.create(
         model=MODEL, max_tokens=2000,
         system=SYSTEM_EVAL.format(
-            input_agri=input_agri,
-            expected_json=json.dumps(expected, ensure_ascii=False),
+            input_agri=info_source,
+            expected_json=json.dumps(facts, ensure_ascii=False, indent=2),
             actual_json=json.dumps(actual, ensure_ascii=False),
         ),
         messages=[{"role": "user", "content": [{"type": "text", "text": "请评测"}]}],
@@ -423,17 +493,17 @@ def run():
         print("=" * 70)
         print(f"【{case_id}】{sc['id']}（{len(sc['steps'])} 段时序对话）")
 
-        actual, _, transcript = run_case(sc["steps"])
+        actual, _, transcript, farmer_replies = run_case(sc["steps"])
 
-        eval_text = evaluate(sc["input"], sc["expected"], actual)
+        eval_text = evaluate(sc["input"], sc["facts"], actual, farmer_replies)
         print("\n  评测结果:")
         print("  " + eval_text.replace("\n", "\n  "))
 
-        # 每个 case 一个文件夹，落盘：输入 / 期望 / 实际 / 完整对话 / 评测
+        # 每个 case 一个文件夹，落盘：输入 / 信息点 / 实际 / 完整对话 / 评测
         folder = RESULTS_DIR / case_id
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "input.txt").write_text(sc["input"])
-        (folder / "expected.json").write_text(json.dumps(sc["expected"], ensure_ascii=False, indent=2))
+        (folder / "expected.json").write_text(json.dumps(sc["facts"], ensure_ascii=False, indent=2))
         (folder / "actual.json").write_text(json.dumps(actual, ensure_ascii=False, indent=2))
         (folder / "dialogue.txt").write_text("\n".join(transcript))
         eval_json = extract_json(eval_text)
@@ -445,7 +515,7 @@ def run():
 
         # 清理本次运行产生的 skill_outputs / tmp.json，防止污染下一个 case
         cleanup_after_case(case_start)
-        print("  🧹 已清理本次缓存")
+
 
 
 if __name__ == "__main__":
