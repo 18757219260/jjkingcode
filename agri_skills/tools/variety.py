@@ -1,5 +1,4 @@
-# -*- coding: utf-8 -*-
-"""品种档案查询（轻量本地库，支持 yield_range 紧凑格式）。"""
+
 import argparse
 import json
 import os
@@ -24,7 +23,7 @@ def lookup(name):
     for v in varieties:
         names = [clean(v["name"])] + [clean(a) for a in v.get("aliases", [])]
         
-        # 构造扁平返回字段（兼顾 yield_range 与历史 min/max 字段调用）
+        # 返回最大最小
         item = {k: val for k, val in v.items() if k != "aliases"}
         if "yield_range" in item:
             item["yield_jin_per_mu_min"] = item["yield_range"][0]
