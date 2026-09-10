@@ -1,0 +1,7 @@
+{
+  "enable_gis": false,
+  "enable_costs": false,
+  "enable_soil": false,
+  "enable_weather": false,
+  "enable_variety": false
+}

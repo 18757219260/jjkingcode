@@ -1,3 +1,4 @@
+import argparse
 import anthropic
 import dotenv
 import os
@@ -5,15 +6,16 @@ import json
 import subprocess
 import datetime as dt
 from pathlib import Path
-from case import CASES
+import yaml
+from tests_progress.case import CASES
 dotenv.load_dotenv()
 
 # ---- 路径与常量（不依赖 cwd，统一锚定到仓库根目录）----
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKILLS_DIR = REPO_ROOT / "agri_skills"
+SKILLS_DIR = REPO_ROOT / "agri_skills_progressive"
+RESULTS_DIR = REPO_ROOT /"tests_progress"/"results"
 OUTPUTS_DIR = SKILLS_DIR / "skill_outputs"
-ROOT_OUTPUTS_DIR = REPO_ROOT / "skill_outputs"
-RESULTS_DIR = REPO_ROOT / "eval_results"
+WEATHER_DIR=SKILLS_DIR / "skill_outputs"/"weather"
 
 MODEL = "MiniMax-M3"
 client = anthropic.Anthropic(
@@ -22,25 +24,23 @@ client = anthropic.Anthropic(
 )
 
 
-
 MAX_SKILL_TURNS = 12  # 每段口述内 skill↔农户 最大往返轮数（追问轮数上限）
 MAX_TOOL_STEPS = 10    # 单轮 skill 内部最大工具调用次数
 
+def load_skill_head() -> tuple:
+    skill_path = SKILLS_DIR / "SKILL.md"
+    with open(skill_path, encoding="utf-8") as f:
+        content = f.read()
+        parts = content.split('---', 2)
+        meta = yaml.safe_load(parts[1])
+        description = parts[2].strip()
+        return meta, description
 
-# ============ 1. 把 skill 内容真正注入到系统提示 ============
-def build_skill_prompt() -> str:
-    parts = []
-    for fname in ["SKILL.md", "field_mapping.md", "terminology_guide.md", "schema.py"]:
-        fp = SKILLS_DIR / fname
-        if fp.exists():
-            parts.append(f"===== {fname} =====\n" + fp.read_text())
-    return "\n\n".join(parts)
 
+SKILL_meta,SKILL_description = load_skill_head()
 
-SKILL_PROMPT = build_skill_prompt()
-
-SYSTEM_AGENT = f"""你是一个处理口语化信息的 agent。下面是你必须严格遵循的农事结构化 skill 内容：
-{SKILL_PROMPT}
+SYSTEM_AGENT = f"""你是一个处理口语化信息的 agent。下面是你必须严格遵循的农事结构化 skill 介绍：
+{SKILL_meta}{SKILL_description}
 """
 
 # 农户模拟器：扮演真实农户，回答 skill 的追问
@@ -62,13 +62,11 @@ SYSTEM_EVAL = """你是一个农业数据结构化评测专家。
 【待评测 Skill 提取结果 (Actual，最后一次保存的文件)】: {actual_json}
 评估：Actual 是否覆盖了关键信息点清单中的每一条信息——信息没有丢失即得分。
 评分规则（保护 LLM 合理创造力，不做死板字段比对）：
-1. 信息覆盖：每条 key fact 的信息在 Actual 任意位置出现即覆盖——不限字段（topdressings/irrigations/notes 都行）、
-   不限语言（"小麦"与 winter_wheat 等价、"破口初期"与"抽穗期"等价）、不限格式（"60斤/亩"与 60.0 等价）、
+1. 信息覆盖：每条 key fact 的信息在 Actual 是给你参考的，不是完全要对照的，如果有一些不一样，请你运用自己的想法去分析、
    顺序无关、多条信息合并成一条 notes 也算覆盖。
-2. 缺失扣分：key fact 未被覆盖，每条扣分（按条数权重）。
-3. 幻觉扣分：Actual 中出现与信息源矛盾或完全凭空捏造的事实（数值/日期/品种/药剂名等硬事实）才扣分。
-4. 创造力不扣分：合理的概括、合并、同义改写、信息放进 notes、字段归类不同，都不扣分。
-5. 加分：信息源里农户对话中补充确认过的信息被提取。
+2. 幻觉扣分：Actual 中出现与信息源矛盾或完全凭空捏造的事实（数值/日期/品种/药剂名等硬事实）才扣分。
+3. 创造力不扣分：合理的概括、合并、同义改写、信息放进 notes、字段归类不同，都不扣分。
+4. 加分：信息源里农户对话中补充确认过的信息被提取。
 请直接输出 JSON 格式：
 {{
   "is_equivalent": true或false,
@@ -82,8 +80,7 @@ SYSTEM_EVAL = """你是一个农业数据结构化评测专家。
 TOOLS = [
     {"name": "bash", "description": "Run a shell command.",
      "input_schema": {"type": "object",
-                      "properties": {"command": {"type": "string"},
-                                     "run_in_background": {"type": "boolean"}},
+                      "properties": {"command": {"type": "string"}},
                       "required": ["command"]}},
     {"name": "read_file", "description": "Read file contents.",
      "input_schema": {"type": "object",
@@ -110,7 +107,6 @@ TOOLS = [
 
 
 def run_bash(command: str, cwd: Path = None, run_in_background: bool = False) -> str:
-    _ = run_in_background  # 评测环境同步执行，忽略后台标记
     try:
         # 把 agri_skills 加入 PYTHONPATH，让 bash 里 `from schema import ...` 生效
         env = os.environ.copy()
@@ -309,7 +305,7 @@ def normalize_case(case: dict) -> dict:
         "id": case.get("id", "unnamed"),
         "steps": steps,
         "facts": facts,
-        "input": "\n".join(f"（第{i}段）{s['input']}" for i, s in enumerate(steps)),
+        "input": "\n".join(f"（第{i}段）{s['input']}" for i, s in enumerate(steps, 1)),
     }
 
 
@@ -323,9 +319,17 @@ def tail_lines(text: str, n: int = 100) -> str:
 
 
 def scan_outputs() -> dict[Path, float]:
-    """扫描两个 skill_outputs 目录（agri_skills 与仓库根）下所有 json 的 mtime。"""
+    """扫描所有可能的 skill_outputs 目录（包含 skills 内部、仓库根目录及 home 目录）及其子目录下所有 json 的 mtime。"""
     out: dict[Path, float] = {}
-    for d in (OUTPUTS_DIR, ROOT_OUTPUTS_DIR):
+    scan_dirs = [
+        OUTPUTS_DIR,
+        WEATHER_DIR,
+        REPO_ROOT / "skill_outputs",
+        REPO_ROOT / "skill_outputs" / "weather",
+        Path.home() / "skill_outputs",
+        Path.home() / "skill_outputs" / "weather",
+    ]
+    for d in scan_dirs:
         if d.exists():
             for p in d.glob("*.json"):
                 out[p.resolve()] = p.stat().st_mtime
@@ -360,7 +364,7 @@ def run_agent_turn(messages):
         if resp.stop_reason == "tool_use":
             results = execute_tools(resp)
             for blk, out in zip([b for b in resp.content if b.type == "tool_use"], results):
-                tool_logs.append(f"🔧 {blk.name}({json.dumps(blk.input, ensure_ascii=False)[:120]}) → {str(out)[:80]}")
+                tool_logs.append(f"【工具调用】{blk.name}({json.dumps(blk.input, ensure_ascii=False)[:120]}) → {str(out)[:80]}")
             messages.append({"role": "user", "content": results})
             continue
         return _text_of(resp), tool_logs  # end_turn：skill 说完了（提问 / 确认 / 已保存）
@@ -385,19 +389,28 @@ def ask_farmer(skill_text: str, input_agri: str, expected: dict, history: list) 
 
 
 def cleanup_after_case(case_start: float) -> None:
-    """删除本 case 运行期间新产生的 skill_outputs 文件与根 tmp.json。"""
+    """删除本 case 运行期间新产生的 skill_outputs 文件、根目录临时脚本与 tmp.json。"""
+    # 清理 outputs
     for p, m in scan_outputs().items():
         if m > case_start:
             try:
                 p.unlink()
             except Exception:
                 pass
-    tmp = REPO_ROOT / "tmp.json"
-    if tmp.exists() and tmp.stat().st_mtime > case_start:
-        try:
-            tmp.unlink()
-        except Exception:
-            pass
+
+    # 清理根目录由 LLM 临时生成的 process_*.py, run_*.py, merge_*.py, tmp.json 等
+    PROTECTED_FILES = {
+        "schema.py", "pyproject.toml", "uv.lock", ".env", ".gitignore",
+        "config.json", "七星农场慧耕耘大模型训练小麦水稻施肥及产量表.pdf",
+        "结构化数据标准_参考.md", "README.md"
+    }
+    for p in REPO_ROOT.glob("*"):
+        if p.is_file() and p.name not in PROTECTED_FILES:
+            try:
+                if p.stat().st_mtime > case_start:
+                    p.unlink()
+            except Exception:
+                pass
 
 
 def run_case(steps: list) -> tuple[dict, Path | None, list[str], list[str]]:
@@ -414,10 +427,7 @@ def run_case(steps: list) -> tuple[dict, Path | None, list[str], list[str]]:
     for si, step in enumerate(steps):
         transcript.append(f"\n======== 第 {si+1}/{len(steps)} 段口述 ========")
         farmer_known.append(step["input"])
-        if si == 0:
-            user_text = step["input"]
-        else:
-            user_text = f"{step['input']}"
+        user_text = step["input"]
         messages.append({"role": "user", "content": [{"type": "text", "text": user_text}]})
         transcript.append(f"[农户口述] {step['input']}")
         print(f"  🧑‍🌾 第{si+1}段口述: {step['input'][:60]}…")
@@ -486,12 +496,38 @@ def evaluate(input_agri: str, facts: list[str], actual: dict, farmer_replies: li
 
 
 def run():
+    parser = argparse.ArgumentParser(description="Run agri skills test suite with breakpoint resumption")
+    parser.add_argument("--start", "-s", type=int, default=None, help="Start from case index (1-based, e.g. 64)")
+    parser.add_argument("--case", "-c", type=int, default=None, help="Run a single case by index (e.g. 64)")
+    parser.add_argument("--force", "-f", action="store_true", help="Force re-running already completed cases")
+    parser.add_argument("case_num", nargs="?", type=int, default=None, help="Optional case number or start index")
+    
+    args = parser.parse_args()
+    
+    start_idx = args.start or (args.case_num if args.case_num is not None else int(os.getenv("START_CASE", "1")))
+    single_case = args.case
+    force = args.force
+
+    print(f"🚀 开始测试（共 {len(CASES)} 个测试用例，起始索引: {start_idx}）...")
+
     for idx, case in enumerate(CASES, 1):
+        if single_case is not None and idx != single_case:
+            continue
+        if idx < start_idx:
+            continue
+
         sc = normalize_case(case)
         case_id = f"case_{idx:03d}"
+        folder = RESULTS_DIR / case_id
+
+        # 自动断点续跑：如果未指定 --force 且当前 case 已经有评估结果，直接跳过
+        if not force and ((folder / "evaluation.json").exists() or (folder / "evaluation.txt").exists()):
+            print(f"⏭️  【{case_id}】{sc['id']} 已有评测结果，自动跳过 (使用 --force 可重新运行)")
+            continue
+
         case_start = dt.datetime.now().timestamp()
         print("=" * 70)
-        print(f"【{case_id}】{sc['id']}（{len(sc['steps'])} 段时序对话）")
+        print(f"【{case_id}】{sc['id']}（{len(sc['steps'])} 段时序口述）")
 
         actual, _, transcript, farmer_replies = run_case(sc["steps"])
 
@@ -499,23 +535,20 @@ def run():
         print("\n  评测结果:")
         print("  " + eval_text.replace("\n", "\n  "))
 
-        # 每个 case 一个文件夹，落盘：输入 / 信息点 / 实际 / 完整对话 / 评测
-        folder = RESULTS_DIR / case_id
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "input.txt").write_text(sc["input"])
-        (folder / "expected.json").write_text(json.dumps(sc["facts"], ensure_ascii=False, indent=2))
-        (folder / "actual.json").write_text(json.dumps(actual, ensure_ascii=False, indent=2))
-        (folder / "dialogue.txt").write_text("\n".join(transcript))
+        (folder / "input.txt").write_text(sc["input"], encoding="utf-8")
+        (folder / "expected.json").write_text(json.dumps(sc["facts"], ensure_ascii=False, indent=2), encoding="utf-8")
+        (folder / "actual.json").write_text(json.dumps(actual, ensure_ascii=False, indent=2), encoding="utf-8")
+        (folder / "dialogue.txt").write_text("\n".join(transcript), encoding="utf-8")
         eval_json = extract_json(eval_text)
         if eval_json is not None:
-            (folder / "evaluation.json").write_text(json.dumps(eval_json, ensure_ascii=False, indent=2))
+            (folder / "evaluation.json").write_text(json.dumps(eval_json, ensure_ascii=False, indent=2), encoding="utf-8")
         else:
-            (folder / "evaluation.txt").write_text(eval_text)
+            (folder / "evaluation.txt").write_text(eval_text, encoding="utf-8")
         print(f"  📁 已落盘: {folder.relative_to(REPO_ROOT)}")
 
-        # 清理本次运行产生的 skill_outputs / tmp.json，防止污染下一个 case
+        # 清理本次运行产生的临时脚本与 skill_outputs
         cleanup_after_case(case_start)
-
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 ---
-name: agri-structure-note
+name: agri-skills-progressive
 description: Use when the user provides colloquial Chinese farming operation descriptions for wheat or rice crops (fertilizing, irrigation, pesticide, yield, cost, growth stages, field plots) that need structured recording and validation.
 ---
 

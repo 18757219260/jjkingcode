@@ -15,3 +15,6 @@ tests/
 tmp/
 eval_results/
 uv.lock
+tests_progress/results
+tests_once/results
+pcse_learning
