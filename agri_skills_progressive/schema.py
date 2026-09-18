@@ -1,105 +1,14 @@
-# schema.py
-# -*- coding: utf-8 -*-
-"""Pydantic 校验模型 — 网页端 Agent 数据格式对齐与校验标准。
-
-支持三种作物模式：
-  winter_wheat  — 冬小麦（含出苗、分蘖、越冬、返青、拔节、孕穗、抽穗、开花、灌浆、成熟）
-  spring_wheat  — 春小麦/夏小麦（含出苗、分蘖、拔节、孕穗、抽穗、开花、灌浆、成熟）
-  rice          — 水稻（含出苗、育秧、移栽、分蘖、拔节、孕穗、抽穗、开花、灌浆、成熟）
-"""
+"""分轮农事调查模型与业务校验；保持原有斤/亩字段和导入接口。"""
 import re
 import uuid
 import datetime as dt
 from typing import Optional, List, Literal, Any, Dict
-from zhdate import ZhDate as _ZhDate
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, ValidationError
 
-# --- 正则与农历映射 ---
-
-_LUNAR_EXPLICIT = re.compile(r'农历|阴历')
-_SOLAR_EXPLICIT = re.compile(r'(阳历|公历|新历)')
-_LUNAR_STRONG_SIGNAL = re.compile(r'农历|阴历|正月|腊月|冬月|初[一二三四五六七八九十]|廿[一二三四五六七八九]')
-
-_CHINESE_MONTH = {
-    '正': 1, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6,
-    '七': 7, '八': 8, '九': 9, '十': 10, '十一': 11, '十二': 12, '腊': 12, '冬': 11,
-}
-
-
-def _chinese_day_to_int(s: str) -> Optional[int]:
-    """中文数字日 → int：支持 初X/廿X/十X/二十X/三十 及阿拉伯数字。失败返回 None。"""
-    if not s:
-        return None
-    if s.isdigit():
-        return int(s)
-    s = s.lstrip('初')
-    if not s:
-        return None
-    if s == '三十':
-        return 30
-    tens = 0
-    if s.startswith('廿'):
-        tens, s = 2, s[1:]
-    elif s.startswith('三'):
-        tens, s = 3, s[1:]
-    elif s.startswith('二'):
-        tens, s = 2, s[1:]
-    elif s.startswith('十'):
-        tens, s = 1, s[1:]
-    ones = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5,
-            '六': 6, '七': 7, '八': 8, '九': 9}
-    if tens == 0:
-        return ones.get(s)
-    if not s:
-        return tens * 10
-    if s.startswith('十'):
-        s = s[1:]
-        if not s:
-            return tens * 10
-    return tens * 10 + ones[s] if s in ones else None
-
-
-def _try_parse_lunar(raw: str) -> Optional[dt.date]:
-    """将农历字符串换算为公历 date。失败返回 None。"""
-    s = raw
-    year = dt.datetime.now().year
-    m_year = re.search(r'(\d{4})(?:[-/年]|(?=农历|阴历|正月|腊月|冬月|[一二三四五六七八九十正冬腊初廿]))', s)
-    if m_year:
-        year = int(m_year.group(1))
-    m_marker = _LUNAR_EXPLICIT.search(s)
-    if m_marker:
-        s = s[m_marker.start():]
-    s = _LUNAR_EXPLICIT.sub('', s).strip()
-    m_month = re.search(r'([正一二三四五六七八九十冬腊]{1,2}|\d{1,2})月', s)
-    if not m_month:
-        return None
-    month_raw = m_month.group(1)
-    month = int(month_raw) if month_raw.isdigit() else _CHINESE_MONTH.get(month_raw)
-    if not month:
-        return None
-    day = None
-    day_src = s[m_month.end():].strip()
-    if re.search(r'三十[一二三四五六七八九]', day_src):
-        return None
-    m_day = re.match(r'初[一二三四五六七八九十]|廿[一二三四五六七八九]?|二十[一二三四五六七八九]?|十[一二三四五六七八九]?|三十|[一二三四五六七八九]', day_src)
-    if m_day:
-        day = _chinese_day_to_int(m_day.group())
-    if day is None:
-        m_day = re.search(r'(\d{1,2})[日号]?', s[m_month.end():])
-        if m_day:
-            day = int(m_day.group(1))
-    if day is None:
-        day = 15
-    try:
-        return _ZhDate(year, month, day).to_datetime().date()
-    except Exception:
-        if day == 30:
-            try:
-                return _ZhDate(year, month, 29).to_datetime().date()
-            except Exception:
-                pass
-        return None
-
+if __package__:
+    from .parsing import clean_and_parse_date, clean_and_parse_float, clean_and_parse_number
+else:
+    from parsing import clean_and_parse_date, clean_and_parse_float, clean_and_parse_number
 
 # --- 常量定义 ---
 
@@ -147,80 +56,11 @@ NON_NEGATIVE_CHECKS = {
 }
 
 
-# --- 清洗与安全解析器 ---
-
-def clean_and_parse_date(v: Any) -> Optional[dt.date]:
-    """自愈日期解析"""
-    if not v:
-        return None
-    if isinstance(v, dt.datetime):
-        return v.date()
-    if isinstance(v, dt.date):
-        return v
-    if isinstance(v, str):
-        v = v.strip()
-        force_solar = bool(_SOLAR_EXPLICIT.search(v))
-        if force_solar:
-            v = _SOLAR_EXPLICIT.sub('', v).strip()
-        if not force_solar and _LUNAR_STRONG_SIGNAL.search(v):
-            solar = _try_parse_lunar(v)
-            if solar:
-                return solar
-            if re.search(r'农历|阴历|正月|腊月|冬月', v) and re.search(r'[初廿十][一二三四五六七八九]|三十', v):
-                raise ValueError(f"日期 '{v}' 不是合法的农历日期，请修正（如：农历二月三十；农历月份没有三十一）。")
-        for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
-            try: return dt.datetime.strptime(v, fmt).date()
-            except ValueError: continue
-        m = re.search(r"(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})[日号]?", v)
-        if m:
-            y, mon, d = m.groups()
-            year = int(y) if y else dt.datetime.now().year
-            try: return dt.date(year, int(mon), int(d))
-            except ValueError: pass
-        m = re.search(r"(?:(\d{4})[-/年])?([正一二三四五六七八九十冬腊]{1,2})月([0-9一二三四五六七八九十]{1,3})[日号]?", v)
-        if m:
-            y, mon_ch, d_raw = m.groups()
-            year = int(y) if y else dt.datetime.now().year
-            mon = _CHINESE_MONTH.get(mon_ch)
-            d = _chinese_day_to_int(d_raw)
-            if mon and d:
-                try: return dt.date(year, mon, d)
-                except ValueError: pass
-        m_month = re.search(r"(?:(\d{4})[-/年])?(\d{1,2}|[正一二三四五六七八九十冬腊]{1,2})月", v)
-        if m_month:
-            y, mon_raw = m_month.groups()
-            year = int(y) if y else dt.datetime.now().year
-            mon = _CHINESE_MONTH.get(mon_raw) if not mon_raw.isdigit() else int(mon_raw)
-            if re.search(r'(\d{1,2})[日号]|[初廿][一二三四五六七八九十]|十[一二三四五六七八九]|二十|三十', v[m_month.end():]):
-                raise ValueError(f"日期 '{v}' 中的日不合法，请修正（如：6月30日）。")
-            try: return dt.date(year, mon, 15)
-            except ValueError: pass
-    raise ValueError(f"无法识别的日期 '{v}'，请指明月和日（如：6月20日）。")
-
-
-def clean_and_parse_float(v: Any) -> Optional[float]:
-    """清洗数值，支持常见农事单位自动换算"""
-    if v is None or v == "": return None
-    if isinstance(v, (int, float)): return float(v)
-    if isinstance(v, str):
-        val_str = v.strip().replace(" ", "")
-        m_kg = re.match(r"^(\d+(?:\.\d+)?)(?:公斤|kg|KG)(?:/亩|每亩)?$", val_str)
-        if m_kg:
-            return float(m_kg.group(1)) * 2.0
-        m_jin = re.match(r"^(\d+(?:\.\d+)?)(?:斤)?(?:/亩|每亩)?$", val_str)
-        if m_jin:
-            return float(m_jin.group(1))
-        try: return float(val_str)
-        except ValueError:
-            raise ValueError(f"包含非标单位 '{v}'，请提供具体数字。如不确定，请告知1桶/1袋大约多少斤。")
-    return float(v)
-
-
 # --- 核心数据结构 ---
 
 class FieldBlock(BaseModel):
     """地块引用结构。"""
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     name: Optional[str] = None
     geojson_ref: Optional[str] = None
@@ -232,7 +72,7 @@ class FieldBlock(BaseModel):
 
 class FertilizationRecord(BaseModel):
     """单次施肥记录。"""
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
@@ -255,7 +95,7 @@ class FertilizationRecord(BaseModel):
 
 class IrrigationRecord(BaseModel):
     """单次灌溉记录。"""
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
@@ -278,7 +118,7 @@ class IrrigationRecord(BaseModel):
             m_mm = re.match(r"^([\d\.]+)(?:mm|毫米)?(?:/亩|每亩)?$", val_str)
             if m_mm:
                 return float(m_mm.group(1))
-        return clean_and_parse_float(v)
+        return clean_and_parse_number(v)
 
     @model_validator(mode="after")
     def validate_amount(self) -> "IrrigationRecord":
@@ -289,7 +129,7 @@ class IrrigationRecord(BaseModel):
 
 class ProtectionRecord(BaseModel):
     """单次植保防治记录（打药防虫、治病、打草）。"""
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     date: Optional[dt.date] = None
@@ -304,7 +144,7 @@ class ProtectionRecord(BaseModel):
 
 class CropRecord(BaseModel):
     """单一作物完整农事记录。"""
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
     crop_type: Literal["winter_wheat", "spring_wheat", "rice"]
 
@@ -377,12 +217,16 @@ class CropRecord(BaseModel):
     )(clean_and_parse_date)
     
     _val_floats = field_validator(
-        "area_mu", "seeding_rate_jin_per_mu", "base_seedlings_wan_per_mu",
-        "yield_jin_per_mu", "moisture_content",
+        "area_mu", "base_seedlings_wan_per_mu", "moisture_content",
         "soil_organic_matter", "soil_available_n", "soil_available_p",
-        "soil_available_k", "soil_ph", "soil_bulk_density", "base_fertilizer_amount_jin_per_mu",
+        "soil_available_k", "soil_ph", "soil_bulk_density",
         "seed_cost_per_mu", "fertilizer_cost_per_mu", "pesticide_cost_per_mu",
         "irrigation_cost_per_mu", "machinery_cost_per_mu", "land_rent_per_mu", "selling_price_per_mu",
+        mode="before"
+    )(clean_and_parse_number)
+
+    _val_weights = field_validator(
+        "seeding_rate_jin_per_mu", "yield_jin_per_mu", "base_fertilizer_amount_jin_per_mu",
         mode="before"
     )(clean_and_parse_float)
 
@@ -598,7 +442,7 @@ class CropRecord(BaseModel):
 # --- 顶层容器 ---
 
 class FarmerSurveyRecord(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     field_location: Optional[str] = None
     winter_wheat: Optional[CropRecord] = None
     spring_wheat: Optional[CropRecord] = None
@@ -615,6 +459,9 @@ class FarmerSurveyRecord(BaseModel):
             if not filled:
                 raise ValueError("调查记录至少需要一种作物（winter_wheat/spring_wheat/rice 至少填一个）。")
             raise ValueError(f"调查记录只能包含一种作物，当前同时包含：{'、'.join(filled)}。")
+        crop = getattr(self, filled[0])
+        if crop.crop_type != filled[0]:
+            raise ValueError(f"作物键 {filled[0]} 与 crop_type={crop.crop_type} 不一致。")
         return self
 
 

@@ -1,0 +1,2 @@
+Add under a new ## Communication Style section.\n\nKeep responses concise by default: lead with the direct answer, use short sections or bullets, and provide deeper explanation only when requested.
+Add under ## Workflow and Scope.\n\nBefore changing research plans, documents, or code scope, restate the requested deliverables and preserve every explicitly requested stage, method, and reference unless the user approves removing it.

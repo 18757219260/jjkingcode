@@ -18,3 +18,10 @@ uv.lock
 tests_progress/results
 tests_once/results
 pcse_learning
+crop-gym/
+!iwannagraduate/ricegym/ricegym/data/
+!iwannagraduate/ricegym/ricegym/data/**
+!iwannagraduate/ricegym/ricegym/tests/
+!iwannagraduate/ricegym/ricegym/tests/**
+iwannagraduate/ricegym/ricegym/tests/**/__pycache__/
+iwannagraduate/ricegym/ricegym/tests/**/*.pyc

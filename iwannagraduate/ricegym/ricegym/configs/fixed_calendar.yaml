@@ -1,0 +1,25 @@
+# Fixed-calendar baseline template for the five RiceGym scenarios.
+# Fill all four nitrogen_kg_ha and irrigation_cm values before execution.
+# Blank values are intentionally invalid; they are not interpreted as zero.
+# Dates are repeated in the base year of each selected hist_YYYY scenario.
+events:
+  - name: transplant
+    month_day: "05-20"
+    purpose: "移栽期底肥与初始灌溉"
+    nitrogen_kg_ha:
+    irrigation_cm:
+  - name: tillering
+    month_day: "06-19"
+    purpose: "分蘖期追肥与灌溉"
+    nitrogen_kg_ha:
+    irrigation_cm:
+  - name: reproductive
+    month_day: "07-14"
+    purpose: "拔节孕穗期追肥与灌溉"
+    nitrogen_kg_ha:
+    irrigation_cm:
+  - name: grain_filling
+    month_day: "08-08"
+    purpose: "灌浆期管理"
+    nitrogen_kg_ha:
+    irrigation_cm:
