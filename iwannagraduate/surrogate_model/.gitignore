@@ -1,0 +1,9 @@
+artifacts/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+configs/wofost_params/YAMLCropDataProvider.pkl
+!tests/
+!tests/**
+tests/**/__pycache__/
+tests/**/*.pyc

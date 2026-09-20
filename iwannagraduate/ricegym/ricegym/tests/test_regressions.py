@@ -34,6 +34,23 @@ def test_invalid_reward_scale_is_rejected(tmp_path, value):
         ZhenjiangRiceEnv(config_path=configuration(tmp_path, reward={'yield_scale_kg_ha': value}))
 
 
+@pytest.mark.parametrize('field,value', [
+    ('max_windows', 0),
+    ('max_windows', 2.5),
+    ('nitrogen_max_kg_ha', float('inf')),
+    ('nitrogen_max_kg_ha', True),
+    ('irrigation_max_cm', -1),
+])
+def test_invalid_management_config_is_rejected(tmp_path, field, value):
+    with pytest.raises(ValueError, match=field):
+        ZhenjiangRiceEnv(config_path=configuration(tmp_path, management={field: value}))
+
+
+def test_invalid_weather_coordinates_are_rejected(tmp_path):
+    with pytest.raises(ValueError, match='coordinates'):
+        ZhenjiangRiceEnv(config_path=configuration(tmp_path, weather={'lat': 91}))
+
+
 def test_observation_bounds_match_every_forecast_day():
     env = ZhenjiangRiceEnv()
     try:
@@ -83,8 +100,21 @@ def test_reset_exception_is_reported():
     assert result.error == 'reset failed'
 
 
+def test_policy_reset_exception_is_reported():
+    class BrokenPolicy(Policy):
+        def reset(self):
+            raise RuntimeError('policy reset failed')
+    result = run_episode(StubEnv(), BrokenPolicy(), 'test')
+    assert result.truncated
+    assert result.termination_reason == 'error'
+    assert result.error == 'policy reset failed'
+
+
 def test_calendar_rejects_event_that_would_be_silently_skipped():
     from ricegym.baselines.fixed_calendar import FixedCalendarPolicy, CalendarEvent
-    policy = FixedCalendarPolicy([CalendarEvent('fertilize', '05-22', 10, 0)], nitrogen_max=60, irrigation_max=5)
     with pytest.raises(ValueError, match='window'):
-        policy.action(np.zeros(35), info={'date': '2000-05-20'})
+        FixedCalendarPolicy(
+            [CalendarEvent('fertilize', '05-22', 10, 0)],
+            nitrogen_max=60,
+            irrigation_max=5,
+        )

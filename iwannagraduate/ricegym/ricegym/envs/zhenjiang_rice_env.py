@@ -1,8 +1,9 @@
-"""Gymnasium environment for five-day water and nitrogen management."""
+"""Gymnasium environment for seven-day water and nitrogen management."""
 
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 import sqlite3
 from collections import namedtuple
@@ -23,15 +24,50 @@ from .observations import make_observation_space, weather_features
 from .weather_manager import MemoryWeatherDataProvider, ScenarioInfo, WeatherManager
 
 
+def _finite_number(
+    values: dict[str, Any], key: str, *, minimum: float, strict: bool = False
+) -> float:
+    raw = values.get(key)
+    if isinstance(raw, bool):
+        raise ValueError(f"Configuration value {key!r} must be numeric")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Configuration value {key!r} must be numeric") from exc
+    invalid = value <= minimum if strict else value < minimum
+    if not math.isfinite(value) or invalid:
+        comparison = "greater than" if strict else "at least"
+        raise ValueError(
+            f"Configuration value {key!r} must be finite and {comparison} {minimum}"
+        )
+    return value
+
+
+def _positive_int(values: dict[str, Any], key: str) -> int:
+    raw = values.get(key)
+    if isinstance(raw, bool):
+        raise ValueError(f"Configuration value {key!r} must be a positive integer")
+    try:
+        value = int(raw)
+        numeric = float(raw)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Configuration value {key!r} must be a positive integer"
+        ) from exc
+    if value <= 0 or numeric != value:
+        raise ValueError(f"Configuration value {key!r} must be a positive integer")
+    return value
+
+
 class ZhenjiangRiceEnv(gym.Env[np.ndarray, np.ndarray]):
-    """A five-day Gymnasium environment starting at rice transplanting.
+    """A seven-day Gymnasium environment starting at rice transplanting.
 
     Actions are ``[nitrogen_kg_ha, irrigation_cm]`` and are applied once at
-    the beginning of each five-day window.
+    the beginning of each seven-day window.
     """
 
     metadata = {"render_modes": []}
-    WINDOW_DAYS = 5
+    WINDOW_DAYS = 7
     TRANSPLANT_DVS = 0.33
     TRANSPLANT_STAGE = "TRANSPLANT"
     SCENARIO_IDS = WeatherManager.SCENARIO_IDS
@@ -44,35 +80,35 @@ class ZhenjiangRiceEnv(gym.Env[np.ndarray, np.ndarray]):
         super().__init__()
         self.config_path = Path(config_path) if config_path else Path(__file__).resolve().parents[1] / "configs" / "environment.yaml"
         self.config = self._load_config(self.config_path)
-        self.weather_manager = weather_manager or WeatherManager(
+        self.weather_manager = weather_manager if weather_manager is not None else WeatherManager(
             lat=self.config["weather"]["lat"], lon=self.config["weather"]["lon"]
         )
 
         management = self.config["management"]
-        self.window_days = int(management["window_days"])
+        self.window_days = _positive_int(management, "window_days")
         if self.window_days != self.WINDOW_DAYS:
-            raise ValueError("ricegym currently requires a five-day management window")
-        self.max_windows = int(management["max_windows"])
-        self.nitrogen_max = float(management["nitrogen_max_kg_ha"])
-        self.irrigation_max = float(management["irrigation_max_cm"])
+            raise ValueError("ricegym currently requires a seven-day management window")
+        self.max_windows = _positive_int(management, "max_windows")
+        self.nitrogen_max = _finite_number(
+            management, "nitrogen_max_kg_ha", minimum=0.0, strict=True
+        )
+        self.irrigation_max = _finite_number(
+            management, "irrigation_max_cm", minimum=0.0, strict=True
+        )
         reward_config = self.config["reward"]
-        self.yield_scale = float(reward_config["yield_scale_kg_ha"])
-        self.nitrogen_weight = float(reward_config["nitrogen_weight"])
-        self.irrigation_weight = float(reward_config["irrigation_weight"])
+        self.yield_scale = _finite_number(
+            reward_config, "yield_scale_kg_ha", minimum=0.0, strict=True
+        )
+        self.nitrogen_weight = _finite_number(
+            reward_config, "nitrogen_weight", minimum=0.0
+        )
+        self.irrigation_weight = _finite_number(
+            reward_config, "irrigation_weight", minimum=0.0
+        )
 
         self.action_space = make_action_space(self.nitrogen_max, self.irrigation_max)
-        observation_low = np.array(
-            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -50.0, -50.0, -50.0, 0.0, 0.0, 0.0, -50.0, -50.0, -50.0, 0.0, 0.0, 0.0, -50.0, -50.0, -50.0, 0.0, 0.0, 0.0, -50.0, -50.0, -50.0, 0.0, 0.0, 0.0, -50.0, -50.0],
-            dtype=np.float32,
-        )
-        observation_high = np.array(
-            [3.0, 20.0, 50000.0, 30000.0, 2.0, 300.0, self.max_windows * self.nitrogen_max, self.max_windows * self.irrigation_max, 1000.0, 60.0, 60.0, 60.0, 1000.0, 100.0, 100.0, 60.0, 60.0, 60.0, 1000.0, 100.0, 100.0, 60.0, 60.0, 60.0, 1000.0, 100.0, 100.0, 60.0, 60.0, 60.0, 1000.0, 100.0, 100.0, 60.0, 60.0],
-            dtype=np.float32,
-        )
-        self.observation_space = gym.spaces.Box(
-            low=observation_low,
-            high=observation_high,
-            dtype=np.float32,
+        self.observation_space = make_observation_space(
+            self.max_windows, self.nitrogen_max, self.irrigation_max
         )
         self.cropdata = self._load_crop_data()
         self.base_sitedata, self.base_soildata = self._load_site_and_soil()
@@ -84,9 +120,14 @@ class ZhenjiangRiceEnv(gym.Env[np.ndarray, np.ndarray]):
         with config_path.open("r", encoding="utf-8") as handle:
             config = yaml.safe_load(handle) or {}
         required = {"site", "soil", "weather", "management", "reward"}
+        if not isinstance(config, dict):
+            raise ValueError("Environment configuration must be a mapping")
         missing = required - set(config)
         if missing:
             raise ValueError(f"Environment configuration is missing sections: {sorted(missing)}")
+        invalid = sorted(name for name in required if not isinstance(config[name], dict))
+        if invalid:
+            raise ValueError(f"Environment configuration sections must be mappings: {invalid}")
         return config
 
     def _load_crop_data(self) -> YAMLCropDataProvider:
@@ -253,7 +294,7 @@ class ZhenjiangRiceEnv(gym.Env[np.ndarray, np.ndarray]):
                 "raw_yield_kg_ha": self._raw_yield() if self._done else None,
                 "effective_yield_kg_ha": self._effective_yield() if self._done else None,
                 "cumulative_cost": self._cost(),
-                "terminated_reason": self._termination_reason(terminated, truncated),
+                "termination_reason": self._termination_reason(terminated, truncated),
                 "error": self._error,
                 "trajectory": list(self.trajectory),
             }
@@ -313,25 +354,7 @@ class ZhenjiangRiceEnv(gym.Env[np.ndarray, np.ndarray]):
     def _weather_features(self) -> np.ndarray:
         assert self.current_date is not None
         assert self.weather_provider is not None
-        recent_rain = 0.0
-        recent_temp: list[float] = []
-        for offset in range(1, 8):
-            weather = self.weather_provider(self.current_date - dt.timedelta(days=offset))
-            recent_rain += float(weather.RAIN)
-            recent_temp.append(float(weather.TEMP))
-        features = [recent_rain, float(np.mean(recent_temp))]
-        for offset in range(5):
-            weather = self.weather_provider(self.current_date + dt.timedelta(days=offset))
-            features.extend(
-                [
-                    float(weather.TMIN),
-                    float(weather.TMAX),
-                    float(weather.TEMP),
-                    float(weather.RAIN),
-                    float(weather.IRRAD) / 1e6,
-                ]
-            )
-        return np.asarray(features, dtype=np.float32)
+        return weather_features(self.weather_provider, self.current_date)
 
     def _observation(self) -> np.ndarray:
         values = np.array(

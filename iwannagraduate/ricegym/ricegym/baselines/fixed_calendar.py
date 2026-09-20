@@ -36,11 +36,14 @@ class CalendarEvent:
 
 
 class FixedCalendarPolicy:
-    """Apply explicit actions on fixed month-day events.
+    """Apply explicit actions on the environment's seven-day decision dates.
 
     The policy has no agronomic defaults. A calendar must be validated before
     this class can be constructed.
     """
+
+    DECISION_START = "05-20"
+    WINDOW_DAYS = 7
 
     def __init__(
         self,
@@ -48,13 +51,33 @@ class FixedCalendarPolicy:
         *,
         nitrogen_max: float,
         irrigation_max: float,
+        decision_start: str = DECISION_START,
+        window_days: int = WINDOW_DAYS,
     ) -> None:
         if not events:
             raise IncompleteBaselineCalendarError("Fixed calendar must contain events")
-        self._validate_events(events, nitrogen_max, irrigation_max)
+        start_errors: list[str] = []
+        parsed_start = self._parse_month_day(
+            decision_start, "decision_start", start_errors
+        )
+        if isinstance(window_days, bool) or not isinstance(window_days, int) or window_days <= 0:
+            start_errors.append("window_days must be a positive integer")
+        if start_errors or parsed_start is None:
+            raise IncompleteBaselineCalendarError(
+                "Fixed calendar is invalid:\n- " + "\n- ".join(start_errors)
+            )
+        self._validate_events(
+            events,
+            nitrogen_max,
+            irrigation_max,
+            parsed_start,
+            window_days,
+        )
         self.events = tuple(events)
         self.nitrogen_max = float(nitrogen_max)
         self.irrigation_max = float(irrigation_max)
+        self.decision_start = parsed_start
+        self.window_days = window_days
         self._actions = {event.month_day: event.action for event in self.events}
 
     @classmethod
@@ -64,6 +87,8 @@ class FixedCalendarPolicy:
         *,
         nitrogen_max: float,
         irrigation_max: float,
+        decision_start: str = DECISION_START,
+        window_days: int = WINDOW_DAYS,
     ) -> "FixedCalendarPolicy":
         calendar_path = Path(path)
         with calendar_path.open("r", encoding="utf-8") as handle:
@@ -73,6 +98,8 @@ class FixedCalendarPolicy:
             nitrogen_max=nitrogen_max,
             irrigation_max=irrigation_max,
             source=calendar_path,
+            decision_start=decision_start,
+            window_days=window_days,
         )
 
     @classmethod
@@ -83,6 +110,8 @@ class FixedCalendarPolicy:
         nitrogen_max: float,
         irrigation_max: float,
         source: str | Path = "calendar",
+        decision_start: str = DECISION_START,
+        window_days: int = WINDOW_DAYS,
     ) -> "FixedCalendarPolicy":
         errors: list[str] = []
         raw_events = payload.get("events") if isinstance(payload, Mapping) else None
@@ -145,6 +174,8 @@ class FixedCalendarPolicy:
             events,
             nitrogen_max=nitrogen_max,
             irrigation_max=irrigation_max,
+            decision_start=decision_start,
+            window_days=window_days,
         )
 
     @staticmethod
@@ -188,6 +219,8 @@ class FixedCalendarPolicy:
         events: Sequence[CalendarEvent],
         nitrogen_max: float,
         irrigation_max: float,
+        decision_start: str,
+        window_days: int,
     ) -> None:
         errors: list[str] = []
         seen: set[str] = set()
@@ -201,6 +234,16 @@ class FixedCalendarPolicy:
                     errors.append(f"event {event.name} has duplicate month_day {parsed}")
                 if previous is not None and parsed <= previous:
                     errors.append(f"event {event.name} dates are not ascending")
+                start = datetime.strptime(
+                    f"2000-{decision_start}", "%Y-%m-%d"
+                ).date()
+                event_date = datetime.strptime(f"2000-{parsed}", "%Y-%m-%d").date()
+                offset = (event_date - start).days
+                if offset < 0 or offset % window_days:
+                    errors.append(
+                        f"event {event.name}.month_day={parsed} is not a {window_days}-day "
+                        f"decision window from {decision_start}"
+                    )
                 seen.add(parsed)
                 previous = parsed
             FixedCalendarPolicy._parse_amount(
@@ -230,20 +273,15 @@ class FixedCalendarPolicy:
         elif isinstance(current_date, date):
             month_day = current_date.strftime("%m-%d")
         elif isinstance(current_date, str):
-            month_day = current_date[5:10]
+            try:
+                month_day = date.fromisoformat(current_date).strftime("%m-%d")
+            except ValueError as exc:
+                raise ValueError(
+                    "RiceGym info['date'] must use YYYY-MM-DD format"
+                ) from exc
         else:
             raise ValueError("RiceGym info['date'] is required for fixed-calendar policy")
         action = self._actions.get(month_day)
         if action is None:
             return np.zeros(2, dtype=np.float32)
         return action.copy()
-
-    def predict(
-        self,
-        observation: np.ndarray,
-        *,
-        info: Mapping[str, Any],
-        deterministic: bool = True,
-    ) -> tuple[np.ndarray, None]:
-        del deterministic
-        return self.action(observation, info=info), None

@@ -17,8 +17,8 @@ weather:
 management:
   transplant_month: 5
   transplant_day: 20
-  window_days: 5
-  max_windows: 45
+  window_days: 7
+  max_windows: 33
   nitrogen_max_kg_ha: 60.0
   irrigation_max_cm: 5.0
 

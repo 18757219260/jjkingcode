@@ -15,7 +15,6 @@ from typing import Any, Sequence
 import gymnasium as gym
 import numpy as np
 
-import ricegym
 from ricegym.baselines import FixedCalendarPolicy
 from ricegym.evaluation import EpisodeResult, evaluate_policies
 from ricegym.envs import WeatherManager, ZhenjiangRiceEnv
@@ -291,10 +290,16 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.compare_baseline:
         probe_env = ZhenjiangRiceEnv()
         try:
+            management = probe_env.config["management"]
             baseline = FixedCalendarPolicy.from_yaml(
                 args.baseline_calendar,
                 nitrogen_max=float(probe_env.action_space.high[0]),
                 irrigation_max=float(probe_env.action_space.high[1]),
+                decision_start=(
+                    f"{int(management['transplant_month']):02d}-"
+                    f"{int(management['transplant_day']):02d}"
+                ),
+                window_days=probe_env.window_days,
             )
         finally:
             probe_env.close()

@@ -55,38 +55,63 @@ def run_episode(
     policy_name: str = "policy",
     deterministic: bool = True,
 ) -> EpisodeResult:
-    if hasattr(policy, "reset"):
-        policy.reset()
-    observation, info = env.reset(options={"scenario_id": scenario_id})
     actions: list[list[float]] = []
     total_reward = 0.0
     terminated = False
     truncated = False
-    final_info: dict[str, Any] = dict(info)
+    final_info: dict[str, Any] = {}
     error: str | None = None
 
-    for _ in range(int(env.max_windows)):
-        try:
-            action = _get_action(
-                policy, observation, info, deterministic=deterministic
-            )
-            actions.append(action.astype(float).tolist())
-            observation, reward, terminated, truncated, final_info = env.step(action)
-        except Exception as exc:
-            error = str(exc)
-            truncated = True
-            break
-        total_reward += float(reward)
-        if terminated or truncated:
-            break
-        info = final_info
-
-    if not terminated and not truncated:
+    try:
+        if hasattr(policy, "reset"):
+            policy.reset()
+        observation, info = env.reset(options={"scenario_id": scenario_id})
+        final_info = dict(info)
+    except Exception as exc:
+        error = str(exc)
         truncated = True
-        error = error or "episode exceeded max_windows without termination"
+        final_info = {"error": error, "termination_reason": "error"}
+    else:
+        for _ in range(int(env.max_windows)):
+            try:
+                action = _get_action(
+                    policy, observation, info, deterministic=deterministic
+                )
+                actions.append(action.astype(float).tolist())
+                observation, reward, terminated, truncated, final_info = env.step(action)
+            except Exception as exc:
+                error = str(exc)
+                truncated = True
+                final_info = {
+                    **final_info,
+                    "error": error,
+                    "termination_reason": "error",
+                }
+                break
+            total_reward += float(reward)
+            if terminated or truncated:
+                break
+            info = final_info
+
+        if not terminated and not truncated:
+            truncated = True
+            error = "episode exceeded max_windows without termination"
+            final_info = {
+                **final_info,
+                "error": error,
+                "termination_reason": "max_windows",
+            }
 
     reported_error = final_info.get("error")
     error = error or (str(reported_error) if reported_error else None)
+    termination_reason = final_info.get("termination_reason")
+    if termination_reason is None:
+        if error:
+            termination_reason = "error"
+        elif terminated:
+            termination_reason = "model_terminated"
+        elif truncated:
+            termination_reason = "max_windows"
     return EpisodeResult(
         policy_name=policy_name,
         scenario_id=scenario_id,
@@ -98,7 +123,7 @@ def run_episode(
         total_n_kg_ha=float(final_info.get("cumulative_n_kg_ha", 0.0)),
         total_water_cm=float(final_info.get("cumulative_water_cm", 0.0)),
         cumulative_cost=_optional_float(final_info.get("cumulative_cost")),
-        termination_reason=final_info.get("terminated_reason"),
+        termination_reason=str(termination_reason) if termination_reason else None,
         error=error,
         actions=tuple(actions),
     )

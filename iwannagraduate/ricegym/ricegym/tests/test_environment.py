@@ -24,7 +24,7 @@ def test_reset_starts_at_transplant_dvs(env: ZhenjiangRiceEnv):
     assert info["date"] == "2000-05-20"
 
 
-def test_five_day_action_updates_water_and_nitrogen(env: ZhenjiangRiceEnv):
+def test_seven_day_action_updates_water_and_nitrogen(env: ZhenjiangRiceEnv):
     env.reset(options={"scenario_id": "hist_2008"})
     observation, reward, terminated, truncated, info = env.step(
         np.array([12.0, 1.5], dtype=np.float32)
@@ -35,8 +35,8 @@ def test_five_day_action_updates_water_and_nitrogen(env: ZhenjiangRiceEnv):
     assert observation[7] == pytest.approx(1.5)
     assert info["cumulative_n_kg_ha"] == pytest.approx(12.0)
     assert info["cumulative_water_cm"] == pytest.approx(1.5)
-    assert info["date"] == "2008-05-25"
-    assert len(env.trajectory) == 6
+    assert info["date"] == "2008-05-27"
+    assert len(env.trajectory) == 8
 
 
 def test_action_values_are_clipped_at_environment_boundary(env: ZhenjiangRiceEnv):

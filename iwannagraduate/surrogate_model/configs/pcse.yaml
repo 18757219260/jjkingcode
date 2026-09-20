@@ -1,0 +1,29 @@
+site:
+  grid: 31031
+  year: 2000
+  CO2: 380.0
+  WAV: 20.0
+
+soil:
+  NSOILBASE: 10.0
+  NSOILBASE_FR: 0.01
+  BG_N_SUPPLY: 0.1
+  NAVAILI: 5.0
+
+weather:
+  latitude: 32.20
+  longitude: 119.45
+  elevation: 21.7
+
+crop:
+  name: rice
+  variety: Rice_Zhenjiang_JS
+  max_duration_days: 150
+
+management:
+  nitrogen_recovery: 0.7
+  irrigation_efficiency: 0.7
+  n1_dvs: 0.40
+  n2_dvs: 0.75
+  w1_dvs: 0.75
+  w2_dvs: 1.00

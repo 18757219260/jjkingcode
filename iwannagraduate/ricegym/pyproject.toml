@@ -2,6 +2,7 @@
 name = "ricegym"
 version = "0.1.0"
 description = "Gymnasium environment for Zhenjiang rice water and nitrogen management"
+readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "gymnasium>=0.29,<1.3",

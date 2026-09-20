@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import pickle
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,8 +56,17 @@ class WeatherManager:
     CACHE_FILE = Path(__file__).resolve().parents[1] / "data" / "weather_five_years.pkl"
 
     def __init__(self, lat: float = 32.20, lon: float = 119.45) -> None:
+        if isinstance(lat, bool) or isinstance(lon, bool):
+            raise ValueError(f"Invalid weather coordinates: lat={lat}, lon={lon}")
         self.lat = float(lat)
         self.lon = float(lon)
+        if (
+            not math.isfinite(self.lat)
+            or not math.isfinite(self.lon)
+            or not -90 <= self.lat <= 90
+            or not -180 <= self.lon <= 180
+        ):
+            raise ValueError(f"Invalid weather coordinates: lat={self.lat}, lon={self.lon}")
         self.scenarios_info: dict[str, ScenarioInfo] = {}
         self.scenarios_wdp: dict[str, MemoryWeatherDataProvider] = {}
         self._load_cache()

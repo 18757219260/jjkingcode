@@ -1,0 +1,25 @@
+paths:
+  pcse_config: pcse.yaml
+  crop_params: wofost_params
+  artifacts: ../artifacts
+
+weather:
+  latitude: 32.20
+  longitude: 119.45
+  start_year: 1984
+  end_year: 2025
+  force_update: false
+
+sampling:
+  seed: 2026
+  main_plans: 128
+  holdout_seed: 2026_holdout
+  holdout_plans: 32
+
+models:
+  seed: 2026
+
+optimization:
+  population_size: 128
+  generations: 100
+  seed: 2026
