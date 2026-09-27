@@ -9,7 +9,8 @@ from ricegym.envs import WeatherManager, ZhenjiangRiceEnv
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run a short ricegym smoke simulation")
-    parser.add_argument("--scenario", choices=WeatherManager.SCENARIO_IDS, default="hist_2008")
+    all_choices = WeatherManager.SCENARIO_IDS + tuple(WeatherManager.ALIASES.keys())
+    parser.add_argument("--scenario", choices=all_choices, default="2008_orig")
     args = parser.parse_args()
 
     env = ZhenjiangRiceEnv()

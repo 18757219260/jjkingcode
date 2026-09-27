@@ -1,14 +1,23 @@
 """分轮农事调查模型与业务校验；保持原有斤/亩字段和导入接口。"""
-import re
 import uuid
 import datetime as dt
 from typing import Optional, List, Literal, Any, Dict
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, ValidationError
 
 if __package__:
-    from .parsing import clean_and_parse_date, clean_and_parse_float, clean_and_parse_number
+    from .parsing import (
+        clean_and_parse_date,
+        clean_and_parse_float,
+        clean_and_parse_number,
+        normalize_water_to_mm,
+    )
 else:
-    from parsing import clean_and_parse_date, clean_and_parse_float, clean_and_parse_number
+    from parsing import (
+        clean_and_parse_date,
+        clean_and_parse_float,
+        clean_and_parse_number,
+        normalize_water_to_mm,
+    )
 
 # --- 常量定义 ---
 
@@ -64,10 +73,10 @@ class FieldBlock(BaseModel):
 
     name: Optional[str] = None
     geojson_ref: Optional[str] = None
-    feature_index: int = 0
-    area_mu: Optional[float] = None
-    center_lon: Optional[float] = None
-    center_lat: Optional[float] = None
+    feature_index: int = Field(default=0, ge=0)
+    area_mu: Optional[float] = Field(default=None, gt=0)
+    center_lon: Optional[float] = Field(default=None, ge=-180, le=180)
+    center_lat: Optional[float] = Field(default=None, ge=-90, le=90)
 
 
 class FertilizationRecord(BaseModel):
@@ -110,15 +119,7 @@ class IrrigationRecord(BaseModel):
     @field_validator("amount_mm", mode="before")
     @classmethod
     def parse_irrigation_amount(cls, v: Any) -> Any:
-        if isinstance(v, str):
-            val_str = v.strip().replace(" ", "")
-            m_fang = re.match(r"^([\d\.]+)(?:方|立方米|立方)(?:/亩|每亩)?$", val_str)
-            if m_fang:
-                return float(m_fang.group(1)) * 1.5
-            m_mm = re.match(r"^([\d\.]+)(?:mm|毫米)?(?:/亩|每亩)?$", val_str)
-            if m_mm:
-                return float(m_mm.group(1))
-        return clean_and_parse_number(v)
+        return normalize_water_to_mm(v)
 
     @model_validator(mode="after")
     def validate_amount(self) -> "IrrigationRecord":
@@ -215,7 +216,7 @@ class CropRecord(BaseModel):
         "maturity_stage", "harvest_date",
         mode="before"
     )(clean_and_parse_date)
-    
+
     _val_floats = field_validator(
         "area_mu", "base_seedlings_wan_per_mu", "moisture_content",
         "soil_organic_matter", "soil_available_n", "soil_available_p",
@@ -270,7 +271,7 @@ class CropRecord(BaseModel):
         aw_fields = ("planting_date", "emergence_date", "tillering_date", "overwintering_date")
         ss_fields = ("greening_date", "jointing_date", "booting_date", "heading_date",
                      "flowering_date", "filling_date", "maturity_stage", "harvest_date")
-        
+
         ss_dates = [getattr(self, f) for f in ss_fields if getattr(self, f) is not None]
         if not ss_dates:
             return

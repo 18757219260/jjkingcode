@@ -78,6 +78,7 @@ def _weather_scenarios(config: dict[str, Any], base: Path, output: Path):
         training_years=TRAIN_YEARS,
         perturber=perturber,
         cache_dir=output,
+        all_variants=bool(weather_config.get("all_variants", True)),
     )
 
 

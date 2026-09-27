@@ -4,8 +4,10 @@
 """
 import argparse
 import json
+import math
 import os
 import re
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -133,7 +135,7 @@ def _local_lookup(raw):
         return None
     idx = _load_local()
     norm = re.sub(r"\s+", "", raw).lower()
-    
+
     # 1. 基础候选：原词 & 剥离省份前缀词
     cands = [norm]
     stripped_prov = _PREFIX_STRIP_RE.sub("", norm)
@@ -187,7 +189,7 @@ def geocode(name):
     local = _local_lookup(name)
     if local:
         return local
-    
+
     clean_name = _SUFFIX_RE.sub("", name)
     queries = [name] if name == clean_name else [name, clean_name]
     for q in queries:
@@ -207,22 +209,87 @@ def geocode(name):
 
 
 def manage_cache(key, data=None):
-    """极简读写缓存。"""
-    try:
-        c = {}
-        if os.path.exists(CACHE_PATH):
-            with open(CACHE_PATH, "r", encoding="utf-8") as f:
-                c = json.load(f)
-        if data is None:  # Read
-            item = c.get(key)
-            return item["data"] if item and time.time() - item.get("ts", 0) < CACHE_TTL else None
-        # Write
-        os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
-        c[key] = {"ts": time.time(), "data": data}
-        with open(CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(c, f, ensure_ascii=False)
-    except Exception:
+    """读取或原子更新可丢弃的土壤属性缓存。"""
+    cache = {}
+    if os.path.exists(CACHE_PATH):
+        try:
+            with open(CACHE_PATH, encoding="utf-8") as stream:
+                loaded = json.load(stream)
+            if isinstance(loaded, dict):
+                cache = loaded
+        except (OSError, ValueError):
+            cache = {}
+    if data is None:
+        item = cache.get(key)
+        if item and time.time() - item.get("ts", 0) < CACHE_TTL:
+            return item.get("data")
         return None
+
+    directory = os.path.dirname(CACHE_PATH)
+    os.makedirs(directory, exist_ok=True)
+    cache[key] = {"ts": time.time(), "data": data}
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory,
+            prefix=".cache_geo_soil.", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = stream.name
+            json.dump(cache, stream, ensure_ascii=False, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, CACHE_PATH)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.remove(temporary)
+    return data
+
+
+def _validate_coordinates(lon, lat):
+    try:
+        lon, lat = float(lon), float(lat)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("经纬度必须是数值。") from exc
+    if not math.isfinite(lon) or not math.isfinite(lat) or not (-180 <= lon <= 180) or not (-90 <= lat <= 90):
+        raise ValueError(f"经纬度超出有效范围: lon={lon}, lat={lat}。")
+    return lon, lat
+
+
+def get_soil_snapshot(lon, lat, *, use_cache=True, include_moisture=True):
+    """获取稳定土壤属性和实时墒情；30日缓存不包含会随时间变化的墒情。"""
+    lon, lat = _validate_coordinates(lon, lat)
+    cache_key = f"soil:v2:{round(lon, 3)},{round(lat, 3)}"
+    soil = manage_cache(cache_key) if use_cache else None
+    cache_hit = soil is not None
+    if soil is None:
+        soil = query_soilgrids(lon, lat)
+        if soil and use_cache:
+            try:
+                manage_cache(cache_key, soil)
+            except OSError:
+                pass
+    if not soil:
+        return {
+            "found": False,
+            "lon": round(lon, 5),
+            "lat": round(lat, 5),
+            "reason": "该区域土壤数据为空或接口无响应",
+        }
+    result = {
+        "found": True,
+        "lon": round(lon, 5),
+        "lat": round(lat, 5),
+        "source": "soilgrids",
+        "soil_texture": soil.get("soil_texture"),
+        "soil_organic_matter": soil.get("soil_organic_matter"),
+        "soil_ph": soil.get("soil_ph"),
+        "soil_bulk_density": soil.get("soil_bulk_density"),
+        "soil_moisture_pct": query_moisture(lon, lat) if include_moisture else None,
+        "cache": cache_hit,
+    }
+    if soil.get("offset"):
+        result["offset_probe"] = soil["offset"]
+    return result
 
 
 def main():
@@ -256,35 +323,16 @@ def main():
         print(json.dumps({"found": False, "reason": "缺少经纬度或有效地名"}, ensure_ascii=False))
         return
 
-    cache_key = f"{round(lon, 3)},{round(lat, 3)}"
-    if not args.no_cache:
-        cached = manage_cache(cache_key)
-        if cached:
-            cached.update({"cache": True, "lon": round(lon, 5), "lat": round(lat, 5)})
-            print(json.dumps(cached, ensure_ascii=False))
-            return
-
-    soil = query_soilgrids(lon, lat)
-    moisture = None if args.skip_moisture else query_moisture(lon, lat)
-
-    if soil:
-        out.update({
-            "found": True,
-            "lon": round(lon, 5), "lat": round(lat, 5),
-            "source": "soilgrids",
-            "soil_texture": soil["soil_texture"],
-            "soil_organic_matter": soil["soil_organic_matter"],
-            "soil_ph": soil["soil_ph"],
-            "soil_bulk_density": soil["soil_bulk_density"],
-            "soil_moisture_pct": moisture,
-            "cache": False
-        })
-        if soil.get("offset"):
-            out["offset_probe"] = soil["offset"]
-        manage_cache(cache_key, out)
-    else:
-        out.update({"found": False, "reason": "该区域土壤数据为空或接口无响应"})
-
+    try:
+        snapshot = get_soil_snapshot(
+            lon,
+            lat,
+            use_cache=not args.no_cache,
+            include_moisture=not args.skip_moisture,
+        )
+    except ValueError as exc:
+        snapshot = {"found": False, "reason": str(exc)}
+    out.update(snapshot)
     print(json.dumps(out, ensure_ascii=False))
 
 

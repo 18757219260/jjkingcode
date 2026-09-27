@@ -7,7 +7,7 @@ description: Use when the user provides colloquial Chinese farming operation des
 
 ## Overview
 
-将农户口语化的中文农业描述一次性提取为标准结构化数据，调用 [schema.p y](schema.py) 校验与公制归一化，支持多农时增量合并落盘至 `skill_outputs/` 目录，并输出 Markdown 结构化卡片与异常提示。
+将农户口语化的中文农业描述一次性提取为标准结构化数据，调用 [schema.py](schema.py) 校验与公制归一化，支持多农时增量合并落盘至 `skill_outputs/` 目录，并输出 Markdown 结构化卡片与异常提示。
 
 **核心原则：**
 - **公制统一标准** — 斤自动折算为千克（1斤=0.5kg），公分/寸折算为厘米，方折算为毫米水层，农历自动换算为标准公历 `YYYY-MM-DD`。
@@ -49,8 +49,9 @@ description: Use when the user provides colloquial Chinese farming operation des
 从农户提供的全部口语信息中提取所有明确提及的字段：
 - **术语与单位标准化**：口语/方言查 [terminology_guide.md](terminology_guide.md) 标准化；杂项见闻记入 `notes` 或 `scouting_records`。
 - **字段定位与折算**：查 [field_mapping.md](field_mapping.md) 定位字段。
-- **基准年份**：
-  - 口述未明示年份的日期，基准年份统一参考当前系统时间（调用 `datetime.date.today().year`）。
+- **基准年份与日期精度**：
+  - 口述未明示年份的完整月日，基准年份统一参考当前系统时间（调用 `datetime.date.today().year`）。
+  - 只有月份或“上旬/中旬/下旬”时不得猜成某一天；应追问具体日期，无法确认则保留在 `notes`。
 - **作物类型识别**：
   - 提到“越冬/返青” -> `winter_wheat`
   - 小麦但无越冬/返青 -> `spring_wheat`

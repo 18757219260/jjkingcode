@@ -2,7 +2,14 @@
 import uuid
 import datetime as dt
 from typing import Optional, List, Dict, Any, Literal
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, ValidationError
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 if __package__:
     from .parsing import (
@@ -42,11 +49,13 @@ TILLAGE_METHODS_SET = {"秸秆全量还田", "深耕翻", "深松", "旋耕", "�
 
 class BasicInfo(BaseModel):
     """1. 基本信息"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     management_zone: Optional[str] = Field(None, description="管理分区/田块名称 (如 东区1号地, 高产田)")
     variety_name: Optional[str] = Field(None, description="作物品种名称 (如 南粳46, 扬麦23)")
-    crop_type: Optional[str] = Field(None, description="作物类型 (rice / winter_wheat / spring_wheat)")
+    crop_type: Optional[Literal["rice", "winter_wheat", "spring_wheat"]] = Field(
+        None, description="作物类型 (rice / winter_wheat / spring_wheat)"
+    )
     field_location: Optional[str] = Field(None, description="地块位置 (口述地名或行政区)")
     area_mu: Optional[float] = Field(None, description="种植面积 (亩)")
     crop_year: Optional[int] = Field(None, description="生产年份 (如 2026)")
@@ -63,12 +72,16 @@ class BasicInfo(BaseModel):
     @classmethod
     def clean_year(cls, v):
         val = normalize_numeric(v)
-        return int(val) if val is not None else None
+        if val is None:
+            return None
+        if not val.is_integer():
+            raise ValueError(f"生产年份必须是整数，当前为 {val}。")
+        return int(val)
 
 
 class TillageInfo(BaseModel):
     """2. 耕作与整地信息"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     previous_crop: Optional[str] = Field(None, description="前茬作物 (小麦/油菜/水稻/玉米/大豆/休闲等)")
     straw_management: Optional[str] = Field(None, description="秸秆处理 (全量还田/旋耕还田/离田/粉碎还田等)")
@@ -97,7 +110,7 @@ class TillageInfo(BaseModel):
 
 class SowingInfo(BaseModel):
     """3. 播种与移栽信息"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     planting_method: Optional[str] = Field(None, description="种植方式 (旱直播/水直播/机插秧/人工移栽/抛秧)")
     sowing_date: Optional[str] = Field(None, description="播种/落谷日期 (YYYY-MM-DD)")
@@ -138,6 +151,8 @@ class SowingInfo(BaseModel):
         if val is not None:
             if val < 0:
                 raise ValueError(f"每穴株数不能为负数: {val}")
+            if not val.is_integer():
+                raise ValueError(f"每穴株数必须是整数: {val}")
             return int(val)
         return None
 
@@ -152,13 +167,16 @@ class SowingInfo(BaseModel):
 
 class FertilizationItem(BaseModel):
     """4. 施肥管理操作记录 (施肥类型(底肥/追肥), 肥料类型, 施肥量, 施肥方式)"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
+    id: Optional[str] = None
     period: Optional[str] = Field(None, description="施肥类型 (底肥 / 追肥)")
     fertilizer_type: Optional[str] = Field(None, description="肥料类型 (尿素/15-15-15复合肥/磷酸二铵/有机肥/叶面肥等)")
     amount_kg_per_mu: Optional[float] = Field(None, description="施肥量 (单位: kg/亩，斤已换算)")
     application_method: Optional[str] = Field(None, description="施肥方式 (撒施/无人机飞施/水肥一体/开沟条施等)")
     date: Optional[str] = Field(None, description="施肥日期 (可选，YYYY-MM-DD)")
+    growth_stage: Optional[str] = None
+    notes: Optional[str] = None
 
     @field_validator('date', mode='before')
     @classmethod
@@ -176,7 +194,7 @@ class FertilizationItem(BaseModel):
 
 class IrrigationItem(BaseModel):
     """5. 灌溉与排水操作记录"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     operation_type: Optional[str] = Field(None, description="操作类型 (灌水 / 排水 / 晒田 / 烤田 / 跑马水)")
     date: Optional[str] = Field(None, description="操作日期 (YYYY-MM-DD)")
@@ -202,8 +220,9 @@ class IrrigationItem(BaseModel):
 
 class PlantProtectionItem(BaseModel):
     """6. 植保与防治操作记录"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
+    id: Optional[str] = None
     date: Optional[str] = Field(None, description="喷药日期 (YYYY-MM-DD)")
     target: Optional[str] = Field(None, description="防治对象 (封闭除草/草害/二化螟/稻飞虱/纹枯病/稻瘟病/赤霉病)")
     pesticide_name: Optional[str] = Field(None, description="药剂名称 (丙草胺/吡虫啉/苯醚甲环唑/氯虫苯甲酰胺/戊唑醇)")
@@ -211,6 +230,8 @@ class PlantProtectionItem(BaseModel):
     dosage_kg_per_mu: Optional[float] = Field(None, description="折算千克/亩 (若适用)")
     application_method: Optional[str] = Field(None, description="施药方式 (无人机飞防/人工喷雾器/自走式喷雾机)")
     growth_stage: Optional[str] = Field(None, description="对应生育期")
+    water_volume_L_per_mu: Optional[float] = None
+    notes: Optional[str] = None
 
     @field_validator('date', mode='before')
     @classmethod
@@ -225,10 +246,18 @@ class PlantProtectionItem(BaseModel):
             raise ValueError(f"药剂用量不能为负数: {val}")
         return val
 
+    @field_validator('water_volume_L_per_mu', mode='before')
+    @classmethod
+    def clean_water_volume(cls, v):
+        val = normalize_numeric(v)
+        if val is not None and val < 0:
+            raise ValueError(f"施药用水量不能为负数: {val}")
+        return val
+
 
 class ScoutingItem(BaseModel):
     """7.1 巡田见闻记录项"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     date: Optional[str] = Field(None, description="巡田日期 (YYYY-MM-DD)")
     growth_stage_or_leaf_age: Optional[str] = Field(None, description="叶龄或生育期 (如 4叶1心 / 分蘖盛期 / 拔节 / 齐穗 / 灌浆)")
@@ -242,7 +271,7 @@ class ScoutingItem(BaseModel):
 
 class ScoutingAndPhenology(BaseModel):
     """7. 巡田与生育期综合"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     scouting_records: List[ScoutingItem] = Field(default_factory=list, description="巡田记录列表")
 
@@ -271,11 +300,12 @@ class ScoutingAndPhenology(BaseModel):
 
 class HarvestInfo(BaseModel):
     """8. 收获信息"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     harvest_date: Optional[str] = Field(None, description="收获日期 (YYYY-MM-DD)")
     yield_kg_per_mu: Optional[float] = Field(None, description="实收亩产量 (单位: kg/亩，斤已换算)")
     moisture_content_pct: Optional[float] = Field(None, description="收获含水量百分比 (%)")
+    notes: Optional[str] = None
 
     @field_validator('harvest_date', mode='before')
     @classmethod
@@ -302,7 +332,7 @@ class HarvestInfo(BaseModel):
 
 class SoilAndNutrients(BaseModel):
     """9. 土壤与测土养分扩展 (受 enable_soil 控制)"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     soil_texture: Optional[str] = Field(None, description="土壤质地 (砂土/壤土/黏土/砂壤土/黏壤土)")
     soil_test_available: Optional[bool] = Field(None, description="是否测过土")
@@ -333,7 +363,7 @@ class SoilAndNutrients(BaseModel):
 
 class CostAndEconomics(BaseModel):
     """10. 成本与经济效益扩展 (受 enable_costs 控制)"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     seed_cost_per_mu: Optional[float] = Field(None, description="种子成本 (元/亩)")
     fertilizer_cost_per_mu: Optional[float] = Field(None, description="肥料成本 (元/亩)")
@@ -359,19 +389,21 @@ class CostAndEconomics(BaseModel):
 
 class FieldBlock(BaseModel):
     """11.1 GIS 地块结构 (受 enable_gis 控制)"""
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
-    name: Optional[str] = None
+    name: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("name", "field_name")
+    )
     geojson_ref: Optional[str] = None
-    feature_index: int = 0
-    area_mu: Optional[float] = None
-    center_lon: Optional[float] = None
-    center_lat: Optional[float] = None
+    feature_index: int = Field(default=0, ge=0)
+    area_mu: Optional[float] = Field(default=None, gt=0)
+    center_lon: Optional[float] = Field(default=None, ge=-180, le=180)
+    center_lat: Optional[float] = Field(default=None, ge=-90, le=90)
 
 
 class AgriculturalRecord(BaseModel):
     """农事结构化总档案 """
-    model_config = ConfigDict(extra='ignore', allow_inf_nan=False)
+    model_config = ConfigDict(extra='forbid', allow_inf_nan=False)
 
     id: str = Field(default_factory=lambda: str(uuid.uuid4())[:8], description="记录唯一ID")
     created_at: str = Field(default_factory=lambda: dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))

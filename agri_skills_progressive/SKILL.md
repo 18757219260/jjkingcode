@@ -36,7 +36,7 @@ description: Use when the user provides colloquial Chinese farming operation des
 
 **提取要点：**
 - **术语与单位**：口语/方言与非标单位查 [terminology_guide.md](terminology_guide.md) 标准化；杂项（晒田/苗情）原样记入 `notes`。
-- **字段与折算**：查 [field_mapping.md](field_mapping.md) 定位字段与密度折算；日期送入 [schema.py](schema.py) 自动清洗与自愈。
+- **字段与折算**：查 [field_mapping.md](field_mapping.md) 定位字段与密度折算；完整日期送入 [schema.py](schema.py) 清洗。只有月份或“上旬/中旬/下旬”时继续追问，无法确认则保留在 `notes`，不得转换成某个具体日期。
 - **品种查重与建档**：提取到品种名 -> `python tools/variety.py --name <品种>`。命中则档案特性记入 `notes`，生育期天数用于 Phase 3 校验；未命中保留原名。
 - **作物识别**：
   - 提到"越冬/返青" -> `winter_wheat`

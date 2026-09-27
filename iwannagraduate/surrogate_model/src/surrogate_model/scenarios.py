@@ -129,16 +129,24 @@ def build_weather_scenarios(
     source: HistoricalWeatherSource,
     *,
     years: list[int] | range,
-    training_years: set[int] | frozenset[int],
+    training_years: set[int] | frozenset[int] | None = None,
     perturber: WeatherPerturber,
     cache_dir: str | Path,
+    all_variants: bool = False,
 ) -> list[WeatherScenario]:
     cache_path = Path(cache_dir)
     cache_path.mkdir(parents=True, exist_ok=True)
     scenarios: list[WeatherScenario] = []
     for year in years:
         original = source.load_year(year)
-        variants = ["orig", "dry", "wet", "heat"] if year in training_years else ["orig"]
+        if all_variants:
+            variants = ["orig", "dry", "wet", "heat"]
+        else:
+            variants = (
+                ["orig", "dry", "wet", "heat"]
+                if (training_years is not None and year in training_years)
+                else ["orig"]
+            )
         for variant in variants:
             scenario_id = f"{year}_{variant}"
             weather = (

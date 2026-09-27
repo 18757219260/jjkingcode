@@ -60,8 +60,9 @@ def clean_and_parse_date(v: Any, default_year: Optional[int] = None) -> Optional
     year_text, month_text, day_text = match.groups()
     year = int(year_text) if year_text else (default_year or dt.date.today().year)
     month = int(month_text) if month_text.isdigit() else _CHINESE_MONTH.get(month_text)
-    # 保留旧接口仅月份输入取月中日的约定；明确给出的非法日不得回退。
-    day = _chinese_day_to_int(day_text) if day_text else 15
+    if day_text is None:
+        raise ValueError(f'日期 {v!r} 只有月份，不能猜成某个具体日期。')
+    day = _chinese_day_to_int(day_text)
     if month is None or day is None:
         raise ValueError(f'无效的日历日期: {v!r}')
     if lunar:

@@ -1,163 +1,134 @@
-"""分轮调查日期与数值解析，重量字段统一为斤。"""
-import re
-import math
+"""分轮调查的日期、数值和单位解析；重量字段统一为斤。"""
 import datetime as dt
+import math
+import re
 from typing import Any, Optional
-from zhdate import ZhDate as _ZhDate
 
-# --- 正则与农历映射 ---
-
-_LUNAR_EXPLICIT = re.compile(r'农历|阴历')
-_SOLAR_EXPLICIT = re.compile(r'(阳历|公历|新历)')
-_LUNAR_STRONG_SIGNAL = re.compile(r'农历|阴历|正月|腊月|冬月|初[一二三四五六七八九十]|廿[一二三四五六七八九]')
+from zhdate import ZhDate
 
 _CHINESE_MONTH = {
-    '正': 1, '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6,
-    '七': 7, '八': 8, '九': 9, '十': 10, '十一': 11, '十二': 12, '腊': 12, '冬': 11,
+    "正": 1, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
+    "七": 7, "八": 8, "九": 9, "十": 10, "十一": 11, "十二": 12,
+    "冬": 11, "腊": 12,
 }
+_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_MISSING = {"", "none", "null", "空", "无"}
 
 
-def _chinese_day_to_int(s: str) -> Optional[int]:
-    """中文数字日 → int：支持 初X/廿X/十X/二十X/三十 及阿拉伯数字。失败返回 None。"""
-    if not s:
-        return None
-    if s.isdigit():
-        return int(s)
-    s = s.lstrip('初')
-    if not s:
-        return None
-    if len(s) == 1 and s in '一二三四五六七八九':
-        return '一二三四五六七八九'.index(s) + 1
-    if s == '三十':
-        return 30
-    tens = 0
-    if s.startswith('廿'):
-        tens, s = 2, s[1:]
-    elif s.startswith('三'):
-        tens, s = 3, s[1:]
-    elif s.startswith('二'):
-        tens, s = 2, s[1:]
-    elif s.startswith('十'):
-        tens, s = 1, s[1:]
-    ones = {'一': 1, '二': 2, '三': 3, '四': 4, '五': 5,
-            '六': 6, '七': 7, '八': 8, '九': 9}
-    if tens == 0:
-        return ones.get(s)
-    if not s:
-        return tens * 10
-    if s.startswith('十'):
-        s = s[1:]
-        if not s:
-            return tens * 10
-    return tens * 10 + ones[s] if s in ones else None
+def _chinese_day_to_int(text: str) -> Optional[int]:
+    text = text.removeprefix("初")
+    if text.isdigit():
+        return int(text)
+    digits = {char: index for index, char in enumerate("一二三四五六七八九", 1)}
+    if text in digits:
+        return digits[text]
+    if text.startswith("廿"):
+        return 20 + (digits.get(text[1:], 0) if len(text) <= 2 else 0)
+    if "十" in text:
+        tens, ones = text.split("十", 1)
+        if tens not in ("", "一", "二", "三") or (ones and ones not in digits):
+            return None
+        return digits.get(tens, 1) * 10 + digits.get(ones, 0)
+    return None
 
 
-def _try_parse_lunar(raw: str) -> Optional[dt.date]:
-    """将农历字符串换算为公历 date。失败返回 None。"""
-    s = raw
-    year = dt.datetime.now().year
-    m_year = re.search(r'(\d{4})(?:[-/年]|(?=农历|阴历|正月|腊月|冬月|[一二三四五六七八九十正冬腊初廿]))', s)
-    if m_year:
-        year = int(m_year.group(1))
-    m_marker = _LUNAR_EXPLICIT.search(s)
-    if m_marker:
-        s = s[m_marker.start():]
-    s = _LUNAR_EXPLICIT.sub('', s).strip()
-    m_month = re.search(r'([正一二三四五六七八九十冬腊]{1,2}|\d{1,2})月', s)
-    if not m_month:
+def clean_and_parse_date(value: Any) -> Optional[dt.date]:
+    if value is None or value == "":
         return None
-    month_raw = m_month.group(1)
-    month = int(month_raw) if month_raw.isdigit() else _CHINESE_MONTH.get(month_raw)
-    if not month:
+    if isinstance(value, dt.datetime):
+        return value.date()
+    if isinstance(value, dt.date):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(f"无法识别的日期: {value!r}")
+
+    text = value.strip()
+    if text.lower() in _MISSING:
         return None
-    day = None
-    day_src = s[m_month.end():].strip()
-    if re.search(r'三十[一二三四五六七八九]', day_src):
-        return None
-    m_day = re.match(r'初[一二三四五六七八九十]|廿[一二三四五六七八九]?|二十[一二三四五六七八九]?|十[一二三四五六七八九]?|三十|[一二三四五六七八九]', day_src)
-    if m_day:
-        day = _chinese_day_to_int(m_day.group())
-    if day is None:
-        m_day = re.search(r'(\d{1,2})[日号]?', s[m_month.end():])
-        if m_day:
-            day = int(m_day.group(1))
-    if day is None:
-        day = 15
+    force_solar = bool(re.search(r"阳历|公历|新历", text))
+    explicit_lunar = bool(re.search(r"农历|阴历", text))
+    if force_solar and explicit_lunar:
+        raise ValueError("日期不能同时标记为公历和农历。")
+    is_lunar = not force_solar and bool(
+        re.search(r"农历|阴历|正月|冬月|腊月|初|廿", text)
+    )
+    text = re.sub(r"阳历|公历|新历|农历|阴历", "", text).strip()
+    match = re.fullmatch(
+        r"(?:(\d{4})[-/.年])?(\d{1,2}|[正一二三四五六七八九十冬腊]{1,2})"
+        r"(?:月|[-/.])(?:([初廿一二三四五六七八九十\d]+)[日号]?)?",
+        text,
+    )
+    if not match:
+        raise ValueError(f"无法识别的日期 {value!r}，请指明月和日。")
+    year_text, month_text, day_text = match.groups()
+    year = int(year_text) if year_text else dt.date.today().year
+    month = int(month_text) if month_text.isdigit() else _CHINESE_MONTH.get(month_text)
+    if day_text is None:
+        raise ValueError(f"日期 {value!r} 只有月份，不能猜成某个具体日期。")
+    day = _chinese_day_to_int(day_text)
+    if month is None or day is None:
+        raise ValueError(f"无效的日历日期: {value!r}")
+    if is_lunar:
+        try:
+            return ZhDate(year, month, day).to_datetime().date()
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"无效的农历日期: {value!r}") from exc
     try:
-        return _ZhDate(year, month, day).to_datetime().date()
-    except Exception:
-        return None
+        return dt.date(year, month, day)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"无效的公历日期: {value!r}") from exc
 
 
-def clean_and_parse_date(v: Any) -> Optional[dt.date]:
-    """自愈日期解析"""
-    if not v:
-        return None
-    if isinstance(v, dt.datetime):
-        return v.date()
-    if isinstance(v, dt.date):
-        return v
-    if isinstance(v, str):
-        v = v.strip()
-        force_solar = bool(_SOLAR_EXPLICIT.search(v))
-        if force_solar:
-            v = _SOLAR_EXPLICIT.sub('', v).strip()
-        if not force_solar and _LUNAR_STRONG_SIGNAL.search(v):
-            solar = _try_parse_lunar(v)
-            if solar:
-                return solar
-            if re.search(r'农历|阴历|正月|腊月|冬月', v) and re.search(r'[初廿十][一二三四五六七八九]|三十', v):
-                raise ValueError(f"日期 '{v}' 不是合法的农历日期，请修正（如：农历二月三十；农历月份没有三十一）。")
-        for fmt in ("%Y-%m-%d", "%Y/%m/%d"):
-            try: return dt.datetime.strptime(v, fmt).date()
-            except ValueError: continue
-        m = re.search(r"(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})[日号]?", v)
-        if m:
-            y, mon, d = m.groups()
-            year = int(y) if y else dt.datetime.now().year
-            try: return dt.date(year, int(mon), int(d))
-            except ValueError: pass
-        m = re.search(r"(?:(\d{4})[-/年])?([正一二三四五六七八九十冬腊]{1,2})月([初廿0-9一二三四五六七八九十]{1,4})[日号]?", v)
-        if m:
-            y, mon_ch, d_raw = m.groups()
-            year = int(y) if y else dt.datetime.now().year
-            mon = _CHINESE_MONTH.get(mon_ch)
-            d = _chinese_day_to_int(d_raw)
-            if mon and d:
-                try: return dt.date(year, mon, d)
-                except ValueError: pass
-        m_month = re.search(r"(?:(\d{4})[-/年])?(\d{1,2}|[正一二三四五六七八九十冬腊]{1,2})月", v)
-        if m_month:
-            y, mon_raw = m_month.groups()
-            year = int(y) if y else dt.datetime.now().year
-            mon = _CHINESE_MONTH.get(mon_raw) if not mon_raw.isdigit() else int(mon_raw)
-            if re.search(r'(\d{1,2})[日号]|[初廿][一二三四五六七八九十]|十[一二三四五六七八九]|二十|三十', v[m_month.end():]):
-                raise ValueError(f"日期 '{v}' 中的日不合法，请修正（如：6月30日）。")
-            try: return dt.date(year, mon, 15)
-            except ValueError: pass
-    raise ValueError(f"无法识别的日期 '{v}'，请指明月和日（如：6月20日）。")
-
-
-def clean_and_parse_number(v: Any) -> Optional[float]:
-    if v is None or v == "":
-        return None
-    if isinstance(v, bool):
+def _number_and_unit(value: Any) -> tuple[Optional[float], str]:
+    if value is None or value == "":
+        return None, ""
+    if isinstance(value, bool):
         raise ValueError("布尔值不能作为数值。")
-    try:
-        number = float(v)
-    except (TypeError, ValueError) as exc:
-        raise ValueError(f"需要不带单位的数值，收到 {v!r}。") from exc
+    if isinstance(value, (int, float)):
+        number, unit = float(value), ""
+    else:
+        text = str(value).strip().replace(" ", "")
+        if text.lower() in _MISSING:
+            return None, ""
+        match = re.fullmatch(f"({_NUMBER})([^0-9.+~～–—至到]*)", text)
+        if not match:
+            raise ValueError(f"需要确定的数值，不能解析 {value!r}。")
+        number, unit = float(match[1]), match[2].lower()
     if not math.isfinite(number):
         raise ValueError("数值必须有限，不能使用 NaN 或 Infinity。")
+    return number, unit
+
+
+def clean_and_parse_number(value: Any) -> Optional[float]:
+    number, unit = _number_and_unit(value)
+    if unit:
+        raise ValueError(f"该字段需要不带单位的数值，收到单位 {unit!r}。")
     return number
 
 
-def clean_and_parse_float(v: Any) -> Optional[float]:
-    """重量字段以斤为标准；不能用于面积、成本、养分或灌水量。"""
-    if isinstance(v, str):
-        text = v.strip().replace(" ", "")
-        match = re.fullmatch(r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))(公斤|千克|kg|斤)?(?:/亩|每亩)?", text, re.IGNORECASE)
-        if match:
-            number = clean_and_parse_number(match[1])
-            return number * 2 if (match[2] or '').lower() in ('公斤', '千克', 'kg') else number
-    return clean_and_parse_number(v)
+def _convert(value: Any, factors: dict[str, float], quantity: str) -> Optional[float]:
+    number, unit = _number_and_unit(value)
+    if number is None:
+        return None
+    unit = re.sub(r"(?:/亩|每亩)$", "", unit)
+    if unit not in factors:
+        raise ValueError(f"无法将单位 {unit!r} 换算为{quantity}。")
+    return number * factors[unit]
+
+
+def clean_and_parse_float(value: Any) -> Optional[float]:
+    """将重量换算为斤/亩；保留旧函数名供 schema 导入。"""
+    return _convert(
+        value,
+        {"": 1.0, "斤": 1.0, "市斤": 1.0, "公斤": 2.0, "千克": 2.0, "kg": 2.0},
+        "斤/亩",
+    )
+
+
+def normalize_water_to_mm(value: Any) -> Optional[float]:
+    return _convert(
+        value,
+        {"": 1.0, "mm": 1.0, "毫米": 1.0, "cm": 10.0, "厘米": 10.0,
+         "方": 1.5, "立方": 1.5, "立方米": 1.5},
+        "毫米水层",
+    )

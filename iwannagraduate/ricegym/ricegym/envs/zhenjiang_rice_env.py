@@ -191,10 +191,11 @@ class ZhenjiangRiceEnv(gym.Env[np.ndarray, np.ndarray]):
                 selected = self.SCENARIO_IDS[0]
             else:
                 selected = self.SCENARIO_IDS[int(self.np_random.integers(len(self.SCENARIO_IDS)))]
-        if selected not in self.SCENARIO_IDS:
+        canonical = self.weather_manager.resolve_scenario_id(selected)
+        if canonical not in self.SCENARIO_IDS:
             raise ValueError(f"Unknown scenario_id {selected!r}")
-        self.scenario_id = selected
-        self.scenario_info, self.weather_provider = self.weather_manager.get_scenario(selected)
+        self.scenario_id = canonical
+        self.scenario_info, self.weather_provider = self.weather_manager.get_scenario(canonical)
         self.transplant_date = dt.date(
             self.scenario_info.base_year,
             int(self.config["management"]["transplant_month"]),
@@ -378,6 +379,8 @@ class ZhenjiangRiceEnv(gym.Env[np.ndarray, np.ndarray]):
     def _base_info(self) -> dict[str, Any]:
         return {
             "scenario_id": self.scenario_id,
+            "scenario_type": self.scenario_info.scenario_type if self.scenario_info else None,
+            "split_group": self.scenario_info.split_group if self.scenario_info else None,
             "base_year": self.scenario_info.base_year if self.scenario_info else None,
             "date": self.current_date.isoformat() if self.current_date else None,
             "stage": self._stage_name(),

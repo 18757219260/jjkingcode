@@ -7,11 +7,16 @@ requires-python = ">=3.10"
 dependencies = [
     "anthropic>=1.1.0",
     "dotenv>=0.9.9",
+    "lightgbm>=4.7.0",
+    "matplotlib>=3.10.9",
     "pcse>=6.0.13",
+    "pymoo>=0.6.2",
     "python-dotenv>=1.2.3",
     "pyyaml>=6.0.3",
     "scikit-learn>=1.7.2",
+    "scikit-optimize>=0.10.2",
     "skelearn>=0.2.0",
+    "xgboost>=3.2.0",
 ]
 
 [tool.uv.workspace]

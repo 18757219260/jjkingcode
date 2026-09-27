@@ -22,7 +22,7 @@ def lookup(name):
     fuzzy_hits = []
     for v in varieties:
         names = [clean(v["name"])] + [clean(a) for a in v.get("aliases", [])]
-        
+
         # 返回最大最小
         item = {k: val for k, val in v.items() if k != "aliases"}
         if "yield_range" in item:
@@ -40,7 +40,7 @@ def lookup(name):
 
     if len(fuzzy_hits) > 1:
         return {
-            "found": True,
+            "found": False,
             "ambiguous": True,
             "candidates": [v["name"] for v in fuzzy_hits],
             "hint": "存在多个相似品种，请提供更完整的品种名"

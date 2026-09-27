@@ -42,10 +42,11 @@ class ScenarioSamplingEnv(gym.Wrapper):
         super().__init__(env)
         if not scenario_ids:
             raise ValueError("At least one training scenario is required")
-        unknown = set(scenario_ids) - set(WeatherManager.SCENARIO_IDS)
+        valid = set(WeatherManager.SCENARIO_IDS) | set(WeatherManager.ALIASES.keys())
+        unknown = set(scenario_ids) - valid
         if unknown:
             raise ValueError(f"Unknown training scenarios: {sorted(unknown)}")
-        self.scenario_ids = tuple(scenario_ids)
+        self.scenario_ids = tuple(WeatherManager.resolve_scenario_id(s) for s in scenario_ids)
         self._rng = np.random.default_rng(seed)
 
     def reset(
@@ -60,6 +61,8 @@ class ScenarioSamplingEnv(gym.Wrapper):
         scenario_id = options.get("scenario_id")
         if scenario_id is None:
             scenario_id = self.scenario_ids[int(self._rng.integers(len(self.scenario_ids)))]
+        else:
+            scenario_id = WeatherManager.resolve_scenario_id(scenario_id)
         if scenario_id not in self.scenario_ids:
             raise ValueError(
                 f"Scenario {scenario_id!r} is not in the training set {self.scenario_ids}"
@@ -90,10 +93,11 @@ def parse_scenarios(value: str) -> tuple[str, ...]:
     scenario_ids = tuple(item.strip() for item in value.split(",") if item.strip())
     if not scenario_ids:
         raise argparse.ArgumentTypeError("At least one scenario is required")
-    unknown = set(scenario_ids) - set(WeatherManager.SCENARIO_IDS)
+    valid = set(WeatherManager.SCENARIO_IDS) | set(WeatherManager.ALIASES.keys())
+    unknown = set(scenario_ids) - valid
     if unknown:
         raise argparse.ArgumentTypeError(f"Unknown scenarios: {sorted(unknown)}")
-    return scenario_ids
+    return tuple(WeatherManager.resolve_scenario_id(s) for s in scenario_ids)
 
 
 def build_training_env(
@@ -271,8 +275,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--train-scenarios",
         type=parse_scenarios,
-        default=WeatherManager.SCENARIO_IDS,
-        help="Comma-separated hist_YYYY scenarios used during training",
+        default=WeatherManager.TRAIN_SCENARIOS,
+        help="Comma-separated scenarios used during training (default: 112 training scenarios)",
     )
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/ppo"))
     parser.add_argument("--tensorboard", action="store_true")

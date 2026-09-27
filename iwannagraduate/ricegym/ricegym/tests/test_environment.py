@@ -9,9 +9,24 @@ def env() -> ZhenjiangRiceEnv:
     return ZhenjiangRiceEnv()
 
 
-def test_weather_manager_has_exact_five_scenarios():
+def test_weather_manager_has_exact_126_scenarios():
     manager = WeatherManager()
+    assert len(WeatherManager.SCENARIO_IDS) == 126
     assert tuple(item.scenario_id for item in manager.list_scenarios()) == WeatherManager.SCENARIO_IDS
+    assert len(WeatherManager.TRAIN_SCENARIOS) == 112
+    assert len(WeatherManager.VAL_SCENARIOS) == 7
+    assert len(WeatherManager.TEST_SCENARIOS) == 7
+
+
+def test_weather_manager_alias_resolution():
+    manager = WeatherManager()
+    for alias, canonical in WeatherManager.ALIASES.items():
+        assert WeatherManager.resolve_scenario_id(alias) == canonical
+        info_alias, wdp_alias = manager.get_scenario(alias)
+        info_can, wdp_can = manager.get_scenario(canonical)
+        assert info_alias.scenario_id == canonical
+        assert info_alias.base_year == info_can.base_year
+        assert wdp_alias == wdp_can
 
 
 def test_reset_starts_at_transplant_dvs(env: ZhenjiangRiceEnv):

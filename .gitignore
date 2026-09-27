@@ -25,3 +25,8 @@ crop-gym/
 !iwannagraduate/ricegym/ricegym/tests/**
 iwannagraduate/ricegym/ricegym/tests/**/__pycache__/
 iwannagraduate/ricegym/ricegym/tests/**/*.pyc
+learning
+
+plot/
+iwannagraduate/课题.md
+CLAUDE.md
