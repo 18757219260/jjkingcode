@@ -29,7 +29,8 @@ crop-gym/
 iwannagraduate/ricegym/ricegym/tests/**/__pycache__/
 iwannagraduate/ricegym/ricegym/tests/**/*.pyc
 learning
-
+./tests
 plot/
-iwannagraduate/课题.md
+课题.md
 CLAUDE.md
+tests/test_agri_domain.py

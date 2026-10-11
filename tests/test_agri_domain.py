@@ -12,6 +12,42 @@ from cheetahclaws.agri.extractor import AgriExtractor
 from cheetahclaws.agri.models import DateValue, convert_measurement, validate_record
 
 
+@pytest.mark.parametrize("mode", [
+    "chunks_and_final", "final_only", "chunks_only", "thinking_and_final", "thinking_and_chunks",
+])
+def test_extractor_uses_provider_response_without_duplicate_or_thinking_text(monkeypatch, mode):
+    from cheetahclaws import providers
+
+    data = {"record": {"basic_info": {"crop_type": "rice"}}, "events": []}
+    text = json.dumps(data)
+    midpoint = len(text) // 2
+    events = [providers.TextChunk(text[:midpoint]), providers.TextChunk(text[midpoint:])]
+    if mode == "final_only":
+        events = []
+    if mode in {"thinking_and_final", "thinking_and_chunks"}:
+        events.insert(0, providers.ThinkingChunk("先核对农户明确提供的事实。"))
+    if mode not in {"chunks_only", "thinking_and_chunks"}:
+        events.append(providers.AssistantTurn(text=text, tool_calls=[], in_tokens=0, out_tokens=0))
+
+    def fake_stream(model, system, messages, tools, config):
+        assert model == "zhipu/glm-4.7-flash"
+        assert tools == []
+        return iter(events)
+
+    monkeypatch.setattr(providers, "stream", fake_stream)
+    assert AgriExtractor().extract("测试田种水稻", model="zhipu/glm-4.7-flash") == data
+
+
+def test_extractor_rejects_tool_calls_after_valid_text_chunks(monkeypatch):
+    from cheetahclaws import providers
+
+    text = json.dumps({"record": {}, "events": []})
+    events = [providers.TextChunk(text), providers.AssistantTurn(text=text, tool_calls=[object()], in_tokens=0, out_tokens=0)]
+    monkeypatch.setattr(providers, "stream", lambda *args: iter(events))
+    with pytest.raises(ValueError, match="不允许执行工具调用"):
+        AgriExtractor().extract("测试田灌水", model="zhipu/glm-4.7-flash")
+
+
 def test_date_precision_and_no_implicit_year():
     month = DateValue.from_input("2024年10月", source="farmer")
     assert month.precision == "month"
@@ -210,17 +246,16 @@ def test_structured_json_needs_no_llm_but_text_uses_empty_tool_list(monkeypatch)
     result = extractor.extract(json.dumps(data, ensure_ascii=False), model=None)
     assert result["record"]["basic_info"]["crop_type"] == "rice"
 
+    from cheetahclaws import providers
+
     calls = []
-    class Turn:
-        text = json.dumps(data, ensure_ascii=False)
+
     def fake_stream(model, system, messages, tool_schemas, config):
         calls.append((model, tool_schemas))
-        yield Turn()
-    providers = ModuleType("cheetahclaws.providers")
-    providers.AssistantTurn = type("AssistantTurn", (), {})
-    providers.TextChunk = type("TextChunk", (), {})
-    providers.stream = fake_stream
-    monkeypatch.setitem(sys.modules, "cheetahclaws.providers", providers)
+        yield providers.AssistantTurn(text=json.dumps(data, ensure_ascii=False),
+                                      tool_calls=[], in_tokens=0, out_tokens=0)
+
+    monkeypatch.setattr(providers, "stream", fake_stream)
     parsed = extractor.extract("今天水稻播种", model="stub", config={})
     assert parsed["record"]["basic_info"]["crop_type"] == "rice"
     assert calls == [("stub", [])]
