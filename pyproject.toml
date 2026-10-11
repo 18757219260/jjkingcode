@@ -23,3 +23,15 @@ dependencies = [
 members = [
     "pces_datawhale",
 ]
+
+[project.optional-dependencies]
+agent-web = [
+    "openai>=1.30.0",
+    "httpx>=0.27.0",
+    "rich>=13.0.0",
+    "prompt_toolkit>=3.0.43",
+    "sqlalchemy>=2.0",
+    "bcrypt>=4.0",
+    "PyJWT>=2.8.0",
+    "pydantic>=2.0",
+]
