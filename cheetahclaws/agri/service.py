@@ -16,6 +16,7 @@ from typing import Any
 
 from .extractor import AgriExtractor
 from .media import MediaManager
+from . import cloud_media, documents
 from .models import (AgriError, AgriculturalRecord, ExtendedRecord, SourceReference,
                      convert_measurement, soft_warnings, validate_record)
 from .store import SQLiteStore
@@ -34,8 +35,8 @@ _ALLOWED_MIME = {
     "image/png": {".png"}, "image/jpeg": {".jpg", ".jpeg"},
     "video/mp4": {".mp4"},
     "audio/wav": {".wav"}, "audio/x-wav": {".wav"},
-    "audio/mpeg": {".mp3"}, "audio/mp4": {".m4a"},
-    "audio/webm": {".webm"}, "audio/ogg": {".ogg"},
+    "audio/mpeg": {".mp3"}, "audio/mp4": {".m4a", ".mp4"}, "audio/x-m4a": {".m4a"},
+    "audio/webm": {".webm"}, "audio/ogg": {".ogg"}, "audio/opus": {".ogg"},
 }
 _EVENT_FIELDS = {
     "fertilization": {"category", "id", "date", "raw", "period", "fertilizer_type", "product_name",
@@ -115,14 +116,22 @@ class AgriService:
         }
 
     @staticmethod
-    def capabilities() -> dict[str, Any]:
+    def capabilities(config: dict[str, Any] | None = None) -> dict[str, Any]:
+        cloud = cloud_media.readiness(config)
+        pdf = documents.available(".pdf")
+        xlsx = documents.available(".xlsx")
         return {"capabilities": [
             {"id": "structured_record", "name": "农事结构化记录", "status": "ready", "description": "建立、校验、确认并查询农事记录", "available": True},
             {"id": "text_extraction", "name": "自然语言提取", "status": "ready", "description": "使用当前会话模型；无模型时可用结构化 JSON 保存", "available": True},
             {"id": "attachment_text", "name": "文本附件提取", "status": "ready", "description": "读取 TXT、CSV、JSON 附件", "available": True},
-            {"id": "pdf_xlsx", "name": "PDF/XLSX 提取", "status": "not_ready", "description": "可选解析依赖尚未连接", "available": False},
-            {"id": "image_ocr", "name": "图片识别", "status": "not_ready", "description": "未接入 OCR", "available": False},
-            {"id": "asr", "name": "本地语音转写", "status": "not_ready", "description": "尚未配置本地 ASR，禁止自动转云端", "available": False},
+            {"id": "pdf_xlsx", "name": "本地PDF/XLSX提取", "status": "ready" if pdf and xlsx else "not_ready",
+             "description": "在本地读取文字PDF和工作表，不上传云端；扫描PDF仍需人工整理或OCR", "available": pdf and xlsx,
+             "pdf_available": pdf, "xlsx_available": xlsx},
+            {"id": "image_ocr", "name": "云端图片理解", "status": "ready" if cloud["vision"] else "not_ready",
+             "description": "智谱GLM-4V-Flash；需明确同意外发，识别后人工校对；已配置不代表已验证连接", "available": cloud["vision"], "connection": "unverified"},
+            {"id": "asr", "name": "云端语音转写", "status": "ready" if cloud["asr"] else "not_ready",
+             "description": "智谱GLM-ASR-2512；需明确同意外发，长音频分段。浏览器录音需FFmpeg，已配置不代表已验证连接",
+             "available": cloud["asr"], "configured": cloud["configured"], "ffmpeg_available": cloud["ffmpeg"], "connection": "unverified"},
             {"id": "gis_crop_model", "name": "GIS 与作物模型", "status": "not_ready", "description": "未接入专业计算", "available": False},
         ]}
 
@@ -161,10 +170,18 @@ class AgriService:
             attachment = self.store.get_attachment(uid, aid)
             if not attachment or attachment["session_id"] != sid:
                 raise AgriError("附件不存在或不属于当前用户/会话", code="attachment_not_found", status=404)
+            metadata = attachment.get("metadata", {})
+            if metadata.get("review_required") and attachment["status"] != "transcript_reviewed":
+                raise AgriError("请先校对并保存云端识别文字，再作为农事来源", code="attachment_not_reviewed", status=422)
             is_reviewed_transcript = attachment["status"] == "transcript_reviewed" and attachment.get("text")
             source_raw = attachment["text"] if is_reviewed_transcript else attachment["filename"]
             sources.append(SourceReference(kind="transcript" if is_reviewed_transcript else "attachment",
-                                           raw=source_raw, attachment_id=aid).model_dump(mode="json"))
+                                           raw=source_raw, attachment_id=aid,
+                                           processor=metadata.get("processor"), reviewed=bool(is_reviewed_transcript)).model_dump(mode="json"))
+            for segment in metadata.get("segments", []):
+                sources.append(SourceReference(kind="attachment", attachment_id=aid,
+                    processor=metadata.get("processor"), **{key: value for key, value in segment.items()
+                        if key in {"raw", "page", "sheet", "cell_range", "start_seconds", "end_seconds"}}).model_dump(mode="json"))
             if attachment.get("text") is not None and attachment["text"] not in raw_inputs:
                 raw_inputs.append(attachment["text"])
         draft_id = str(uuid.uuid4())
@@ -615,35 +632,99 @@ class AgriService:
         except Exception:
             path.unlink(missing_ok=True)
             raise
-        return {"attachment": {"id": aid, "filename": row["filename"], "content_type": normalized_media_type,
-                                "size": len(data), "status": state, **({"text": text} if text is not None else {})}}
+        if ext in {".pdf", ".xlsx"}:
+            try:
+                return self.extract_attachment(uid, aid)
+            except AgriError:
+                return self.get_attachment_metadata(uid, aid)
+        return self.get_attachment_metadata(uid, aid)
 
-    def get_attachment(self, uid: str, aid: str) -> dict[str, Any]:
+    @staticmethod
+    def _attachment_response(row: dict[str, Any]) -> dict[str, Any]:
+        return {"attachment": {key: row[key] for key in
+            ("id", "session_id", "filename", "content_type", "size", "status", "text", "metadata")}}
+
+    def _attachment_row(self, uid: str, aid: str) -> dict[str, Any]:
         row = self.store.get_attachment(uid, aid)
         if not row:
             raise AgriError("附件不存在", code="attachment_not_found", status=404)
-        data = self.media.read(row["storage_name"])
-        return {"attachment": {key: row[key] for key in ("id", "filename", "content_type", "size", "status", "text")},
-                "data": data}
+        return row
+
+    def get_attachment_metadata(self, uid: str, aid: str) -> dict[str, Any]:
+        return self._attachment_response(self._attachment_row(uid, aid))
+
+    def get_attachment(self, uid: str, aid: str) -> dict[str, Any]:
+        row = self._attachment_row(uid, aid)
+        result = self._attachment_response(row)
+        result["data"] = self.media.read(row["storage_name"])
+        return result
 
     def read_attachment(self, uid: str, aid: str) -> bytes:
         return self.get_attachment(uid, aid)["data"]
 
-    def transcribe_attachment(self, uid: str, aid: str, config: dict[str, Any] | None = None) -> dict[str, Any]:
-        row = self.store.get_attachment(uid, aid)
-        if not row:
-            raise AgriError("附件不存在", code="attachment_not_found", status=404)
-        if row["content_type"].startswith("audio/"):
-            raise AgriError("本地 ASR 尚未配置；未调用云端转写", code="asr_not_ready", status=503)
-        raise AgriError("该附件不是可转写的音频", code="unsupported_transcription", status=415)
+    def _process_attachment(self, uid: str, row: dict[str, Any], processor: str, process) -> dict[str, Any]:
+        if row["status"] in {"transcript_reviewed", "text_extracted", "transcribed_unreviewed", "vision_unreviewed"}:
+            return self._attachment_response(row)
+        token = str(uuid.uuid4())
+        if not self.store.claim_attachment(uid, row["id"], token, row["status"]):
+            raise AgriError("附件正在处理或已更新，请稍后查看", code="attachment_busy", status=409)
+        metadata = {"processor": processor, "review_required": processor.startswith("cloud_"), "reviewed": False}
+        try:
+            result = process(self.media.read(row["storage_name"]))
+            metadata.update({key: value for key, value in result.items() if key not in {"text", "status"}})
+            metadata["original_text"] = result["text"]
+            updated = self.store.finish_attachment(uid, row["id"], token, result["text"], result["status"], metadata)
+        except Exception as exc:
+            error = exc if isinstance(exc, AgriError) else AgriError("附件处理失败，原文件已保留", code="attachment_processing_failed", status=422)
+            metadata.update(error.details)
+            metadata.update({"error": error.message, "error_code": error.code, "complete": False})
+            partial = error.details.get("partial_text")
+            status = "recognition_partial" if partial else "not_ready" if error.code.endswith("not_ready") else "processing_failed"
+            updated = self.store.finish_attachment(uid, row["id"], token, partial, status, metadata)
+            if updated is None:
+                raise AgriError("附件文字已被修改，未覆盖人工校对", code="attachment_changed", status=409) from None
+            raise error from (exc if error is not exc else None)
+        if updated is None:
+            raise AgriError("附件文字已被修改，未覆盖人工校对", code="attachment_changed", status=409)
+        return self._attachment_response(updated)
+
+    def extract_attachment(self, uid: str, aid: str, config: dict[str, Any] | None = None, *,
+                           cloud_consent: bool = False) -> dict[str, Any]:
+        row = self._attachment_row(uid, aid)
+        if row["content_type"].startswith("image/"):
+            if cloud_consent is not True:
+                raise AgriError("图片需发送到智谱，请先明确同意云端识别", code="cloud_consent_required", status=422)
+            if not cloud_media.api_key(config):
+                raise AgriError("请配置智谱Key后再识别图片", code="cloud_not_configured", status=503)
+            return self._process_attachment(uid, row, "cloud_vision",
+                lambda data: cloud_media.understand_image(data, config or {}))
+        suffix = Path(row["filename"]).suffix.lower()
+        if suffix not in {".pdf", ".xlsx"}:
+            raise AgriError("该附件不支持文档或图片提取", code="unsupported_extraction", status=415)
+        return self._process_attachment(uid, row, "pdf_local" if suffix == ".pdf" else "xlsx_local",
+            lambda data: documents.extract_document(row["filename"], data))
+
+    def transcribe_attachment(self, uid: str, aid: str, config: dict[str, Any] | None = None, *,
+                              cloud_consent: bool = False) -> dict[str, Any]:
+        row = self._attachment_row(uid, aid)
+        if not row["content_type"].startswith("audio/"):
+            raise AgriError("该附件不是可转写的音频", code="unsupported_transcription", status=415)
+        if cloud_consent is not True:
+            raise AgriError("录音需发送到智谱，请先明确同意云端转写", code="cloud_consent_required", status=422)
+        if not cloud_media.api_key(config):
+            raise AgriError("请配置智谱Key后再转写录音", code="cloud_not_configured", status=503)
+        return self._process_attachment(uid, row, "cloud_asr",
+            lambda data: cloud_media.transcribe(row["filename"], data, config or {}))
 
     def set_transcript(self, uid: str, aid: str, text: str) -> dict[str, Any]:
         if not text.strip():
-            raise AgriError("校对后的转写文本不能为空", code="empty_transcript", status=400)
+            raise AgriError("校对后的文本不能为空", code="empty_transcript", status=400)
+        if len(text) > MAX_PARSE_CHARS:
+            raise AgriError("校对文字超过32K字符，请拆分来源", code="parse_input_too_large", status=413)
         row = self.store.update_transcript(uid, aid, text, "transcript_reviewed")
         if not row:
             raise AgriError("附件不存在", code="attachment_not_found", status=404)
-        return {"attachment": {key: row[key] for key in ("id", "filename", "content_type", "size", "status", "text")}}
+        return self._attachment_response(row)
 
     @staticmethod
     def _record_area(record: Any) -> float | None:

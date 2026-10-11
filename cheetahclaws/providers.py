@@ -88,7 +88,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "context_limit": 1000000,
         "models": [
-            "qwen-max", "qwen-plus", "qwen-turbo", "qwen-long",
+            "qwen-max","deepseek-v4.1-flash", "deepseek-v4-flash-0731","qwen-plus", "qwen-turbo", "qwen-long",
             "qwen2.5-72b-instruct", "qwen2.5-coder-32b-instruct",
             "qwq-32b",
         ],
@@ -705,8 +705,19 @@ def get_api_key(provider_name: str, config: dict) -> str:
     env_var = prov.get("api_key_env")
     if env_var:
         import os
-        return os.environ.get(env_var, "")
-    # 3. Hardcoded (for local providers)
+        val = os.environ.get(env_var, "")
+        if val:
+            return val
+    # 3. Fallback: check ~/.cheetahclaws/config.json
+    try:
+        from cheetahclaws.config import load_config
+        disk_cfg = load_config()
+        disk_key = disk_cfg.get(f"{provider_name}_api_key", "")
+        if disk_key:
+            return disk_key
+    except Exception:
+        pass
+    # 4. Hardcoded (for local providers)
     return prov.get("api_key", "")
 
 

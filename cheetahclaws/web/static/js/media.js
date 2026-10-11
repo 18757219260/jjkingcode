@@ -63,8 +63,9 @@
         audio.src = `/api/agri/attachments/${encodeURIComponent(attachment.id)}`;
         audio.style.width = '100%';
         card.appendChild(audio);
-        const transcribe = element('button', '本地转写（可选）');
+        const transcribe = element('button', '云端语音转写');
         transcribe.type = 'button';
+        transcribe.dataset.mediaAction = 'transcribe';
         transcribe.addEventListener('click', () => this._mediaTranscribe(attachment, card));
         card.appendChild(transcribe);
         const edit = element('button', '手工记录或校对转写');
@@ -87,16 +88,31 @@
         card.appendChild(link);
       }
       const mediaType = contentType || attachment.content_type || '';
+      const documentType = mediaType === 'application/pdf' || extension(fileName || attachment.filename || '') === '.xlsx';
+      if (mediaType.startsWith('image/') || documentType) {
+        const extract = element('button', mediaType.startsWith('image/') ? '云端图片识别' : '本地提取文字');
+        extract.type = 'button';
+        extract.dataset.mediaAction = 'extract';
+        extract.addEventListener('click', () => this._mediaProcess(attachment, card, 'extract'));
+        card.appendChild(extract);
+        const edit = element('button', '手工整理或校对文字');
+        edit.type = 'button';
+        edit.addEventListener('click', () => this._mediaEditor(attachment, card));
+        card.appendChild(edit);
+      }
+      if (attachment.metadata && attachment.metadata.error) {
+        card.appendChild(element('p', attachment.metadata.error, 'agri-muted'));
+      }
       if (attachment.text) {
         const detail = document.createElement('details');
         detail.appendChild(element('summary', '查看可提取文本'));
         detail.appendChild(element('pre', attachment.text, 'agri-card'));
         card.appendChild(detail);
         card.appendChild(element('p', '文本已提取，尚未进入草稿；请点击下方按钮继续。', 'agri-muted'));
-      } else if (mediaType === 'application/pdf') {
-        card.appendChild(element('p', 'PDF 文本解析尚未接入；当前仅支持上传、查看或下载，不会读取文档内容。', 'agri-muted'));
+      } else if (documentType) {
+        card.appendChild(element('p', 'PDF/XLSX在本地提取，不上传云端；扫描PDF或无法读取的文件可手工整理。', 'agri-muted'));
       } else if (mediaType.startsWith('image/')) {
-        card.appendChild(element('p', '图片 OCR 尚未接入；当前仅支持上传、查看或下载，不会识别图片内容。', 'agri-muted'));
+        card.appendChild(element('p', '图片仅保存到本应用；点击云端识别并同意外发后才发送到智谱，识别结果需人工校对。', 'agri-muted'));
       } else {
         card.appendChild(element('p', '附件已上传；是否已提取请以上方状态为准，不会仅凭上传就视为理解。', 'agri-muted'));
       }
@@ -104,6 +120,11 @@
       use.type = 'button';
       use.addEventListener('click', () => {
         if (sessionId !== this.sessionId) return;
+        if (attachment.metadata && attachment.metadata.review_required && attachment.status !== 'transcript_reviewed') {
+          this._mediaStatus('请先校对并保存识别文字，再作为农事来源。', true);
+          this._mediaEditor(attachment, card);
+          return;
+        }
         if (!this._agriPendingAttachmentsBySession) this._agriPendingAttachmentsBySession = new Map();
         const pending = this._agriPendingAttachmentsBySession.get(sessionId) || [];
         if (!pending.some((item) => item.id === attachment.id)) pending.push(attachment);

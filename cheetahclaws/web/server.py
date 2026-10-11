@@ -1573,7 +1573,7 @@ def _handle_connection(sock: socket.socket, addr: tuple) -> None:
                 404: "Not Found", 409: "Conflict", 413: "Payload Too Large",
                 415: "Unsupported Media Type", 422: "Unprocessable Entity",
                 429: "Too Many Requests", 500: "Internal Server Error",
-                503: "Service Unavailable",
+                503: "Service Unavailable", 504: "Gateway Timeout",
             }.get(result.status, "Error")
             _send_http(sock, f"{result.status} {reason}", result.content_type,
                        result.body, extra_headers=result.headers,

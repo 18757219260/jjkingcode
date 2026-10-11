@@ -87,6 +87,13 @@ class SQLiteStore:
                     created_at TEXT NOT NULL
                 );
             """)
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(attachments)")}
+            if "metadata" not in columns:
+                db.execute("ALTER TABLE attachments ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
+            if "processing_token" not in columns:
+                db.execute("ALTER TABLE attachments ADD COLUMN processing_token TEXT")
+            db.commit()
 
     @staticmethod
     def encode(value: Any) -> str:
@@ -283,12 +290,39 @@ class SQLiteStore:
     def get_attachment(self, user_id: str, attachment_id: str) -> dict[str, Any] | None:
         with self._connect() as db:
             row = db.execute("SELECT * FROM attachments WHERE id=? AND user_id=?", (attachment_id, user_id)).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        result = dict(row)
+        result["metadata"] = self.decode(result.get("metadata"), {})
+        return result
+
+    def claim_attachment(self, user_id: str, attachment_id: str, token: str,
+                         expected_status: str) -> bool:
+        with self._connect() as db:
+            return db.execute("""UPDATE attachments SET status='processing',processing_token=?
+                WHERE id=? AND user_id=? AND processing_token IS NULL AND status=?""",
+                (token, attachment_id, user_id, expected_status)).rowcount == 1
+
+    def finish_attachment(self, user_id: str, attachment_id: str, token: str,
+                          text: str | None, status: str, metadata: dict) -> dict[str, Any] | None:
+        with self._connect() as db:
+            changed = db.execute("""UPDATE attachments SET text=?,status=?,metadata=?,processing_token=NULL
+                WHERE id=? AND user_id=? AND processing_token=? AND status='processing'""",
+                (text, status, self.encode(metadata), attachment_id, user_id, token)).rowcount
+        return self.get_attachment(user_id, attachment_id) if changed else None
 
     def update_transcript(self, user_id: str, attachment_id: str, text: str, status: str) -> dict[str, Any] | None:
         with self._connect() as db:
-            changed = db.execute("UPDATE attachments SET text=?,status=? WHERE id=? AND user_id=?",
-                                 (text, status, attachment_id, user_id)).rowcount
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT metadata FROM attachments WHERE id=? AND user_id=?",
+                             (attachment_id, user_id)).fetchone()
+            if not row:
+                return None
+            metadata = self.decode(row["metadata"], {})
+            metadata["reviewed"] = True
+            changed = db.execute("UPDATE attachments SET text=?,status=?,metadata=?,processing_token=NULL WHERE id=? AND user_id=?",
+                                 (text, status, self.encode(metadata), attachment_id, user_id)).rowcount
+            db.commit()
         return self.get_attachment(user_id, attachment_id) if changed else None
 
     def context(self, user_id: str) -> dict[str, list[dict[str, Any]]]:

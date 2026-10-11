@@ -48,6 +48,13 @@ class SourceReference(StrictModel):
     raw: str
     field: str | None = None
     attachment_id: str | None = None
+    page: int | None = Field(None, ge=1)
+    sheet: str | None = None
+    cell_range: str | None = None
+    start_seconds: float | None = Field(None, ge=0)
+    end_seconds: float | None = Field(None, ge=0)
+    processor: str | None = None
+    reviewed: bool = False
 
 
 class DateValue(StrictModel):

@@ -201,11 +201,11 @@ def route(method: str, path: str, query: str, body: object, uid: int,
     query_values = parse_qs(query, keep_blank_values=False)
     try:
         if tail == ["capabilities"] and method == "GET":
-            result = service.capabilities()
-            payload = dict(result) if isinstance(result, dict) else {"capabilities": []}
             session_values = query_values.get("session_id", [])
             session_id = session_values[0] if session_values else None
             config = get_session_config(uid, session_id) if session_id else None
+            result = service.capabilities(config)
+            payload = dict(result) if isinstance(result, dict) else {"capabilities": []}
             model_ready = isinstance(config, dict) and bool(config.get("model"))
             for capability in payload.get("capabilities", []):
                 if isinstance(capability, dict) and capability.get("id") == "text_extraction":
@@ -264,13 +264,25 @@ def route(method: str, path: str, query: str, body: object, uid: int,
             return RouteResponse(200, content_type, payload,
                                  "X-Content-Type-Options: nosniff\r\n")
 
+        if len(tail) == 3 and tail[0] == "attachments" and tail[2] == "metadata" and method == "GET":
+            aid = _valid_id(tail[1])
+            return (_json_response(service.get_attachment_metadata(uid, aid)) if aid
+                    else _error(404, "附件不存在"))
+
         if len(tail) == 3 and tail[0] == "attachments" and method == "POST":
             aid = _valid_id(tail[1])
             if not aid:
                 return _error(404, "附件不存在")
-            if tail[2] == "transcribe":
-                return _json_response(service.transcribe_attachment(
-                    uid, aid, {"local_files_only": True}))
+            if tail[2] in {"transcribe", "extract"}:
+                if set(body_obj) - {"cloud_consent"} or ("cloud_consent" in body_obj and not isinstance(body_obj["cloud_consent"], bool)):
+                    return _error(400, "处理请求只接受明确的cloud_consent布尔值")
+                metadata = service.get_attachment_metadata(uid, aid)["attachment"]
+                config = get_session_config(uid, metadata["session_id"])
+                if config is None:
+                    return _error(404, "附件所属对话不存在")
+                consent = body_obj.get("cloud_consent", False)
+                process = service.transcribe_attachment if tail[2] == "transcribe" else service.extract_attachment
+                return _json_response(process(uid, aid, config, cloud_consent=consent))
             if tail[2] == "transcript":
                 text = body_obj.get("text")
                 if not isinstance(text, str) or not text.strip() or len(text) > 100_000:

@@ -744,9 +744,16 @@ class ChatSession:
         result = {k: self.config.get(k) for k in _SAFE_CONFIG_KEYS
                   if k in self.config}
         # Show which providers have API keys configured (without revealing them)
+        disk_cfg = {}
+        try:
+            from cheetahclaws.config import load_config
+            disk_cfg = load_config()
+        except Exception:
+            pass
         result["api_keys_configured"] = {
             provider: bool(self.config.get(cfg_key) or
-                          os.environ.get(cfg_key.upper(), ""))
+                          os.environ.get(cfg_key.upper(), "") or
+                          disk_cfg.get(cfg_key, ""))
             for provider, cfg_key in _API_KEY_CONFIG_MAP.items()
         }
         result["custom_base_url"] = self.config.get("custom_base_url", "")
@@ -767,6 +774,7 @@ class ChatSession:
         if "tool_profile" in updates:
             from cheetahclaws.tool_registry import normalize_tool_profile
             normalized_profile = normalize_tool_profile(updates["tool_profile"])
+        secret_updates = {}
         for k, v in updates.items():
             if k in _WRITABLE_CONFIG_KEYS:
                 if k == "tool_profile":
@@ -774,8 +782,18 @@ class ChatSession:
                 elif k == "optional_features":
                     v = normalized_features
                 self.config[k] = v
+                if k in _SECRET_KEYS and v:
+                    secret_updates[k] = v
         from cheetahclaws.features import sync_session_features
         sync_session_features(self.config)
+        if secret_updates:
+            try:
+                from cheetahclaws.config import load_config, save_config
+                d_cfg = load_config()
+                d_cfg.update(secret_updates)
+                save_config(d_cfg)
+            except Exception:
+                pass
         # Persist non-secret config keys to DB (secrets stay session-only)
         try:
             from cheetahclaws.web import db as _db
@@ -835,6 +853,10 @@ def get_chat_session(sid: str,
             # read each other's sessions whenever the cache is warm.
             if user_id is not None and sess.user_id != user_id:
                 return None
+            if base_config:
+                for k in _SECRET_KEYS:
+                    if k in base_config and not sess.config.get(k):
+                        sess.config[k] = base_config[k]
             return sess
     if user_id is None or base_config is None:
         return None
@@ -1027,6 +1049,12 @@ def get_available_models() -> list[dict]:
         from cheetahclaws.providers import PROVIDERS
     except ImportError:
         return []
+    disk_cfg = {}
+    try:
+        from cheetahclaws.config import load_config
+        disk_cfg = load_config()
+    except Exception:
+        pass
     result = []
     for name, info in PROVIDERS.items():
         result.append({
@@ -1036,6 +1064,7 @@ def get_available_models() -> list[dict]:
             "needs_api_key": info.get("api_key_env") is not None,
             "has_api_key": bool(
                 os.environ.get(info.get("api_key_env") or "", "") or
+                disk_cfg.get(f"{name}_api_key", "") or
                 info.get("api_key", "")
             ),
         })

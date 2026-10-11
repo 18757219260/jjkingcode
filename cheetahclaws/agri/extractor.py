@@ -43,18 +43,17 @@ class AgriExtractor:
         from cheetahclaws.providers import AssistantTurn, TextChunk, stream
 
         chunks: list[str] = []
+        final_text = ""
         system_prompt = _SYSTEM + _skill_guidance()
         for event in stream(model, system_prompt, [{"role": "user", "content": text}], [], config or {}):
             if isinstance(event, AssistantTurn):
                 if event.tool_calls:
                     raise ValueError("农事提取模型请求了工具；本流程不允许执行工具调用")
                 if event.text:
-                    chunks.append(event.text)
+                    final_text = event.text
             elif isinstance(event, TextChunk):
                 chunks.append(event.text)
-            elif isinstance(getattr(event, "text", None), str):
-                chunks.append(event.text)
-        result = self._parse_json("".join(chunks))
+        result = self._parse_json(final_text or "".join(chunks))
         if result is None:
             raise ValueError("模型未返回合法 JSON 对象")
         return self._validate_shape(result)
