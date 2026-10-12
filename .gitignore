@@ -15,6 +15,10 @@ tests/*
 !tests/test_farmer_web.py
 !tests/test_agri_web.py
 !tests/test_agri_domain.py
+!tests/test_agri_cloud_media.py
+!tests/test_agri_media_ui.py
+!tests/test_agri_asr_config.py
+!tests/test_agri_media_workflow.py
 tmp/
 eval_results/
 uv.lock
@@ -29,8 +33,7 @@ crop-gym/
 iwannagraduate/ricegym/ricegym/tests/**/__pycache__/
 iwannagraduate/ricegym/ricegym/tests/**/*.pyc
 learning
-./tests
+
 plot/
 课题.md
 CLAUDE.md
-tests/test_agri_domain.py

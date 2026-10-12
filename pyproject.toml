@@ -36,6 +36,7 @@ agent-web = [
     "pydantic>=2.0",
 ]
 agent-web-media = [
+    "dashscope>=1.27.7",
     "pypdf>=5.0",
     "openpyxl>=3.1",
     "Pillow>=10.0",

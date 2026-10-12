@@ -342,6 +342,99 @@ def test_raw_value_and_unknown_fields_are_not_lost(tmp_path):
     assert data["raw_inputs"] == ["一块地收了大概两千斤"]
 
 
+@pytest.mark.parametrize("raw_before,raw_after", [("", ""), ("给东田追肥尿素", "给东田追肥尿素2斤/亩")])
+def test_parse_supplement_fills_event_amount_keeps_id_and_can_confirm(tmp_path, raw_before, raw_after):
+    service = AgriService(base_dir=tmp_path)
+    draft = service.create_draft("u", "s", text="2026年10月12日追肥尿素，用量待核对", context={
+        "plot_name": "东田", "season_label": "2026", "crop_type": "rice", "area_mu": 12})
+
+    def extract(text, **kwargs):
+        event = {"category": "fertilization", "period": "topdress", "fertilizer_type": "尿素",
+                 "date": "2026-10-12", "raw": raw_before}
+        if "2斤/亩" in text:
+            event.update({"amount_raw": "2斤/亩", "amount_basis": "per_mu", "raw": raw_after})
+        return {"record": {}, "events": [event], "fields": {}}
+
+    service.extractor.extract = extract
+    initial = service.parse_draft("u", draft.id, draft.version)
+    assert any(item["field"] == "events[0].amount_raw" for item in initial["questions"])
+    event_id = initial["data"]["events"][0]["id"]
+    reply = service.reply_draft("u", draft.id, initial.version, "本次施用尿素2斤/亩。")
+    answered = service.parse_draft("u", draft.id, reply.version)
+    assert len(answered["data"]["events"]) == 1
+    event = answered["data"]["events"][0]
+    assert event["id"] == event_id
+    assert event["amount_raw"] == "2斤/亩"
+    assert event["amount_basis"] == "per_mu"
+    assert event["amount_kg_per_mu"] == 1
+    assert not any(item["field"].startswith("events[") for item in answered["questions"])
+    assert any(source["raw"] == "本次施用尿素2斤/亩。" for source in answered["sources"])
+    reparsed = service.parse_draft("u", draft.id, answered.version)
+    assert len(reparsed["data"]["events"]) == 1
+    assert reparsed["data"]["events"][0]["id"] == event_id
+    saved = service.confirm_draft("u", draft.id, reparsed.version,
+                                 acknowledge_warnings=True, acknowledge_unknown=True)
+    record = service.get_record("u", saved.id)
+    assert record["events"][0]["id"] == event_id
+    assert record["record"]["fertilization_records"][0]["amount_kg_per_mu"] == 1
+    assert "2026年10月12日追肥尿素，用量待核对" in record["raw_inputs"]
+    assert "本次施用尿素2斤/亩。" in record["raw_inputs"]
+
+
+@pytest.mark.parametrize("field,old_value,new_value", [
+    ("fertilizer_type", "尿素", "复合肥"),
+    ("period", "base", "topdress"),
+    ("amount_raw", "2斤/亩", "4斤/亩"),
+    ("amount_basis", "per_mu", "total"),
+])
+def test_event_merge_does_not_drop_or_overwrite_conflicting_known_values(field, old_value, new_value):
+    current = {"id": "manual-event", "category": "fertilization", "date": "2026-10-12",
+               "raw": "同日施肥", field: old_value}
+    extracted = {"category": "fertilization", "date": "2026-10-12", "raw": "同日施肥", field: new_value}
+    merged = AgriService._merge_extracted_events([current], [extracted])
+    assert len(merged) == 2
+    assert merged[0]["id"] == "manual-event"
+    assert merged[0][field] == old_value
+    assert merged[1][field] == new_value
+    assert current[field] == old_value
+
+
+def test_event_merge_keeps_different_dates_and_same_day_separate_operations():
+    current = {"id": "first", "category": "fertilization", "date": "2026-10-12",
+               "period": "topdress", "fertilizer_type": "尿素", "amount_raw": "2斤/亩",
+               "amount_basis": "per_mu", "raw": "上午施肥2斤/亩"}
+    later = {**current, "id": "model-id", "raw": "下午又施肥2斤/亩"}
+    other_day = {**current, "id": "model-id", "date": "2026-10-13"}
+    merged = AgriService._merge_extracted_events([current], [later, other_day])
+    assert len(merged) == 3
+    assert merged[0]["id"] == "first"
+    assert all("id" not in event for event in merged[1:])
+
+
+def test_event_merge_does_not_assign_ambiguous_supplement_to_an_arbitrary_event():
+    first = {"id": "morning", "category": "fertilization", "date": "2026-10-12",
+             "period": "topdress", "fertilizer_type": "尿素", "raw": "上午施肥"}
+    second = {**first, "id": "evening", "raw": "下午施肥"}
+    supplement = {"category": "fertilization", "date": "2026-10-12", "period": "topdress",
+                  "fertilizer_type": "尿素", "amount_raw": "2斤/亩", "amount_basis": "per_mu"}
+    merged = AgriService._merge_extracted_events([first, second], [supplement])
+    assert merged[0]["id"] == "morning" and "amount_raw" not in merged[0]
+    assert merged[1]["id"] == "evening" and "amount_raw" not in merged[1]
+    assert any(event.get("amount_raw") == "2斤/亩" for event in merged)
+
+
+def test_event_merge_matches_canonical_fertilizer_alias_without_losing_material():
+    current = {"id": "first", "category": "fertilization", "date": "2026-10-12",
+               "period": "topdress", "fertilizer_type": "尿素"}
+    incoming = {"category": "fertilization", "date": "2026-10-12", "period": "topdress",
+                "product_name": "尿素", "product_amount_raw": "2斤/亩", "amount_basis": "per_mu"}
+    merged = AgriService._merge_extracted_events([current], [incoming])
+    assert len(merged) == 1
+    assert merged[0]["id"] == "first"
+    assert merged[0]["fertilizer_type"] == "尿素"
+    assert merged[0]["amount_raw"] == "2斤/亩"
+
+
 def test_parse_draft_preserves_typed_record_and_adds_extracted_values_without_losing_events(tmp_path):
     service = AgriService(base_dir=tmp_path)
     draft = service.create_draft("u", "s", text="补充农事描述",

@@ -130,8 +130,9 @@ class AgriService:
             {"id": "image_ocr", "name": "云端图片理解", "status": "ready" if cloud["vision"] else "not_ready",
              "description": "智谱GLM-4V-Flash；需明确同意外发，识别后人工校对；已配置不代表已验证连接", "available": cloud["vision"], "connection": "unverified"},
             {"id": "asr", "name": "云端语音转写", "status": "ready" if cloud["asr"] else "not_ready",
-             "description": "智谱GLM-ASR-2512；需明确同意外发，长音频分段。浏览器录音需FFmpeg，已配置不代表已验证连接",
-             "available": cloud["asr"], "configured": cloud["configured"], "ffmpeg_available": cloud["ffmpeg"], "connection": "unverified"},
+             "description": "阿里云Qwen-Audio-3.1-ASR；需明确同意外发并校对。浏览器录音转换需FFmpeg，无FFmpeg可用16kHz单声道PCM WAV；已配置不代表已验证连接",
+             "available": cloud["asr"], "configured": cloud["asr_configured"], "sdk_available": cloud["asr_sdk"],
+             "ffmpeg_available": cloud["ffmpeg"], "connection": "unverified"},
             {"id": "gis_crop_model", "name": "GIS 与作物模型", "status": "not_ready", "description": "未接入专业计算", "available": False},
         ]}
 
@@ -378,22 +379,83 @@ class AgriService:
 
     @classmethod
     def _merge_extracted_events(cls, current: list[Any], extracted: list[Any]) -> list[Any]:
-        events = []
-        seen: set[str] = set()
-        for source, is_extracted in ((current, False), (extracted, True)):
-            for raw_event in source:
-                if not isinstance(raw_event, dict):
-                    events.append(raw_event)
-                    continue
-                event = dict(raw_event)
-                signature = cls._event_signature(event)
-                if signature in seen:
-                    continue
-                seen.add(signature)
-                if is_extracted:
-                    event.pop("id", None)
+        events = [dict(event) if isinstance(event, dict) else event for event in current]
+        incoming = []
+        groups: dict[tuple[str, str], int] = {}
+        for raw_event in extracted:
+            if not isinstance(raw_event, dict):
+                incoming.append(raw_event)
+                continue
+            event = dict(raw_event)
+            event.pop("id", None)
+            if event.get("category") == "plant_protection":
+                event["category"] = "protection"
+            if event.get("category") == "fertilization":
+                for alias, target in (("product_name", "fertilizer_type"),
+                                      ("method", "application_method"),
+                                      ("product_amount_raw", "amount_raw")):
+                    cls._move_event_alias(event, alias, target)
+            incoming.append(event)
+            group = (str(event.get("category")), str(event.get("date")))
+            groups[group] = groups.get(group, 0) + 1
+        for event in incoming:
+            if not isinstance(event, dict):
                 events.append(event)
+                continue
+            group = (str(event.get("category")), str(event.get("date")))
+            matches = [index for index, previous in enumerate(events)
+                       if isinstance(previous, dict) and cls._event_update_matches(
+                           previous, event, allow_raw_change=groups[group] == 1)]
+            if len(matches) != 1:
+                events.append(event)
+                continue
+            previous = events[matches[0]]
+            updates = {key: value for key, value in event.items() if key != "raw"
+                       and cls._event_has_value(value) and not cls._event_has_value(previous.get(key))}
+            previous.update(updates)
+            if updates and cls._event_has_value(event.get("raw")):
+                # Original expressions remain in draft raw_inputs and authenticated sources.
+                previous["raw"] = event["raw"]
         return events
+
+    @staticmethod
+    def _event_has_value(value: Any) -> bool:
+        return AgriService._has_field_value(value) and value != "unknown"
+
+    @classmethod
+    def _event_update_matches(cls, current: dict[str, Any], incoming: dict[str, Any], *,
+                              allow_raw_change: bool) -> bool:
+        category = current.get("category")
+        if not isinstance(category, str) or category not in _EVENT_FIELDS or category != incoming.get("category"):
+            return False
+        compared = dict(incoming)
+        if category == "protection" and "amount_raw" in incoming:
+            compared.setdefault("dosage", incoming["amount_raw"])
+        for key in current.keys() & compared.keys() - {"id", "raw"}:
+            if cls._event_has_value(current[key]) and cls._event_has_value(compared[key]) and current[key] != compared[key]:
+                return False
+        old_raw = re.sub(r"\s+", "", str(current.get("raw") or ""))
+        new_raw = re.sub(r"\s+", "", str(incoming.get("raw") or ""))
+        same_date = cls._event_has_value(current.get("date")) and current.get("date") == incoming.get("date")
+        same_raw = bool(old_raw) and old_raw == new_raw
+        if not same_date and not same_raw:
+            return False
+        if old_raw == new_raw:
+            return True
+        if not allow_raw_change:
+            return False
+        details = {"fertilization": ("period", "fertilizer_type"), "irrigation": ("operation_type",),
+                   "protection": ("target", "pesticide_name"),
+                   "observation": ("growth_stage_or_leaf_age", "observation_notes")}[category]
+        quantity = {"fertilization": ("amount_raw", "amount_kg_per_mu"),
+                    "irrigation": ("amount_raw", "amount_mm", "water_depth", "drainage_depth"),
+                    "protection": ("amount_raw", "dosage", "dosage_kg_per_mu"),
+                    "observation": ()}[category]
+        fills_detail = any(not cls._event_has_value(current.get(key)) and cls._event_has_value(incoming.get(key))
+                           for key in ("date", *details))
+        fills_quantity = bool(quantity) and not any(cls._event_has_value(current.get(key)) for key in quantity) \
+            and any(cls._event_has_value(incoming.get(key)) for key in quantity)
+        return fills_detail or fills_quantity
 
     @classmethod
     def _merge_extracted_field_meta(cls, current: Any, current_data: Any,
@@ -710,9 +772,9 @@ class AgriService:
         if not row["content_type"].startswith("audio/"):
             raise AgriError("该附件不是可转写的音频", code="unsupported_transcription", status=415)
         if cloud_consent is not True:
-            raise AgriError("录音需发送到智谱，请先明确同意云端转写", code="cloud_consent_required", status=422)
-        if not cloud_media.api_key(config):
-            raise AgriError("请配置智谱Key后再转写录音", code="cloud_not_configured", status=503)
+            raise AgriError("录音需发送到阿里云，请先明确同意云端转写", code="cloud_consent_required", status=422)
+        if not cloud_media.asr_api_key(config):
+            raise AgriError("请配置DashScope Key后再转写录音", code="cloud_not_configured", status=503)
         return self._process_attachment(uid, row, "cloud_asr",
             lambda data: cloud_media.transcribe(row["filename"], data, config or {}))
 

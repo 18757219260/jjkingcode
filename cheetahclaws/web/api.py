@@ -102,9 +102,9 @@ _SAFE_CONFIG_KEYS = frozenset({
 _WRITABLE_CONFIG_KEYS = frozenset({
     "model", "permission_mode", "verbose", "thinking",
     "thinking_budget", "max_tokens", "tool_profile", "optional_features", "input_suggest",
-    # API keys — written to session config only, not persisted to disk
+    # API keys — never exposed; web-entered DashScope credentials stay session-only.
     "anthropic_api_key", "openai_api_key", "gemini_api_key",
-    "kimi_api_key", "qwen_api_key", "zhipu_api_key",
+    "kimi_api_key", "qwen_api_key", "zhipu_api_key", "dashscope_api_key",
     "deepseek_api_key", "minimax_api_key", "custom_api_key",
     "custom_base_url", "ollama_base_url",
 })
@@ -112,7 +112,7 @@ _WRITABLE_CONFIG_KEYS = frozenset({
 # Keys that contain secrets — never expose in GET responses
 _SECRET_KEYS = frozenset({
     "anthropic_api_key", "openai_api_key", "gemini_api_key",
-    "kimi_api_key", "qwen_api_key", "zhipu_api_key",
+    "kimi_api_key", "qwen_api_key", "zhipu_api_key", "dashscope_api_key",
     "deepseek_api_key", "minimax_api_key", "custom_api_key",
 })
 
@@ -122,6 +122,7 @@ _API_KEY_CONFIG_MAP = {
     "gemini": "gemini_api_key",
     "kimi": "kimi_api_key",
     "qwen": "qwen_api_key",
+    "dashscope": "dashscope_api_key",
     "zhipu": "zhipu_api_key",
     "deepseek": "deepseek_api_key",
     "minimax": "minimax_api_key",
@@ -764,6 +765,8 @@ class ChatSession:
     def update_config(self, updates: dict) -> dict:
         if not isinstance(updates, dict):
             raise ValueError("Config update must be an object.")
+        if "dashscope_api_key" in updates and not isinstance(updates["dashscope_api_key"], str):
+            raise ValueError("DashScope API Key must be text.")
         normalized_profile = None
         normalized_features = None
         if "optional_features" in updates:
@@ -782,7 +785,8 @@ class ChatSession:
                 elif k == "optional_features":
                     v = normalized_features
                 self.config[k] = v
-                if k in _SECRET_KEYS and v:
+                # ASR credentials entered on the web stay in this session, never in global config.
+                if k in _SECRET_KEYS and v and k != "dashscope_api_key":
                     secret_updates[k] = v
         from cheetahclaws.features import sync_session_features
         sync_session_features(self.config)

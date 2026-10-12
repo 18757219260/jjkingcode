@@ -108,7 +108,11 @@
         detail.appendChild(element('summary', '查看可提取文本'));
         detail.appendChild(element('pre', attachment.text, 'agri-card'));
         card.appendChild(detail);
-        card.appendChild(element('p', '文本已提取，尚未进入草稿；请点击下方按钮继续。', 'agri-muted'));
+        card.appendChild(element('p', attachment.metadata?.review_required && attachment.status !== 'transcript_reviewed'
+          ? '云端识别文字须先校对并保存，再建立农事草稿。'
+          : '文字已准备，尚未建立草稿；请点击下方按钮继续。', 'agri-muted'));
+      } else if (mediaType.startsWith('audio/')) {
+        card.appendChild(element('p', '音频仅保存到本应用；点击云端转写并同意外发后才发送到阿里云Qwen，转写结果需校对。', 'agri-muted'));
       } else if (documentType) {
         card.appendChild(element('p', 'PDF/XLSX在本地提取，不上传云端；扫描PDF或无法读取的文件可手工整理。', 'agri-muted'));
       } else if (mediaType.startsWith('image/')) {
@@ -120,17 +124,9 @@
       use.type = 'button';
       use.addEventListener('click', () => {
         if (sessionId !== this.sessionId) return;
-        if (attachment.metadata && attachment.metadata.review_required && attachment.status !== 'transcript_reviewed') {
-          this._mediaStatus('请先校对并保存识别文字，再作为农事来源。', true);
-          this._mediaEditor(attachment, card);
-          return;
-        }
-        if (!this._agriPendingAttachmentsBySession) this._agriPendingAttachmentsBySession = new Map();
-        const pending = this._agriPendingAttachmentsBySession.get(sessionId) || [];
-        if (!pending.some((item) => item.id === attachment.id)) pending.push(attachment);
-        this._agriPendingAttachmentsBySession.set(sessionId, pending);
-        this._agriPendingAttachments = pending;
-        this._agriSourceBuffer = attachment.text || this._agriSourceBuffer || '';
+        const current = (this._mediaAttachmentsBySession && this._mediaAttachmentsBySession.get(sessionId) || [])
+          .find((item) => item.id === attachment.id) || attachment;
+        this._mediaRememberTranscript(sessionId, current);
         if (this.openAgriView) this.openAgriView('record');
       });
       card.appendChild(use);
@@ -143,7 +139,11 @@
       const labels = {
         pending: '等待处理', uploaded_pending: '已上传，等待处理', uploaded: '已上传，尚待提取',
         text_extracted: '文本已提取，尚未进入草稿', extracted: '已提取文本',
-        transcript_reviewed: '人工转写已校对', transcribed: '已有转写，等待你校对',
+        transcript_reviewed: '校对文本已保存', transcribed: '已有转写，等待你校对',
+        transcribed_unreviewed: '转写完成，等待校对', vision_unreviewed: '图片识别完成，等待校对',
+        processing: '正在处理', processing_failed: '处理失败，原附件已保留',
+        recognition_partial: '只获得部分文字，请核对原附件', needs_ocr: '未提取到文字，请手工整理或使用OCR',
+        empty_document: '文档没有可提取文字',
         not_ready: '处理能力尚未接入；内容未提取', error: '处理失败',
       };
       return labels[status] || `附件状态：${status || '待确认'}`;
@@ -189,11 +189,26 @@
       }
     },
 
+    _mediaUpdateAttachment(sessionId, attachment) {
+      if (sessionId !== this.sessionId || !attachment.id) return;
+      if (!this._mediaAttachmentsBySession) this._mediaAttachmentsBySession = new Map();
+      const items = this._mediaAttachmentsBySession.get(sessionId) || [];
+      const index = items.findIndex((item) => item.id === attachment.id);
+      if (index < 0) items.push(attachment);
+      else items[index] = {...items[index], ...attachment};
+      this._mediaAttachmentsBySession.set(sessionId, items);
+      const pending = this._agriPendingAttachmentsBySession?.get(sessionId) || [];
+      const selected = pending.findIndex((item) => item.id === attachment.id);
+      if (selected >= 0) pending[selected] = {...pending[selected], ...attachment};
+    },
+
     _mediaRememberTranscript(sessionId, attachment) {
       if (sessionId !== this.sessionId || !attachment.id) return;
       if (!this._agriPendingAttachmentsBySession) this._agriPendingAttachmentsBySession = new Map();
       const pending = this._agriPendingAttachmentsBySession.get(sessionId) || [];
-      if (!pending.some((item) => item.id === attachment.id)) pending.push(attachment);
+      const index = pending.findIndex((item) => item.id === attachment.id);
+      if (index < 0) pending.push(attachment);
+      else pending[index] = {...pending[index], ...attachment};
       this._agriPendingAttachmentsBySession.set(sessionId, pending);
       this._agriPendingAttachments = pending;
       this._agriSourceBuffer = attachment.text || this._agriSourceBuffer || '';
@@ -205,8 +220,8 @@
       const transcript = document.createElement('textarea');
       transcript.dataset.transcriptEditor = 'true';
       transcript.value = initialText || attachment.text || '';
-      transcript.setAttribute('aria-label', '录音转写校对文本');
-      transcript.placeholder = '可手工听写或校对；文字保存后才会作为农事来源。';
+      transcript.setAttribute('aria-label', '附件文字校对');
+      transcript.placeholder = '可手工整理或校对；文字保存后才会作为农事来源。';
       const save = element('button', '保存校对文本');
       save.type = 'button';
       save.addEventListener('click', async () => {
@@ -227,9 +242,10 @@
             body: JSON.stringify({text: transcript.value.trim()}),
           });
           if (controller.signal.aborted || sessionId !== this.sessionId || !card.isConnected) return;
-          const saved = response.attachment || {};
-          this._mediaRememberTranscript(sessionId, {...attachment, ...saved,
-            text: saved.text || transcript.value.trim()});
+          const saved = {...attachment, ...response.attachment,
+            text: response.attachment?.text || transcript.value.trim()};
+          this._mediaUpdateAttachment(sessionId, saved);
+          this._mediaRememberTranscript(sessionId, saved);
           const status = card.querySelector('[data-attachment-status]');
           if (status) status.textContent = '文本已校对并保存为农事来源。';
           this._mediaStatus('校对文本已保存；仍需建立草稿并确认。');
@@ -247,32 +263,48 @@
     },
 
     async _mediaTranscribe(attachment, card) {
+      return this._mediaProcess(attachment, card, 'transcribe');
+    },
+
+    async _mediaProcess(attachment, card, action) {
       const sessionId = card.dataset.sessionId;
-      if (sessionId !== this.sessionId) return;
-      const button = card.querySelector('button');
+      if (sessionId !== this.sessionId || !card.isConnected) return;
+      const button = card.querySelector(`[data-media-action="${action}"]`);
+      if (button && button.disabled) return;
+      const isAudio = action === 'transcribe';
+      const isCloud = isAudio || (attachment.content_type || '').startsWith('image/');
+      if (isCloud && !window.confirm(isAudio
+          ? '此音频将发送到阿里云进行Qwen语音转写，可能产生云服务费用。识别后需校对，且不会自动保存正式农事记录。是否同意？'
+          : '此图片将发送到智谱进行识别，可能产生云服务费用。识别后需校对，且不会自动保存正式农事记录。是否同意？')) {
+        this._mediaStatus('已取消云端处理；原附件仍保留，可手工整理。');
+        return;
+      }
       if (button) button.disabled = true;
       const controller = new AbortController();
       if (!this._mediaRequestsBySession) this._mediaRequestsBySession = new Map();
       const requests = this._mediaRequestsBySession.get(sessionId) || new Set();
       requests.add(controller);
       this._mediaRequestsBySession.set(sessionId, requests);
-      this._mediaStatus('正在调用本地转写；此步骤不会自动使用云端服务。');
+      this._mediaStatus(isAudio ? '正在调用阿里云Qwen语音转写…'
+        : isCloud ? '正在调用智谱图片识别…' : '正在本地提取文档文字，不发送到云端…');
       try {
-        const payload = await this._agriRequest(`/attachments/${encodeURIComponent(attachment.id)}/transcribe`, {
-          method: 'POST', signal: controller.signal, body: JSON.stringify({}),
+        const payload = await this._agriRequest(`/attachments/${encodeURIComponent(attachment.id)}/${action}`, {
+          method: 'POST', signal: controller.signal,
+          body: JSON.stringify(isCloud ? {cloud_consent: true} : {}),
         });
         if (controller.signal.aborted || sessionId !== this.sessionId || !card.isConnected) return;
-        const result = payload.attachment || {};
-        this._mediaEditor({...attachment, ...result}, card, result.text || '');
+        const result = {...attachment, ...payload.attachment};
+        this._mediaUpdateAttachment(sessionId, result);
+        this._mediaEditor(result, card, result.text || '');
         const status = card.querySelector('[data-attachment-status]');
-        if (status) status.textContent = result.text
-          ? '转写完成，请校对后再加入农事草稿。'
-          : '没有识别到语音，请听录音并手工填写。';
-        this._mediaStatus(result.text ? '转写已完成，尚未进入农事草稿。' : '没有识别到语音，可手工填写校对。');
+        if (status) status.textContent = this._mediaStatusText(result.status);
+        this._mediaStatus(result.text
+          ? isCloud ? '识别已完成，请校对并保存；尚未建立农事草稿。' : '本地提取完成，可核对文字后建立农事草稿。'
+          : '未提取到文字，原附件已保留，可手工整理。');
       } catch (error) {
         if (error.name !== 'AbortError' && sessionId === this.sessionId && card.isConnected) {
-          this._mediaStatus(error.message || '本地转写不可用；可继续听录音并手工输入，不会伪造转写。', true);
-          this._mediaEditor(attachment, card, '');
+          this._mediaStatus(error.message || '处理失败，原附件已保留，可手工整理。', true);
+          this._mediaEditor(attachment, card, error.details?.partial_text || '');
         }
       } finally {
         requests.delete(controller);

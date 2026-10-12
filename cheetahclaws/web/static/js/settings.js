@@ -112,6 +112,26 @@ Object.assign(ChatApp.prototype, {
       row.appendChild(input);
     }
     keysEl.appendChild(row);
+    const asr = document.createElement('div');
+    asr.className = 'sp-key-row';
+    const asrDot = document.createElement('span');
+    asrDot.className = 'key-dot ' + (configured.dashscope ? 'ok' : 'missing');
+    const asrName = document.createElement('span');
+    asrName.className = 'provider-name';
+    asrName.textContent = 'Qwen 语音转写';
+    const asrInput = document.createElement('input');
+    asrInput.className = 'sp-input';
+    asrInput.type = 'password';
+    asrInput.autocomplete = 'off';
+    asrInput.ariaLabel = '阿里云DashScope语音识别密钥';
+    asrInput.placeholder = configured.dashscope ? '语音已配置（留空不修改）' : '输入 DashScope API Key';
+    asrInput.title = '与聊天模型密钥独立；仅当前对话生效。跨会话或重启请设置后端 DASHSCOPE_API_KEY。';
+    asrInput.addEventListener('change', () => {
+      this.setApiKey('dashscope', asrInput.value.trim());
+      asrInput.value = '';
+    });
+    asr.append(asrDot, asrName, asrInput);
+    keysEl.appendChild(asr);
   },
 
   _renderModels(providers) {
@@ -192,7 +212,7 @@ Object.assign(ChatApp.prototype, {
     const keyMap = {
       anthropic:'anthropic_api_key', openai:'openai_api_key',
       gemini:'gemini_api_key', kimi:'kimi_api_key', qwen:'qwen_api_key',
-      zhipu:'zhipu_api_key', deepseek:'deepseek_api_key',
+      zhipu:'zhipu_api_key', dashscope:'dashscope_api_key', deepseek:'deepseek_api_key',
       minimax:'minimax_api_key', custom:'custom_api_key',
     };
     const key = keyMap[provider];

@@ -3,9 +3,11 @@ from __future__ import annotations
 import base64
 import importlib.util
 import io
+import math
 import os
 import shutil
 import subprocess
+import tempfile
 import warnings
 import wave
 from pathlib import Path
@@ -13,10 +15,9 @@ from pathlib import Path
 from .models import AgriError
 
 BASE_URL = "https://open.bigmodel.cn/api/paas/v4/"
-ASR_MODEL = "glm-asr-2512"
+ASR_MODEL = "qwen-audio-3.1-asr-flash-streaming"
 VISION_MODEL = "glm-4v-flash"
 MAX_AUDIO_SECONDS = 900
-SEGMENT_SECONDS = 30
 SAMPLE_RATE = 16_000
 MAX_TEXT_CHARS = 32 * 1024
 MAX_IMAGE_PIXELS = 20_000_000
@@ -26,12 +27,19 @@ def api_key(config: dict | None) -> str:
     return (config or {}).get("zhipu_api_key") or os.environ.get("ZHIPU_API_KEY", "")
 
 
+def asr_api_key(config: dict | None) -> str:
+    return (config or {}).get("dashscope_api_key") or os.environ.get("DASHSCOPE_API_KEY", "")
+
+
 def readiness(config: dict | None) -> dict:
     sdk = importlib.util.find_spec("openai") is not None
     key = bool(api_key(config))
+    asr_sdk = importlib.util.find_spec("dashscope") is not None
+    asr_key = bool(asr_api_key(config))
     return {"configured": key, "sdk": sdk, "ffmpeg": bool(shutil.which("ffmpeg")),
             "vision": key and sdk and importlib.util.find_spec("PIL") is not None,
-            "asr": key and sdk and bool(shutil.which("ffmpeg")), "connection": "unverified"}
+            "asr_configured": asr_key, "asr_sdk": asr_sdk,
+            "asr": asr_key and asr_sdk, "connection": "unverified"}
 
 
 def _client(config: dict):
@@ -102,39 +110,89 @@ def _wav(pcm: bytes) -> bytes:
     return output.getvalue()
 
 
+def _asr_error(error) -> AgriError:
+    status = getattr(error, "status_code", None)
+    code = str(getattr(error, "code", "") or "").lower()
+    name = type(error).__name__
+    if isinstance(error, TimeoutError) or status in {408, 504} or "timeout" in code or name in {
+            "ServerTimeoutError", "ConnectionTimeoutError", "ReadTimeout", "ConnectTimeout"}:
+        return AgriError("阿里云语音转写超时；原附件已保留，不会自动重试", code="cloud_timeout", status=504)
+    if status in {401, 403} or code in {"invalidapikey", "invalid_api_key", "accessdenied", "unauthorized"}:
+        return AgriError("阿里云语音授权失败，请核对DashScope Key和模型权限", code="cloud_auth_failed", status=503)
+    if status == 429 or code in {"throttling", "quotaexhausted", "arrearage"}:
+        return AgriError("阿里云语音额度或频率受限；请稍后手动尝试", code="cloud_rate_limited", status=429)
+    return AgriError("阿里云语音转写失败；原附件已保留，可手工校对或稍后重试", code="cloud_unavailable", status=503)
+
+
+def _asr_sentences(result) -> tuple[str, list[dict]]:
+    try:
+        sentences = result.get_sentence()
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise AgriError("云端语音返回格式无效", code="invalid_cloud_output", status=502) from exc
+    if sentences is None or sentences == []:
+        raise AgriError("云端识别未返回文字，请手工整理", code="empty_recognition", status=422)
+    if not isinstance(sentences, list):
+        raise AgriError("云端语音返回格式无效", code="invalid_cloud_output", status=502)
+    segments = []
+    texts = []
+    total_chars = 0
+    for sentence in sentences:
+        if (not isinstance(sentence, dict) or not isinstance(sentence.get("text"), str)
+                or sentence.get("sentence_end") is False):
+            raise AgriError("云端语音未返回完整有效的句子", code="invalid_cloud_output", status=502)
+        raw = sentence["text"]
+        if not raw.strip():
+            continue
+        total_chars += len(raw)
+        if total_chars > MAX_TEXT_CHARS:
+            raise AgriError("识别文字超过32K字符，请拆分音频", code="recognition_too_large", status=413)
+        segment = {"raw": raw}
+        for key, target in (("begin_time", "start_seconds"), ("end_time", "end_seconds")):
+            value = sentence.get(key)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                    raise AgriError("云端语音时间戳无效", code="invalid_cloud_output", status=502)
+                segment[target] = value / 1000
+        if segment.get("end_seconds", float("inf")) < segment.get("start_seconds", 0):
+            raise AgriError("云端语音时间戳无效", code="invalid_cloud_output", status=502)
+        texts.append(raw)
+        segments.append(segment)
+    text = "".join(texts).strip()
+    if not text:
+        raise AgriError("云端识别未返回文字，请手工整理", code="empty_recognition", status=422)
+    return text, segments
+
+
 def transcribe(filename: str, data: bytes, config: dict) -> dict:
-    if not api_key(config):
-        raise AgriError("云端语音未配置智谱Key", code="cloud_not_configured", status=503)
+    key = asr_api_key(config)
+    if not key:
+        raise AgriError("请配置DashScope Key后再转写录音", code="cloud_not_configured", status=503)
+    try:
+        from dashscope.audio.asr import Recognition
+    except ImportError as exc:
+        raise AgriError("缺少DashScope SDK，请安装网页媒体依赖后重试", code="asr_not_ready", status=503) from exc
     pcm = _audio_pcm(filename, data)
     if not pcm:
         raise AgriError("音频没有可解码内容", code="invalid_audio", status=422)
-    step = SAMPLE_RATE * 2 * SEGMENT_SECONDS
-    segments = []
-    text = ""
     try:
-        with _client(config) as client:
-            for offset in range(0, len(pcm), step):
-                chunk = pcm[offset:offset + step]
-                response = client.audio.transcriptions.create(model=ASR_MODEL,
-                    file=("segment.wav", _wav(chunk), "audio/wav"))
-                raw = response.text
-                if not isinstance(raw, str):
-                    raise AgriError("云端语音返回格式无效", code="invalid_cloud_output", status=502)
-                raw = raw.strip()
-                text += ("\n" if text and raw else "") + raw
-                if len(text) > MAX_TEXT_CHARS:
-                    raise AgriError("识别文字超过32K字符，请拆分音频", code="recognition_too_large", status=413)
-                segments.append({"raw": raw, "start_seconds": offset / (SAMPLE_RATE * 2),
-                                 "end_seconds": (offset + len(chunk)) / (SAMPLE_RATE * 2)})
+        with tempfile.TemporaryDirectory(prefix="agri-asr-") as directory:
+            audio = Path(directory) / "audio.wav"
+            audio.write_bytes(_wav(pcm))
+            audio.chmod(0o600)
+            # Credentials belong to this request; keep SDK globals and its default endpoint unchanged.
+            recognition = Recognition(model=ASR_MODEL, format="wav", sample_rate=SAMPLE_RATE,
+                callback=None, api_key=key,
+                request_timeout=max(60, math.ceil(len(pcm) / (SAMPLE_RATE * 2)) + 30))
+            result = recognition.call(str(audio))
+            if result is None or getattr(result, "status_code", None) is None:
+                raise AgriError("云端语音返回格式无效", code="invalid_cloud_output", status=502)
+            if result.status_code != 200:
+                raise _asr_error(result)
+            text, segments = _asr_sentences(result)
+    except AgriError:
+        raise
     except Exception as exc:
-        error = exc if isinstance(exc, AgriError) else _cloud_error(exc)
-        if segments:
-            error.details = {"partial_text": "\n".join(item["raw"] for item in segments),
-                             "segments": segments, "failed_segment": len(segments) + 1,
-                             "processor": "cloud_asr", "model": ASR_MODEL, "complete": False}
-        raise error from (exc if error is not exc else None)
-    if not text:
-        raise AgriError("云端识别未返回文字，请手工整理", code="empty_recognition", status=422)
+        raise _asr_error(exc) from exc
     return {"text": text, "segments": segments, "processor": "cloud_asr", "model": ASR_MODEL,
             "complete": True, "status": "transcribed_unreviewed"}
 

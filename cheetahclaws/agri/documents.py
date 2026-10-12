@@ -50,7 +50,8 @@ def _pdf(data: bytes) -> dict:
         raise AgriError("PDF超过50页，请拆分后上传", code="document_too_large", status=413)
     result = {"text": "", "segments": [], "processor": "pdf_local", "status": "text_extracted"}
     for index, page in enumerate(reader.pages, 1):
-        _add_segment(result, page.extract_text(extraction_mode="layout") or "", page=index)
+        raw = page.extract_text(extraction_mode="layout") if page.get("/Contents") is not None else ""
+        _add_segment(result, raw or "", page=index)
     if not result["text"]:
         result["status"] = "needs_ocr"
     return result
@@ -122,7 +123,9 @@ def extract_document(filename: str, data: bytes) -> dict:
     payload = json.dumps({"suffix": suffix, "data": base64.b64encode(data).decode("ascii")})
     command = [sys.executable, "-c", "from cheetahclaws.agri.documents import _worker; _worker()"]
     root = str(Path(__file__).resolve().parents[2])
-    environment = {"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8", "PYTHONPATH": root}
+    environment = {"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8", "PYTHONPATH": root,
+                   "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1",
+                   "MKL_NUM_THREADS": "1", "NUMEXPR_NUM_THREADS": "1"}
     try:
         process = subprocess.run(command, input=payload.encode(), stdout=subprocess.PIPE,
                                  stderr=subprocess.DEVNULL, timeout=PARSER_TIMEOUT, env=environment)

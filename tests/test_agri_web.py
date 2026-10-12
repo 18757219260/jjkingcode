@@ -36,7 +36,7 @@ class FakeAgriService:
     def schema(self):
         return {"json_schema": {"type": "object"}, "labels": {}, "units": {}}
 
-    def capabilities(self):
+    def capabilities(self, config=None):
         return {"capabilities": [{"id": "record", "name": "记农事", "status": "ready",
                                   "description": "保存已确认农事", "available": True}]}
 
@@ -105,13 +105,20 @@ class FakeAgriService:
         attachment["file_path"] = str(self.attachment_path)
         return {"attachment": attachment}
 
-    def transcribe_attachment(self, uid, aid, config):
-        self.calls.append(("transcribe_attachment", uid, aid, config))
-        return {"attachment": {"id": aid, "status": "transcribed", "text": "人工校对前文本"}}
+    def get_attachment_metadata(self, uid, aid):
+        self.calls.append(("get_attachment_metadata", uid, aid))
+        return {"attachment": {"id": aid, "session_id": "session-1", "content_type": "audio/webm"}}
+
+    def transcribe_attachment(self, uid, aid, config, *, cloud_consent=False):
+        from cheetahclaws.agri import AgriError
+        if cloud_consent is not True:
+            raise AgriError("请同意云端转写", code="cloud_consent_required", status=422)
+        self.calls.append(("transcribe_attachment", uid, aid, config, cloud_consent))
+        return {"attachment": {"id": aid, "status": "transcribed_unreviewed", "text": "人工校对前文本"}}
 
     def set_transcript(self, uid, aid, text):
         self.calls.append(("set_transcript", uid, aid, text))
-        return {"attachment": {"id": aid, "status": "transcribed", "text": text}}
+        return {"attachment": {"id": aid, "status": "transcript_reviewed", "text": text}}
 
 
 def draft(sid, did="draft-1", revision=1, status="needs_input", record_id=None):
@@ -235,7 +242,7 @@ def test_real_service_preserves_unknown_event_date_and_accepts_ui_answered_metad
     assert confirmed["events"][0]["date"] == "2026-06-01"
 
 
-def test_real_service_manual_structured_json_confirm_and_record_lookup(tmp_path):
+def test_real_service_manual_structured_json_confirm_and_record_lookup(tmp_path, monkeypatch):
     from cheetahclaws.agri.service import AgriService
 
     service = AgriService(base_dir=tmp_path)
@@ -290,10 +297,17 @@ def test_real_service_manual_structured_json_confirm_and_record_lookup(tmp_path)
     routed_transcription = agri_routes.route("POST",
         f"/api/agri/attachments/{attachment_id}/transcribe", "", {}, 27,
         get_session_config=lambda uid, sid: None, service=service)
-    assert routed_transcription.status == 503
+    assert routed_transcription.status == 404
+    assert json.loads(routed_transcription.body)["error"] == "附件所属对话不存在"
     with pytest.raises(Exception) as error:
-        service.transcribe_attachment("27", attachment_id, {"local_files_only": True})
-    assert getattr(error.value, "status", None) == 503
+        service.transcribe_attachment("27", attachment_id, {})
+    assert getattr(error.value, "code", None) == "cloud_consent_required"
+    assert getattr(error.value, "status", None) == 422
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    unconfigured = agri_routes.route("POST", f"/api/agri/attachments/{attachment_id}/transcribe", "",
+        {"cloud_consent": True}, 27, get_session_config=lambda uid, sid: {}, service=service)
+    assert unconfigured.status == 503
+    assert json.loads(unconfigured.body)["code"] == "cloud_not_configured"
 
 
 def test_capabilities_expose_only_safe_business_skill_metadata(monkeypatch):
@@ -301,7 +315,7 @@ def test_capabilities_expose_only_safe_business_skill_metadata(monkeypatch):
     from cheetahclaws.skill import loader
 
     fake = FakeAgriService()
-    fake.capabilities = lambda: {"capabilities": [
+    fake.capabilities = lambda config=None: {"capabilities": [
         {"id": "record", "name": "记农事", "status": "ready", "available": True},
         {"id": "text_extraction", "name": "自然语言提取", "status": "ready",
          "description": "模型辅助提取", "available": True},
@@ -458,10 +472,17 @@ def test_draft_confirm_transcribe_transcript_and_records_are_authenticated(monke
                       cookie=auth, csrf="csrf", body=transcript)
     assert status(revised) == "HTTP/1.1 200 OK"
     assert ("set_transcript", 27, "attachment-1", "已校对的农事描述") in fake.calls
+    denied = request("/api/agri/attachments/attachment-1/transcribe", method="POST",
+                     cookie=auth, csrf="csrf", body=b"{}")
+    assert status(denied) == "HTTP/1.1 422 Unprocessable Entity"
+    assert response_json(denied)["code"] == "cloud_consent_required"
+    malformed = request("/api/agri/attachments/attachment-1/transcribe", method="POST",
+                        cookie=auth, csrf="csrf", body=b'{"cloud_consent":"true"}')
+    assert status(malformed) == "HTTP/1.1 400 Bad Request"
     transcribed = request("/api/agri/attachments/attachment-1/transcribe", method="POST",
-                          cookie=auth, csrf="csrf", body=b"{}")
+                          cookie=auth, csrf="csrf", body=b'{"cloud_consent":true}')
     assert status(transcribed) == "HTTP/1.1 200 OK"
-    assert ("transcribe_attachment", 27, "attachment-1", {"local_files_only": True}) in fake.calls
+    assert ("transcribe_attachment", 27, "attachment-1", {"model": "test-model"}, True) in fake.calls
 
     exported = request("/api/agri/records/record-1/export", cookie=auth)
     assert status(exported) == "HTTP/1.1 200 OK"
@@ -555,7 +576,7 @@ assert.equal(context.window.app._agriComposerMode, 'record');
 const app = context.window.app;
 assert.equal(app._mediaStatusText('text_extracted'), '文本已提取，尚未进入草稿');
 assert.equal(app._mediaStatusText('uploaded_pending'), '已上传，等待处理');
-assert.equal(app._mediaStatusText('transcript_reviewed'), '人工转写已校对');
+assert.equal(app._mediaStatusText('transcript_reviewed'), '校对文本已保存');
 app.sessionId = 'session-7';
 const pdfCard = app._mediaAddCard({id: 'pdf-1', status: 'uploaded_pending'}, 'report.pdf',
   'application/pdf', 'session-7');
