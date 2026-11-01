@@ -9,7 +9,7 @@ import json
 import math
 from pathlib import Path
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 
 PREVIEW_BYTES = 2 * 1024 * 1024

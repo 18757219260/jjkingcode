@@ -16,7 +16,7 @@ from __future__ import annotations
 import threading
 from typing import Dict, List, Optional
 
-from jjkingcode.tool_registry import ToolDef, register_tool
+from jjkingcode.tools.registry import ToolDef, register_tool
 from .client import MCPClient, MCPManager, get_mcp_manager
 from .config import load_mcp_configs
 from .types import MCPServerConfig, MCPTool

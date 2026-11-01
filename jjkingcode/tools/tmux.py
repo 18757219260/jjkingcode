@@ -9,7 +9,7 @@ import re
 import sys
 import subprocess
 import shutil
-from jjkingcode.tool_registry import ToolDef, register_tool
+from jjkingcode.tools.registry import ToolDef, register_tool
 
 # ── Detection ────────────────────────────────────────────────────────────────
 

@@ -170,10 +170,10 @@ def test_consolidate_session_with_fenced_json(tmp_path, monkeypatch):
         "```"
     )
 
-    from jjkingcode.providers import AssistantTurn
+    from jjkingcode.core.providers import AssistantTurn
     mock_event.__class__ = AssistantTurn
 
-    with patch("jjkingcode.providers.stream", return_value=[mock_event]):
+    with patch("jjkingcode.core.providers.stream", return_value=[mock_event]):
         saved = consolidate_session(messages, {"model": "test-model"})
         assert saved == ["rice_yield_target"]
         assert (mem_dir / "rice_yield_target.md").exists()
@@ -198,12 +198,12 @@ def test_consolidate_session_skips_tool_role():
 
     def mock_stream(**kwargs):
         captured_prompt.append(kwargs["messages"][0]["content"])
-        from jjkingcode.providers import AssistantTurn
+        from jjkingcode.core.providers import AssistantTurn
         ev = MagicMock(spec=AssistantTurn)
         ev.text = '{"memories": []}'
         return [ev]
 
-    with patch("jjkingcode.providers.stream", side_effect=mock_stream):
+    with patch("jjkingcode.core.providers.stream", side_effect=mock_stream):
         consolidate_session(messages, {"model": "test-model"})
 
     assert len(captured_prompt) == 1
@@ -395,4 +395,3 @@ def test_configurable_memory_dir(tmp_path, monkeypatch):
     config_dir = tmp_path / "custom_cfg_mem"
     cfg_mem_dir = get_memory_dir("user", config={"memory_dir": str(config_dir)})
     assert cfg_mem_dir == config_dir
-

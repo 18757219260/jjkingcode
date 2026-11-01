@@ -7,7 +7,7 @@ import uuid
 
 from pydantic import ValidationError
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from . import db
 from .artifact_preview import _json, validate_geojson
 from .file_paths import asset_name, asset_parts

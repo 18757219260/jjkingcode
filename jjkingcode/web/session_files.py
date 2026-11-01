@@ -15,7 +15,7 @@ import uuid
 
 from pydantic import ValidationError
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from . import db
 from .artifact_preview import TEXT_BYTES
 from .attachment_routes import get_attachments

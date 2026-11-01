@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import Field, JsonValue, ValidationError
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web.api import create_chat_session, get_available_models
 from jjkingcode.web.asgi_bridge import ChatSessionBridge
 from jjkingcode.web.protocol import (

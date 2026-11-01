@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 
 def safe_filename(name: str) -> str:

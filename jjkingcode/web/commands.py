@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from importlib import import_module
 from typing import Any
 
-from jjkingcode.command_output import collect_output
-from jjkingcode.features import disabled_command_message, optional_command_meta, optional_commands
+from jjkingcode.tools.command_output import collect_output
+from jjkingcode.common.features import disabled_command_message, optional_command_meta, optional_commands
 
 
 @dataclass

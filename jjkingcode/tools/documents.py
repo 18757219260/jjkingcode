@@ -13,7 +13,7 @@ import sys
 import threading
 import zipfile
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 
 MAX_TEXT_CHARS = 32 * 1024

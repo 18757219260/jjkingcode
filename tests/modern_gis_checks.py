@@ -9,7 +9,7 @@ from browser_modern_acceptance import new_conversation, open_basemap_controls, o
 
 
 def configure_offline_gis(home):
-    from jjkingcode.media import MediaError
+    from jjkingcode.common.media import MediaError
     from jjkingcode.web import gis_service
     from jjkingcode.web.map_search import MapSearchService
     original = gis_service.GisService

@@ -8,7 +8,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .stt import _audio_file_to_pcm, _pcm_to_wav
 from .pcm import SAMPLE_RATE
 

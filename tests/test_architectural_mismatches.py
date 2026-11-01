@@ -7,12 +7,12 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from jjkingcode import runtime
+from jjkingcode.core import runtime
 from jjkingcode.tools import files
 from jjkingcode.tools import fs
 from jjkingcode.tools import interaction
 from jjkingcode.tools import _read_with_overflow_check
-from jjkingcode import tool_registry
+from jjkingcode.tools import registry as tool_registry
 
 
 # ── 1. ReadSpreadsheet and Overflow Check ──────────────────────────────────────

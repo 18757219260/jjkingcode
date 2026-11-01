@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from jjkingcode.tool_registry import ToolDef, register_tool
+from jjkingcode.tools.registry import ToolDef, register_tool
 from .store import (
     MemoryEntry, save_memory, delete_memory, load_index, check_conflict,
     touch_last_used, mark_verified,

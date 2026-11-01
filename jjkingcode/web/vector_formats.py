@@ -11,7 +11,7 @@ import re
 import stat
 import zipfile
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .artifact_preview import _json, validate_geojson
 
 MAX_SOURCE_BYTES = 8 * 1024 * 1024

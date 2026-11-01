@@ -15,7 +15,7 @@ Startup sequence:
 """
 from __future__ import annotations
 
-from jjkingcode import logging_utils as _log
+from jjkingcode.common import logging_utils as _log
 
 _bootstrapped: bool = False
 
@@ -45,7 +45,7 @@ def bootstrap(config: dict) -> None:
     port = config.get("health_check_port")
     if port:
         try:
-            from jjkingcode.health import start_health_server
+            from jjkingcode.common.health import start_health_server
             start_health_server(int(port), config)
             _log.info("health_server_started", port=int(port))
         except Exception as exc:

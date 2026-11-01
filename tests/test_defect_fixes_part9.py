@@ -17,8 +17,8 @@ import json
 from unittest.mock import MagicMock, patch
 import pytest
 
-from jjkingcode.agent import AgentState, PermissionRequest, TextChunk, AssistantTurn
-from jjkingcode.config import DEFAULTS
+from jjkingcode.core.agent import AgentState, PermissionRequest, TextChunk, AssistantTurn
+from jjkingcode.common.config import DEFAULTS
 from jjkingcode.multi_agent.fanout import (
     DEFAULT_FANOUT_TOOLS,
     estimate_tokens_simple,
@@ -37,7 +37,7 @@ from jjkingcode.multi_agent.tools import (
     get_agent_manager,
     _agent_tool,
 )
-import jjkingcode.subagent as top_subagent
+import jjkingcode.core.subagent as top_subagent
 
 
 # ── Bug 1: PermissionRequest handling & session context preservation ──────────
@@ -139,8 +139,8 @@ def test_fanout_make_llm_caller_uses_providers_stream_and_quota():
         yield TextChunk("Summary text")
         yield AssistantTurn(text="Summary text", tool_calls=[], in_tokens=150, out_tokens=50)
 
-    with patch("jjkingcode.providers.stream", side_effect=fake_stream) as mock_stream, \
-         patch("jjkingcode.quota.record_usage") as mock_record:
+    with patch("jjkingcode.core.providers.stream", side_effect=fake_stream) as mock_stream, \
+         patch("jjkingcode.core.quota.record_usage") as mock_record:
         result = caller("System prompt", "User query")
 
         assert result == "Summary text"

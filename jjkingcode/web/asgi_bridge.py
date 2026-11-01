@@ -5,7 +5,7 @@ import copy
 import queue
 from typing import get_args
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from . import db
 from .api import ChatEvent, ChatSession, get_chat_session
 from .protocol import (

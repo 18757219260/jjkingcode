@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from jjkingcode import runtime
+from jjkingcode.core import runtime
 from jjkingcode.tools import interaction
 from jjkingcode.tools import files
 from jjkingcode.tools import web
@@ -60,7 +60,7 @@ def test_files_maybe_redirect_respects_config_context_window(monkeypatch):
         captured_config.append(config)
         return 16000
 
-    monkeypatch.setattr("jjkingcode.compaction.get_context_limit", mock_get_context_limit)
+    monkeypatch.setattr("jjkingcode.core.compaction.get_context_limit", mock_get_context_limit)
 
     cfg = {"model": "custom/agri-llm", "context_window": 16000}
     # Provide text > 8000 chars to reach get_context_limit
@@ -80,7 +80,7 @@ def test_summarize_large_file_respects_config_context_window(tmp_path, monkeypat
         captured_config.append(config)
         return 16000
 
-    monkeypatch.setattr("jjkingcode.compaction.get_context_limit", mock_get_context_limit)
+    monkeypatch.setattr("jjkingcode.core.compaction.get_context_limit", mock_get_context_limit)
     monkeypatch.setattr(files, "_plan_chunks", lambda content, model_ctx: ["chunk1"])
     monkeypatch.setattr(files, "_summarize_chunk_via_llm", lambda *a, **k: "chunk summary")
 

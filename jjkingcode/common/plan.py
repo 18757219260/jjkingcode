@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Tuple
 
-from jjkingcode import runtime
+from jjkingcode.core import runtime
 
 
 def get_plan_path(config: dict) -> Path:

@@ -67,7 +67,7 @@ def _command_handler(name: str, spec: OptionalCommand, surface: str):
     def handler(args, state, config):
         message = disabled_command_message(name, config, surface)
         if message:
-            from jjkingcode.command_output import emit
+            from jjkingcode.tools.command_output import emit
             emit(message)
             return True
         return getattr(import_module(spec.module), spec.function)(args, state, config)

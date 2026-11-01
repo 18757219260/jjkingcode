@@ -11,7 +11,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web.attachments import AttachmentStore
 from jjkingcode.voice import qwen_asr, stt
 from jjkingcode.tools import files

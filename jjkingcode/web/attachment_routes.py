@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from urllib.parse import unquote
 
-from jjkingcode.tool_registry import clear_tool_cache
+from jjkingcode.tools.registry import clear_tool_cache
 from .attachments import MAX_BYTES, AttachmentStore
 from .responses import RouteResponse, json_response as _json_response, error as _error, valid_id as _valid_id, failure as _failure
 

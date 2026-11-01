@@ -55,7 +55,7 @@ class LocalVizFile(PublicModel):
     @classmethod
     def validate_path(cls, value):
         from pathlib import PureWindowsPath
-        from jjkingcode.media import MediaError
+        from jjkingcode.common.media import MediaError
         from .run_requests import relative_path
         if PureWindowsPath(value).drive:
             raise ValueError("host drive paths are not visualization sources")

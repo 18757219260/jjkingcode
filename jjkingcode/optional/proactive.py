@@ -5,9 +5,9 @@ import shlex
 import threading
 import time
 
-from jjkingcode import runtime
-from jjkingcode.features import feature_enabled
-from jjkingcode.command_output import emit as info, emit as err
+from jjkingcode.core import runtime
+from jjkingcode.common.features import feature_enabled
+from jjkingcode.tools.command_output import emit as info, emit as err
 
 
 def _is_agri_session(config: dict | None) -> bool:
@@ -30,7 +30,7 @@ def _has_pending_work(config: dict) -> tuple[bool, list[str]]:
         pass
 
     try:
-        from jjkingcode import jobs
+        from jjkingcode.common import jobs
         recent_jobs = jobs.list_recent(5)
         for j in recent_jobs:
             if j.status in ("queued", "running"):
@@ -129,7 +129,7 @@ def _watcher_loop(config: dict, ctx) -> None:
                     if ctx.run_query:
                         ctx.run_query(prompt)
             except Exception as exc:
-                from jjkingcode import logging_utils
+                from jjkingcode.common import logging_utils
                 logging_utils.error("proactive_watcher_error", error=str(exc)[:200])
     finally:
         if not feature_enabled(config, "proactive"):

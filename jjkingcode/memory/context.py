@@ -219,7 +219,7 @@ def _ai_select_memories(
     """
     path_to_mtime = {}
     try:
-        from jjkingcode.providers import stream, AssistantTurn
+        from jjkingcode.core.providers import stream, AssistantTurn
         from .scan import scan_all_memories
         from .consolidator import _extract_json
 

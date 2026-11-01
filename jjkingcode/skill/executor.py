@@ -16,7 +16,7 @@ def final_answer(messages: list) -> str:
 
 
 def _forward_run(events, state):
-    from jjkingcode.providers import TextChunk
+    from jjkingcode.core.providers import TextChunk
     start = len(state.messages)
     streamed = False
     try:
@@ -91,7 +91,7 @@ def execute_skill(
 
 def _execute_inline(message: str, state, config: dict, system_prompt: str) -> Generator:
     """Run skill prompt inline in the current conversation."""
-    from jjkingcode import agent as _agent
+    from jjkingcode.core import agent as _agent
     yield from _forward_run(_agent.run(message, state, config, system_prompt,
                           depth=config.get("_depth", 0), cancel_check=config.get("_cancel_check")), state)
 
@@ -103,7 +103,7 @@ def _execute_forked(
     system_prompt: str,
 ) -> Generator:
     """Run skill as an isolated sub-agent (separate conversation context)."""
-    from jjkingcode import agent as _agent
+    from jjkingcode.core import agent as _agent
 
     # Build a sub-agent config with depth tracking
     depth = config.get("_depth", 0) + 1

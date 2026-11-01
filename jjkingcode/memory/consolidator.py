@@ -91,7 +91,7 @@ def consolidate_session(messages: list, config: dict) -> list[str]:
         return []
 
     try:
-        from jjkingcode.providers import stream, AssistantTurn
+        from jjkingcode.core.providers import stream, AssistantTurn
         from .store import MemoryEntry, save_memory, check_conflict
 
         user_id = (

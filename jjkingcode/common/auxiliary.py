@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from jjkingcode import providers
+from jjkingcode.core import providers
 
 # ── Fast model candidates (checked in order) ─────────────────────────────
 # Each entry: (model_name, required_env_var_or_None)

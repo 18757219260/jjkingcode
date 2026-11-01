@@ -4,7 +4,7 @@ import re
 from typing import get_args
 from urllib.parse import urlencode
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .map_types import BasemapId
 
 TILE_MAX_BYTES = 512 * 1024

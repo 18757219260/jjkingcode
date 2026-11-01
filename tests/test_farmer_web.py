@@ -125,8 +125,8 @@ def test_stop_releases_pending_approval_as_denied_and_persists_partial(monkeypat
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("bcrypt")
     pytest.importorskip("jwt")
-    from jjkingcode import agent
-    from jjkingcode.agent import PermissionRequest, TextChunk
+    from jjkingcode.core import agent
+    from jjkingcode.core.agent import PermissionRequest, TextChunk
     from jjkingcode.web import api, auth, db
 
     db.init_db()
@@ -181,8 +181,8 @@ def test_stop_is_cooperative_and_worker_stays_busy_until_block_returns(monkeypat
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("bcrypt")
     pytest.importorskip("jwt")
-    from jjkingcode import agent
-    from jjkingcode.agent import TextChunk
+    from jjkingcode.core import agent
+    from jjkingcode.core.agent import TextChunk
     from jjkingcode.web import api, auth, db
 
     db.init_db()

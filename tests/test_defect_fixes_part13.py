@@ -16,9 +16,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import pytest
 
-from jjkingcode import runtime
-from jjkingcode.agent import AgentState, run
-from jjkingcode.providers import TextChunk, AssistantTurn
+from jjkingcode.core import runtime
+from jjkingcode.core.agent import AgentState, run
+from jjkingcode.core.providers import TextChunk, AssistantTurn
 from jjkingcode.skill.loader import (
     SkillDef,
     load_skills,
@@ -52,7 +52,7 @@ def test_skill_tool_safe_on_nested_event_when_missing(tmp_path, monkeypatch):
     def fake_agent_run(prompt, state, config, system_prompt, depth=0, cancel_check=None):
         yield TextChunk("Output from agent")
 
-    with patch("jjkingcode.agent.run", side_effect=fake_agent_run):
+    with patch("jjkingcode.core.agent.run", side_effect=fake_agent_run):
         res = _skill_tool({"name": "safe-test", "args": "world"}, {})
         assert res == "Output from agent"
 
@@ -94,7 +94,7 @@ def test_skill_config_and_agent_run_enforce_allowed_tools():
         else:
             yield AssistantTurn(text="Finished turn", tool_calls=[], in_tokens=10, out_tokens=10)
 
-    with patch("jjkingcode.agent.stream", side_effect=fake_stream):
+    with patch("jjkingcode.core.agent.stream", side_effect=fake_stream):
         events = list(run("Run bash", state, scoped_config, "sys prompt"))
         # Must record tool error in state.messages that tool is not enabled
         tool_res = [m for m in state.messages if m.get("role") == "tool"]
@@ -188,7 +188,7 @@ def test_skill_tool_forwards_nested_events(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(runtime, "get_ctx", lambda cfg: dummy_ctx)
 
-    from jjkingcode.agent import ToolStart, ToolEnd, PermissionRequest
+    from jjkingcode.core.agent import ToolStart, ToolEnd, PermissionRequest
 
     perm_req = PermissionRequest("Run Bash", "sig")
     t_start = ToolStart("Bash", {"command": "ls"})
@@ -200,7 +200,7 @@ def test_skill_tool_forwards_nested_events(tmp_path, monkeypatch):
         yield t_end
         yield TextChunk("Done")
 
-    with patch("jjkingcode.agent.run", side_effect=fake_agent_run):
+    with patch("jjkingcode.core.agent.run", side_effect=fake_agent_run):
         _skill_tool({"name": "nested-test", "args": ""}, {})
         assert perm_req in relayed_events
         assert t_start in relayed_events
@@ -240,7 +240,7 @@ def test_skill_tool_preserves_conversation_history_for_inline_skills(tmp_path, m
         captured_sub_state = state
         yield TextChunk("已记录：东田 尿素 20斤")
 
-    with patch("jjkingcode.agent.run", side_effect=fake_agent_run):
+    with patch("jjkingcode.core.agent.run", side_effect=fake_agent_run):
         res = _skill_tool({"name": "agri-inline", "args": "20斤"}, {"_session_id": "sess_1"})
         assert res == "已记录：东田 尿素 20斤"
         assert captured_sub_state is not None

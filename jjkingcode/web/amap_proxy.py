@@ -4,7 +4,7 @@ import math
 import re
 from urllib.parse import urlencode
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 AMAP_MAX_BYTES = 128 * 1024
 AMAP_PATHS = {"v3/log/init": "restapi.amap.com", "v4/map/styles": "webapi.amap.com"}

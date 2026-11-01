@@ -5,9 +5,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from jjkingcode import runtime
+from jjkingcode.core import runtime
 from jjkingcode.skill import tools as skill_tools  # noqa: F401
-from jjkingcode.tool_registry import get_all_tools
+from jjkingcode.tools.registry import get_all_tools
 from jjkingcode.tools import execute_tool
 
 

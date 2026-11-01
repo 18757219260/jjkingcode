@@ -8,7 +8,7 @@ _INPUT_WAIT_TIMEOUT = 300
 
 
 def _is_in_web_turn(config: dict) -> bool:
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     return bool(runtime.get_ctx(config).in_web_turn)
 
 
@@ -22,7 +22,7 @@ def question_tool(params: dict, config: dict) -> str:
 def _ask_user_question(question: str, options: list[dict] | None = None,
                        allow_freetext: bool = True, config: dict | None = None,
                        *, form: dict | None = None, form_file: str | None = None) -> str:
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     config = config or {}
     ctx = runtime.get_ctx(config)
     callback = ctx.on_user_input
@@ -58,7 +58,7 @@ def _ask_user_question(question: str, options: list[dict] | None = None,
 def ask_input_interactive(prompt: str, config: dict, menu_text: str | None = None,
                           options: list[tuple[str, str]] | None = None) -> str:
     """Wait only for an already-announced, session-bound Web input request."""
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     ctx = runtime.get_ctx(config)
     event, request_id = ctx.web_input_event, ctx.web_input_id
     if not ctx.in_web_turn or event is None or not request_id:
@@ -81,7 +81,7 @@ def _sleeptimer(seconds: int, config: dict) -> str:
             "Error: SleepTimer is disabled in Web sessions or by the active tool profile to "
             "prevent unprompted background event pollution."
         )
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     callback = runtime.get_ctx(config).run_query
     if not callback:
         return "Error: No active session callback"

@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 
 class RasterCache:

@@ -24,11 +24,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
-from jjkingcode import logging_utils as _log
+from jjkingcode.common import logging_utils as _log
 
 # ── Template resolution ────────────────────────────────────────────────────
 
-_TEMPLATES_DIR = Path(__file__).parent / "agent_templates"
+_TEMPLATES_DIR = (Path(__file__).parent / "agent_templates" if (Path(__file__).parent / "agent_templates").is_dir() else Path(__file__).parent.parent / "agent_templates")
 _USER_TEMPLATES_DIR = Path.home() / ".jjkingcode" / "agent_templates"
 
 
@@ -340,8 +340,8 @@ class AgentRunner:
         return "permission"
 
     def _run_loop(self) -> None:
-        from jjkingcode.agent import AgentState, PermissionRequest, TurnDone
-        from jjkingcode.agent import TextChunk, ToolStart, ToolEnd
+        from jjkingcode.core.agent import AgentState, PermissionRequest, TurnDone
+        from jjkingcode.core.agent import TextChunk, ToolStart, ToolEnd
 
         state = AgentState()
         config = self._config.copy()
@@ -419,7 +419,7 @@ class AgentRunner:
             # catches it internally and yields a quota text chunk —
             # remains unchanged).
             try:
-                from jjkingcode import quota as _quota_mod
+                from jjkingcode.core import quota as _quota_mod
                 _quota_mod.check_quota(
                     self._config.get("_session_id", "default"), self._config)
             except _quota_mod.QuotaExceeded as _qe:
@@ -445,7 +445,8 @@ class AgentRunner:
             tokens_out = 0
 
             try:
-                for event in __import__("jjkingcode.agent", fromlist=["run"]).run(
+                from jjkingcode.core import agent as _agent_mod
+                for event in _agent_mod.run(
                     prompt, state, config, system_prompt,
                     cancel_check=self._stop_event.is_set,
                 ):
@@ -713,8 +714,8 @@ def _pipe_main(name_arg: Optional[str] = None) -> int:
     # paths can never reach it. The test caller drives termination via
     # ``rs.stop()`` once it sees the iteration counter rise.
     if os.environ.get("JJKINGCODE_E2E_FAKE_AGENT") == "1":
-        from jjkingcode import agent as _agent_mod
-        from jjkingcode.agent import (
+        from jjkingcode.core import agent as _agent_mod
+        from jjkingcode.core.agent import (
             TextChunk as _StubTextChunk,
             TurnDone as _StubTurnDone,
             PermissionRequest as _StubPermissionRequest,

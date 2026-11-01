@@ -8,7 +8,9 @@ import time
 
 import pytest
 
-from jjkingcode import agent, runtime, tool_registry
+from jjkingcode.core import agent
+from jjkingcode.core import runtime
+from jjkingcode.tools import registry as tool_registry
 from jjkingcode.skill import loader
 from jjkingcode.skill.executor import execute_skill, skill_config
 from jjkingcode.web import api, db, platform_routes

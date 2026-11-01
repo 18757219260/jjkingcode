@@ -7,7 +7,7 @@ import uuid
 
 from sqlalchemy import select, text
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .models import ChatSessionRow, Message, UserInteraction, WebRun
 from .run_requests import digest
 

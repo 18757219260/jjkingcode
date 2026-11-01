@@ -9,7 +9,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from . import db
 from .gis_runtime import gis_dependencies, run_raster_worker
 from .raster_cache import RasterCache

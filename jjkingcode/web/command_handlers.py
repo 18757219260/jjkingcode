@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from urllib.parse import quote
 
-from jjkingcode.command_output import emit
+from jjkingcode.tools.command_output import emit
 from jjkingcode.web.commands import CommandContext, CommandResult, command_meta
 
 
@@ -21,13 +21,13 @@ def command_clear(_args: str, _ctx: CommandContext):
 
 
 def command_context(_args: str, ctx: CommandContext):
-    from jjkingcode.compaction import estimate_tokens, get_context_limit
-    from jjkingcode import context
+    from jjkingcode.core.compaction import estimate_tokens, get_context_limit
+    from jjkingcode.common import context
     from jjkingcode.memory import get_memory_context
     from jjkingcode.prompts import pick_base_prompt
-    from jjkingcode.providers import detect_provider
+    from jjkingcode.core.providers import detect_provider
     from jjkingcode.skill import load_skills
-    from jjkingcode.tool_registry import get_tool_schemas
+    from jjkingcode.tools.registry import get_tool_schemas
 
     model = ctx.config.get("model", "")
     provider = detect_provider(model) if model else ""
@@ -55,7 +55,7 @@ def command_context(_args: str, ctx: CommandContext):
 
 
 def command_cost(_args: str, ctx: CommandContext):
-    from jjkingcode.config import calc_cost
+    from jjkingcode.common.config import calc_cost
     incoming = getattr(ctx.state, "total_input_tokens", 0)
     outgoing = getattr(ctx.state, "total_output_tokens", 0)
     cache_read = getattr(ctx.state, "total_cache_read_tokens", 0)
@@ -66,15 +66,15 @@ def command_cost(_args: str, ctx: CommandContext):
 
 
 def command_compact(args: str, ctx: CommandContext):
-    from jjkingcode.compaction import manual_compact
+    from jjkingcode.core.compaction import manual_compact
     _success, message = manual_compact(ctx.state, ctx.config, focus=args.strip())
     emit(message)
 
 
 def command_status(_args: str, ctx: CommandContext):
     from jjkingcode import VERSION
-    from jjkingcode.compaction import estimate_tokens, get_context_limit
-    from jjkingcode.providers import detect_provider
+    from jjkingcode.core.compaction import estimate_tokens, get_context_limit
+    from jjkingcode.core.providers import detect_provider
     model = ctx.config.get("model", "unknown")
     emit(f"Version: {VERSION}\nModel: {model} ({detect_provider(model)})")
     emit(f"Permissions: {ctx.config.get('permission_mode', 'auto')}")
@@ -104,7 +104,7 @@ def command_export(_args: str, ctx: CommandContext):
 
 
 def command_model(args: str, ctx: CommandContext):
-    from jjkingcode.providers import PROVIDERS, detect_provider
+    from jjkingcode.core.providers import PROVIDERS, detect_provider
     model = args.strip()
     if not model:
         current = ctx.config.get("model", "")
@@ -116,7 +116,7 @@ def command_model(args: str, ctx: CommandContext):
         emit("Use /model provider/model; /model ollama lists local models.")
         return
     if model == "ollama":
-        from jjkingcode.providers import list_ollama_models
+        from jjkingcode.core.providers import list_ollama_models
         models = list_ollama_models(ctx.config.get("ollama_base_url", "http://localhost:11434"))
         emit("Available Ollama models: " + ", ".join(models) if models else "No local Ollama models found.")
         return
@@ -162,7 +162,7 @@ def command_verbose(_args: str, ctx: CommandContext):
 
 
 def command_thinking(args: str, ctx: CommandContext):
-    from jjkingcode.providers import detect_provider
+    from jjkingcode.core.providers import detect_provider
     arg = args.strip().lower()
     if arg in {"on", "1", "true", "enable"}:
         enabled = True
@@ -178,7 +178,8 @@ def command_thinking(args: str, ctx: CommandContext):
 
 
 def command_permissions(args: str, ctx: CommandContext):
-    from jjkingcode import permissions, runtime
+    from jjkingcode.tools import permissions
+    from jjkingcode.core import runtime
     live = runtime.get_ctx(ctx.config)
     arg = args.strip()
     if not arg:

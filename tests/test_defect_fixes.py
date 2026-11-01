@@ -7,11 +7,11 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from jjkingcode.agent import TextChunk, TurnDone
-from jjkingcode import agent_runner
-from jjkingcode import providers
-from jjkingcode import jobs
-from jjkingcode import compaction
+from jjkingcode.core.agent import TextChunk, TurnDone
+from jjkingcode.core import agent_runner
+from jjkingcode.core import providers
+from jjkingcode.common import jobs
+from jjkingcode.core import compaction
 
 
 # ── 1. agent_runner Token Accounting ──────────────────────────────────────────
@@ -39,7 +39,7 @@ def test_agent_runner_records_tokens(tmp_path, monkeypatch):
         yield TurnDone(input_tokens=80, output_tokens=30)
         runner.stop()
 
-    monkeypatch.setattr("jjkingcode.agent.run", fake_run)
+    monkeypatch.setattr("jjkingcode.core.agent.run", fake_run)
 
     runner._stop_event.clear()
     t = threading.Thread(target=runner._run_loop, daemon=True)
@@ -218,7 +218,7 @@ def test_compaction_chinese_token_estimation():
 
 def test_tool_cache_decoupling_cacheable_from_read_only():
     """Verify tool cache decouples read_only from cacheable: dynamic simulators/DB queries are not cached."""
-    from jjkingcode.tool_registry import ToolDef, register_tool, execute_tool, clear_tool_cache
+    from jjkingcode.tools.registry import ToolDef, register_tool, execute_tool, clear_tool_cache
 
     clear_tool_cache()
     call_count = 0
@@ -249,7 +249,7 @@ def test_tool_cache_decoupling_cacheable_from_read_only():
 
 def test_agri_write_tools_invalidate_tool_cache():
     """Verify agri write tools trigger tool cache invalidation."""
-    from jjkingcode.tool_registry import ToolDef, register_tool, execute_tool, clear_tool_cache
+    from jjkingcode.tools.registry import ToolDef, register_tool, execute_tool, clear_tool_cache
 
     clear_tool_cache()
     db_reads = 0
@@ -298,7 +298,7 @@ def test_agri_write_tools_invalidate_tool_cache():
 
 def test_attachment_web_mutation_invalidates_tool_cache(tmp_path, monkeypatch):
     """The shared attachment write path invalidates cached tool queries."""
-    from jjkingcode.tool_registry import ToolDef, register_tool, execute_tool, clear_tool_cache, _cache
+    from jjkingcode.tools.registry import ToolDef, register_tool, execute_tool, clear_tool_cache, _cache
 
     clear_tool_cache()
     monkeypatch.setenv("JJKINGCODE_AGRI_DIR", str(tmp_path / "agri"))
@@ -375,5 +375,4 @@ def test_cli_version_is_consistent_with_jjkingcode_version():
 
     assert cli.VERSION == jjkingcode.VERSION
     assert cli.VERSION == jjkingcode.__version__
-
 

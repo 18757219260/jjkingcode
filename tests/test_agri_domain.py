@@ -84,7 +84,7 @@ def test_record_error_has_http_contract_fields():
 
 
 def test_storage_does_not_call_model_and_keeps_owner_isolation(tmp_path, monkeypatch):
-    from jjkingcode import providers
+    from jjkingcode.core import providers
     monkeypatch.setattr(providers, "stream", lambda *args, **kwargs: pytest.fail("persistence must be offline"))
     store = SQLiteStore(tmp_path)
     row = commit(store, preview(store, events=[{"category": "irrigation", "operation": "灌水", "water_quantity": "10毫米/亩"}]))

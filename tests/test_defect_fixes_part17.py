@@ -12,11 +12,12 @@ import pytest
 from pathlib import Path
 from unittest.mock import patch
 
-from jjkingcode import jobs, runtime
-from jjkingcode.agent import run, AgentState, _creates_new_workspace_file
-from jjkingcode.context import _render_active_tool_surface
-from jjkingcode.providers import AssistantTurn, TextChunk
-from jjkingcode.tool_registry import (
+from jjkingcode.common import jobs
+from jjkingcode.core import runtime
+from jjkingcode.core.agent import run, AgentState, _creates_new_workspace_file
+from jjkingcode.common.context import _render_active_tool_surface
+from jjkingcode.core.providers import AssistantTurn, TextChunk
+from jjkingcode.tools.registry import (
     _STANDARD_TOOLS,
     get_profile_tool_names,
     get_tool_schemas,
@@ -43,7 +44,7 @@ def test_web_turn_filters_terminal_tools_in_agent_run():
         yield AssistantTurn(text="ok", tool_calls=[], in_tokens=5, out_tokens=5)
 
     state = AgentState()
-    with patch("jjkingcode.agent.stream", side_effect=fake_stream):
+    with patch("jjkingcode.core.agent.stream", side_effect=fake_stream):
         list(run("Hello web", state, config, "System"))
 
     schema_names = [s["name"] for s in captured_schemas]
@@ -131,7 +132,7 @@ def test_publish_artifact_in_standard_tools_and_profiles():
 # ── Defect 5: Flexible default model resolution in config.py ──────────────────
 
 def test_flexible_default_model_resolution(monkeypatch):
-    from jjkingcode import config
+    from jjkingcode.common import config
 
     monkeypatch.setenv("LLM_MODEL", "zhipu/glm-4.7")
     assert config.get_default_model() == "zhipu/glm-4.7"

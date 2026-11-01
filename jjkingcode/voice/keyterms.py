@@ -189,7 +189,7 @@ def _configured_keyterms() -> list[str] | None:
         try:
             return _unique_keyterms(path.read_text(encoding="utf-8-sig").splitlines())
         except (OSError, UnicodeError) as exc:
-            from jjkingcode import logging_utils
+            from jjkingcode.common import logging_utils
             logging_utils.warn("voice_keyterms_read_failed", path=str(path), error=str(exc))
             return []
     return None

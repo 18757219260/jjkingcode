@@ -12,7 +12,7 @@ from test_session_files import file_app, ended_run, upload_data
 from test_fastapi_web import web_app, register, new_session
 from jjkingcode.web.artifact_protocol import PREVIEW_RESPONSE
 from jjkingcode.web.artifact_preview import describe
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 
 def publish(fixture, filename, content):

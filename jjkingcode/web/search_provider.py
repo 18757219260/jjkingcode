@@ -5,7 +5,7 @@ import re
 import unicodedata
 from urllib.parse import urlencode
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .gis_providers import validate_contact
 
 SEARCH_MAX_BYTES = 64 * 1024

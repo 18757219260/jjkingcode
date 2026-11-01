@@ -9,7 +9,7 @@ import uuid
 
 from pydantic import ValidationError
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from . import artifact_preview, db
 from .viz_protocol import VIZ_DOCUMENT
 

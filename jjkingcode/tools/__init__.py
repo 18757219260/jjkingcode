@@ -42,8 +42,8 @@ from jjkingcode.tools.interaction import (  # noqa: F401
     _sleeptimer, _INPUT_WAIT_TIMEOUT,
 )
 
-from jjkingcode.tool_registry import ToolDef, register_tool
-from jjkingcode.tool_registry import execute_tool as _registry_execute
+from jjkingcode.tools.registry import ToolDef, register_tool
+from jjkingcode.tools.registry import execute_tool as _registry_execute
 
 
 # ── Tool JSON schemas (sent to the LLM API) ───────────────────────────────
@@ -556,7 +556,7 @@ _EXTENSION_MODULES = [
     "jjkingcode.skill.tools",
     "jjkingcode.mcp_client.tools",
     "jjkingcode.task.tools",
-    "jjkingcode.tmux_tools",
+    "jjkingcode.tools.tmux",
 ]
 
 for _mod_name in _EXTENSION_MODULES:
@@ -596,7 +596,7 @@ def _enter_plan_mode(params: dict, config: dict) -> str:
     if config.get("permission_mode") == "plan":
         return "Already in plan mode. Write your plan to the plan file, then call ExitPlanMode."
 
-    from jjkingcode.plan import enter_plan_mode
+    from jjkingcode.common.plan import enter_plan_mode
     task_desc = params.get("task_description", "")
     plan_path = enter_plan_mode(config, task_desc)
     return (
@@ -608,7 +608,7 @@ def _enter_plan_mode(params: dict, config: dict) -> str:
 def _exit_plan_mode(params: dict, config: dict) -> str:
     if config.get("permission_mode") != "plan":
         return "Not in plan mode."
-    from jjkingcode.plan import exit_plan_mode, get_plan_path
+    from jjkingcode.common.plan import exit_plan_mode, get_plan_path
     plan_file = str(get_plan_path(config))
     plan_content = ""
     try:

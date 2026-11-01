@@ -18,7 +18,7 @@ import stat
 import time
 import uuid
 
-from jjkingcode.media import MediaError, MediaManager
+from jjkingcode.common.media import MediaError, MediaManager
 from . import db
 from .attachment_routes import get_attachments
 from .attachments import MAX_BYTES, validate_attachment
@@ -415,7 +415,7 @@ class UploadService:
                         pass
                 os.close(directory)
             if row["kind"] == "media":
-                from jjkingcode.tool_registry import clear_tool_cache
+                from jjkingcode.tools.registry import clear_tool_cache
                 clear_tool_cache()
             self._cleanup(row)
             return self._reply(row)

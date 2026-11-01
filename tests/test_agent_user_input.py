@@ -1,7 +1,9 @@
 """User-input requests at the native Agent event/history interface."""
 import json
 
-from jjkingcode import agent, runtime, tool_registry
+from jjkingcode.core import agent
+from jjkingcode.core import runtime
+from jjkingcode.tools import registry as tool_registry
 
 
 def test_model_visible_question_schema_exposes_strict_forms():
@@ -142,4 +144,3 @@ def test_nested_skill_yields_parent_and_preserves_skill_origin(tmp_path, monkeyp
         assert json.loads(results['skill-1'])['interaction_id'] == 'nested-i1'
     finally:
         runtime.release_session_ctx(sid)
-

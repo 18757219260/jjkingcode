@@ -27,7 +27,7 @@ def test_cwd_and_exit_cannot_change_or_terminate_web_process(tmp_path, monkeypat
 
 def test_thinking_deepseek_tristate_is_preserved_without_global_writes(monkeypatch):
     config = {"model": "deepseek/deepseek-chat", "thinking": None}
-    monkeypatch.setattr("jjkingcode.config.save_config", lambda *args: (_ for _ in ()).throw(AssertionError("global config write")))
+    monkeypatch.setattr("jjkingcode.common.config.save_config", lambda *args: (_ for _ in ()).throw(AssertionError("global config write")))
     execute("/thinking", None, config)
     assert config["thinking"] is False
     execute("/thinking", None, config)
@@ -35,7 +35,7 @@ def test_thinking_deepseek_tristate_is_preserved_without_global_writes(monkeypat
 
 
 def test_unified_native_plan_mode(tmp_path):
-    from jjkingcode import plan
+    from jjkingcode.common import plan
     config = {"_worktree_cwd": str(tmp_path), "_session_id": "sess_plan_test", "permission_mode": "auto"}
     path = plan.enter_plan_mode(config, "Build feature X")
     assert path.exists()
@@ -49,7 +49,7 @@ def test_unified_native_plan_mode(tmp_path):
 
 def test_version_has_one_source():
     from jjkingcode import VERSION
-    from jjkingcode.bootstrap import _get_version
+    from jjkingcode.common.bootstrap import _get_version
     assert _get_version() == VERSION
 
 

@@ -10,9 +10,10 @@ Validates:
 import pytest
 from unittest.mock import patch
 
-from jjkingcode import runtime, tool_registry
-from jjkingcode.agent import AgentState
-from jjkingcode.providers import TextChunk
+from jjkingcode.core import runtime
+from jjkingcode.tools import registry as tool_registry
+from jjkingcode.core.agent import AgentState
+from jjkingcode.core.providers import TextChunk
 from jjkingcode.skill import loader, tools as skill_tools
 from jjkingcode.skill.loader import SkillDef
 
@@ -167,7 +168,7 @@ def test_skill_tool_execution_preserves_clean_history_with_parent_state(monkeypa
         captured_messages.extend(state.messages)
         yield TextChunk("skill finished successfully")
 
-    with patch("jjkingcode.agent.run", side_effect=fake_run):
+    with patch("jjkingcode.core.agent.run", side_effect=fake_run):
         output = skill_tools._skill_tool({"name": "dummy_test_skill", "args": "foo"}, config)
 
     assert "skill finished successfully" in output
@@ -176,4 +177,3 @@ def test_skill_tool_execution_preserves_clean_history_with_parent_state(monkeypa
     assert captured_messages[1]["role"] == "assistant"
     assert captured_messages[1]["content"] == "好的，我来调用测试技能："
     assert "tool_calls" not in captured_messages[1]
-

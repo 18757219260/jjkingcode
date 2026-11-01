@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import HTTPException
 from starlette.requests import HTTPConnection
 
-from jjkingcode.config import load_config
+from jjkingcode.common.config import load_config
 from jjkingcode.web.api import get_chat_session
 
 

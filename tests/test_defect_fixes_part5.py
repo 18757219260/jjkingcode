@@ -11,14 +11,14 @@ def test_agri_folder_removed_and_skill_owns_domain_storage():
     root = Path(__file__).resolve().parents[1]
     assert not (root / "jjkingcode" / "agri").exists()
     from agri_structed.storage import SQLiteStore
-    from jjkingcode.media import MediaManager
+    from jjkingcode.common.media import MediaManager
     assert SQLiteStore.__module__ == "agri_structed.storage"
-    assert MediaManager.__module__ == "jjkingcode.media"
+    assert MediaManager.__module__ == "jjkingcode.common.media"
 
 
 def test_compaction_dead_function_removed():
     """Verify dead _count_str_chars function is eradicated from compaction.py."""
-    import jjkingcode.compaction as compaction
+    import jjkingcode.core.compaction as compaction
 
     assert not hasattr(compaction, "_count_str_chars"), "_count_str_chars should be removed"
     assert hasattr(compaction, "_count_chars")

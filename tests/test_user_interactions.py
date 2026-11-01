@@ -11,7 +11,8 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import event
 
-from jjkingcode import agent, tool_registry
+from jjkingcode.core import agent
+from jjkingcode.tools import registry as tool_registry
 from jjkingcode.tools import execute_tool
 from test_fastapi_web import hello, new_session, register, web_app
 
@@ -459,5 +460,4 @@ def test_new_ordinary_prompt_supersedes_old_user_input(web_app, monkeypatch):
         headers=headers, json=response_body(interaction))
     assert stale.status_code == 409
     assert len(calls) == 2
-
 

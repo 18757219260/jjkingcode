@@ -7,7 +7,7 @@ import time
 
 from pydantic import ValidationError
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from . import db
 from .interaction_protocol import (INTERACTION_TTL, MAX_SCHEMA_BYTES, InteractionForm, InteractionResponse, InteractionView,
                                    QuestionRequest, validate_values)

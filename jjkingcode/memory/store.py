@@ -138,7 +138,7 @@ def parse_frontmatter(text: str) -> tuple[dict, str]:
     Returns:
         (meta_dict, body_str)
     """
-    from jjkingcode.frontmatter import parse_frontmatter as _parse_fm
+    from jjkingcode.common.frontmatter import parse_frontmatter as _parse_fm
     return _parse_fm(text)
 
 

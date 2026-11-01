@@ -120,7 +120,7 @@ _init_lock = threading.Lock()
 
 def get_default_db_path() -> Path:
     """Return ``~/.jjkingcode/sessions.db`` (shared with session_store)."""
-    from jjkingcode.config import CONFIG_DIR
+    from jjkingcode.common.config import CONFIG_DIR
     return CONFIG_DIR / "sessions.db"
 
 

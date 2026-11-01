@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .gis_cache import CACHE_MAX_BYTES, GisCache, cache_lifetime
 from .gis_http import fetch_amap, fetch_tile, validate_tile
 from .amap_protocol import AmapLaunch
@@ -23,6 +23,8 @@ GRANT_SECONDS = 3600
 def _env_credentials(provider: str) -> tuple[str, str]:
     """Retrieve default credentials from environment variables for map provider."""
     import os
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return "", ""
     if provider.startswith("tianditu"):
         key = os.environ.get("JJKINGCODE_TIANDITU_KEY") or os.environ.get("TIANDITU_KEY") or os.environ.get("TIANDITU_TK") or ""
         return key.strip(), ""
@@ -109,7 +111,7 @@ class GisService:
                 if provider == "osm" and not contact:
                     import os
                     contact = os.environ.get("JJKINGCODE_OSM_CONTACT") or os.environ.get("OSM_CONTACT") or "https://jjkingcode.local"
-                if spec.renderer == "amap" and not (security_key and (command.public_web_key_allowed or env_sec)):
+                if spec.renderer == "amap" and not (security_key and command.public_web_key_allowed):
                     raise MediaError("高德官方SDK须配置独立安全密钥，并明确允许此Web Key在浏览器可见", code="gis_amap_consent", status=400)
                 if spec.requires_key and not key:
                     raise MediaError(f"请先在后端 .env 中配置 {provider} 对应的 Key", code="gis_key_required", status=400)

@@ -4,7 +4,7 @@ import shutil
 
 import pytest
 
-from jjkingcode.tool_registry import clear_tool_cache
+from jjkingcode.tools.registry import clear_tool_cache
 from jjkingcode.tools import execute_tool
 
 

@@ -59,7 +59,7 @@ def _is_headless_or_non_interactive() -> bool:
 
     # 4. Web server or bridge turn in live runtime
     try:
-        from jjkingcode import runtime
+        from jjkingcode.core import runtime
         ctx = getattr(runtime, "ctx", None)
         if ctx and (
             getattr(ctx, "in_web_turn", False)

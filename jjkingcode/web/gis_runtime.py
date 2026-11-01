@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 _slots = threading.BoundedSemaphore(2)
 MAX_REQUEST_BYTES = 12 * 1024 * 1024

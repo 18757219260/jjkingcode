@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from test_fastapi_web import new_session, register, web_app
 from test_session_files import ended_run, file_app, upload_data
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import db, gis_runtime
 from jjkingcode.web.raster_service import RasterService
 

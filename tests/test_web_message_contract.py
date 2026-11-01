@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import select
 
 from test_agri_web import request, response_json, status, upload, web
-from jjkingcode import agent
+from jjkingcode.core import agent
 from jjkingcode.skill import loader
 from jjkingcode.web import api, db, platform_routes
 from jjkingcode.web.message_content import (

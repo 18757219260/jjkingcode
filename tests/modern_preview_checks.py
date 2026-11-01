@@ -48,7 +48,7 @@ print('synthetic preview inputs generated', flush=True)
 
 
 def preview_stream(model, system, messages, tool_schemas, config):
-    from jjkingcode import agent
+    from jjkingcode.core import agent
     rid = config["_web_run_id"]
     step = _rounds.get(rid, 0) + 1
     _rounds[rid] = step
@@ -90,7 +90,7 @@ print('created synthetic EPSG:4326 GeoTIFF and pure raster viz in the session wo
 
 
 def raster_stream(model, system, messages, tool_schemas, config):
-    from jjkingcode import agent
+    from jjkingcode.core import agent
     rid = config["_web_run_id"]
     step = _raster_rounds.get(rid, 0) + 1
     _raster_rounds[rid] = step

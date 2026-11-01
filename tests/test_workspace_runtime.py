@@ -7,8 +7,9 @@ import uuid
 
 import pytest
 
-from jjkingcode import agent, runtime
-from jjkingcode.media import MediaError
+from jjkingcode.core import agent
+from jjkingcode.core import runtime
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import api, db, attachment_routes, platform_routes
 from jjkingcode.web.attachments import AttachmentStore
 from jjkingcode.web.run_logs import RunLog

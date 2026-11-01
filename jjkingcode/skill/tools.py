@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from jjkingcode.tool_registry import ToolDef, register_tool
+from jjkingcode.tools.registry import ToolDef, register_tool
 from .loader import find_skill, load_skills, build_skill_prompt
 from .executor import skill_config, final_answer as _final_answer
 
@@ -186,15 +186,15 @@ def _skill_tool(params: dict, config: dict) -> str:
     message = build_skill_prompt(skill, args)
 
     # Run inline via agent and collect text output
-    from jjkingcode import agent as _agent
-    from jjkingcode.providers import TextChunk
+    from jjkingcode.core import agent as _agent
+    from jjkingcode.core.providers import TextChunk
     system_prompt = config.get("_system_prompt", "")
 
     # Streamed text is only the fallback (see _final_answer). ThinkingChunk
     # also carries `.text`, so match the type: reasoning must not be returned.
     streamed: list[str] = []
     sub_state = _agent.AgentState()
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     ctx = runtime.get_ctx(config) if hasattr(runtime, "get_ctx") else None
     if getattr(skill, "context", "inline") == "inline" and ctx:
         parent_state = getattr(ctx, "agent_state", None)

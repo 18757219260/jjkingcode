@@ -4,11 +4,11 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote
 
-from jjkingcode.permissions import PERMISSION_MODES
+from jjkingcode.tools.permissions import PERMISSION_MODES
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.skill import loader
-from jjkingcode.tool_registry import get_active_tool_names, get_tool_profiles, normalize_tool_profile
+from jjkingcode.tools.registry import get_active_tool_names, get_tool_profiles, normalize_tool_profile
 from . import db
 from .responses import RouteResponse, json_response, error, failure, valid_id
 from .workspace import Workspace, public_text, TEXT_EDIT_BYTES, SNAPSHOT_BYTES, SNAPSHOT_FILES

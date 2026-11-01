@@ -260,7 +260,7 @@ def make_llm_caller(config: dict) -> Callable[[str, str], str]:
     provider/model as the parent agent. Tools are disabled for the sub-call
     so the response is plain text and one round-trip — no nested tool loops.
     """
-    from jjkingcode import providers
+    from jjkingcode.core import providers
 
     model = config.get("model", "")
 
@@ -292,7 +292,7 @@ def make_llm_caller(config: dict) -> Callable[[str, str], str]:
                 # Record usage for quota tracking and experimental budget accounting
                 session_id = sub_config.get("_session_id", "default")
                 try:
-                    from jjkingcode import quota
+                    from jjkingcode.core import quota
                     quota.record_usage(
                         session_id=session_id,
                         model=model,

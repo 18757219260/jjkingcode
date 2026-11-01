@@ -127,7 +127,7 @@ def set_auto_approve(on: bool, config: dict, *, persist: bool = True) -> None:
 
 def _save(config: dict) -> None:
     try:
-        from jjkingcode.config import save_config
+        from jjkingcode.common.config import save_config
         save_config(config)
     except Exception:
         pass   # a failed write only costs persistence, not the grant

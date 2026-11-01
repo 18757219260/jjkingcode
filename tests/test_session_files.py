@@ -11,8 +11,9 @@ from fastapi.testclient import TestClient
 
 from test_fastapi_web import web_app, register, new_session
 from test_web_uploads import create, send_all, finish
-from jjkingcode import agent, tool_registry
-from jjkingcode.media import MediaError
+from jjkingcode.core import agent
+from jjkingcode.tools import registry as tool_registry
+from jjkingcode.common.media import MediaError
 from jjkingcode.web.uploads import CHUNK_BYTES
 from jjkingcode.web import api, db
 from jjkingcode.web.protocol import FileReference

@@ -209,7 +209,7 @@ def _render_env_block(config: dict | None = None) -> str:
 
 def _render_plan_fragment(config: dict) -> str:
     """Load the plan-mode fragment and fill in {plan_file}."""
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     plan_file = runtime.get_ctx(config).plan_file or ""
     template = load_fragment("plan")
     return template.format(plan_file=plan_file)
@@ -217,7 +217,7 @@ def _render_plan_fragment(config: dict) -> str:
 
 def _render_active_tool_surface(config: dict) -> str:
     """Describe exactly the profile-filtered tools executable this turn."""
-    from jjkingcode.tool_registry import (
+    from jjkingcode.tools.registry import (
         get_profile_tool_names,
         normalize_tool_profile,
     )
@@ -232,11 +232,11 @@ def _render_active_tool_surface(config: dict) -> str:
     names = config.get("_active_tool_names")
     if names is None:
         names = get_profile_tool_names(profile, disabled)
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     sctx = runtime.get_ctx(config) if isinstance(config, dict) else None
     is_web_turn = getattr(sctx, "in_web_turn", False) or (isinstance(config, dict) and (config.get("_in_web_turn") or config.get("_command_surface") == "web"))
     if is_web_turn or profile in ("agriculture", "agri") or (isinstance(config, dict) and config.get("domain") == "agri"):
-        from jjkingcode.tool_registry import is_terminal_tool
+        from jjkingcode.tools.registry import is_terminal_tool
         names = frozenset(n for n in names if not is_terminal_tool(n))
     visible = ", ".join(f"`{name}`" for name in sorted(names)) or "(none)"
     planning_hint = ""
@@ -290,7 +290,7 @@ def build_system_prompt(config: dict | None = None) -> str:
         5. Plan-mode fragment (if ``permission_mode == "plan"``)
     """
     # Resolve provider lazily to avoid circular imports at module load.
-    from jjkingcode.providers import detect_provider
+    from jjkingcode.core.providers import detect_provider
 
     cfg = config or {}
     model_id = cfg.get("model", "")

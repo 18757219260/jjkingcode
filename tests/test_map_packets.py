@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from test_session_files import file_app, wait_chat
 from test_fastapi_web import web_app, register, new_session
-from jjkingcode import agent
+from jjkingcode.core import agent
 from jjkingcode.web import api, db
 from jjkingcode.web.map_packets import MapPackets
 from jjkingcode.web.map_protocol import MapPacketCreate, canonical_map_json

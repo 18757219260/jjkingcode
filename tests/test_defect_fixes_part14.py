@@ -22,12 +22,12 @@ from pathlib import Path
 from unittest.mock import MagicMock
 import pytest
 
-from jjkingcode.tool_registry import execute_tool, get_tool
+from jjkingcode.tools.registry import execute_tool, get_tool
 from jjkingcode.tools.security import scoped_file_params, _is_secret_path, _check_path_allowed
 from jjkingcode.tools import _read_with_overflow_check
 from jjkingcode.tools.artifacts import _publish_artifact
 from jjkingcode.tools.files import _read_image
-from jjkingcode import runtime
+from jjkingcode.core import runtime
 
 
 # ── Defect 1: scoped_file_params & security in standard CLI ───────────────────
@@ -143,7 +143,7 @@ def test_read_image_handles_geotiff_without_crashing(tmp_path, monkeypatch):
     test_tiff = tmp_path / "corrupted.tif"
     test_tiff.write_bytes(b"invalid_corrupt_data")
 
-    from jjkingcode.media import MediaError
+    from jjkingcode.common.media import MediaError
     def failing_normalize(data, **kwargs):
         raise MediaError("图片格式不支持或超过2000万像素", code="invalid_image")
 
@@ -174,7 +174,7 @@ def test_read_image_rescales_16bit_geotiff_raster_for_vision(tmp_path, monkeypat
     img.save(tiff_path, format="TIFF")
 
     # Force normalize_image to raise MediaError to trigger the flexible fallback
-    from jjkingcode.media import MediaError
+    from jjkingcode.common.media import MediaError
     def failing_normalize(data, **kwargs):
         raise MediaError("图片格式不支持", code="invalid_image")
 

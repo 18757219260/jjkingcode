@@ -11,7 +11,8 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from jjkingcode import agent, tool_registry
+from jjkingcode.core import agent
+from jjkingcode.tools import registry as tool_registry
 from jjkingcode.web import api, auth, db
 from jjkingcode.web.asgi import create_app
 from jjkingcode.web.protocol import SERVER_EVENT, parse_client_message

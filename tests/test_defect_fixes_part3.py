@@ -11,7 +11,7 @@ import pytest
 from jjkingcode.web import auth
 from jjkingcode.web import db
 from jjkingcode.web.api import ChatSession, create_chat_session, _API_KEY_CONFIG_MAP
-from jjkingcode import runtime
+from jjkingcode.core import runtime
 
 
 # ── 1. Bug 1: Hydration of AgentState messages from SQLite ────────────────────
@@ -123,9 +123,9 @@ def test_update_config_isolates_api_keys_per_user(tmp_path, monkeypatch):
     global_cfg_file = tmp_path / "global_config.json"
     global_cfg_file.write_text("{}", encoding="utf-8")
 
-    monkeypatch.setattr("jjkingcode.config.CONFIG_FILE", global_cfg_file)
-    monkeypatch.setattr("jjkingcode.config.load_config", lambda: json.loads(global_cfg_file.read_text()))
-    monkeypatch.setattr("jjkingcode.config.save_config", lambda d: global_cfg_file.write_text(json.dumps(d)))
+    monkeypatch.setattr("jjkingcode.common.config.CONFIG_FILE", global_cfg_file)
+    monkeypatch.setattr("jjkingcode.common.config.load_config", lambda: json.loads(global_cfg_file.read_text()))
+    monkeypatch.setattr("jjkingcode.common.config.save_config", lambda d: global_cfg_file.write_text(json.dumps(d)))
 
     sess = ChatSession(base_config={}, user_id=101)
     sess.update_config({"qwen_api_key": "user_101_qwen_key"})

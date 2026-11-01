@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from jjkingcode import providers
-from jjkingcode.compaction import get_context_limit
+from jjkingcode.core import providers
+from jjkingcode.core.compaction import get_context_limit
 
 
 @pytest.fixture
@@ -100,7 +100,7 @@ def test_existing_zhipu_model_aliases_and_context_are_preserved(model):
 
 
 def test_existing_deployer_key_fallback_and_precedence_are_preserved(tmp_path, monkeypatch):
-    from jjkingcode import config
+    from jjkingcode.common import config
 
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"config_version": 2, "zhipu_api_key": "fixture-disk-key"}))
@@ -113,7 +113,7 @@ def test_existing_deployer_key_fallback_and_precedence_are_preserved(tmp_path, m
 
 
 def test_snip_old_tool_results_preserves_full_recent_turns():
-    from jjkingcode.compaction import snip_old_tool_results
+    from jjkingcode.core.compaction import snip_old_tool_results
 
     messages = [
         {"role": "user", "content": "question 1"},
@@ -140,7 +140,7 @@ def test_snip_old_tool_results_preserves_full_recent_turns():
 
 
 def test_snip_old_tool_results_supports_anthropic_format():
-    from jjkingcode.compaction import snip_old_tool_results
+    from jjkingcode.core.compaction import snip_old_tool_results
 
     messages = [
         {"role": "user", "content": "question 1"},
@@ -161,4 +161,3 @@ def test_snip_old_tool_results_supports_anthropic_format():
 
     # Recent turn tool_result u2 should remain intact
     assert messages[4]["content"][0]["content"] == "Y" * 3000
-

@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import pytest
 
 from agri_structed.field_state import event_path
-from jjkingcode import agent, runtime, tool_registry
+from jjkingcode.core import agent
+from jjkingcode.core import runtime
+from jjkingcode.tools import registry as tool_registry
 from jjkingcode.skill import loader, tools as skill_tools
 from jjkingcode.web import agri_routes
 

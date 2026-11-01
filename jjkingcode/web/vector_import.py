@@ -2,7 +2,7 @@
 import base64
 import hashlib
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .artifact_preview import validate_geojson
 from .gis_runtime import run_gis_worker
 from .session_files import SessionFiles

@@ -5,7 +5,7 @@ Falls back gracefully when not installed.
 """
 from __future__ import annotations
 
-from jjkingcode.tool_registry import ToolDef, register_tool
+from jjkingcode.tools.registry import ToolDef, register_tool
 
 _INSTALL_HINT = (
     "Browser tool requires playwright. Install with:\n"
@@ -40,8 +40,8 @@ def _web_browse(params: dict, config: dict) -> str:
                 import base64
                 import time
                 from pathlib import Path
-                from jjkingcode import runtime
-                from jjkingcode.config import CONFIG_DIR
+                from jjkingcode.core import runtime
+                from jjkingcode.common.config import CONFIG_DIR
 
                 screenshot = page.screenshot(full_page=False)
                 b64 = base64.b64encode(screenshot).decode()

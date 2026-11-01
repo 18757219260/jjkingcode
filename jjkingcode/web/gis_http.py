@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .gis_providers import TILE_MAX_BYTES, tile_target
 from .search_provider import SEARCH_MAX_BYTES, search_target, validate_search
 from .amap_proxy import AMAP_MAX_BYTES, amap_target, validate_amap

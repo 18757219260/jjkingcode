@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web.gis_http import fetch_pinned_amap, fetch_pinned_search, fetch_pinned_tile
 
 

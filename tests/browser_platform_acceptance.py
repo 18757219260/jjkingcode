@@ -67,8 +67,9 @@ def serve(port: int, home: Path, *, dist_dir: Path | None = None):
         return connect(sock, address)
 
     socket.socket.connect = local_connect
-    from jjkingcode import agent, config as config_module
-    from jjkingcode.providers import AssistantTurn, TextChunk
+    from jjkingcode.core import agent
+    from jjkingcode.common import config as config_module
+    from jjkingcode.core.providers import AssistantTurn, TextChunk
     original_config = config_module.load_config
 
     def configuration(*args, **kwargs):

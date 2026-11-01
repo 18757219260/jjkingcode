@@ -12,7 +12,7 @@ import threading
 import pytest
 from fastapi.testclient import TestClient
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import db
 from jjkingcode.web.gis_cache import GisCache, cache_lifetime, _RESERVATION
 from jjkingcode.web.gis_http import _PinnedHTTPSConnection, fetch_pinned_tile, fetch_tile, public_addresses, validate_tile

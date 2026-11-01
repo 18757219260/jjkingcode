@@ -18,8 +18,8 @@ import pytest
 
 from jjkingcode.prompts import pick_base_prompt, load_fragment
 from jjkingcode.prompts.select import _family_overlay_for_model, clear_cache
-from jjkingcode import context
-from jjkingcode import tool_registry
+from jjkingcode.common import context
+from jjkingcode.tools import registry as tool_registry
 
 
 @pytest.fixture(autouse=True)
@@ -100,7 +100,7 @@ def test_openai_reasoning_overlay_no_verbatim_duplication_with_default():
 def test_web_and_agri_sessions_suppress_tmux():
     """Web turns and agricultural profiles must not include tmux tools or tmux fragment in system prompt."""
     import jjkingcode.tools  # noqa: F401 - ensures extension modules are registered
-    from jjkingcode import tmux_tools
+    from jjkingcode.tools import tmux as tmux_tools
     tmux_tools.register_tmux_tools()
 
     cfg_web = {"_in_web_turn": True, "tool_profile": "full"}

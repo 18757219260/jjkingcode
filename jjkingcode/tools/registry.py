@@ -295,7 +295,7 @@ def get_profile_tool_names(
 def _effective_output_cap(config: Dict[str, Any], max_output: int) -> int:
     """Keep an individual tool result below model-context safety limits."""
     try:
-        from jjkingcode.compaction import get_context_limit
+        from jjkingcode.core.compaction import get_context_limit
         model = config.get("model", "") if config else ""
         # Pass config so a user-set context_window and the custom endpoint's
         # own per-model limit apply; without it a custom model falls back to

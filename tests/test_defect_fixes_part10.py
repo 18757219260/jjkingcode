@@ -14,7 +14,7 @@ import time
 from unittest.mock import MagicMock, patch
 import pytest
 
-from jjkingcode import runtime
+from jjkingcode.core import runtime
 from jjkingcode.daemon.client import call_rpc
 from jjkingcode.optional import proactive
 from test_fastapi_web import web_app, register, new_session
@@ -166,4 +166,3 @@ def test_tickle_daemon_calls_rpc_when_daemon_running():
          patch.object(proactive, "_proactive_rpc") as mock_rpc:
         proactive.tickle_daemon()
         mock_rpc.assert_called_once_with("proactive.tickle")
-

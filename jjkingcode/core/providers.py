@@ -660,7 +660,7 @@ def dynamic_cap_max_tokens(
     should already have fired; returning a tiny floor lets the API call surface
     a clear error rather than silently sending an oversized request.
     """
-    from jjkingcode import compaction  # local import: compaction imports providers, avoid cycle
+    from jjkingcode.core import compaction  # local import: compaction imports providers, avoid cycle
     msg_tok = compaction.estimate_tokens(messages or [])
     sys_tok = 0
     if isinstance(system, str):
@@ -742,7 +742,7 @@ def get_api_key(provider_name: str, config: dict) -> str:
             return val
     # 3. Fallback: check ~/.jjkingcode/config.json
     try:
-        from jjkingcode.config import load_config
+        from jjkingcode.common.config import load_config
         disk_cfg = load_config()
         disk_key = disk_cfg.get(f"{provider_name}_api_key", "")
         if disk_key:
@@ -1505,7 +1505,7 @@ def stream_anthropic(
                 if (attempt_idx == 0 and len(attempts) > 1 and not yielded
                         and _is_cache_control_rejection(e)):
                     _cache_control_disabled.add(base_url)
-                    from jjkingcode import logging_utils as _log
+                    from jjkingcode.common import logging_utils as _log
                     _log.warn("prompt_cache_rejected",
                               endpoint=base_url,
                               error=str(e)[:200])
@@ -2081,8 +2081,8 @@ def stream(
       - Circuit breaker: fails fast when a provider has repeated errors.
       - Structured logging: logs api_call_start / api_call_done / api_call_error.
     """
-    from jjkingcode import logging_utils as _log
-    from jjkingcode import circuit_breaker as _cb
+    from jjkingcode.common import logging_utils as _log
+    from jjkingcode.core import circuit_breaker as _cb
 
     provider_name = detect_provider(model)
     model_name    = bare_model(model)

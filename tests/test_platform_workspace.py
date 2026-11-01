@@ -7,8 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from jjkingcode import runtime
-from jjkingcode.media import MediaError
+from jjkingcode.core import runtime
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import db, artifact_preview
 from jjkingcode.web.workspace import Workspace
 

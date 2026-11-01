@@ -9,7 +9,9 @@ import uuid
 
 import pytest
 
-from jjkingcode import agent, runtime, tool_registry
+from jjkingcode.core import agent
+from jjkingcode.core import runtime
+from jjkingcode.tools import registry as tool_registry
 from jjkingcode.tools import execute_tool
 from jjkingcode.web import api, attachment_routes, db
 from jjkingcode.web.attachments import AttachmentStore

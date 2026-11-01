@@ -9,7 +9,7 @@ Registers the following tools into the central tool_registry:
 """
 from __future__ import annotations
 
-from jjkingcode.tool_registry import ToolDef, register_tool
+from jjkingcode.tools.registry import ToolDef, register_tool
 from .subagent import SubAgentManager, get_agent_definition, load_agent_definitions
 
 
@@ -27,7 +27,7 @@ def get_agent_manager(config: dict | None = None) -> SubAgentManager:
             max_concurrent = int(config.get("max_concurrent_agents", 3))
         else:
             try:
-                from jjkingcode.config import DEFAULTS
+                from jjkingcode.common.config import DEFAULTS
                 max_depth = int(DEFAULTS.get("max_agent_depth", 3))
                 max_concurrent = int(DEFAULTS.get("max_concurrent_agents", 3))
             except Exception:
@@ -76,7 +76,7 @@ def _agent_tool(params: dict, config: dict) -> str:
                 "Use ListAgentTypes to see available types."
             )
 
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     parent_state = config.get("_parent_state") or runtime.get_ctx(config).agent_state
 
     task = mgr.spawn(

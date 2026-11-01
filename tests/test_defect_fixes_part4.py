@@ -4,8 +4,8 @@ import threading
 from unittest.mock import MagicMock, patch
 import pytest
 
-from jjkingcode import bootstrap
-from jjkingcode.agent_runner import AgentRunner
+from jjkingcode.common import bootstrap
+from jjkingcode.core.agent_runner import AgentRunner
 from jjkingcode.checkpoint import hooks
 
 
@@ -14,7 +14,7 @@ def test_bootstrap_is_truly_idempotent(monkeypatch):
     bootstrap._bootstrapped = False
 
     log_mock = MagicMock()
-    monkeypatch.setattr("jjkingcode.logging_utils.configure_from_config", log_mock)
+    monkeypatch.setattr("jjkingcode.common.logging_utils.configure_from_config", log_mock)
 
     cfg = {"model": "test/model"}
     bootstrap.bootstrap(cfg)
@@ -48,7 +48,7 @@ def test_agent_runner_passes_cancel_check(monkeypatch, tmp_path):
         runner.stop()
         yield MagicMock()
 
-    monkeypatch.setattr("jjkingcode.agent.run", fake_run)
+    monkeypatch.setattr("jjkingcode.core.agent.run", fake_run)
 
     runner._run_loop()
 
@@ -83,8 +83,8 @@ def test_checkpoint_hooks_session_isolation(tmp_path, monkeypatch):
 
 def test_tmux_tools_registered_when_available(monkeypatch):
     """Tmux tools must register into the central tool registry when tmux binary is present."""
-    from jjkingcode import tmux_tools
-    from jjkingcode.tool_registry import get_tool
+    from jjkingcode.tools import tmux as tmux_tools
+    from jjkingcode.tools.registry import get_tool
 
     monkeypatch.setattr(tmux_tools, "tmux_available", lambda: True)
     count = tmux_tools.register_tmux_tools()
@@ -97,7 +97,7 @@ def test_tmux_tools_registered_when_available(monkeypatch):
 def test_tools_extension_modules_includes_tmux():
     """jjkingcode.tools must include jjkingcode.tmux_tools in _EXTENSION_MODULES."""
     from jjkingcode.tools import _EXTENSION_MODULES
-    assert "jjkingcode.tmux_tools" in _EXTENSION_MODULES
+    assert "jjkingcode.tools.tmux" in _EXTENSION_MODULES
 
 
 def test_dead_code_modules_removed():
@@ -105,4 +105,3 @@ def test_dead_code_modules_removed():
     import importlib
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module("jjkingcode.cloudsave")
-

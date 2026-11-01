@@ -70,7 +70,7 @@ class PluginManifest:
             text = md_file.read_text(encoding="utf-8")
         except Exception:
             return None
-        from jjkingcode.frontmatter import parse_frontmatter
+        from jjkingcode.common.frontmatter import parse_frontmatter
         data, _ = parse_frontmatter(text)
         if isinstance(data, dict) and data:
             return cls.from_dict(data)

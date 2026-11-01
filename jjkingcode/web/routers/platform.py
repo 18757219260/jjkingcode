@@ -6,8 +6,8 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
-from jjkingcode.config import load_config
-from jjkingcode.media import MediaError
+from jjkingcode.common.config import load_config
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import agri_routes, attachment_routes, platform_routes
 from jjkingcode.web.api import get_chat_session
 from jjkingcode.web.responses import RouteResponse

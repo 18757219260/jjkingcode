@@ -35,7 +35,7 @@ DEFAULT_FILENAME = "daemon.json"
 
 def get_default_path() -> Path:
     """Default discovery-file location: ``~/.jjkingcode/daemon.json``."""
-    from jjkingcode.config import CONFIG_DIR
+    from jjkingcode.common.config import CONFIG_DIR
     return CONFIG_DIR / DEFAULT_FILENAME
 
 

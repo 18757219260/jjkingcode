@@ -71,8 +71,9 @@ def serve(port: int, home: Path, *, dist_dir: Path | None = None) -> None:
         return connect(sock, address)
 
     socket.socket.connect = local_connect
-    from jjkingcode import agent, config as config_module
-    from jjkingcode.providers import AssistantTurn, TextChunk
+    from jjkingcode.core import agent
+    from jjkingcode.common import config as config_module
+    from jjkingcode.core.providers import AssistantTurn, TextChunk
     from jjkingcode.skill.loader import load_skills
     from jjkingcode.voice import qwen_asr
 

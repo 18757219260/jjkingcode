@@ -9,7 +9,7 @@ import shlex
 import shutil
 import sys
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 
 _KEY = re.compile(r"^[A-Za-z0-9_-]{8,128}$")

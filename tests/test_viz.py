@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from test_session_files import file_app, ended_run, upload_data
 from test_fastapi_web import web_app, register, new_session
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import db
 from jjkingcode.web.viz_service import VizService, parse_viz
 

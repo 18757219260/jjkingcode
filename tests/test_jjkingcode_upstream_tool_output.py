@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from jjkingcode.tool_registry import (ToolDef, clear_registry, clear_tool_cache,
+from jjkingcode.tools.registry import (ToolDef, clear_registry, clear_tool_cache,
                                         execute_tool, get_all_tools, register_tool)
 
 
@@ -32,8 +32,8 @@ def test_tool_result_obeys_session_context_window(output_tool, window, expected)
 
 
 def test_tool_result_uses_selected_custom_model_not_endpoint_minimum(output_tool, tmp_path, monkeypatch):
-    from jjkingcode import providers
-    from jjkingcode.compaction import get_context_limit
+    from jjkingcode.core import providers
+    from jjkingcode.core.compaction import get_context_limit
 
     monkeypatch.setitem(providers.PROVIDERS, "custom", dict(providers.PROVIDERS["custom"]))
 

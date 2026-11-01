@@ -34,7 +34,8 @@ def serve(port, home, *, stream_provider=None, dist_dir=None):
         return connect(sock, address)
 
     socket.socket.connect = local_connect
-    from jjkingcode import agent, config as config_module
+    from jjkingcode.core import agent
+    from jjkingcode.common import config as config_module
     original = config_module.load_config
 
     def config(*args, **kwargs):

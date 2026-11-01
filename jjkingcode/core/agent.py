@@ -7,18 +7,18 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Generator
 
-from jjkingcode.tool_registry import (
+from jjkingcode.tools.registry import (
     get_tool_schemas,
     normalize_tool_profile,
 )
 from jjkingcode.tools import execute_tool
 from jjkingcode import tools as _tools_init  # ensure built-in tools are registered on import
-from jjkingcode.providers import stream, AssistantTurn, TextChunk, ThinkingChunk, detect_provider, nim_next_model
-from jjkingcode.compaction import maybe_compact, estimate_tokens, get_context_limit, compact_messages, sanitize_history
-from jjkingcode import logging_utils as _log
-from jjkingcode import quota as _quota
-from jjkingcode.circuit_breaker import CircuitOpenError as _CircuitOpenError
-from jjkingcode import runtime
+from jjkingcode.core.providers import stream, AssistantTurn, TextChunk, ThinkingChunk, detect_provider, nim_next_model
+from jjkingcode.core.compaction import maybe_compact, estimate_tokens, get_context_limit, compact_messages, sanitize_history
+from jjkingcode.common import logging_utils as _log
+from jjkingcode.core import quota as _quota
+from jjkingcode.core.circuit_breaker import CircuitOpenError as _CircuitOpenError
+from jjkingcode.core import runtime
 
 # ── Re-export event types (used by jjkingcode.py) ────────────────────────
 __all__ = [
@@ -215,7 +215,7 @@ def run(
             active_tool_schemas = [schema for schema in active_tool_schemas if schema["name"] in allowed_names]
         is_web_turn = getattr(sctx, "in_web_turn", False) or config.get("_in_web_turn") or config.get("_command_surface") == "web"
         if is_web_turn or active_profile in ("agriculture", "agri") or config.get("domain") == "agri":
-            from jjkingcode.tool_registry import is_terminal_tool
+            from jjkingcode.tools.registry import is_terminal_tool
             active_tool_schemas = [schema for schema in active_tool_schemas if not is_terminal_tool(schema["name"])]
         active_tool_names = frozenset(schema["name"] for schema in active_tool_schemas)
         config = {
@@ -233,8 +233,8 @@ def run(
         if any(config.get(k) for k in ("session_token_budget", "session_cost_budget",
                                        "daily_token_budget", "daily_cost_budget")):
             try:
-                from jjkingcode.compaction import estimate_tokens as _est_tok
-                from jjkingcode.providers import calc_cost as _calc_cost
+                from jjkingcode.core.compaction import estimate_tokens as _est_tok
+                from jjkingcode.core.providers import calc_cost as _calc_cost
                 _proj_tokens = (_est_tok(state.messages)
                                 + _est_tok([{"role": "system", "content": system_prompt}]))
                 _proj_cost = _calc_cost(config["model"], _proj_tokens, 0)
@@ -247,7 +247,7 @@ def run(
                 # is_prompt_cache_active mirrors what stream_anthropic will
                 # really send: once a proxy rejection disables the endpoint,
                 # requests go out raw and the premium must not be reserved.
-                from jjkingcode.providers import is_prompt_cache_active as _pc_active
+                from jjkingcode.core.providers import is_prompt_cache_active as _pc_active
                 if (_pc_active(config)
                         and detect_provider(config.get("model", "")) == "anthropic"):
                     _proj_cost *= 1.25
@@ -310,7 +310,7 @@ def run(
                 return  # circuit manages its own cooldown — don't retry
 
             except Exception as e:
-                from jjkingcode.error_classifier import classify as _classify_err, ErrorCategory as _ErrCat
+                from jjkingcode.tools.error_classifier import classify as _classify_err, ErrorCategory as _ErrCat
                 cerr = _classify_err(e)
 
                 # NIM 429 cascade: swap to the next free-tier model before
@@ -509,7 +509,7 @@ def run(
                 _readonly_sigs_seen.add(_ro_sig)
 
         # A possible human-input request is an execution-order barrier.
-        from jjkingcode.tool_registry import get_tool as _get_tool
+        from jjkingcode.tools.registry import get_tool as _get_tool
         input_barrier = any(
             definition is not None and definition.may_request_input
             for definition in (_get_tool(tc["name"]) for tc in tool_calls)
@@ -619,7 +619,7 @@ def run(
                             should_fanout, fanout_summarize, make_llm_caller,
                             fanout_notice,
                         )
-                        from jjkingcode.compaction import get_context_limit
+                        from jjkingcode.core.compaction import get_context_limit
                         _ctx = get_context_limit(config.get("model", ""), config)
                         if should_fanout(tc["name"], result, _ctx, config):
                             # Find last user message for query focus
@@ -727,7 +727,7 @@ def _tool_is_read_only(name: str) -> bool:
     third-party) default to False and still prompt.
     """
     try:
-        from jjkingcode.tool_registry import get_tool
+        from jjkingcode.tools.registry import get_tool
         tdef = get_tool(name)
         return bool(tdef and tdef.read_only)
     except Exception:
@@ -823,7 +823,7 @@ def _session_approved(tc: dict, config: dict) -> bool:
         sig = _permission_signature(tc)
     except Exception:
         return False
-    from jjkingcode.permissions import is_always_allowed
+    from jjkingcode.tools.permissions import is_always_allowed
     if is_always_allowed(sig, config):
         return True
     try:
@@ -836,7 +836,7 @@ def _check_permission(tc: dict, config: dict) -> bool:
     """Return True if operation is auto-approved (no need to ask user)."""
     perm_mode = config.get("permission_mode", "auto")
     name = tc["name"]
-    from jjkingcode.tool_registry import get_tool
+    from jjkingcode.tools.registry import get_tool
     definition = get_tool(name)
     if definition and definition.requires_confirmation:
         return False
@@ -870,7 +870,7 @@ def _check_permission(tc: dict, config: dict) -> bool:
     # without approval stops. Deliberately checked *after* manual/plan so an
     # explicit "ask me everything" mode still wins, and it never reaches the
     # Bash hard-denylist, which refuses host-destroying commands regardless.
-    from jjkingcode.permissions import auto_approve_on
+    from jjkingcode.tools.permissions import auto_approve_on
     if auto_approve_on(config):
         return True
 
@@ -902,7 +902,7 @@ def _check_permission(tc: dict, config: dict) -> bool:
 def _permission_desc(tc: dict, config: dict | None = None) -> str:
     name = tc["name"]
     inp  = tc["input"]
-    from jjkingcode.tool_registry import get_tool
+    from jjkingcode.tools.registry import get_tool
     definition = get_tool(name)
     if definition and definition.confirmation_description:
         return definition.confirmation_description(inp, config or {})
@@ -939,7 +939,7 @@ def _execute_approved_tool(tc: dict, config: dict, event_id: str, permitted: boo
     cancel = config.get("_cancel_check")
     if callable(cancel) and cancel():
         return "Denied: operation cancelled before execution"
-    from jjkingcode.tool_registry import get_tool
+    from jjkingcode.tools.registry import get_tool
     tool_config = {**config, "_tool_call_id": event_id, "_active_tool_names": active_names,
                    "_model_tool_call_id": tc["id"],
                    "_model_tool_path": [*(config.get("_model_tool_path") or []), tc["id"]]}
@@ -980,12 +980,12 @@ def _force_compact(state: AgentState, config: dict) -> bool:
     before = estimate_tokens(state.messages)
     if before <= 0:
         return False
-    from jjkingcode.compaction import snip_old_tool_results
+    from jjkingcode.core.compaction import snip_old_tool_results
     snip_old_tool_results(state.messages, max_chars=1000, preserve_last_n_turns=3)
     if estimate_tokens(state.messages) < limit * 0.9:
         return True
     state.messages = compact_messages(state.messages, config)
-    from jjkingcode.compaction import _restore_plan_context
+    from jjkingcode.core.compaction import _restore_plan_context
     state.messages.extend(_restore_plan_context(config))
     after = estimate_tokens(state.messages)
     return after < before

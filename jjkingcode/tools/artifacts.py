@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import json
 
-from jjkingcode.media import MediaError
-from jjkingcode.tool_registry import ToolDef, register_tool
+from jjkingcode.common.media import MediaError
+from jjkingcode.tools.registry import ToolDef, register_tool
 
 
 def _publish_artifact(params: dict, config: dict) -> str:

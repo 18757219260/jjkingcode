@@ -66,7 +66,7 @@ class DaemonState:
         self.rpc = RpcRegistry()
         register_methods(self.rpc, self.permissions)
         from . import system_methods, agent_methods, session_methods
-        from jjkingcode.features import feature_enabled
+        from jjkingcode.common.features import feature_enabled
         system_methods.register(self.rpc, self)
         agent_methods.register(self.rpc, self)
         if feature_enabled(self.config, "proactive"):
@@ -137,7 +137,7 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
 
     def _serve_health(self, path: str) -> None:
         try:
-            from jjkingcode import health as _health
+            from jjkingcode.common import health as _health
             payload = _health.payload_for(path, self.state.config)
         except Exception:
             payload = {"status": "ok"}

@@ -11,7 +11,7 @@ import sys
 from unittest.mock import MagicMock, patch
 import pytest
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.voice import stt, keyterms, qwen_asr
 
 

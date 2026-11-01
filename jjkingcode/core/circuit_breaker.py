@@ -72,12 +72,12 @@ class CircuitBreaker:
             self._failure_times.clear()
             self._opened_at = None
         if was_open:
-            from jjkingcode import logging_utils as _log
+            from jjkingcode.common import logging_utils as _log
             _log.info("circuit_closed", provider=self.provider)
 
     def record_failure(self) -> None:
         """Call after a provider exception."""
-        from jjkingcode import logging_utils as _log
+        from jjkingcode.common import logging_utils as _log
         with self._lock:
             now = time.monotonic()
             self._failure_times.append(now)

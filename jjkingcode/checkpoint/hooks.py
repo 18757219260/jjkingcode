@@ -73,7 +73,7 @@ def install_hooks() -> None:
         return
     _hooks_installed = True
 
-    from jjkingcode.tool_registry import get_tool
+    from jjkingcode.tools.registry import get_tool
 
     # Hook Write
     write_tool = get_tool("Write")

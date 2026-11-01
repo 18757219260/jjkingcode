@@ -5,7 +5,7 @@ import threading
 import time
 import uuid
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .gis_cache import cache_lifetime
 from .gis_http import fetch_search
 from .search_protocol import MapSearchInfo, MapSearchRequest, MapSearchResult

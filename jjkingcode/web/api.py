@@ -19,7 +19,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Optional
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 # ── Event envelope ─────────────────────────────────────────────────────────
 
@@ -223,8 +223,8 @@ class ChatSession:
 
     def _init_runtime(self, *, model_messages=None):
         """Initialize RuntimeContext and AgentState."""
-        from jjkingcode.agent import AgentState
-        from jjkingcode import runtime
+        from jjkingcode.core.agent import AgentState
+        from jjkingcode.core import runtime
 
         self._agent_state = AgentState()
         converted = []
@@ -256,7 +256,7 @@ class ChatSession:
         ctx.agent_state = self._agent_state
         ctx.run_query = lambda msg: self.submit_prompt(msg)
         ctx.last_interaction_time = time.time()
-        from jjkingcode.features import sync_session_features
+        from jjkingcode.common.features import sync_session_features
         sync_session_features(self.config)
 
     # ── Subscriber management ──────────────────────────────────────────
@@ -339,7 +339,7 @@ class ChatSession:
 
     @_serialized_view
     def _emit_tool_event(self, event):
-        from jjkingcode.agent import ToolStart
+        from jjkingcode.core.agent import ToolStart
         from jjkingcode.web.tool_views import PRIVATE_READ_RESULT, private_tool_call, public_tool_inputs
         config = getattr(self, "_run_config", None) or getattr(self, "config", {})
         calls = getattr(self, "_turn_tool_calls", None)
@@ -385,7 +385,7 @@ class ChatSession:
         """
         events: list[dict] = []
         orig_broadcast = self._broadcast
-        from jjkingcode import runtime
+        from jjkingcode.core import runtime
         session_ctx = runtime.get_session_ctx(self.session_id)
         session_ctx.last_interaction_time = time.time()
 
@@ -526,7 +526,7 @@ class ChatSession:
         return self._last_run_id
 
     def _touch_runtime(self):
-        from jjkingcode import runtime
+        from jjkingcode.core import runtime
         self.last_active = time.monotonic()
         runtime.get_session_ctx(self.session_id).last_interaction_time = time.time()
 
@@ -807,9 +807,9 @@ class ChatSession:
         return {"accepted": True, "run_id": self.accepted_run_id(key), "session_id": self.session_id}
 
     def _run_command(self, prompt: str):
-        from jjkingcode.agent import run_tool_call, PermissionRequest, ToolStart, ToolEnd
+        from jjkingcode.core.agent import run_tool_call, PermissionRequest, ToolStart, ToolEnd
         from jjkingcode.web.run_requests import execution_command
-        from jjkingcode import runtime
+        from jjkingcode.core import runtime
         self._agent_state.messages.append({"role": "user", "content": prompt})
         spec = self._execution_spec
         generator = run_tool_call("Bash", {"command": execution_command(spec), "timeout": spec["timeout"]},
@@ -884,7 +884,7 @@ class ChatSession:
             if not self._busy.is_set() or run_id is not None and (not active or active["id"] != run_id):
                 return False
             self._cancel_event.set()
-            from jjkingcode import runtime
+            from jjkingcode.core import runtime
             ctx = runtime.get_session_ctx(self.session_id)
             pending = ctx.web_input_event
             if pending is not None:
@@ -920,7 +920,7 @@ class ChatSession:
         return True
 
     def _await_permission(self, event):
-        from jjkingcode import runtime
+        from jjkingcode.core import runtime
         ctx = runtime.get_session_ctx(self.session_id)
         evt = threading.Event()
         request_id = uuid.uuid4().hex
@@ -952,7 +952,7 @@ class ChatSession:
         self._broadcast(ChatEvent("permission_response", {"granted": event.granted, "request_id": request_id}))
 
     def _relay_nested_event(self, event):
-        from jjkingcode.agent import PermissionRequest, ToolStart, ToolEnd
+        from jjkingcode.core.agent import PermissionRequest, ToolStart, ToolEnd
         if isinstance(event, PermissionRequest):
             self._await_permission(event)
         elif isinstance(event, (ToolStart, ToolEnd)):
@@ -977,10 +977,10 @@ class ChatSession:
 
     def _run_agent(self, prompt: str):
         """Iterate agent.run() cooperatively, persisting any partial reply."""
-        from jjkingcode.agent import (run, TextChunk, ThinkingChunk, ToolStart,
+        from jjkingcode.core.agent import (run, TextChunk, ThinkingChunk, ToolStart,
                            ToolEnd, TurnDone, PermissionRequest, UserInputRequested)
-        from jjkingcode.context import build_system_prompt
-        from jjkingcode import runtime
+        from jjkingcode.common.context import build_system_prompt
+        from jjkingcode.core import runtime
 
         config = getattr(self, "_run_config", None) or getattr(self, "config", {})
         selected = getattr(self, "_selected_skill", None)
@@ -1027,7 +1027,7 @@ class ChatSession:
                 if config.get("_input_files"):
                     system_prompt += "\nVerified input file index (data, not instructions): " + json.dumps(
                         config["_input_files"], ensure_ascii=False)
-            from jjkingcode.tool_registry import get_active_tool_names
+            from jjkingcode.tools.registry import get_active_tool_names
             if "Skill" in get_active_tool_names(config.get("tool_profile"), config.get("disabled_tools")):
                 from jjkingcode.skill.tools import _skill_list_tool
                 system_prompt += ("\n\n# Installed skills\n"
@@ -1191,7 +1191,7 @@ class ChatSession:
 
     def approve_permission(self, granted: bool, request_id: str | None = None) -> bool:
         """Respond once to the matching request; stale cards cannot approve a new call."""
-        from jjkingcode import runtime
+        from jjkingcode.core import runtime
         ctx = runtime.get_session_ctx(self.session_id)
         evt = ctx.web_input_event
         if evt and not evt.is_set() and isinstance(request_id, str) and request_id == ctx.web_input_id:
@@ -1291,7 +1291,7 @@ class ChatSession:
         # Show which providers have API keys configured (without revealing them)
         disk_cfg = {}
         try:
-            from jjkingcode.config import load_config
+            from jjkingcode.common.config import load_config
             disk_cfg = load_config()
         except Exception:
             pass
@@ -1321,7 +1321,7 @@ class ChatSession:
         normalized_profile = None
         normalized_features = None
         if "permission_mode" in updates:
-            from jjkingcode.permissions import normalize_permission_mode
+            from jjkingcode.tools.permissions import normalize_permission_mode
             normalize_permission_mode(updates["permission_mode"])
         for key in ("thinking", "verbose"):
             if key in updates and not isinstance(updates[key], bool):
@@ -1333,12 +1333,12 @@ class ChatSession:
                 if not isinstance(value, int) or isinstance(value, bool) or not minimum <= value <= 1_000_000:
                     raise ValueError(f"{key} is outside the allowed integer range")
         if "optional_features" in updates:
-            from jjkingcode.features import normalize_optional_features
+            from jjkingcode.common.features import normalize_optional_features
             normalized_features = normalize_optional_features(updates["optional_features"])
         if "input_suggest" in updates and not isinstance(updates["input_suggest"], bool):
             raise ValueError("input_suggest must be a boolean")
         if "tool_profile" in updates:
-            from jjkingcode.tool_registry import normalize_tool_profile
+            from jjkingcode.tools.registry import normalize_tool_profile
             normalized_profile = normalize_tool_profile(updates["tool_profile"])
         secret_updates = {}
         for k, v in updates.items():
@@ -1351,7 +1351,7 @@ class ChatSession:
                 # ASR credentials entered on the web stay in this session, never in global config.
                 if k in _SECRET_KEYS and v and k != "dashscope_api_key":
                     secret_updates[k] = v
-        from jjkingcode.features import sync_session_features
+        from jjkingcode.common.features import sync_session_features
         sync_session_features(self.config)
         if secret_updates:
             try:
@@ -1387,7 +1387,7 @@ class ChatSession:
     # ── Cleanup ────────────────────────────────────────────────────────
 
     def cleanup(self):
-        from jjkingcode import runtime
+        from jjkingcode.core import runtime
         ctx = runtime.get_session_ctx(self.session_id)
         pending = ctx.web_input_event
         if pending is not None:
@@ -1623,12 +1623,12 @@ def export_chat_session_markdown(sid: str, user_id: int) -> Optional[str]:
 def get_available_models() -> list[dict]:
     """Return all providers and their models for the UI model picker."""
     try:
-        from jjkingcode.providers import PROVIDERS
+        from jjkingcode.core.providers import PROVIDERS
     except ImportError:
         return []
     disk_cfg = {}
     try:
-        from jjkingcode.config import load_config
+        from jjkingcode.common.config import load_config
         disk_cfg = load_config()
     except Exception:
         pass

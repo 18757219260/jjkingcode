@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web.attachments import AttachmentStore
 from jjkingcode.voice import qwen_asr
 from jjkingcode.tools import documents, files

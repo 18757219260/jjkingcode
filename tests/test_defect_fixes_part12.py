@@ -174,7 +174,7 @@ def test_mcp_config_integrates_plugin_mcp_servers():
 
 def test_load_plugin_tools_supports_tool_defs():
     """load_plugin_tools must be able to convert ToolDef objects from TOOL_DEFS into schemas."""
-    from jjkingcode.tool_registry import ToolDef
+    from jjkingcode.tools.registry import ToolDef
 
     mock_tool = ToolDef(
         name="crop_forecast",
@@ -206,7 +206,7 @@ def test_load_plugin_tools_supports_tool_defs():
 
 def test_unified_frontmatter_parser(tmp_path):
     """jjkingcode.frontmatter.parse_frontmatter accurately parses YAML/fallback frontmatter."""
-    from jjkingcode.frontmatter import parse_frontmatter
+    from jjkingcode.common.frontmatter import parse_frontmatter
 
     text = """---
 name: wheat-model
@@ -297,4 +297,3 @@ def test_recommend_plugins_empty_context_synthesizes_from_installed():
         assert len(recs) > 0
         rec_names = [r.name for r in recs]
         assert "crop-model-sim" in rec_names
-

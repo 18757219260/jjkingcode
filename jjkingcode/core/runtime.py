@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from jjkingcode.agent import AgentState
+    from jjkingcode.core.agent import AgentState
 
 
 @dataclass

@@ -22,7 +22,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .pcm import SAMPLE_RATE, CHANNELS, BYTES_PER_SAMPLE
 
 MAX_AUDIO_SECONDS = 900
@@ -45,7 +45,7 @@ def _audio_file_to_pcm(audio_bytes: bytes, suffix: str = ".ogg") -> bytes:
     import shutil
     import subprocess
     import wave
-    from jjkingcode.media import MediaError
+    from jjkingcode.common.media import MediaError
 
     if not audio_bytes or len(audio_bytes) > 8 * 1024 * 1024:
         raise MediaError("Audio input must be between 1 byte and 8 MB", code="invalid_audio", status=413)

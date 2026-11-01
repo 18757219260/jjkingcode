@@ -18,7 +18,7 @@ _rounds = {}
 
 
 def file_stream(model, system, messages, tool_schemas, config):
-    from jjkingcode import agent
+    from jjkingcode.core import agent
     rid = config["_web_run_id"]
     step = _rounds.get(rid, 0) + 1
     _rounds[rid] = step

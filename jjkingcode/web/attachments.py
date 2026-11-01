@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from jjkingcode.media import MediaError, MediaManager
+from jjkingcode.common.media import MediaError, MediaManager
 from jjkingcode.tools import documents, files
 from jjkingcode.voice import qwen_asr
 

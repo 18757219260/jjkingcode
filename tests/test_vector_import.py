@@ -11,7 +11,7 @@ import zipfile
 import pytest
 from fastapi.testclient import TestClient
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import db
 from jjkingcode.web.gis_runtime import gis_dependencies, run_gis_worker
 from jjkingcode.web.vector_formats import _files

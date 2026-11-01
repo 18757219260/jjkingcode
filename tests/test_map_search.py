@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import db
 from jjkingcode.web.gis_http import fetch_pinned_search, fetch_search
 from jjkingcode.web.map_search import MapSearchService

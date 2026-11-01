@@ -64,9 +64,10 @@ def serve(*, listen: str | None = None, data_dir: str | Path | None = None,
     """Run the existing daemon server; callers control whether it is started."""
     from .server import make_tcp_server, make_unix_server
     from . import schema
-    from jjkingcode import VERSION, health
-    from jjkingcode.bootstrap import bootstrap
-    from jjkingcode.features import feature_enabled
+    from jjkingcode import VERSION
+    from jjkingcode.common import health
+    from jjkingcode.common.bootstrap import bootstrap
+    from jjkingcode.common.features import feature_enabled
 
     transport, address = parse_listen(listen or f"unix://{DEFAULT_UNIX_SOCKET}")
     if transport == "unix" and os.name == "nt":
@@ -78,7 +79,7 @@ def serve(*, listen: str | None = None, data_dir: str | Path | None = None,
         logger.error("daemon already running", extra={"pid": existing})
         return 1
     if config is None:
-        from jjkingcode.config import load_config
+        from jjkingcode.common.config import load_config
         config = load_config()
     else:
         config = dict(config)

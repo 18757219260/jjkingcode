@@ -11,7 +11,7 @@ import csv
 import io
 from pathlib import Path
 
-from jjkingcode.tool_registry import ToolDef, register_tool
+from jjkingcode.tools.registry import ToolDef, register_tool
 from .documents import extract_document
 
 
@@ -209,7 +209,7 @@ def vision_readiness(config: dict | None = None) -> dict:
 def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> bytes:
     import warnings
     from PIL import Image
-    from jjkingcode.media import MediaError
+    from jjkingcode.common.media import MediaError
     if not data or len(data) > 8 * 1024 * 1024:
         raise MediaError("图片为空或超过8MB", code="image_too_large", status=413)
     try:
@@ -238,8 +238,8 @@ def understand_image(data: bytes, config: dict) -> dict:
     import base64
     import os
     from openai import OpenAI
-    from jjkingcode.media import MediaError
-    from jjkingcode.providers import messages_to_openai
+    from jjkingcode.common.media import MediaError
+    from jjkingcode.core.providers import messages_to_openai
     key = config.get("zhipu_api_key") or os.environ.get("ZHIPU_API_KEY")
     if not key:
         raise MediaError("请在连接设置中配置智谱API Key", code="cloud_not_configured", status=503)
@@ -285,7 +285,7 @@ def _read_image(params: dict, config: dict) -> str:
         return f"Error: file not found: {file_path}"
 
     import base64
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
 
     # 1. Attach base64 image bytes to session context for multimodal inspection
     raw_bytes = b""
@@ -888,7 +888,7 @@ def _maybe_redirect_to_summarize(text: str, file_path: str,
     """
     if not text:
         return None
-    from jjkingcode.compaction import get_context_limit
+    from jjkingcode.core.compaction import get_context_limit
 
     model = config.get("model", "")
     declared_ctx = get_context_limit(model, config) or 32768
@@ -1034,7 +1034,7 @@ def _summarize_chunk_via_llm(text: str, focus: str, config: dict,
 
     Returns the summary text, or an `[error: ...]` marker string on
     failure (so a single chunk failure doesn't sink the whole map-reduce)."""
-    from jjkingcode.providers import stream, TextChunk
+    from jjkingcode.core.providers import stream, TextChunk
 
     focus_clause = f" Focus on: {focus}." if focus else ""
 
@@ -1169,7 +1169,7 @@ def _summarize_large_file(params: dict, config: dict) -> str:
     `[chunk N: error]` markers so one flaky source doesn't sink the
     whole job."""
     from concurrent.futures import ThreadPoolExecutor
-    from jjkingcode.compaction import get_context_limit
+    from jjkingcode.core.compaction import get_context_limit
 
     file_path = params.get("file_path", "")
     if not file_path:

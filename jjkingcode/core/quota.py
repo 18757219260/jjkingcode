@@ -47,7 +47,7 @@ _sess_cost:    dict[str, float] = {}   # session_id → total cost (USD)
 # ── Daily file helpers ─────────────────────────────────────────────────────
 
 def _quota_dir() -> Path:
-    from jjkingcode.config import CONFIG_DIR
+    from jjkingcode.common.config import CONFIG_DIR
     d = CONFIG_DIR / "quota"
     d.mkdir(parents=True, exist_ok=True)
     return d
@@ -153,7 +153,7 @@ def output_room(session_id: str, config: dict,
     if config.get("daily_token_budget"):
         rooms.append(int(config["daily_token_budget"]) - u["daily_tokens"] - pt)
     try:
-        from jjkingcode.providers import COSTS, bare_model
+        from jjkingcode.core.providers import COSTS, bare_model
         _ic, oc = COSTS.get(bare_model(config.get("model", "")), (0.0, 0.0))
     except Exception:
         oc = 0.0
@@ -180,7 +180,7 @@ def record_usage(session_id: str, model: str, in_tokens: int, out_tokens: int,
     1.25x write) — ignoring them would let cached sessions sail past both
     token and cost caps.
     """
-    from jjkingcode.providers import calc_cost
+    from jjkingcode.core.providers import calc_cost
     tokens = in_tokens + out_tokens + cache_read_tokens + cache_write_tokens
     cost   = calc_cost(model, in_tokens, out_tokens,
                        cache_read_tokens, cache_write_tokens)
@@ -191,7 +191,7 @@ def record_usage(session_id: str, model: str, in_tokens: int, out_tokens: int,
         dt, dc = _load_daily()
         _save_daily(dt + tokens, dc + cost)
 
-    from jjkingcode import logging_utils as _log
+    from jjkingcode.common import logging_utils as _log
     _log.info("usage_recorded",
               session_id=session_id,
               model=model,

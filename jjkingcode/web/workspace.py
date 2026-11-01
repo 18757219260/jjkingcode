@@ -15,7 +15,7 @@ import threading
 import uuid
 from weakref import WeakValueDictionary
 
-from jjkingcode.media import MediaError, MediaManager
+from jjkingcode.common.media import MediaError, MediaManager
 from . import artifact_preview, db
 from .run_requests import content_hash, relative_path
 
@@ -301,7 +301,7 @@ class Workspace:
         data = self._source(uid, sid, rid, file_path)
         artifact, created = self._publish_bytes(uid, rid, file_path, data, title, cancelled=cancel_check)
         if created:
-            from jjkingcode import runtime
+            from jjkingcode.core import runtime
             callback = runtime.get_ctx(config).on_artifact
             if callback is not None:
                 callback({**artifact, "tool_call_id": config.get("_tool_call_id", "")})

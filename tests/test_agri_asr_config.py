@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from jjkingcode import config, features
+from jjkingcode.common import config
+from jjkingcode.common import features
 from jjkingcode.web import api, db
 
 

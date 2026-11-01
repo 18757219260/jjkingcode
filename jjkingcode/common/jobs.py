@@ -6,7 +6,7 @@ Jobs are tracked through their lifecycle: queued → running → done/failed.
 Each Job records which tools were used (steps), result preview, and timing.
 
 Usage (by bridges):
-    from jjkingcode import jobs
+    from jjkingcode.common import jobs
     job = jobs.create("帮我总结实验", source="telegram")
     jobs.start(job.id)
     jobs.add_step(job.id, "Bash", "pytest tests/")

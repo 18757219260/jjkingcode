@@ -12,7 +12,7 @@ import time
 import uuid
 from email.utils import parsedate_to_datetime
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from .gis_http import validate_tile
 from .gis_providers import TILE_MAX_BYTES
 from .workspace import Workspace

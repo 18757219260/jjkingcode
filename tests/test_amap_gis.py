@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from fastapi.testclient import TestClient
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import db
 from jjkingcode.web.amap_proxy import AMAP_MAX_BYTES, amap_parameters, amap_response, amap_target, validate_amap
 from jjkingcode.web.gis_http import fetch_amap, fetch_pinned_amap
@@ -168,7 +168,7 @@ def test_revocation_during_proxy_discards_response(file_app):
 
 @pytest.mark.parametrize('disabled', ['1', 'true', 'yes', 'on', 't', 'y'])
 def test_disabled_dotenv_never_probes_paths_even_when_forced(monkeypatch, disabled):
-    from jjkingcode import config
+    from jjkingcode.common import config
     monkeypatch.setenv('PYTHON_DOTENV_DISABLED', disabled)
     monkeypatch.setattr(config, '_dotenv_loaded', False)
     with monkeypatch.context() as scope:

@@ -1,7 +1,7 @@
 """Context window management: two-layer compression for long conversations."""
 from __future__ import annotations
 
-from jjkingcode import providers
+from jjkingcode.core import providers
 
 
 # ── Token estimation ──────────────────────────────────────────────────────
@@ -345,7 +345,7 @@ def compact_messages(messages: list, config: dict, focus: str = "") -> list:
     # If it fails (model unreachable, quota, etc.) fall back to returning the
     # original messages — the next layer (snip, dynamic cap) can still try.
     try:
-        from jjkingcode.auxiliary import stream_auxiliary
+        from jjkingcode.common.auxiliary import stream_auxiliary
         summary_text = stream_auxiliary(
             system="You are a concise summarizer.",
             messages=[{"role": "user", "content": summary_prompt}],
@@ -353,7 +353,7 @@ def compact_messages(messages: list, config: dict, focus: str = "") -> list:
         )
     except Exception as e:
         try:
-            from jjkingcode import logging_utils as _log
+            from jjkingcode.common import logging_utils as _log
             _log.warn("compaction_summary_failed",
                       error_type=type(e).__name__, error=str(e)[:200])
         except Exception:
@@ -411,7 +411,7 @@ def maybe_compact(state, config: dict) -> bool:
 def _restore_plan_context(config: dict) -> list:
     """If in plan mode, return messages that restore plan file context."""
     from pathlib import Path
-    from jjkingcode import runtime
+    from jjkingcode.core import runtime
     plan_file = runtime.get_ctx(config).plan_file or ""
     if not plan_file or config.get("permission_mode") != "plan":
         return []

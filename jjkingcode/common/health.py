@@ -80,7 +80,7 @@ def uptime_seconds() -> float:
 
 def _circuit_states() -> dict[str, str]:
     try:
-        from jjkingcode.circuit_breaker import _registry as _cb_reg, _registry_lock as _cb_lock
+        from jjkingcode.core.circuit_breaker import _registry as _cb_reg, _registry_lock as _cb_lock
         with _cb_lock:
             return {p: b.state.value for p, b in _cb_reg.items()}
     except Exception:
@@ -89,7 +89,7 @@ def _circuit_states() -> dict[str, str]:
 
 def _active_sessions() -> int:
     try:
-        from jjkingcode.runtime import _registry as _rt_reg, _registry_lock as _rt_lock
+        from jjkingcode.core.runtime import _registry as _rt_reg, _registry_lock as _rt_lock
         with _rt_lock:
             return len(_rt_reg)
     except Exception:
@@ -128,7 +128,7 @@ def metrics_payload(config: dict | None = None) -> dict:
     # Today's quota usage (read from file — best effort)
     daily_tokens = daily_cost = 0
     try:
-        from jjkingcode.quota import _load_daily, _lock as _q_lock
+        from jjkingcode.core.quota import _load_daily, _lock as _q_lock
         with _q_lock:
             daily_tokens, daily_cost = _load_daily()
     except Exception:
@@ -183,7 +183,7 @@ def start_health_server(port: int, config: dict) -> None:
     server = HTTPServer(("", port), _HealthHandler)
 
     def _serve():
-        from jjkingcode import logging_utils as _log
+        from jjkingcode.common import logging_utils as _log
         _log.info("health_server_listening", port=port)
         try:
             server.serve_forever()

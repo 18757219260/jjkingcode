@@ -189,7 +189,7 @@ def _tool(function):
 
 
 def register(*, attachment_sources=None):
-    from jjkingcode.tool_registry import ToolDef, register_tool
+    from jjkingcode.tools.registry import ToolDef, register_tool
     global _attachment_sources
     _attachment_sources = attachment_sources
     definitions = [

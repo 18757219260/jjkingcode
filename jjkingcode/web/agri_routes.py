@@ -10,7 +10,7 @@ import sys
 import threading
 from urllib.parse import parse_qs, unquote
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from jjkingcode.skill import loader
 from .attachments import AttachmentStore
 from .attachment_routes import get_attachments

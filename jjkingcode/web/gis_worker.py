@@ -15,7 +15,7 @@ try:
         sys.path.append(str(_user_site))
 except Exception:
     pass
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 
 def _run(request):

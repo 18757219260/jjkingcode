@@ -15,8 +15,8 @@ import re
 import pytest
 
 from test_agri_web import request, response_json, status, web
-from jjkingcode import agent
-from jjkingcode.permissions import PERMISSION_MODES
+from jjkingcode.core import agent
+from jjkingcode.tools.permissions import PERMISSION_MODES
 from jjkingcode.web import api, db
 
 

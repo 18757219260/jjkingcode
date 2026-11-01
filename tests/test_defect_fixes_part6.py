@@ -70,7 +70,7 @@ def test_runner_supervisor_resume_sends_budget_overrides(monkeypatch):
 def test_agent_runner_subprocess_updates_config_on_resume(monkeypatch, tmp_path):
     """Subprocess runner control loop must update self._config when resume contains budget_overrides."""
     import sys
-    from jjkingcode import agent_runner
+    from jjkingcode.core import agent_runner
 
     class DummyChannel:
         def __init__(self, messages):

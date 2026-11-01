@@ -28,6 +28,7 @@ def _load_dotenv_safe(force: bool = False) -> None:
         Path.cwd() / ".env",
         Path(__file__).resolve().parent / ".env",
         Path(__file__).resolve().parent.parent / ".env",
+        Path(__file__).resolve().parents[2] / ".env",
         CONFIG_DIR / ".env",
     ]
     custom_env = os.environ.get("JJKINGCODE_ENV_FILE")
@@ -402,13 +403,13 @@ def save_config(cfg: dict):
 
 
 def current_provider(cfg: dict) -> str:
-    from jjkingcode.providers import detect_provider
+    from jjkingcode.core.providers import detect_provider
     return detect_provider(cfg.get("model", "claude-opus-4-6"))
 
 
 def has_api_key(cfg: dict) -> bool:
     """Check whether the active provider has an API key configured."""
-    from jjkingcode.providers import get_api_key
+    from jjkingcode.core.providers import get_api_key
     pname = current_provider(cfg)
     key = get_api_key(pname, cfg)
     return bool(key)
@@ -416,5 +417,5 @@ def has_api_key(cfg: dict) -> bool:
 
 def calc_cost(model: str, in_tokens: int, out_tokens: int,
               cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float:
-    from jjkingcode.providers import calc_cost as _cc
+    from jjkingcode.core.providers import calc_cost as _cc
     return _cc(model, in_tokens, out_tokens, cache_read_tokens, cache_write_tokens)

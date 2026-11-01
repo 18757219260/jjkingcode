@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 from . import artifact_preview
 from .artifact_protocol import PREVIEW_RESPONSE
 from .uploads import UploadService

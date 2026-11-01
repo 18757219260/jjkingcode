@@ -6,7 +6,7 @@ import os
 import re
 import stat
 
-from jjkingcode.media import MediaError
+from jjkingcode.common.media import MediaError
 
 
 LOG_BYTES = 8 * 1024 * 1024

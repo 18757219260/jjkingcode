@@ -77,7 +77,7 @@ def _parse_skill_file(path: Path, source: str = "user") -> Optional[SkillDef]:
     except Exception:
         return None
 
-    from jjkingcode.frontmatter import parse_frontmatter
+    from jjkingcode.common.frontmatter import parse_frontmatter
     meta, prompt = parse_frontmatter(text)
     if not meta:
         return None

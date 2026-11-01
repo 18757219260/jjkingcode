@@ -23,7 +23,7 @@ os.environ["JJKINGCODE_AGRI_DIR"] = str(_TEST_HOME / "agri")
 atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
 
 from jjkingcode.web import agri_routes, api, auth, db
-from jjkingcode import tool_registry
+from jjkingcode.tools import registry as tool_registry
 from asgi_http import request
 
 

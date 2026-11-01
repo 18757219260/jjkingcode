@@ -18,9 +18,9 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException
 
-from jjkingcode.bootstrap import bootstrap
-from jjkingcode.config import load_config
-from jjkingcode.media import MediaError
+from jjkingcode.common.bootstrap import bootstrap
+from jjkingcode.common.config import load_config
+from jjkingcode.common.media import MediaError
 from jjkingcode.web import api, db
 from jjkingcode.web.routers import auth, chat, interactions, maps, platform, previews, session_files, sessions, speech, uploads
 from jjkingcode.web.uploads import reap_uploads
@@ -212,4 +212,3 @@ def start_server(port: int | None = None, host: str = "127.0.0.1", no_auth: bool
             os.environ.pop("JJKINGCODE_WEB_SERVER", None)
         else:
             os.environ["JJKINGCODE_WEB_SERVER"] = previous
-
