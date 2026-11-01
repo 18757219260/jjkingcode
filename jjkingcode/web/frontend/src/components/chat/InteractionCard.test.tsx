@@ -1,0 +1,83 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MessageList } from './MessageList';
+import { emptySession } from '@/store/chatReducer';
+import { useChatStore } from '@/store/useChatStore';
+
+const interaction = {
+  interaction_id: 'input-1', session_id: 's', origin_run_id: 'source-1',
+  status: 'pending' as const, question: '请确认缺少的参数。', title: '检查参数', version: 1 as const,
+  schema_sha256: 'a'.repeat(64), source_sha256: null, skill_name: null,
+  created_at: 1, expires_at: 4102444800, values: null, response_run_id: null, response_request_key: null,
+  form: { version: 1 as const, title: '检查参数', description: '', schema_id: null, rules: [], fields: [
+    { name: 'date', label: '开始日期', type: 'date' as const, required: true, default: null, options: [], allow_custom: false, minimum: null, maximum: null, integer: false, min_length: null, max_length: null },
+    { name: 'count', label: '检查数量', type: 'number' as const, required: true, default: 3, options: [], allow_custom: false, minimum: 1, maximum: 10, integer: true, min_length: null, max_length: null },
+    { name: 'report', label: '生成报告', type: 'checkbox' as const, required: false, default: false, options: [], allow_custom: false, minimum: null, maximum: null, integer: false, min_length: null, max_length: null },
+  ] },
+};
+
+beforeEach(() => {
+  useChatStore.getState().bindUser(null);
+  useChatStore.getState().bindUser(1);
+  useChatStore.setState({ activeSessionId: 's', sessions: { s: Object.assign(emptySession(), {
+    ready: true, userInteractions: [structuredClone(interaction)],
+  }) } });
+});
+afterEach(() => { useChatStore.getState().bindUser(null); });
+
+it('renders an optional card in the real chat and submits typed values without an ordinary prompt', async () => {
+  const submissions: Record<string, unknown>[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, options) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/interactions/input-1/responses') {
+      const body = JSON.parse(String(options?.body));
+      submissions.push(body);
+      return new Response(JSON.stringify({ interaction_id: 'input-1', session_id: 's', status: 'submitted', response_run_id: 'reply-1', request_key: body.request_key }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (path === '/api/interactions/input-1') {
+      return new Response(JSON.stringify({ ...interaction, status: 'submitted', form: null, response_run_id: 'reply-1', response_request_key: submissions[0]?.request_key }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  render(<MessageList />);
+  fireEvent.change(screen.getByLabelText('开始日期'), { target: { value: '2026-11-01' } });
+  fireEvent.change(screen.getByLabelText('检查数量'), { target: { value: '4' } });
+  expect((screen.getByLabelText('生成报告') as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(screen.getByRole('button', { name: '提交参数并继续' }));
+  await screen.findByText('参数已提交');
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0]).toMatchObject({ action: 'submit', version: 1, schema_sha256: 'a'.repeat(64), values: { date: '2026-11-01', count: 4, report: false } });
+  expect(typeof submissions[0].request_key).toBe('string');
+  await waitFor(() => expect(screen.queryByRole('button', { name: '提交参数并继续' })).toBeNull());
+});
+
+it('keeps an unknown submission frozen and checks status before retrying its original key', async () => {
+  const submissions: Record<string, unknown>[] = [];
+  const requests: string[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, options) => {
+    const path = new URL(String(url)).pathname;
+    requests.push(`${options?.method ?? 'GET'} ${path}`);
+    if (path.endsWith('/responses')) {
+      const body = JSON.parse(String(options?.body));
+      submissions.push(body);
+      if (submissions.length === 1) throw new TypeError('connection lost after sending');
+      return new Response('{}', { headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify(submissions.length === 1 ? interaction : {
+      ...interaction, status: 'submitted', form: null, response_run_id: 'reply-1', response_request_key: submissions[0].request_key,
+    }), { headers: { 'Content-Type': 'application/json' } });
+  });
+  render(<MessageList />);
+  fireEvent.change(screen.getByLabelText('开始日期'), { target: { value: '2026-11-01' } });
+  fireEvent.click(screen.getByRole('button', { name: '提交参数并继续' }));
+  await screen.findByText('接收状态未知，填写内容已保留；请先核实，不要使用新编号重复提交。');
+  expect((screen.getByLabelText('开始日期') as HTMLInputElement).value).toBe('2026-11-01');
+  expect((screen.getByRole('button', { name: '提交参数并继续' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: '核实并用原编号重试' }));
+  await screen.findByText('参数已提交');
+  expect(submissions).toHaveLength(2);
+  expect(submissions[1]).toEqual(submissions[0]);
+  expect(requests.slice(0, 3)).toEqual([
+    'POST /api/interactions/input-1/responses', 'GET /api/interactions/input-1', 'POST /api/interactions/input-1/responses',
+  ]);
+});

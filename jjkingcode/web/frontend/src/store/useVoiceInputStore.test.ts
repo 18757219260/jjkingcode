@@ -1,0 +1,163 @@
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+import { useChatStore } from './useChatStore';
+import { emptySession } from './chatReducer';
+import { useVoiceInputStore } from './useVoiceInputStore';
+import { openSpeechCapture } from '@/audio/liveCapture';
+import type { SpeechCapture } from '@/audio/liveCapture';
+import type { TextSnapshot } from './useMediaStore';
+
+vi.mock('@/audio/liveCapture', () => ({ openSpeechCapture: vi.fn() }));
+
+class FakeSocket {
+  static OPEN = 1;
+  static all: FakeSocket[] = [];
+  readyState = 0;
+  bufferedAmount = 0;
+  sent: Array<string | ArrayBuffer> = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor(readonly url: string) { FakeSocket.all.push(this); }
+  send(value: string | ArrayBuffer) { this.sent.push(value); }
+  open() { this.readyState = 1; this.onopen?.(); }
+  emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) } as MessageEvent); }
+  close() { this.readyState = 3; this.onclose?.(); }
+}
+const snapshot: TextSnapshot = { value: '前待替换后', start: 1, end: 4, direction: 'forward', scrollTop: 13 };
+let capture: SpeechCapture;
+let frame: (data: ArrayBuffer) => void;
+function result(socket: FakeSocket, text: string, final = false, segment = 0) {
+  socket.emit({ type: 'result', session_id: 's', speech_id: 'speech-1', segment_id: segment, text, final });
+}
+async function listening(before = snapshot) {
+  await useVoiceInputStore.getState().start('s', before);
+  const socket = FakeSocket.all.at(-1)!;
+  socket.open();
+  socket.emit({ type: 'ready', version: 1, session_id: 's', speech_id: 'speech-1', max_seconds: 900, sample_rate: 16000 });
+  return socket;
+}
+const draft = () => useChatStore.getState().sessions.s.draft;
+
+beforeEach(() => {
+  vi.useFakeTimers(); vi.stubGlobal('WebSocket', FakeSocket); FakeSocket.all = [];
+  document.cookie = 'ccsrf=offline-csrf-token-0123456789; Path=/';
+  useChatStore.getState().bindUser(null); useChatStore.getState().bindUser(1);
+  useChatStore.setState({ activeSessionId: 's', sessions: { s: { ...emptySession(), draft: snapshot.value } } });
+  useVoiceInputStore.getState().reset();
+  capture = { start: vi.fn(), close: vi.fn(), stop: vi.fn(async () => {}) };
+  vi.mocked(openSpeechCapture).mockImplementation(async (onFrame) => { frame = onFrame; return capture; });
+  vi.mocked(fetch).mockResolvedValue({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
+    json: async () => ({ configured: true, sdk_available: true }) } as Response);
+});
+afterEach(() => { useChatStore.getState().bindUser(null); vi.useRealTimers(); });
+
+describe('live voice draft ownership', () => {
+  it('uses an independent endpoint and explicit consent; capture starts only after ready', async () => {
+    await useVoiceInputStore.getState().start('s', snapshot);
+    expect(capture.start).not.toHaveBeenCalled();
+    const socket = FakeSocket.all.at(-1)!; socket.open();
+    expect(new URL(socket.url).pathname).toBe('/ws/speech');
+    expect(new URL(socket.url).search).toBe('');
+    expect(JSON.parse(String(socket.sent[0]))).toMatchObject({ type: 'start', session_id: 's', cloud_consent: true,
+      csrf_token: 'offline-csrf-token-0123456789', sample_rate: 16000, channels: 1, format: 'pcm_s16le' });
+    socket.emit({ type: 'ready', version: 1, session_id: 's', speech_id: 'speech-1', max_seconds: 900, sample_rate: 16000 });
+    expect(capture.start).toHaveBeenCalledTimes(1);
+    const pcm = new ArrayBuffer(3200); frame(pcm);
+    expect(socket.sent.at(-1)).toBe(pcm);
+  });
+  it('replaces partials and deduplicates final segments without losing text around the selection', async () => {
+    const socket = await listening();
+    result(socket, '施'); expect(draft()).toBe('前施后');
+    result(socket, '施肥'); expect(draft()).toBe('前施肥后');
+    result(socket, '施肥2斤。', true); result(socket, '错误的重复final', true);
+    result(socket, '第二段。', true, 1000);
+    expect(draft()).toBe('前施肥2斤。第二段。后');
+    expect(useVoiceInputStore.getState().restore?.start).toBe('前施肥2斤。第二段。'.length);
+  });
+  it('keeps manual edits and offers recognition separately, never restoring an old undo', async () => {
+    const socket = await listening(); result(socket, '部分');
+    useVoiceInputStore.getState().manualEdit();
+    useChatStore.getState().setDraft('手动编辑的新草稿');
+    result(socket, '完整语音。', true);
+    expect(draft()).toBe('手动编辑的新草稿');
+    expect(useVoiceInputStore.getState().replacement).toBe('完整语音。');
+    useVoiceInputStore.getState().undo();
+    expect(draft()).toBe('手动编辑的新草稿');
+  });
+  it('undo cancels capture and restores original text and selection, ignoring late callbacks', async () => {
+    const socket = await listening(); const late = socket.onmessage!;
+    result(socket, '识别文本', true); useVoiceInputStore.getState().undo();
+    expect(draft()).toBe(snapshot.value);
+    expect(useVoiceInputStore.getState().restore).toEqual(snapshot);
+    expect(capture.close).toHaveBeenCalled();
+    late({ data: JSON.stringify({ type: 'result', session_id: 's', speech_id: 'speech-1', segment_id: 1, text: '迟到', final: true }) } as MessageEvent);
+    expect(draft()).toBe(snapshot.value);
+  });
+  it('waits for worklet flush and final server text before finishing a stop', async () => {
+    const socket = await listening(); result(socket, '部分');
+    let flushed!: () => void;
+    vi.mocked(capture.stop).mockReturnValue(new Promise<void>((resolve) => { flushed = resolve; }));
+    const pending = useVoiceInputStore.getState().stop();
+    expect(socket.sent).toHaveLength(1);
+    flushed(); await Promise.resolve(); await Promise.resolve();
+    expect(JSON.parse(String(socket.sent.at(-1)))).toMatchObject({ type: 'stop', speech_id: 'speech-1' });
+    result(socket, '最终结果。', true);
+    socket.emit({ type: 'end', session_id: 's', speech_id: 'speech-1', reason: 'stopped' });
+    await pending;
+    expect(draft()).toBe('前最终结果。后');
+    expect(useVoiceInputStore.getState().phase).toBe('idle');
+  });
+  it('does not replay audio after an unexpected disconnect', async () => {
+    const socket = await listening(); result(socket, '保留已填'); socket.close();
+    expect(useVoiceInputStore.getState().phase).toBe('error');
+    expect(draft()).toBe('前保留已填后');
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(FakeSocket.all).toHaveLength(1);
+    expect(capture.close).toHaveBeenCalled();
+  });
+  it('times out stopping without swallowing the error or deleting the draft', async () => {
+    await listening(); result(FakeSocket.all[0], '保留');
+    const pending = useVoiceInputStore.getState().stop();
+    const assertion = expect(pending).rejects.toThrow('超时');
+    await vi.advanceTimersByTimeAsync(12001); await assertion;
+    expect(draft()).toBe('前保留后');
+    expect(useVoiceInputStore.getState().phase).toBe('error');
+  });
+  it('invalidates callbacks across A -> B -> A even for the same user', async () => {
+    const socket = await listening(); const late = socket.onmessage!;
+    useChatStore.setState({ activeSessionId: 'b', navigationVersion: 100 });
+    useChatStore.setState({ activeSessionId: 's', navigationVersion: 101 });
+    late({ data: JSON.stringify({ type: 'result', session_id: 's', speech_id: 'speech-1', segment_id: 0, text: 'OLD', final: true }) } as MessageEvent);
+    expect(draft()).toBe(snapshot.value);
+    expect(useVoiceInputStore.getState().sessionId).toBeNull();
+  });
+  it('drops all recognition state on identity change', async () => {
+    const socket = await listening(); result(socket, 'PRIVATE');
+    useChatStore.getState().bindUser(2);
+    expect(useVoiceInputStore.getState().transcript).toBe('');
+    expect(useVoiceInputStore.getState().sessionId).toBeNull();
+    expect(capture.close).toHaveBeenCalled();
+  });
+  it('closes a late microphone acquisition after cancellation', async () => {
+    let resolve!: (value: SpeechCapture) => void;
+    vi.mocked(openSpeechCapture).mockReturnValue(new Promise<SpeechCapture>((done) => { resolve = done; }));
+    const pending = useVoiceInputStore.getState().start('s', snapshot);
+    await vi.waitFor(() => expect(openSpeechCapture).toHaveBeenCalled());
+    useVoiceInputStore.getState().cancel(); resolve(capture); await pending;
+    expect(capture.close).toHaveBeenCalled(); expect(FakeSocket.all).toHaveLength(0);
+  });
+  it('fails safely when the output socket cannot keep up', async () => {
+    const socket = await listening(); socket.bufferedAmount = 64001; frame(new ArrayBuffer(3200));
+    expect(useVoiceInputStore.getState().phase).toBe('error');
+    expect(socket.sent.filter((value) => value instanceof ArrayBuffer)).toHaveLength(0);
+    expect(capture.close).toHaveBeenCalled();
+  });
+  it('does not acquire a microphone or start cloud transport without a configured key', async () => {
+    vi.mocked(fetch).mockResolvedValueOnce({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
+      json: async () => ({ configured: false, sdk_available: true }) } as Response);
+    await useVoiceInputStore.getState().start('s', snapshot);
+    expect(openSpeechCapture).not.toHaveBeenCalled(); expect(FakeSocket.all).toHaveLength(0);
+    expect(useVoiceInputStore.getState().error).toContain('密钥');
+  });
+});

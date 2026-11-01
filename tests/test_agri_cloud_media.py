@@ -11,8 +11,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
-from cheetahclaws.agri import AgriError, AgriService
-from cheetahclaws.agri import cloud_media
+from jjkingcode.media import MediaError
+from jjkingcode.web.attachments import AttachmentStore
+from jjkingcode.voice import qwen_asr, stt
+from jjkingcode.tools import files
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +80,7 @@ def sdk(monkeypatch):
 
 
 def test_qwen_file_call_uses_request_key_and_keeps_sdk_default(audio, sdk):
-    result = cloud_media.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
+    result = qwen_asr.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
     assert result["text"] == "昨天施尿素20斤。今天灌水。"
     assert result["model"] == "qwen-audio-3.1-asr-flash-streaming"
     assert result["processor"] == "cloud_asr"
@@ -93,7 +95,7 @@ def test_qwen_file_call_uses_request_key_and_keeps_sdk_default(audio, sdk):
     assert call["format"] == "wav"
     assert call["sample_rate"] == 16000
     assert call["callback"] is None
-    assert 0 < call["request_timeout"] <= cloud_media.MAX_AUDIO_SECONDS + 60
+    assert 0 < call["request_timeout"] <= stt.MAX_AUDIO_SECONDS + 60
     assert "base_address" not in call
     assert sdk.root.api_key == "global-key-must-not-change"
     assert sdk.root.base_websocket_api_url == "wss://sdk-default.invalid/inference"
@@ -105,13 +107,13 @@ def test_mp3_upload_is_normalized_before_qwen_file_call(audio, sdk, monkeypatch)
         pcm = wav.readframes(wav.getnframes())
     decoded = []
 
-    def decode(filename, data):
-        decoded.append((filename, data))
+    def decode(data, suffix):
+        decoded.append((data, suffix))
         return pcm
 
-    monkeypatch.setattr(cloud_media, "_audio_pcm", decode)
-    result = cloud_media.transcribe("voice.mp3", b"encoded-mp3", {"dashscope_api_key": "session-key"})
-    assert decoded == [("voice.mp3", b"encoded-mp3")]
+    monkeypatch.setattr(qwen_asr, "_audio_file_to_pcm", decode)
+    result = qwen_asr.transcribe("voice.mp3", b"encoded-mp3", {"dashscope_api_key": "session-key"})
+    assert decoded == [(b"encoded-mp3", ".mp3")]
     assert result["complete"] is True
     assert sdk.calls[0]["format"] == "wav"
     assert all(not path.exists() for path in sdk.paths)
@@ -120,43 +122,43 @@ def test_mp3_upload_is_normalized_before_qwen_file_call(audio, sdk, monkeypatch)
 def test_asr_key_is_independent_of_vision_key(monkeypatch):
     monkeypatch.setenv("DASHSCOPE_API_KEY", "env-asr")
     monkeypatch.setenv("ZHIPU_API_KEY", "env-vision")
-    assert cloud_media.asr_api_key({}) == "env-asr"
-    assert cloud_media.asr_api_key({"dashscope_api_key": "session-asr"}) == "session-asr"
-    assert cloud_media.api_key({"zhipu_api_key": "session-vision"}) == "session-vision"
+    assert qwen_asr.api_key({}) == "env-asr"
+    assert qwen_asr.api_key({"dashscope_api_key": "session-asr"}) == "session-asr"
+    assert files.vision_readiness({"zhipu_api_key": "session-vision"})["configured"] is True
     monkeypatch.delenv("DASHSCOPE_API_KEY")
-    assert not cloud_media.asr_api_key({"zhipu_api_key": "vision-only"})
-    assert not cloud_media.asr_api_key({"qwen_api_key": "chat-only"})
+    assert not qwen_asr.api_key({"zhipu_api_key": "vision-only"})
+    assert not qwen_asr.api_key({"qwen_api_key": "chat-only"})
 
 
 def test_vision_key_does_not_enable_qwen_transcription(audio, sdk):
-    with pytest.raises(AgriError) as failure:
-        cloud_media.transcribe("voice.wav", audio, {"zhipu_api_key": "vision-only"})
+    with pytest.raises(MediaError) as failure:
+        qwen_asr.transcribe("voice.wav", audio, {"zhipu_api_key": "vision-only"})
     assert failure.value.code == "cloud_not_configured"
     assert sdk.calls == []
 
 
 def test_readiness_separates_asr_and_vision(monkeypatch):
-    monkeypatch.setattr(cloud_media.importlib.util, "find_spec", lambda name: object())
-    monkeypatch.setattr(cloud_media.shutil, "which", lambda name: None)
-    asr = cloud_media.readiness({"dashscope_api_key": "asr-key"})
-    assert asr["asr"] is True
-    assert asr["asr_configured"] is True
-    assert asr["asr_sdk"] is True
-    assert asr["vision"] is False
+    monkeypatch.setattr(qwen_asr.importlib.util, "find_spec", lambda name: object())
+    monkeypatch.setattr(qwen_asr.shutil, "which", lambda name: None)
+    asr = qwen_asr.readiness({"dashscope_api_key": "asr-key"})
+    assert asr["available"] is True
+    assert asr["configured"] is True
+    assert asr["sdk"] is True
+    assert files.vision_readiness({"dashscope_api_key": "asr-key"})["available"] is False
     assert asr["ffmpeg"] is False
-    vision = cloud_media.readiness({"zhipu_api_key": "vision-key"})
-    assert vision["vision"] is True
-    assert vision["asr"] is False
-    assert vision["asr_configured"] is False
-    monkeypatch.setattr(cloud_media.importlib.util, "find_spec",
+    assert files.vision_readiness({"zhipu_api_key": "vision-key"})["available"] is True
+    vision = qwen_asr.readiness({"zhipu_api_key": "vision-key"})
+    assert vision["available"] is False
+    assert vision["configured"] is False
+    monkeypatch.setattr(qwen_asr.importlib.util, "find_spec",
                         lambda name: None if name == "dashscope" else object())
-    assert cloud_media.readiness({"dashscope_api_key": "asr-key"})["asr"] is False
+    assert qwen_asr.readiness({"dashscope_api_key": "asr-key"})["available"] is False
 
 
 def test_missing_sdk_returns_actionable_error(audio, monkeypatch):
     monkeypatch.setitem(sys.modules, "dashscope.audio.asr", None)
-    with pytest.raises(AgriError) as failure:
-        cloud_media.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
+    with pytest.raises(MediaError) as failure:
+        qwen_asr.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
     assert failure.value.code == "asr_not_ready"
     assert failure.value.status == 503
 
@@ -169,8 +171,8 @@ def test_missing_sdk_returns_actionable_error(audio, monkeypatch):
 ])
 def test_qwen_errors_do_not_expose_provider_messages(audio, sdk, status, code, expected, status_expected):
     sdk.status, sdk.code = status, code
-    with pytest.raises(AgriError) as failure:
-        cloud_media.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
+    with pytest.raises(MediaError) as failure:
+        qwen_asr.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
     assert failure.value.code == expected
     assert failure.value.status == status_expected
     assert "secret-key" not in str(failure.value)
@@ -179,8 +181,8 @@ def test_qwen_errors_do_not_expose_provider_messages(audio, sdk, status, code, e
 
 def test_timeout_cleans_up_file_without_retry(audio, sdk):
     sdk.error = TimeoutError("secret-key must not be logged")
-    with pytest.raises(AgriError) as failure:
-        cloud_media.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
+    with pytest.raises(MediaError) as failure:
+        qwen_asr.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
     assert failure.value.code == "cloud_timeout"
     assert len(sdk.calls) == 1
     assert all(not path.exists() for path in sdk.paths)
@@ -198,22 +200,22 @@ def test_timeout_cleans_up_file_without_retry(audio, sdk):
 ])
 def test_invalid_or_empty_recognition_is_not_success(audio, sdk, sentences, code):
     sdk.sentences = sentences
-    with pytest.raises(AgriError) as failure:
-        cloud_media.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
+    with pytest.raises(MediaError) as failure:
+        qwen_asr.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
     assert failure.value.code == code
     assert all(not path.exists() for path in sdk.paths)
 
 
 def test_missing_timestamps_are_not_fabricated(audio, sdk):
     sdk.sentences = [{"text": "施肥记录", "sentence_end": True}]
-    result = cloud_media.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
+    result = qwen_asr.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
     assert result["segments"] == [{"raw": "施肥记录"}]
 
 
 def test_text_limit_is_enforced_after_recognition(audio, sdk):
-    sdk.sentences = [{"text": "田" * (cloud_media.MAX_TEXT_CHARS + 1), "sentence_end": True}]
-    with pytest.raises(AgriError) as failure:
-        cloud_media.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
+    sdk.sentences = [{"text": "田" * (qwen_asr.MAX_TEXT_CHARS + 1), "sentence_end": True}]
+    with pytest.raises(MediaError) as failure:
+        qwen_asr.transcribe("voice.wav", audio, {"dashscope_api_key": "session-key"})
     assert failure.value.code == "recognition_too_large"
     assert all(not path.exists() for path in sdk.paths)
 
@@ -221,7 +223,7 @@ def test_text_limit_is_enforced_after_recognition(audio, sdk):
 def test_concurrent_asr_requests_do_not_share_credentials(audio, sdk):
     sdk.barrier = threading.Barrier(2)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(cloud_media.transcribe, "voice.wav", audio,
+        futures = [pool.submit(qwen_asr.transcribe, "voice.wav", audio,
                                {"dashscope_api_key": key}) for key in ("key-a", "key-b")]
         assert all(future.result()["complete"] for future in futures)
     assert {call["api_key"] for call in sdk.calls} == {"key-a", "key-b"}
@@ -230,32 +232,33 @@ def test_concurrent_asr_requests_do_not_share_credentials(audio, sdk):
     assert all(not path.exists() for path in sdk.paths)
 
 
-def test_service_requires_cloud_consent_and_review_before_draft(tmp_path, audio, sdk):
-    service = AgriService(base_dir=tmp_path)
-    attachment = service.save_attachment("u", "voice.wav", audio, media_type="audio/wav", session_id="s")["attachment"]
+def test_attachment_requires_cloud_consent_and_review_before_becoming_source(tmp_path, audio, sdk):
+    store = AttachmentStore(tmp_path / "agri.sqlite3")
+    attachment = store.save("u", "s", "voice.wav", "audio/wav", audio)["attachment"]
     config = {"dashscope_api_key": "session-key"}
-    with pytest.raises(AgriError) as failure:
-        service.transcribe_attachment("u", attachment["id"], config)
+    with pytest.raises(MediaError) as failure:
+        store.transcribe("u", attachment["id"], config)
     assert failure.value.code == "cloud_consent_required"
     assert "阿里" in failure.value.message
     assert sdk.calls == []
-    processed = service.transcribe_attachment("u", attachment["id"], config, cloud_consent=True)["attachment"]
+    processed = store.transcribe("u", attachment["id"], config, cloud_consent=True)["attachment"]
     assert processed["status"] == "transcribed_unreviewed"
     assert processed["metadata"]["review_required"] is True
     assert processed["metadata"]["original_text"] == processed["text"]
-    with pytest.raises(AgriError) as failure:
-        service.create_draft("u", "s", attachment_ids=[attachment["id"]])
+    with pytest.raises(MediaError) as failure:
+        store.sources("u", "s", [attachment["id"]])
     assert failure.value.code == "attachment_not_reviewed"
-    service.set_transcript("u", attachment["id"], "校对后施尿素20斤")
-    draft = service.create_draft("u", "s", attachment_ids=[attachment["id"]])
-    assert draft["sources"][0]["raw"] == "校对后施尿素20斤"
-    assert draft["sources"][0]["reviewed"] is True
-    assert service.get_attachment_metadata("u", attachment["id"])["attachment"]["metadata"]["original_text"] == processed["text"]
+    store.set_transcript("u", attachment["id"], "校对后施尿素20斤")
+    sources, texts = store.sources("u", "s", [attachment["id"]])
+    assert sources[0]["raw"] == "校对后施尿素20斤"
+    assert sources[0]["reviewed"] is True
+    assert texts == ["校对后施尿素20斤"]
+    assert store.metadata("u", attachment["id"])["attachment"]["metadata"]["original_text"] == processed["text"]
 
 
 def test_capability_reports_qwen_without_marking_connection_verified(monkeypatch):
-    monkeypatch.setattr(cloud_media.importlib.util, "find_spec", lambda name: object())
-    capabilities = {item["id"]: item for item in AgriService.capabilities({"dashscope_api_key": "asr-key"})["capabilities"]}
+    monkeypatch.setattr(qwen_asr.importlib.util, "find_spec", lambda name: object())
+    capabilities = {item["id"]: item for item in AttachmentStore.capabilities({"dashscope_api_key": "asr-key"})}
     assert capabilities["asr"]["configured"] is True
     assert capabilities["asr"]["available"] is True
     assert "Qwen" in capabilities["asr"]["description"]

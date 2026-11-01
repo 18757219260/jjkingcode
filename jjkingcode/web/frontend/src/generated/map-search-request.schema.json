@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "contact": {
+      "maxLength": 200,
+      "minLength": 1,
+      "title": "Contact",
+      "type": "string"
+    },
+    "license_confirmed": {
+      "default": false,
+      "title": "License Confirmed",
+      "type": "boolean"
+    },
+    "network_consent": {
+      "default": false,
+      "title": "Network Consent",
+      "type": "boolean"
+    },
+    "query": {
+      "maxLength": 200,
+      "minLength": 2,
+      "title": "Query",
+      "type": "string"
+    },
+    "service_host": {
+      "maxLength": 253,
+      "minLength": 3,
+      "title": "Service Host",
+      "type": "string"
+    }
+  },
+  "required": [
+    "query",
+    "service_host",
+    "contact"
+  ],
+  "title": "MapSearchRequest",
+  "type": "object"
+}

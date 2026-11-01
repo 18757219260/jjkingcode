@@ -1,0 +1,161 @@
+{
+  "$defs": {
+    "RasterBandValue": {
+      "additionalProperties": false,
+      "properties": {
+        "band": {
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Band",
+          "type": "integer"
+        },
+        "is_nodata": {
+          "title": "Is Nodata",
+          "type": "boolean"
+        },
+        "physical_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Physical Value"
+        },
+        "raw_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Raw Value"
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unit"
+        }
+      },
+      "required": [
+        "band",
+        "raw_value",
+        "physical_value",
+        "unit",
+        "is_nodata"
+      ],
+      "title": "RasterBandValue",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "asset_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "title": "Asset Id",
+      "type": "string"
+    },
+    "bands": {
+      "items": {
+        "$ref": "#/$defs/RasterBandValue"
+      },
+      "maxItems": 64,
+      "title": "Bands",
+      "type": "array"
+    },
+    "column": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Column"
+    },
+    "crs": {
+      "anyOf": [
+        {
+          "maxLength": 256,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Crs"
+    },
+    "filename": {
+      "maxLength": 255,
+      "minLength": 1,
+      "title": "Filename",
+      "type": "string"
+    },
+    "inside": {
+      "title": "Inside",
+      "type": "boolean"
+    },
+    "latitude": {
+      "title": "Latitude",
+      "type": "number"
+    },
+    "longitude": {
+      "title": "Longitude",
+      "type": "number"
+    },
+    "row": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Row"
+    },
+    "sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "title": "Sha256",
+      "type": "string"
+    }
+  },
+  "required": [
+    "asset_id",
+    "filename",
+    "sha256",
+    "longitude",
+    "latitude",
+    "crs",
+    "inside",
+    "column",
+    "row",
+    "bands"
+  ],
+  "title": "RasterPointInfo",
+  "type": "object"
+}

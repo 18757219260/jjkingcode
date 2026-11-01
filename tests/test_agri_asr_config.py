@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from cheetahclaws import config, features
-from cheetahclaws.web import api, db
+from jjkingcode import config, features
+from jjkingcode.web import api, db
 
 
 @pytest.fixture

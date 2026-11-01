@@ -1,0 +1,329 @@
+{
+  "$defs": {
+    "ClientApproveCmd": {
+      "additionalProperties": false,
+      "properties": {
+        "granted": {
+          "title": "Granted",
+          "type": "boolean"
+        },
+        "request_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Request Id",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Run Id"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "approve",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "run_id",
+        "granted",
+        "request_id"
+      ],
+      "title": "ClientApproveCmd",
+      "type": "object"
+    },
+    "ClientPingCmd": {
+      "additionalProperties": false,
+      "properties": {
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "ping",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "session_id"
+      ],
+      "title": "ClientPingCmd",
+      "type": "object"
+    },
+    "ClientPromptCmd": {
+      "additionalProperties": false,
+      "properties": {
+        "attachment_ids": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "maxItems": 5,
+          "title": "Attachment Ids",
+          "type": "array"
+        },
+        "file_refs": {
+          "items": {
+            "$ref": "#/$defs/FileReference"
+          },
+          "maxItems": 10,
+          "title": "File Refs",
+          "type": "array"
+        },
+        "map_context": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MapContextRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "prompt": {
+          "default": "",
+          "maxLength": 32768,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "request_key": {
+          "maxLength": 128,
+          "minLength": 8,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Request Key",
+          "type": "string"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "skill_name": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Skill Name"
+        },
+        "type": {
+          "const": "prompt",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "request_key"
+      ],
+      "title": "ClientPromptCmd",
+      "type": "object"
+    },
+    "ClientStopCmd": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Run Id"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "stop",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "run_id"
+      ],
+      "title": "ClientStopCmd",
+      "type": "object"
+    },
+    "ClientSubscribeCmd": {
+      "additionalProperties": false,
+      "properties": {
+        "csrf_token": {
+          "maxLength": 256,
+          "minLength": 16,
+          "title": "Csrf Token",
+          "type": "string"
+        },
+        "event_cursor": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Event Cursor",
+          "type": "integer"
+        },
+        "event_stream": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Stream"
+        },
+        "pending_request_keys": {
+          "items": {
+            "maxLength": 128,
+            "minLength": 8,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "maxItems": 128,
+          "title": "Pending Request Keys",
+          "type": "array"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "subscribe",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "csrf_token"
+      ],
+      "title": "ClientSubscribeCmd",
+      "type": "object"
+    },
+    "FileReference": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "data",
+            "artifact"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "sha256"
+      ],
+      "title": "FileReference",
+      "type": "object"
+    },
+    "MapContextRef": {
+      "additionalProperties": false,
+      "properties": {
+        "packet_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Packet Id",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "packet_id",
+        "sha256"
+      ],
+      "title": "MapContextRef",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ClientSubscribeCmd"
+    },
+    {
+      "$ref": "#/$defs/ClientPromptCmd"
+    },
+    {
+      "$ref": "#/$defs/ClientApproveCmd"
+    },
+    {
+      "$ref": "#/$defs/ClientStopCmd"
+    },
+    {
+      "$ref": "#/$defs/ClientPingCmd"
+    }
+  ]
+}

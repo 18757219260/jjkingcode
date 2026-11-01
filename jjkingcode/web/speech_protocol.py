@@ -1,0 +1,86 @@
+"""Independent, bounded contracts for opt-in live speech input."""
+from __future__ import annotations
+
+from typing import Annotated, Literal, Union
+
+from pydantic import Field, TypeAdapter, model_validator
+
+from .protocol import Identifier, PublicModel, RequestKey
+
+
+class SpeechStart(PublicModel):
+    type: Literal["start"]
+    version: Literal[1] = 1
+    session_id: Identifier
+    request_key: RequestKey
+    csrf_token: str = Field(min_length=16, max_length=256)
+    cloud_consent: Literal[True]
+    sample_rate: Literal[16000] = 16000
+    channels: Literal[1] = 1
+    format: Literal["pcm_s16le"] = "pcm_s16le"
+
+    @model_validator(mode="before")
+    @classmethod
+    def explicit_consent(cls, value):
+        if not isinstance(value, dict) or value.get("cloud_consent") is not True:
+            raise ValueError("explicit boolean cloud consent is required")
+        if any(key in value and type(value[key]) is not int for key in ("version", "sample_rate", "channels")):
+            raise ValueError("audio format fields must be integers")
+        return value
+
+
+class SpeechStop(PublicModel):
+    type: Literal["stop"]
+    speech_id: Identifier
+
+
+class SpeechCancel(PublicModel):
+    type: Literal["cancel"]
+    speech_id: Identifier
+
+
+SPEECH_COMMAND = TypeAdapter(Annotated[Union[SpeechStop, SpeechCancel], Field(discriminator="type")])
+SPEECH_CLIENT_MESSAGE = TypeAdapter(Annotated[Union[SpeechStart, SpeechStop, SpeechCancel], Field(discriminator="type")])
+
+
+class SpeechReady(PublicModel):
+    type: Literal["ready"] = "ready"
+    version: Literal[1] = 1
+    session_id: Identifier
+    speech_id: Identifier
+    max_seconds: int = 900
+    sample_rate: Literal[16000] = 16000
+
+
+class SpeechResult(PublicModel):
+    type: Literal["result"] = "result"
+    session_id: Identifier
+    speech_id: Identifier
+    segment_id: int = Field(ge=0)
+    text: str = Field(max_length=8192)
+    final: bool
+
+
+SpeechErrorCode = Literal[
+    "not_configured", "not_supported", "quota_exceeded", "invalid_audio",
+    "invalid_message", "provider_error", "backpressure", "timeout",
+    "authentication_expired", "session_unavailable", "service_unavailable",
+]
+
+
+class SpeechError(PublicModel):
+    type: Literal["error"] = "error"
+    session_id: Identifier
+    speech_id: Identifier
+    code: SpeechErrorCode
+    message: str = Field(max_length=300)
+
+
+class SpeechEnd(PublicModel):
+    type: Literal["end"] = "end"
+    session_id: Identifier
+    speech_id: Identifier
+    reason: Literal["stopped", "cancelled", "completed", "failed"]
+
+
+SPEECH_EVENT = TypeAdapter(Annotated[Union[SpeechReady, SpeechResult, SpeechError, SpeechEnd], Field(discriminator="type")])

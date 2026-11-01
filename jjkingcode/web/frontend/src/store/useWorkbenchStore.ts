@@ -1,0 +1,119 @@
+import { create } from 'zustand';
+import type { WorkbenchTab, MobileView } from '@/types/workbench';
+import type { PreviewTab, PreviewViewState } from '@/types/preview';
+import { previewKey } from '@/types/preview';
+import { useChatStore } from './useChatStore';
+
+export const MAX_PREVIEW_TABS = 10;
+interface WorkbenchState {
+  isOpen: boolean;
+  sidebarOpen: boolean;
+  activeTab: WorkbenchTab;
+  mobileView: MobileView;
+  settingsOpen: boolean;
+  filesBrowserOpen: boolean;
+  filesBrowserSpace: 'session' | 'uploads';
+  selectedRunId: string | null;
+  selectedArtifactId: string | null;
+  previewTabs: PreviewTab[];
+  activePreviewKey: string | null;
+  previewError: string | null;
+  previewFullscreen: boolean;
+  previewEpoch: number;
+  scope: 'session' | 'all';
+  setIsOpen: (open: boolean) => void;
+  setSidebarOpen: (open: boolean) => void;
+  setActiveTab: (tab: WorkbenchTab) => void;
+  toggleTab: (tab: WorkbenchTab) => void;
+  setMobileView: (view: MobileView) => void;
+  setSettingsOpen: (open: boolean) => void;
+  openFilesBrowser: (space?: 'session' | 'uploads') => void;
+  setFilesBrowserOpen: (open: boolean) => void;
+  selectRun: (id: string | null) => void;
+  openFiles: (runId: string) => void;
+  openArtifact: (id: string) => void;
+  openPreview: (source: PreviewTab['source'], id: string, sha256?: string, label?: string) => boolean;
+  activatePreview: (key: string) => void;
+  closePreview: (key: string) => void;
+  resolvePreview: (key: string, sha256: string, label: string, epoch: number) => boolean;
+  updatePreviewView: (key: string, view: Partial<PreviewViewState>, epoch: number) => void;
+  setPreviewFullscreen: (open: boolean) => void;
+  backToArtifacts: () => void;
+  setScope: (scope: 'session' | 'all') => void;
+  reset: () => void;
+}
+
+let epoch = 0;
+const emptyPreviews = () => ({ previewTabs: [] as PreviewTab[], activePreviewKey: null,
+  selectedArtifactId: null, previewError: null, previewFullscreen: false, previewEpoch: ++epoch });
+const initial = { isOpen: true, sidebarOpen: true, activeTab: 'skills' as WorkbenchTab, mobileView: 'chat' as MobileView,
+  settingsOpen: false, filesBrowserOpen: false, filesBrowserSpace: 'session' as const,
+  selectedRunId: null, scope: 'session' as const };
+
+export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
+  ...initial, ...emptyPreviews(),
+  setIsOpen: (isOpen) => set({ isOpen, ...(!isOpen ? { previewFullscreen: false } : {}) }),
+  setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
+  setActiveTab: (activeTab) => set({ activeTab, isOpen: true, mobileView: 'workbench', previewFullscreen: false }),
+  toggleTab(tab) { get().setActiveTab(tab); },
+  setMobileView: (mobileView) => set({ mobileView, previewFullscreen: false }),
+  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  openFilesBrowser: (filesBrowserSpace = 'session') => set({ filesBrowserOpen: true, filesBrowserSpace }),
+  setFilesBrowserOpen: (filesBrowserOpen) => set({ filesBrowserOpen }),
+  selectRun: (selectedRunId) => set({ selectedRunId }),
+  openFiles: (selectedRunId) => set({ selectedRunId, activeTab: 'files', isOpen: true, mobileView: 'workbench', previewFullscreen: false }),
+  openArtifact: (id) => { get().openPreview('artifact', id); },
+  openPreview(source, id, sha256, label) {
+    const state = get(), key = previewKey(source, id), existing = state.previewTabs.find((item) => item.key === key);
+    if (existing?.sha256 && sha256 && existing.sha256 !== sha256) {
+      set({ previewError: '同一资产的版本不一致；请重新核对，未覆盖原标签。' }); return false;
+    }
+    if (!existing && state.previewTabs.length >= MAX_PREVIEW_TABS) {
+      set({ previewError: '最多打开10个预览标签，请先关闭一个；没有替换已有结果。', activeTab: 'artifacts', isOpen: true, mobileView: 'workbench' }); return false;
+    }
+    const target = existing ? { ...existing, sha256: existing.sha256 ?? sha256 ?? null, label: label ?? existing.label }
+      : { key, source, id, sha256: sha256 ?? null, label: label ?? id.slice(0, 8), view: {} };
+    set({ previewTabs: existing ? state.previewTabs.map((item) => item.key === key ? target : item) : [...state.previewTabs, target],
+      activePreviewKey: key, selectedArtifactId: source === 'artifact' ? id : null, previewError: null,
+      activeTab: 'artifacts', isOpen: true, mobileView: 'workbench' });
+    return true;
+  },
+  activatePreview(key) {
+    const target = get().previewTabs.find((item) => item.key === key);
+    if (target) set({ activePreviewKey: key, selectedArtifactId: target.source === 'artifact' ? target.id : null, previewError: null });
+  },
+  closePreview(key) {
+    const state = get(), index = state.previewTabs.findIndex((item) => item.key === key);
+    if (index < 0) return;
+    const tabs = state.previewTabs.filter((item) => item.key !== key);
+    const active = state.activePreviewKey === key ? tabs[Math.min(index, tabs.length - 1)] : tabs.find((item) => item.key === state.activePreviewKey);
+    set({ previewTabs: tabs, activePreviewKey: active?.key ?? null,
+      selectedArtifactId: active?.source === 'artifact' ? active.id : null, previewError: null,
+      ...(!active ? { previewFullscreen: false } : {}) });
+  },
+  resolvePreview(key, sha256, label, expectedEpoch) {
+    const state = get(), tab = state.previewTabs.find((item) => item.key === key);
+    if (!tab || state.previewEpoch !== expectedEpoch) return false;
+    if (tab.sha256 && tab.sha256 !== sha256) {
+      set({ previewError: '服务端返回了不同文件版本，预览已拒绝。' }); return false;
+    }
+    if (tab.sha256 !== sha256 || tab.label !== label) set({ previewTabs: state.previewTabs.map((item) => item.key === key ? { ...item, sha256, label } : item) });
+    return true;
+  },
+  updatePreviewView(key, view, expectedEpoch) {
+    if (get().previewEpoch !== expectedEpoch) return;
+    set({ previewTabs: get().previewTabs.map((item) => item.key === key ? { ...item, view: { ...item.view, ...view } } : item) });
+  },
+  setPreviewFullscreen: (previewFullscreen) => set({ previewFullscreen }),
+  backToArtifacts: () => set({ activePreviewKey: null, selectedArtifactId: null, previewFullscreen: false }),
+  setScope: (scope) => { if (scope !== get().scope) set({ scope, selectedRunId: null, ...emptyPreviews() }); },
+  reset: () => set({ ...initial, ...emptyPreviews() }),
+}));
+
+const unsubscribe = useChatStore.subscribe((state, previous) => {
+  if (state.identityVersion !== previous.identityVersion || state.userId !== previous.userId) useWorkbenchStore.getState().reset();
+  else if (state.activeSessionId !== previous.activeSessionId) {
+    useWorkbenchStore.setState({ selectedRunId: null, ...emptyPreviews() });
+  }
+});
+if (import.meta.hot) import.meta.hot.dispose(unsubscribe);

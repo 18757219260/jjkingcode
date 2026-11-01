@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "chunk_hashes": {
+      "items": {
+        "pattern": "^[a-f0-9]{64}$",
+        "type": "string"
+      },
+      "maxItems": 1024,
+      "title": "Chunk Hashes",
+      "type": "array"
+    },
+    "content_type": {
+      "maxLength": 160,
+      "minLength": 1,
+      "title": "Content Type",
+      "type": "string"
+    },
+    "filename": {
+      "maxLength": 240,
+      "minLength": 1,
+      "title": "Filename",
+      "type": "string"
+    },
+    "kind": {
+      "default": "media",
+      "enum": [
+        "media",
+        "data"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "request_key": {
+      "maxLength": 128,
+      "minLength": 8,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "title": "Request Key",
+      "type": "string"
+    },
+    "session_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "title": "Session Id",
+      "type": "string"
+    },
+    "sha256": {
+      "anyOf": [
+        {
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Sha256"
+    },
+    "size_bytes": {
+      "maximum": 536870912,
+      "minimum": 1,
+      "title": "Size Bytes",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "session_id",
+    "request_key",
+    "filename",
+    "content_type",
+    "size_bytes"
+  ],
+  "title": "UploadCreate",
+  "type": "object"
+}

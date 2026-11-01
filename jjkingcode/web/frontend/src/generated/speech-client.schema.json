@@ -1,0 +1,130 @@
+{
+  "$defs": {
+    "SpeechCancel": {
+      "additionalProperties": false,
+      "properties": {
+        "speech_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Speech Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "cancel",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "speech_id"
+      ],
+      "title": "SpeechCancel",
+      "type": "object"
+    },
+    "SpeechStart": {
+      "additionalProperties": false,
+      "properties": {
+        "channels": {
+          "const": 1,
+          "default": 1,
+          "title": "Channels",
+          "type": "integer"
+        },
+        "cloud_consent": {
+          "const": true,
+          "title": "Cloud Consent",
+          "type": "boolean"
+        },
+        "csrf_token": {
+          "maxLength": 256,
+          "minLength": 16,
+          "title": "Csrf Token",
+          "type": "string"
+        },
+        "format": {
+          "const": "pcm_s16le",
+          "default": "pcm_s16le",
+          "title": "Format",
+          "type": "string"
+        },
+        "request_key": {
+          "maxLength": 128,
+          "minLength": 8,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Request Key",
+          "type": "string"
+        },
+        "sample_rate": {
+          "const": 16000,
+          "default": 16000,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "start",
+          "title": "Type",
+          "type": "string"
+        },
+        "version": {
+          "const": 1,
+          "default": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "request_key",
+        "csrf_token",
+        "cloud_consent"
+      ],
+      "title": "SpeechStart",
+      "type": "object"
+    },
+    "SpeechStop": {
+      "additionalProperties": false,
+      "properties": {
+        "speech_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Speech Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "stop",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "speech_id"
+      ],
+      "title": "SpeechStop",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/SpeechStart"
+    },
+    {
+      "$ref": "#/$defs/SpeechStop"
+    },
+    {
+      "$ref": "#/$defs/SpeechCancel"
+    }
+  ]
+}

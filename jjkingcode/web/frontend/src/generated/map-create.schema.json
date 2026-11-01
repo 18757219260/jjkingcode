@@ -1,0 +1,218 @@
+{
+  "$defs": {
+    "FileReference": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "data",
+            "artifact"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "sha256"
+      ],
+      "title": "FileReference",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "MapOrigin": {
+      "additionalProperties": false,
+      "properties": {
+        "accuracy_m": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Accuracy M"
+        },
+        "approximate": {
+          "default": false,
+          "title": "Approximate",
+          "type": "boolean"
+        },
+        "display_crs": {
+          "default": "WGS84",
+          "enum": [
+            "WGS84",
+            "GCJ02"
+          ],
+          "title": "Display Crs",
+          "type": "string"
+        },
+        "selection": {
+          "enum": [
+            "viewport",
+            "drawing",
+            "features"
+          ],
+          "title": "Selection",
+          "type": "string"
+        }
+      },
+      "required": [
+        "selection"
+      ],
+      "title": "MapOrigin",
+      "type": "object"
+    },
+    "MapSnapshot": {
+      "additionalProperties": false,
+      "properties": {
+        "basemap": {
+          "default": "none",
+          "enum": [
+            "none",
+            "tianditu-vector",
+            "tianditu-imagery",
+            "amap-vector",
+            "amap-imagery",
+            "osm",
+            "esri-imagery"
+          ],
+          "title": "Basemap",
+          "type": "string"
+        },
+        "crs": {
+          "const": "EPSG:4326",
+          "default": "EPSG:4326",
+          "title": "Crs",
+          "type": "string"
+        },
+        "features": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Features",
+          "type": "object"
+        },
+        "kind": {
+          "const": "map-context",
+          "default": "map-context",
+          "title": "Kind",
+          "type": "string"
+        },
+        "label": {
+          "default": "地图范围",
+          "maxLength": 100,
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/MapOrigin"
+        },
+        "source_refs": {
+          "items": {
+            "$ref": "#/$defs/FileReference"
+          },
+          "maxItems": 10,
+          "title": "Source Refs",
+          "type": "array"
+        },
+        "version": {
+          "const": 1,
+          "default": 1,
+          "title": "Version",
+          "type": "integer"
+        },
+        "viewport": {
+          "$ref": "#/$defs/MapViewport"
+        }
+      },
+      "required": [
+        "viewport",
+        "origin",
+        "features"
+      ],
+      "title": "MapSnapshot",
+      "type": "object"
+    },
+    "MapViewport": {
+      "additionalProperties": false,
+      "properties": {
+        "bounds": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bounds"
+        },
+        "center": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "Center",
+          "type": "array"
+        },
+        "zoom": {
+          "maximum": 22,
+          "minimum": 0,
+          "title": "Zoom",
+          "type": "number"
+        }
+      },
+      "required": [
+        "center",
+        "zoom"
+      ],
+      "title": "MapViewport",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "request_key": {
+      "maxLength": 128,
+      "minLength": 8,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "title": "Request Key",
+      "type": "string"
+    },
+    "snapshot": {
+      "$ref": "#/$defs/MapSnapshot"
+    }
+  },
+  "required": [
+    "request_key",
+    "snapshot"
+  ],
+  "title": "MapPacketCreate",
+  "type": "object"
+}

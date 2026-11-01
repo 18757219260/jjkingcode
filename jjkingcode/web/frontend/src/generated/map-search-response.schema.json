@@ -1,0 +1,143 @@
+{
+  "$defs": {
+    "MapSearchInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "attribution": {
+          "default": "© OpenStreetMap contributors · ODbL",
+          "title": "Attribution",
+          "type": "string"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "provider": {
+          "const": "nominatim",
+          "default": "nominatim",
+          "title": "Provider",
+          "type": "string"
+        },
+        "service_host": {
+          "title": "Service Host",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "terms_url": {
+          "default": "https://operations.osmfoundation.org/policies/nominatim/",
+          "title": "Terms Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "provider",
+        "service_host",
+        "enabled",
+        "attribution",
+        "terms_url"
+      ],
+      "title": "MapSearchInfo",
+      "type": "object"
+    },
+    "MapSearchPlace": {
+      "additionalProperties": false,
+      "properties": {
+        "latitude": {
+          "maximum": 90,
+          "minimum": -90,
+          "title": "Latitude",
+          "type": "number"
+        },
+        "longitude": {
+          "maximum": 180,
+          "minimum": -180,
+          "title": "Longitude",
+          "type": "number"
+        },
+        "name": {
+          "maxLength": 500,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "latitude",
+        "longitude"
+      ],
+      "title": "MapSearchPlace",
+      "type": "object"
+    },
+    "MapSearchResult": {
+      "additionalProperties": false,
+      "properties": {
+        "attribution": {
+          "default": "© OpenStreetMap contributors · ODbL",
+          "title": "Attribution",
+          "type": "string"
+        },
+        "cached": {
+          "title": "Cached",
+          "type": "boolean"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "provider": {
+          "const": "nominatim",
+          "default": "nominatim",
+          "title": "Provider",
+          "type": "string"
+        },
+        "results": {
+          "items": {
+            "$ref": "#/$defs/MapSearchPlace"
+          },
+          "maxItems": 5,
+          "title": "Results",
+          "type": "array"
+        },
+        "service_host": {
+          "title": "Service Host",
+          "type": "string"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "terms_url": {
+          "default": "https://operations.osmfoundation.org/policies/nominatim/",
+          "title": "Terms Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "provider",
+        "service_host",
+        "enabled",
+        "attribution",
+        "terms_url",
+        "results",
+        "cached"
+      ],
+      "title": "MapSearchResult",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/MapSearchInfo"
+    },
+    {
+      "$ref": "#/$defs/MapSearchResult"
+    }
+  ]
+}

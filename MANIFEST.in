@@ -1,0 +1,9 @@
+include pyproject.toml setup.py README.md jjkingcode/web/README.md
+recursive-include jjkingcode/prompts *.md
+recursive-include jjkingcode/agent_templates *.md
+recursive-include jjkingcode/web/frontend *.json *.ts *.tsx *.js *.css *.mjs *.html
+prune jjkingcode/web/frontend/node_modules
+prune jjkingcode/web/frontend/.vite
+recursive-include jjkingcode/web/dist *
+include jjkingcode/web/dist/.vite/manifest.json
+recursive-exclude * __pycache__ *.py[cod] .env

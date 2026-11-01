@@ -1,0 +1,28 @@
+import type { FeatureCollection } from 'geojson';
+import type { FileReference, GisProviderInfo, MapPacketInfo, MapPacketRequest, MapSnapshot, VectorImportResult } from '@/generated/protocol';
+import type { MapPreviewState } from './preview';
+
+export interface MapFocusRequest { revision: number; center: [number, number]; zoom: number }
+export interface MapLayer {
+  id: string; label: string; data: FeatureCollection; sourceRefs: FileReference[]; visible: boolean; coordinateApproximate?: boolean;
+  importInfo?: Pick<VectorImportResult, 'format' | 'source_crs' | 'crs_source' | 'transformed' | 'topology_checked' | 'warnings'>;
+}
+export interface MapSelection { packet: MapPacketInfo; revision: number; geomType?: string; label?: string }
+export interface MapLocation {
+  source: 'device' | 'nominatim'; description: string; accuracyM: number | null; latitude: number; longitude: number;
+}
+export interface MapDraft {
+  location?: MapLocation | null;
+  label: string;
+  view: MapPreviewState;
+  focus: MapFocusRequest | null;
+  basemap: GisProviderInfo | null;
+  layers: MapLayer[];
+  selected: string[];
+  selection: MapSnapshot['origin']['selection'];
+  reference: MapSelection | null;
+  references?: MapSelection[];
+  pending: MapPacketRequest | null;
+  creating: boolean;
+  error: string | null;
+}

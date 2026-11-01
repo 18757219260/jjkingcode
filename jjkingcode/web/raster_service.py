@@ -1,0 +1,162 @@
+"""Owner-scoped metadata, tiles and pixel reads for immutable GeoTIFFs."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+from pathlib import Path
+
+from pydantic import ValidationError
+
+from jjkingcode.media import MediaError
+from . import db
+from .gis_runtime import gis_dependencies, run_raster_worker
+from .raster_cache import RasterCache
+from .raster_protocol import RasterInfo, RasterPointInfo
+from .uploads import UploadService
+from .workspace import Workspace
+
+
+class RasterService:
+    def __init__(self, workspace: Workspace | None = None, cache: RasterCache | None = None):
+        self.workspace = workspace or Workspace()
+        self.cache = cache or RasterCache()
+
+    def close(self):
+        self.cache.close()
+
+    def _metadata(self, uid, kind, asset_id, parent_id=None):
+        if kind == "artifact":
+            return self.workspace.artifact(uid, asset_id)
+        if kind == "resource":
+            self.workspace.artifact(uid, parent_id)
+            metadata = db.repo.get_artifact_resource(uid, parent_id, asset_id)
+            if metadata is None or metadata["artifact_id"] != parent_id:
+                raise MediaError("工件资源不存在", code="artifact_not_found", status=404)
+            return metadata
+        if kind == "data":
+            return UploadService(workspace=self.workspace).asset(uid, asset_id).model_dump()
+        raise MediaError("无效的栅格资产类型", code="invalid_raster_asset", status=400)
+
+    def _open(self, uid, kind, asset_id, parent_id, expected_sha):
+        if kind == "artifact":
+            metadata, source = self.workspace.open_artifact(uid, asset_id)
+        elif kind == "resource":
+            metadata, source = self.workspace.open_resource(uid, parent_id, asset_id)
+        else:
+            metadata, source = UploadService(workspace=self.workspace).open_asset(uid, asset_id)
+        actual = metadata.sha256 if kind == "data" else metadata["sha256"]
+        if actual != expected_sha:
+            source.close()
+            raise MediaError("栅格文件版本已变化", code="input_version_conflict", status=409)
+        return source
+
+    @staticmethod
+    def _version(metadata, expected_sha):
+        if metadata["sha256"] != expected_sha:
+            raise MediaError("栅格版本与引用时不同，请重新选择", code="input_version_conflict", status=409)
+
+    @staticmethod
+    def _is_raster(kind, metadata):
+        if kind == "data":
+            valid = Path(metadata["filename"]).suffix.lower() in {".tif", ".tiff"}
+        else:
+            valid = metadata["kind"] == "raster"
+        if not valid:
+            raise MediaError("指定资产不是已识别的TIFF栅格", code="not_raster", status=415)
+
+    @staticmethod
+    def _require_rasterio():
+        if not gis_dependencies()["raster"]:
+            raise MediaError("栅格预览需要可选依赖rasterio；不会自动安装", code="raster_not_ready", status=503)
+
+    def _identity(self, uid, kind, asset_id, parent_id, metadata):
+        return [uid, kind, parent_id or "", asset_id, metadata["sha256"]]
+
+    def _info(self, uid, kind, asset_id, parent_id, sha256):
+        metadata = self._metadata(uid, kind, asset_id, parent_id)
+        self._version(metadata, sha256)
+        self._is_raster(kind, metadata)
+        self._require_rasterio()
+        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
+                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256)) as path:
+            result = run_raster_worker(path, {"mode": "info"})
+        try:
+            return RasterInfo.model_validate({
+                **result, "asset_id": asset_id, "filename": metadata["filename"], "sha256": sha256,
+            }).model_dump(mode="json")
+        except ValidationError as exc:
+            raise MediaError("GeoTIFF元数据超出支持范围", code="invalid_raster", status=422) from exc
+
+    def artifact(self, uid: int, asset_id: str, sha256: str) -> dict:
+        return self._info(uid, "artifact", asset_id, None, sha256)
+
+    def resource(self, uid: int, artifact_id: str, resource_id: str, sha256: str) -> dict:
+        return self._info(uid, "resource", resource_id, artifact_id, sha256)
+
+    def data(self, uid: int, asset_id: str, sha256: str) -> dict:
+        return self._info(uid, "data", asset_id, None, sha256)
+
+    def _rendering(self, mode, *, band, vmin, vmax, palette, bands):
+        if mode == "singleband":
+            if band is None or vmin is None or vmax is None or palette is None or bands is not None \
+                    or not math.isfinite(vmin) or not math.isfinite(vmax) or vmin >= vmax \
+                    or palette not in {"viridis", "RdYlGn", "terrain", "hot", "gray"}:
+                raise MediaError("单波段渲染参数无效", code="invalid_raster_render", status=400)
+            return {"mode": mode, "band": band, "range": [vmin, vmax], "palette": palette}
+        if mode == "rgb":
+            if band is not None or vmin is not None or vmax is not None or palette is not None \
+                    or not isinstance(bands, str) or len(bands) > 16:
+                raise MediaError("RGB渲染参数无效", code="invalid_raster_render", status=400)
+            try:
+                values = [int(item) for item in bands.split(",")]
+            except ValueError as exc:
+                raise MediaError("RGB必须指定三个不同波段", code="invalid_raster_render", status=400) from exc
+            if len(values) != 3 or len(set(values)) != 3 or any(not 1 <= item <= 64 for item in values):
+                raise MediaError("RGB必须指定三个不同波段", code="invalid_raster_render", status=400)
+            return {"mode": mode, "bands": values}
+        raise MediaError("栅格渲染模式无效", code="invalid_raster_render", status=400)
+
+    def tile(self, uid, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None):
+        if type(z) is not int or type(x) is not int or type(y) is not int or not 0 <= z <= 22 or not 0 <= x < 2 ** z or not 0 <= y < 2 ** z:
+            raise MediaError("瓦片坐标超出XYZ范围", code="invalid_raster_tile", status=400)
+        rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands)
+        metadata = self._metadata(uid, kind, asset_id, parent_id)
+        self._version(metadata, sha256)
+        self._is_raster(kind, metadata)
+        self._require_rasterio()
+        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        tile_key = hashlib.sha256(json.dumps([identity, z, x, y, rendering], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        cached = self.cache.tile(tile_key)
+        if cached is not None:
+            return cached
+        with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
+                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256)) as path:
+            result = run_raster_worker(path, {"mode": "tile", "z": z, "x": x, "y": y, "rendering": rendering})
+        try:
+            image = base64.b64decode(result["png"], validate=True)
+        except (KeyError, ValueError) as exc:
+            raise MediaError("栅格瓦片响应无效", code="invalid_raster", status=422) from exc
+        if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > 512 * 1024:
+            raise MediaError("栅格瓦片响应类型或大小无效", code="invalid_raster", status=422)
+        self.cache.save_tile(tile_key, image)
+        return image
+
+    def point(self, uid, kind, asset_id, parent_id, sha256, longitude, latitude):
+        metadata = self._metadata(uid, kind, asset_id, parent_id)
+        self._version(metadata, sha256)
+        self._is_raster(kind, metadata)
+        self._require_rasterio()
+        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
+                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256)) as path:
+            result = run_raster_worker(path, {"mode": "point", "longitude": longitude, "latitude": latitude})
+        try:
+            return RasterPointInfo.model_validate({
+                **result, "asset_id": asset_id, "filename": metadata["filename"], "sha256": sha256,
+                "longitude": longitude, "latitude": latitude,
+            }).model_dump(mode="json")
+        except ValidationError as exc:
+            raise MediaError("栅格像元响应超出支持范围", code="invalid_raster", status=422) from exc

@@ -1,0 +1,185 @@
+{
+  "$defs": {
+    "GisProviderInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "attribution": {
+          "title": "Attribution",
+          "type": "string"
+        },
+        "contact": {
+          "title": "Contact",
+          "type": "string"
+        },
+        "enabled": {
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "expires_at": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expires At"
+        },
+        "implemented": {
+          "title": "Implemented",
+          "type": "boolean"
+        },
+        "key_configured": {
+          "title": "Key Configured",
+          "type": "boolean"
+        },
+        "layers": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Layers",
+          "type": "array"
+        },
+        "license_confirmed": {
+          "title": "License Confirmed",
+          "type": "boolean"
+        },
+        "max_zoom": {
+          "maximum": 22,
+          "minimum": 0,
+          "title": "Max Zoom",
+          "type": "integer"
+        },
+        "message": {
+          "title": "Message",
+          "type": "string"
+        },
+        "network_consent": {
+          "title": "Network Consent",
+          "type": "boolean"
+        },
+        "provider": {
+          "enum": [
+            "none",
+            "tianditu-vector",
+            "tianditu-imagery",
+            "amap-vector",
+            "amap-imagery",
+            "osm",
+            "esri-imagery"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "public_web_key_allowed": {
+          "title": "Public Web Key Allowed",
+          "type": "boolean"
+        },
+        "renderer": {
+          "enum": [
+            "leaflet",
+            "amap"
+          ],
+          "title": "Renderer",
+          "type": "string"
+        },
+        "requires_key": {
+          "title": "Requires Key",
+          "type": "boolean"
+        },
+        "revision": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Revision"
+        },
+        "security_key_configured": {
+          "title": "Security Key Configured",
+          "type": "boolean"
+        },
+        "status": {
+          "enum": [
+            "disabled",
+            "missing_key",
+            "license_required",
+            "adapter_pending",
+            "ready_unverified",
+            "error",
+            "rate_limited"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "terms_url": {
+          "title": "Terms Url",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "provider",
+        "title",
+        "renderer",
+        "implemented",
+        "attribution",
+        "terms_url",
+        "max_zoom",
+        "layers",
+        "requires_key",
+        "key_configured",
+        "security_key_configured",
+        "enabled",
+        "status",
+        "message",
+        "revision",
+        "expires_at",
+        "contact",
+        "network_consent",
+        "license_confirmed",
+        "public_web_key_allowed"
+      ],
+      "title": "GisProviderInfo",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "cache_max_bytes": {
+      "title": "Cache Max Bytes",
+      "type": "integer"
+    },
+    "providers": {
+      "items": {
+        "$ref": "#/$defs/GisProviderInfo"
+      },
+      "title": "Providers",
+      "type": "array"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    },
+    "tile_max_bytes": {
+      "title": "Tile Max Bytes",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "session_id",
+    "providers",
+    "cache_max_bytes",
+    "tile_max_bytes"
+  ],
+  "title": "GisProviderList",
+  "type": "object"
+}

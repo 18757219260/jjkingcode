@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "clear_credentials": {
+      "default": false,
+      "title": "Clear Credentials",
+      "type": "boolean"
+    },
+    "contact": {
+      "default": "",
+      "maxLength": 200,
+      "title": "Contact",
+      "type": "string"
+    },
+    "enabled": {
+      "default": false,
+      "title": "Enabled",
+      "type": "boolean"
+    },
+    "key": {
+      "anyOf": [
+        {
+          "format": "password",
+          "maxLength": 256,
+          "type": "string",
+          "writeOnly": true
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Key"
+    },
+    "license_confirmed": {
+      "default": false,
+      "title": "License Confirmed",
+      "type": "boolean"
+    },
+    "network_consent": {
+      "default": false,
+      "title": "Network Consent",
+      "type": "boolean"
+    },
+    "public_web_key_allowed": {
+      "default": false,
+      "title": "Public Web Key Allowed",
+      "type": "boolean"
+    },
+    "security_key": {
+      "anyOf": [
+        {
+          "format": "password",
+          "maxLength": 256,
+          "type": "string",
+          "writeOnly": true
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Security Key"
+    }
+  },
+  "title": "GisProviderConfig",
+  "type": "object"
+}

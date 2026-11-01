@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import atexit
-import importlib.util
+import json
 import os
 import queue
 import secrets
 import shutil
-import socket
 import tempfile
 import threading
 from pathlib import Path
@@ -15,8 +14,8 @@ from pathlib import Path
 _TEST_HOME = Path(tempfile.mkdtemp(prefix="farmer-web-tests-"))
 os.environ["HOME"] = str(_TEST_HOME)
 os.environ["USERPROFILE"] = str(_TEST_HOME)
-os.environ["CHEETAHCLAWS_WEB_DB"] = str(_TEST_HOME / "web.db")
-os.environ["CHEETAHCLAWS_WEB_SECRET"] = secrets.token_urlsafe(40)
+os.environ["JJKINGCODE_WEB_DB"] = str(_TEST_HOME / "web.db")
+os.environ["JJKINGCODE_WEB_SECRET"] = secrets.token_urlsafe(40)
 for _key in (
     "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY",
     "OPENAI_BASE_URL", "GOOGLE_API_KEY", "GEMINI_API_KEY",
@@ -35,67 +34,29 @@ atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
 
 import pytest
 
-from cheetahclaws.web import server
+from asgi_http import request
 
 
-def request(path: str, *, method: str = "GET", headers: str = "",
-            body: bytes = b"") -> bytes:
-    client, worker = socket.socketpair()
-    client.settimeout(3)
-    thread = threading.Thread(
-        target=server._handle_connection,
-        args=(worker, ("127.0.0.1", 12345)),
-        daemon=True,
-    )
-    thread.start()
-    request_headers = f"{headers}"
-    if body:
-        request_headers += (
-            f"Content-Type: application/json\r\n"
-            f"Content-Length: {len(body)}\r\n"
-        )
-    payload = (
-        f"{method} {path} HTTP/1.1\r\n"
-        f"Host: localhost\r\n{request_headers}\r\n"
-    ).encode() + body
-    response = bytearray()
-    try:
-        client.sendall(payload)
-        while True:
-            chunk = client.recv(65536)
-            if not chunk:
-                break
-            response.extend(chunk)
-    finally:
-        client.close()
-        worker.close()
-        thread.join(timeout=3)
-    assert not thread.is_alive(), "HTTP handler did not finish after client close"
-    return bytes(response)
-
-
-def test_home_and_chat_routes_serve_farmer_chat():
+def test_home_and_chat_routes_serve_agent_workspace():
     for path in ("/", "/index.html", "/chat"):
         response = request(path)
         assert response.startswith(b"HTTP/1.1 200 OK")
-        assert b"/static/js/chat.js" in response
-        assert "农事助手".encode() in response
-        assert b"CheetahClaws Web Terminal" not in response
+        assert b'id="root"' in response
+        assert "农业科研 Agent 工作台".encode() in response
+        assert b'type="module"' in response
+        assert b"/assets/" in response
+        assert b"/static/js/chat.js" not in response
+        assert b"JjKingCode Web Terminal" not in response
 
 
-def test_terminal_route_keeps_password_gate_and_api_requires_auth(monkeypatch):
-    monkeypatch.setattr(server, "_server_no_auth", False)
-    monkeypatch.setattr(server, "_server_password", "test-password")
-    terminal = request("/terminal")
-    assert terminal.startswith(b"HTTP/1.1 200 OK")
-    assert b'<div id="login" class="">' in terminal
-    assert terminal.index(b'<div id="login"') < terminal.index(b'<div id="terminal">')
-
-    unauthorized = request(
-        "/api/session", method="POST", body=b'{"cols":80,"rows":24}'
+def test_terminal_routes_are_retired_and_cannot_create_a_pty():
+    assert request("/terminal").startswith(b"HTTP/1.1 404 Not Found")
+    response = request(
+        "/api/session", method="POST", body=b'{"cols":80,"rows":24}',
+        headers="Cookie: ccsrf=offline-csrf-token-0123456789\r\nX-CSRF-Token: offline-csrf-token-0123456789\r\n",
     )
-    assert b"401 Unauthorized" in unauthorized or b"403 Forbidden" in unauthorized
-    assert b"CheetahClaws Web Terminal" not in request("/")
+    assert response.startswith(b"HTTP/1.1 404 Not Found")
+    assert b"JjKingCode Web Terminal" not in request("/")
 
 
 def test_chat_auth_api_rejects_missing_user_cookie():
@@ -107,7 +68,7 @@ def test_user_cannot_read_another_users_chat_session():
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("bcrypt")
     pytest.importorskip("jwt")
-    from cheetahclaws.web import auth, db
+    from jjkingcode.web import auth, db
 
     db.init_db()
     owner = db.repo.create_user("owner", auth.hash_password("owner-password"), True)
@@ -123,52 +84,28 @@ def test_user_cannot_read_another_users_chat_session():
     assert b"Private" not in response
 
 
-def test_web_server_fallback_launches_package_module(monkeypatch):
-    pytest.importorskip("sqlalchemy")
-    from cheetahclaws.web import db, logging_setup
-
-    monkeypatch.delenv("CHEETAHCLAWS_WEB_SERVER", raising=False)
-    for name in ("_server_no_auth", "_server_password", "_chat_ui_ready", "_chat_ui_error"):
-        monkeypatch.setattr(server, name, getattr(server, name))
-    monkeypatch.setattr(db, "init_db", lambda: None)
-    monkeypatch.setattr(db.repo, "user_count", lambda: 0)
-    monkeypatch.setattr(logging_setup, "setup_logging", lambda: None)
-    monkeypatch.setattr(logging_setup, "get_logger", lambda *_: None)
-    monkeypatch.setattr(importlib.util, "find_spec", lambda *_: object())
-    monkeypatch.setattr(server.shutil, "which", lambda _: None)
-    monkeypatch.setattr(server, "_reap_stale_sessions", lambda: None)
-
-    class FakeSocket:
-        def listen(self, _backlog):
-            raise KeyboardInterrupt
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(server, "_bind_port", lambda _host, _port: (FakeSocket(), 8080))
-    monkeypatch.setattr(server.threading, "Thread", lambda **_: type(
-        "NoopThread", (), {"start": lambda self: None}
-    )())
-    monkeypatch.setattr(server, "_server_cmd", [])
-    with pytest.raises(KeyboardInterrupt):
-        server.start_web_server(port=8080, no_auth=True)
-    assert server._server_cmd == [server.sys.executable, "-m", "cheetahclaws"]
+def test_old_package_repl_entry_is_absent():
+    import importlib.util
+    assert importlib.util.find_spec("jjkingcode.cli") is None
+    assert not (Path(__file__).resolve().parents[1] / "jjkingcode/__main__.py").exists()
 
 
 def test_chat_session_rejects_duplicate_send_while_worker_is_busy(monkeypatch):
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("bcrypt")
     pytest.importorskip("jwt")
-    from cheetahclaws.web import api, auth, db
+    from jjkingcode.web import api, auth, db
 
     db.init_db()
     user = db.repo.create_user("duplicate-user", auth.hash_password("password"), True)
     session = api.create_chat_session({}, user["id"])
     started = threading.Event()
     release = threading.Event()
-    monkeypatch.setattr(session, "_run_agent", lambda _prompt: (
-        started.set(), release.wait(timeout=3)
-    ))
+    def blocked_run(_prompt):
+        started.set()
+        release.wait(timeout=3)
+
+    monkeypatch.setattr(session, "_run_agent", blocked_run)
     events = session.subscribe()
     try:
         assert session.submit_prompt("first request")
@@ -188,9 +125,9 @@ def test_stop_releases_pending_approval_as_denied_and_persists_partial(monkeypat
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("bcrypt")
     pytest.importorskip("jwt")
-    from cheetahclaws import agent
-    from cheetahclaws.agent import PermissionRequest, TextChunk
-    from cheetahclaws.web import api, auth, db
+    from jjkingcode import agent
+    from jjkingcode.agent import PermissionRequest, TextChunk
+    from jjkingcode.web import api, auth, db
 
     db.init_db()
     user = db.repo.create_user("stop-user", auth.hash_password("password"), True)
@@ -244,9 +181,9 @@ def test_stop_is_cooperative_and_worker_stays_busy_until_block_returns(monkeypat
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("bcrypt")
     pytest.importorskip("jwt")
-    from cheetahclaws import agent
-    from cheetahclaws.agent import TextChunk
-    from cheetahclaws.web import api, auth, db
+    from jjkingcode import agent
+    from jjkingcode.agent import TextChunk
+    from jjkingcode.web import api, auth, db
 
     db.init_db()
     user = db.repo.create_user("cooperative-stop-user",
@@ -294,18 +231,17 @@ def test_stop_is_cooperative_and_worker_stays_busy_until_block_returns(monkeypat
 
 
 def test_stop_endpoint_enforces_session_owner_and_csrf(monkeypatch):
-    monkeypatch.setattr(server, "_server_no_auth", False)
     pytest.importorskip("sqlalchemy")
     pytest.importorskip("bcrypt")
     pytest.importorskip("jwt")
-    from cheetahclaws.web import api, auth, db
+    from jjkingcode.web import api, auth, db
 
     db.init_db()
     owner = db.repo.create_user("stop-owner", auth.hash_password("password"), True)
     visitor = db.repo.create_user("stop-visitor", auth.hash_password("password"))
     session = api.create_chat_session({}, owner["id"])
     calls = []
-    monkeypatch.setattr(session, "request_stop", lambda: calls.append(True) or True)
+    monkeypatch.setattr(session, "request_stop", lambda run_id=None: calls.append(True) or True)
     csrf = "isolated-csrf-token"
 
     def stop_request(token):
@@ -327,7 +263,7 @@ def test_stop_endpoint_enforces_session_owner_and_csrf(monkeypatch):
             auth.issue_token(owner["id"], owner["username"])
         )
         assert owner_response.startswith(b"HTTP/1.1 200 OK")
-        assert b'"stopping": true' in owner_response
+        assert json.loads(owner_response.split(b"\r\n\r\n", 1)[1])["stopping"] is True
         assert calls == [True]
 
         no_csrf = request(

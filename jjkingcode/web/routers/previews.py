@@ -1,0 +1,148 @@
+"""Typed previews of owned immutable versions; no arbitrary filesystem/URL input."""
+from typing import Annotated, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+
+from jjkingcode.web.file_responses import download_file
+from jjkingcode.web.workspace import Workspace
+from jjkingcode.web.artifact_protocol import PreviewResponse
+from jjkingcode.web.artifact_preview import PREVIEW_BYTES, describe, static_report
+from jjkingcode.web.platform_routes import _HTML_CSP
+from jjkingcode.web.preview_service import DOCUMENT_BYTES, PreviewService
+from jjkingcode.web.raster_protocol import RasterInfo, RasterPointInfo
+from jjkingcode.web.security import require_user
+from jjkingcode.web.uploads import UploadService
+
+router = APIRouter(tags=["previews"])
+AssetId = Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")]
+Version = Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")]
+Page = Annotated[int, Query(ge=1, le=50)]
+Sheet = Annotated[str, Query(min_length=1, max_length=100)]
+TileZoom = Annotated[int, Path(ge=0, le=22)]
+TileAxis = Annotated[int, Path(ge=0, le=4194303)]
+TileMode = Annotated[Literal["singleband", "rgb"], Query()]
+TileBand = Annotated[int | None, Query(ge=1, le=64)]
+TileValue = Annotated[float | None, Query()]
+TilePalette = Annotated[str | None, Query(max_length=16)]
+TileBands = Annotated[str | None, Query(max_length=16)]
+Longitude = Annotated[float, Query(ge=-180, le=180)]
+Latitude = Annotated[float, Query(ge=-90, le=90)]
+
+
+@router.get("/api/artifacts/{aid}/preview", response_model=PreviewResponse)
+def artifact_preview(aid: AssetId, sha256: Version | None = None, page: Page = 1,
+                     sheet: Sheet | None = None, uid: int = Depends(require_user)):
+    return PreviewService().artifact(uid, aid, sha256=sha256, page=page, sheet=sheet)
+
+
+@router.get("/api/data-assets/{aid}/preview", response_model=PreviewResponse)
+def data_preview(aid: AssetId, sha256: Version, page: Page = 1,
+                 sheet: Sheet | None = None, uid: int = Depends(require_user)):
+    return PreviewService().data(uid, aid, sha256=sha256, page=page, sheet=sheet)
+
+
+@router.get("/api/artifacts/{aid}/raster-info", response_model=RasterInfo)
+def artifact_raster_info(aid: AssetId, sha256: Version, request: Request, uid: int = Depends(require_user)):
+    return request.app.state.raster.artifact(uid, aid, sha256)
+
+
+@router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-info", response_model=RasterInfo)
+def resource_raster_info(aid: AssetId, resource_id: AssetId, sha256: Version, request: Request,
+                         uid: int = Depends(require_user)):
+    return request.app.state.raster.resource(uid, aid, resource_id, sha256)
+
+
+@router.get("/api/data-assets/{aid}/raster-info", response_model=RasterInfo)
+def data_raster_info(aid: AssetId, sha256: Version, request: Request, uid: int = Depends(require_user)):
+    return request.app.state.raster.data(uid, aid, sha256)
+
+
+def _tile_response(data: bytes):
+    return Response(data, media_type="image/png", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands):
+    return request.app.state.raster.tile(uid, kind, asset_id, parent_id, sha256, z, x, y,
+        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands)
+
+
+@router.get("/api/artifacts/{aid}/raster-tiles/{z}/{x}/{y}.png")
+def artifact_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
+                         mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
+                         palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user)):
+    return _tile_response(_tile(request, uid, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands))
+
+
+@router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-tiles/{z}/{x}/{y}.png")
+def resource_raster_tile(aid: AssetId, resource_id: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version,
+                         request: Request, mode: TileMode, band: TileBand = None, vmin: TileValue = None,
+                         vmax: TileValue = None, palette: TilePalette = None, bands: TileBands = None,
+                         uid: int = Depends(require_user)):
+    return _tile_response(_tile(request, uid, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands))
+
+
+@router.get("/api/data-assets/{aid}/raster-tiles/{z}/{x}/{y}.png")
+def data_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
+                     mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
+                     palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user)):
+    return _tile_response(_tile(request, uid, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands))
+
+
+@router.get("/api/artifacts/{aid}/raster-point", response_model=RasterPointInfo)
+def artifact_raster_point(aid: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
+                          request: Request, uid: int = Depends(require_user)):
+    return request.app.state.raster.point(uid, "artifact", aid, None, sha256, longitude, latitude)
+
+
+@router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-point", response_model=RasterPointInfo)
+def resource_raster_point(aid: AssetId, resource_id: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
+                          request: Request, uid: int = Depends(require_user)):
+    return request.app.state.raster.point(uid, "resource", resource_id, aid, sha256, longitude, latitude)
+
+
+@router.get("/api/data-assets/{aid}/raster-point", response_model=RasterPointInfo)
+def data_raster_point(aid: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
+                      request: Request, uid: int = Depends(require_user)):
+    return request.app.state.raster.point(uid, "data", aid, None, sha256, longitude, latitude)
+
+
+@router.get("/api/artifacts/{aid}/resources/{resource_id}/preview", response_model=PreviewResponse)
+def resource_preview(aid: AssetId, resource_id: AssetId, sha256: Version, uid: int = Depends(require_user)):
+    return PreviewService().resource(uid, aid, resource_id, sha256=sha256)
+
+
+@router.get("/api/artifacts/{aid}/resources/{resource_id}/download")
+def resource_download(aid: AssetId, resource_id: AssetId, sha256: Version, uid: int = Depends(require_user)):
+    metadata, source = Workspace().open_resource(uid, aid, resource_id)
+    try:
+        PreviewService._version(metadata["sha256"], sha256)
+        return download_file(source, metadata["filename"], metadata["size_bytes"], metadata["sha256"])
+    except Exception:
+        source.close()
+        raise
+
+
+@router.get("/api/artifacts/{aid}/manifest")
+def artifact_manifest(aid: AssetId, uid: int = Depends(require_user)):
+    preview = PreviewService().artifact(uid, aid)
+    if preview["kind"] != "viz":
+        raise HTTPException(415, "仅声明式可视化提供依赖清单")
+    return {key: preview[key] for key in ("asset", "data", "resources", "bundle_sha256")}
+
+
+@router.get("/api/data-assets/{aid}/content")
+def data_content(aid: AssetId, sha256: Version, uid: int = Depends(require_user)):
+    metadata, source = UploadService().open_asset(uid, aid)
+    with source:
+        PreviewService._version(metadata.sha256, sha256)
+        if metadata.size_bytes > DOCUMENT_BYTES:
+            raise HTTPException(413, "文件超过安全内容预览上限")
+        data = source.read(DOCUMENT_BYTES + 1)
+    _, kind, _ = describe(metadata.filename, data)
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    if kind == "image":
+        from jjkingcode.tools.files import normalize_image
+        return Response(normalize_image(data), media_type="image/png", headers=headers)
+    if kind == "html" and len(data) <= PREVIEW_BYTES:
+        return Response(static_report(data), media_type="text/html", headers={**headers, "Content-Security-Policy": _HTML_CSP})
+    raise HTTPException(415, "此类型不提供内嵌内容，请使用预览或下载")

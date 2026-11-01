@@ -1,0 +1,154 @@
+"""Owned map quotes registered with two immutable, read-only session inputs."""
+from __future__ import annotations
+
+import hashlib
+import os
+import uuid
+
+from pydantic import ValidationError
+
+from jjkingcode.media import MediaError
+from . import db
+from .artifact_preview import _json, validate_geojson
+from .file_paths import asset_name, asset_parts
+from .gis_runtime import validate_map_topology
+from .map_protocol import MAX_MAP_BYTES, MapPacketCreate, MapPacketDetail, MapPacketInfo, MapSnapshot, canonical_map_json
+from .protocol import FileReference, MapContextRef
+from .session_files import MAX_SESSION_INPUTS, SessionFiles
+from .uploads import UploadService
+from .workspace import Workspace
+
+
+class MapPackets:
+    def __init__(self, workspace=None):
+        self.workspace = workspace or Workspace()
+        self.files = SessionFiles(self.workspace)
+        self.uploads = UploadService(workspace=self.workspace)
+
+    @staticmethod
+    def info(row) -> MapPacketInfo:
+        return MapPacketInfo(reference=MapContextRef(packet_id=row["id"], sha256=row["sha256"]),
+            session_id=row["session_id"], label=row["label"], feature_count=row["feature_count"],
+            vertex_count=row["vertex_count"], size_bytes=row["size_bytes"], created_at=row["created_at"],
+            packet_file=FileReference(kind="data", id=row["id"], sha256=row["sha256"]),
+            aoi_file=FileReference(kind="data", id=row["aoi_asset_id"], sha256=row["aoi_sha256"]))
+
+    def _read_asset(self, uid, sid, identifier, expected, filename):
+        metadata, source = self.uploads.open_asset(uid, identifier)
+        with source:
+            if metadata.scope != "input" or metadata.session_id != sid or metadata.filename != filename \
+                    or metadata.sha256 != expected or metadata.size_bytes > MAX_MAP_BYTES:
+                raise MediaError("地图输入版本或归属不一致", code="map_packet_changed", status=409)
+            data = source.read(MAX_MAP_BYTES + 1)
+        if len(data) != metadata.size_bytes or hashlib.sha256(data).hexdigest() != expected:
+            raise MediaError("地图输入内容已变化", code="map_packet_changed", status=409)
+        return data
+
+    def read(self, uid, sid, reference: MapContextRef) -> MapPacketDetail:
+        row = db.repo.get_map_packet(uid, sid, reference.packet_id)
+        if row is None:
+            raise MediaError("当前会话的地图引用不存在", code="map_packet_not_found", status=404)
+        if row["sha256"] != reference.sha256:
+            raise MediaError("地图引用版本不一致", code="map_packet_changed", status=409)
+        packet = self._read_asset(uid, sid, row["id"], row["sha256"], "packet.json")
+        aoi = self._read_asset(uid, sid, row["aoi_asset_id"], row["aoi_sha256"], "aoi.geojson")
+        try:
+            snapshot = MapSnapshot.model_validate(_json(packet))
+        except ValidationError as exc:
+            raise MediaError("地图输入声明无效", code="map_packet_changed", status=409) from exc
+        stats = validate_geojson(snapshot.features)
+        if aoi != canonical_map_json(snapshot.features) or row["size_bytes"] != len(packet) + len(aoi) \
+                or row["feature_count"] != stats["feature_count"] or row["vertex_count"] != stats["vertex_count"]:
+            raise MediaError("地图快照与AOI不一致", code="map_packet_changed", status=409)
+        return MapPacketDetail(packet=self.info(row), snapshot=snapshot)
+
+    def _existing(self, uid, sid, key, checksum):
+        row = db.repo.find_map_packet_request(uid, sid, key)
+        if row is None:
+            return None
+        if row["sha256"] != checksum:
+            raise MediaError("请求编号已用于不同地图快照", code="map_packet_conflict", status=409)
+        return self.read(uid, sid, self.info(row).reference).packet
+
+    def create(self, uid: int, sid: str, command: MapPacketCreate) -> MapPacketInfo:
+        if db.repo.get_session(sid, uid) is None:
+            raise MediaError("地图所属会话不存在", status=404)
+        packet = canonical_map_json(command.snapshot.model_dump(mode="python"))
+        aoi = canonical_map_json(command.snapshot.features)
+        checksum = hashlib.sha256(packet).hexdigest()
+        existing = self._existing(uid, sid, command.request_key, checksum)
+        if existing is not None:
+            return existing
+        # Validation must not hold the global upload quota lock while a worker runs.
+        # Replay reads only the saved quote, never mutable sources or a provider.
+        self.files.references(uid, command.snapshot.source_refs)
+        validate_map_topology(command.snapshot.features)
+        self.files.ensure(uid, sid)
+        with self.uploads._lock(0, "quota"), self.workspace._lock(uid, "session_" + sid):
+            existing = self._existing(uid, sid, command.request_key, checksum)
+            if existing is not None:
+                return existing
+            usage = db.repo.session_input_usage(uid, sid)
+            total = len(packet) + len(aoi)
+            if usage["files"] + 2 > MAX_SESSION_INPUTS or db.repo.data_asset_usage(uid) + total > self.uploads.user_asset_bytes:
+                raise MediaError("地图输入或用户资料存储配额不足", code="input_quota", status=413)
+            identifier, aoi_id = uuid.uuid4().hex, uuid.uuid4().hex
+            stats = validate_geojson(command.snapshot.features)
+            values = {"id": identifier, "request_key": command.request_key, "sha256": checksum,
+                      "aoi_asset_id": aoi_id, "aoi_sha256": hashlib.sha256(aoi).hexdigest(),
+                      "label": command.snapshot.label, "feature_count": stats["feature_count"],
+                      "vertex_count": stats["vertex_count"], "size_bytes": total}
+            assets = [{"id": identifier, "filename": "packet.json", "content_type": "application/json",
+                       "size_bytes": len(packet), "sha256": checksum,
+                       "metadata": {"purpose": "map_packet", "packet_id": identifier, "role": "packet"}},
+                      {"id": aoi_id, "filename": "aoi.geojson", "content_type": "application/geo+json",
+                       "size_bytes": len(aoi), "sha256": values["aoi_sha256"],
+                       "metadata": {"purpose": "map_packet", "packet_id": identifier, "role": "aoi"}}]
+            _, directory = self.workspace._directory(asset_parts(uid, sid, "input"))
+            temporary, staged, keep = [], [], False
+            try:
+                if hasattr(os, "fstatvfs"):
+                    disk = os.fstatvfs(directory)
+                    reserved = 2 * sum(item["bytes"] for item in db.repo.upload_usage().values())
+                    if disk.f_bavail * disk.f_frsize < total + reserved + 16 * 1024 * 1024:
+                        raise MediaError("地图快照磁盘空间不足", code="input_quota", status=507)
+                for asset, data in zip(assets, (packet, aoi)):
+                    name = asset_name(asset["id"], asset["filename"], "input")
+                    scratch = ".map-" + uuid.uuid4().hex
+                    descriptor = os.open(scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=directory)
+                    temporary.append(scratch)
+                    with os.fdopen(descriptor, "wb") as output:
+                        output.write(data)
+                        output.flush()
+                        os.fchmod(output.fileno(), 0o400)
+                        os.fsync(output.fileno())
+                    os.link(scratch, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+                    staged.append(name)
+                    os.unlink(scratch, dir_fd=directory)
+                os.fsync(directory)
+                try:
+                    row = db.repo.create_map_packet(uid, sid, values, assets)
+                except ValueError as exc:
+                    raise MediaError(str(exc), code="map_packet_conflict", status=409) from exc
+                keep = row["id"] == identifier
+            finally:
+                try:
+                    for name in temporary + ([] if keep else staged):
+                        try:
+                            os.unlink(name, dir_fd=directory)
+                        except FileNotFoundError:
+                            pass
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        return self.read(uid, sid, self.info(row).reference).packet
+
+    def inputs(self, uid, sid, reference: MapContextRef, *, cancelled=None) -> list[dict]:
+        detail = self.read(uid, sid, reference)
+        if callable(cancelled) and cancelled():
+            raise MediaError("任务已停止，未交付地图输入", code="input_cancelled", status=409)
+        result = []
+        for ref, role in ((detail.packet.packet_file, "map_packet"), (detail.packet.aoi_file, "map_aoi")):
+            asset = self.files.pin(uid, sid, ref, cancelled=cancelled)
+            result.append({**{key: asset[key] for key in ("id", "filename", "path", "sha256", "size_bytes", "content_type")}, "role": role})
+        return result

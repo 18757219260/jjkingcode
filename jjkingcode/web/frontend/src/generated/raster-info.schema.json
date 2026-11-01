@@ -1,0 +1,195 @@
+{
+  "$defs": {
+    "RasterBandInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "color_interpretation": {
+          "maxLength": 32,
+          "minLength": 1,
+          "title": "Color Interpretation",
+          "type": "string"
+        },
+        "dtype": {
+          "maxLength": 32,
+          "minLength": 1,
+          "title": "Dtype",
+          "type": "string"
+        },
+        "index": {
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Index",
+          "type": "integer"
+        },
+        "nodata": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Nodata"
+        },
+        "nodata_is_nan": {
+          "default": false,
+          "title": "Nodata Is Nan",
+          "type": "boolean"
+        },
+        "offset": {
+          "title": "Offset",
+          "type": "number"
+        },
+        "scale": {
+          "title": "Scale",
+          "type": "number"
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unit"
+        }
+      },
+      "required": [
+        "index",
+        "dtype",
+        "color_interpretation",
+        "unit",
+        "scale",
+        "offset",
+        "nodata",
+        "nodata_is_nan"
+      ],
+      "title": "RasterBandInfo",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "asset_id": {
+      "maxLength": 160,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "title": "Asset Id",
+      "type": "string"
+    },
+    "bands": {
+      "items": {
+        "$ref": "#/$defs/RasterBandInfo"
+      },
+      "maxItems": 64,
+      "minItems": 1,
+      "title": "Bands",
+      "type": "array"
+    },
+    "bounds": {
+      "items": {
+        "type": "number"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "title": "Bounds",
+      "type": "array"
+    },
+    "bounds_wgs84": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Bounds Wgs84"
+    },
+    "crs": {
+      "anyOf": [
+        {
+          "maxLength": 256,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Crs"
+    },
+    "driver": {
+      "default": "GTiff",
+      "title": "Driver",
+      "type": "string"
+    },
+    "filename": {
+      "maxLength": 255,
+      "minLength": 1,
+      "title": "Filename",
+      "type": "string"
+    },
+    "height": {
+      "maximum": 1000000,
+      "minimum": 1,
+      "title": "Height",
+      "type": "integer"
+    },
+    "pixel_count": {
+      "maximum": 250000000,
+      "minimum": 1,
+      "title": "Pixel Count",
+      "type": "integer"
+    },
+    "sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "title": "Sha256",
+      "type": "string"
+    },
+    "transform": {
+      "items": {
+        "type": "number"
+      },
+      "maxItems": 6,
+      "minItems": 6,
+      "title": "Transform",
+      "type": "array"
+    },
+    "width": {
+      "maximum": 1000000,
+      "minimum": 1,
+      "title": "Width",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "asset_id",
+    "filename",
+    "sha256",
+    "driver",
+    "width",
+    "height",
+    "pixel_count",
+    "crs",
+    "bounds",
+    "bounds_wgs84",
+    "transform",
+    "bands"
+  ],
+  "title": "RasterInfo",
+  "type": "object"
+}

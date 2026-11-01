@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "expires_at": {
+      "title": "Expires At",
+      "type": "number"
+    },
+    "provider": {
+      "enum": [
+        "amap-vector",
+        "amap-imagery"
+      ],
+      "title": "Provider",
+      "type": "string"
+    },
+    "public_key": {
+      "maxLength": 256,
+      "minLength": 8,
+      "title": "Public Key",
+      "type": "string"
+    },
+    "revision": {
+      "pattern": "^[a-f0-9]{32}$",
+      "title": "Revision",
+      "type": "string"
+    },
+    "service_host": {
+      "title": "Service Host",
+      "type": "string"
+    },
+    "session_id": {
+      "title": "Session Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session_id",
+    "provider",
+    "revision",
+    "public_key",
+    "service_host",
+    "expires_at"
+  ],
+  "title": "AmapLaunch",
+  "type": "object"
+}

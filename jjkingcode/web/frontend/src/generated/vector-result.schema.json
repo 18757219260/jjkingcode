@@ -1,0 +1,129 @@
+{
+  "$defs": {
+    "FileReference": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "data",
+            "artifact"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "id",
+        "sha256"
+      ],
+      "title": "FileReference",
+      "type": "object"
+    },
+    "JsonValue": {}
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "crs_source": {
+      "enum": [
+        "user_override",
+        "user",
+        "file_or_format"
+      ],
+      "title": "Crs Source",
+      "type": "string"
+    },
+    "data": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "title": "Data",
+      "type": "object"
+    },
+    "feature_count": {
+      "maximum": 1000,
+      "minimum": 0,
+      "title": "Feature Count",
+      "type": "integer"
+    },
+    "format": {
+      "enum": [
+        "geojson",
+        "kml",
+        "gpx",
+        "shapefile"
+      ],
+      "title": "Format",
+      "type": "string"
+    },
+    "source_crs": {
+      "pattern": "^EPSG:[0-9]{4,6}$",
+      "title": "Source Crs",
+      "type": "string"
+    },
+    "source_refs": {
+      "items": {
+        "$ref": "#/$defs/FileReference"
+      },
+      "maxItems": 10,
+      "minItems": 1,
+      "title": "Source Refs",
+      "type": "array"
+    },
+    "target_crs": {
+      "const": "EPSG:4326",
+      "title": "Target Crs",
+      "type": "string"
+    },
+    "topology_checked": {
+      "title": "Topology Checked",
+      "type": "boolean"
+    },
+    "transformed": {
+      "title": "Transformed",
+      "type": "boolean"
+    },
+    "vertex_count": {
+      "maximum": 20000,
+      "minimum": 0,
+      "title": "Vertex Count",
+      "type": "integer"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "maxItems": 20,
+      "title": "Warnings",
+      "type": "array"
+    }
+  },
+  "required": [
+    "data",
+    "format",
+    "source_crs",
+    "target_crs",
+    "crs_source",
+    "transformed",
+    "topology_checked",
+    "warnings",
+    "source_refs",
+    "feature_count",
+    "vertex_count"
+  ],
+  "title": "VectorImportResult",
+  "type": "object"
+}

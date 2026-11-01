@@ -1,0 +1,470 @@
+{
+  "$defs": {
+    "DataAssetIndex": {
+      "additionalProperties": false,
+      "properties": {
+        "assets": {
+          "items": {
+            "$ref": "#/$defs/DataAssetInfo"
+          },
+          "title": "Assets",
+          "type": "array"
+        }
+      },
+      "required": [
+        "assets"
+      ],
+      "title": "DataAssetIndex",
+      "type": "object"
+    },
+    "DataAssetInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "content_type": {
+          "title": "Content Type",
+          "type": "string"
+        },
+        "created_at": {
+          "title": "Created At",
+          "type": "number"
+        },
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Metadata",
+          "type": "object"
+        },
+        "scope": {
+          "enum": [
+            "upload",
+            "input"
+          ],
+          "title": "Scope",
+          "type": "string"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size_bytes": {
+          "title": "Size Bytes",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "filename",
+        "content_type",
+        "size_bytes",
+        "sha256",
+        "scope",
+        "metadata",
+        "created_at"
+      ],
+      "title": "DataAssetInfo",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "UploadIndex": {
+      "additionalProperties": false,
+      "properties": {
+        "uploads": {
+          "items": {
+            "$ref": "#/$defs/UploadInfo"
+          },
+          "title": "Uploads",
+          "type": "array"
+        }
+      },
+      "required": [
+        "uploads"
+      ],
+      "title": "UploadIndex",
+      "type": "object"
+    },
+    "UploadInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Asset Id",
+          "type": "string"
+        },
+        "chunk_count": {
+          "title": "Chunk Count",
+          "type": "integer"
+        },
+        "chunk_hashes": {
+          "items": {
+            "pattern": "^[a-f0-9]{64}$",
+            "type": "string"
+          },
+          "maxItems": 1024,
+          "title": "Chunk Hashes",
+          "type": "array"
+        },
+        "chunk_size": {
+          "title": "Chunk Size",
+          "type": "integer"
+        },
+        "content_type": {
+          "title": "Content Type",
+          "type": "string"
+        },
+        "created_at": {
+          "title": "Created At",
+          "type": "number"
+        },
+        "error": {
+          "title": "Error",
+          "type": "string"
+        },
+        "expected_sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expected Sha256"
+        },
+        "expires_at": {
+          "title": "Expires At",
+          "type": "number"
+        },
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "media",
+            "data"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "parts": {
+          "items": {
+            "$ref": "#/$defs/UploadPartInfo"
+          },
+          "maxItems": 1024,
+          "title": "Parts",
+          "type": "array"
+        },
+        "received_bytes": {
+          "title": "Received Bytes",
+          "type": "integer"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Sha256"
+        },
+        "size_bytes": {
+          "title": "Size Bytes",
+          "type": "integer"
+        },
+        "status": {
+          "enum": [
+            "uploading",
+            "finalizing",
+            "completed",
+            "cancelled",
+            "expired",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "updated_at": {
+          "title": "Updated At",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "kind",
+        "filename",
+        "content_type",
+        "size_bytes",
+        "expected_sha256",
+        "chunk_hashes",
+        "sha256",
+        "chunk_size",
+        "chunk_count",
+        "asset_id",
+        "status",
+        "received_bytes",
+        "parts",
+        "created_at",
+        "updated_at",
+        "expires_at",
+        "error"
+      ],
+      "title": "UploadInfo",
+      "type": "object"
+    },
+    "UploadLimits": {
+      "additionalProperties": false,
+      "properties": {
+        "active_intents": {
+          "title": "Active Intents",
+          "type": "integer"
+        },
+        "assembly_reservation_factor": {
+          "default": 2,
+          "title": "Assembly Reservation Factor",
+          "type": "integer"
+        },
+        "chunk_bytes": {
+          "title": "Chunk Bytes",
+          "type": "integer"
+        },
+        "data_max_bytes": {
+          "title": "Data Max Bytes",
+          "type": "integer"
+        },
+        "data_temp_bytes": {
+          "title": "Data Temp Bytes",
+          "type": "integer"
+        },
+        "media_max_bytes": {
+          "title": "Media Max Bytes",
+          "type": "integer"
+        },
+        "media_temp_bytes": {
+          "title": "Media Temp Bytes",
+          "type": "integer"
+        },
+        "parallel_uploads": {
+          "default": 2,
+          "title": "Parallel Uploads",
+          "type": "integer"
+        },
+        "queue_max_files": {
+          "default": 10,
+          "title": "Queue Max Files",
+          "type": "integer"
+        },
+        "ttl_seconds": {
+          "title": "Ttl Seconds",
+          "type": "integer"
+        },
+        "user_data_bytes": {
+          "title": "User Data Bytes",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "media_max_bytes",
+        "data_max_bytes",
+        "chunk_bytes",
+        "active_intents",
+        "queue_max_files",
+        "parallel_uploads",
+        "media_temp_bytes",
+        "data_temp_bytes",
+        "user_data_bytes",
+        "ttl_seconds",
+        "assembly_reservation_factor"
+      ],
+      "title": "UploadLimits",
+      "type": "object"
+    },
+    "UploadPartInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "number": {
+          "maximum": 1023,
+          "minimum": 0,
+          "title": "Number",
+          "type": "integer"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "size_bytes": {
+          "maximum": 768000,
+          "minimum": 1,
+          "title": "Size Bytes",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "number",
+        "size_bytes",
+        "sha256"
+      ],
+      "title": "UploadPartInfo",
+      "type": "object"
+    },
+    "UploadReply": {
+      "additionalProperties": false,
+      "properties": {
+        "asset": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DataAssetInfo"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "attachment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UploadedAttachment"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "intent": {
+          "$ref": "#/$defs/UploadInfo"
+        }
+      },
+      "required": [
+        "intent",
+        "attachment",
+        "asset"
+      ],
+      "title": "UploadReply",
+      "type": "object"
+    },
+    "UploadedAttachment": {
+      "additionalProperties": false,
+      "properties": {
+        "content_type": {
+          "title": "Content Type",
+          "type": "string"
+        },
+        "filename": {
+          "title": "Filename",
+          "type": "string"
+        },
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Metadata",
+          "type": "object"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "size": {
+          "title": "Size",
+          "type": "integer"
+        },
+        "status": {
+          "title": "Status",
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Text"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "filename",
+        "content_type",
+        "size",
+        "status",
+        "text",
+        "metadata"
+      ],
+      "title": "UploadedAttachment",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/UploadReply"
+    },
+    {
+      "$ref": "#/$defs/UploadIndex"
+    },
+    {
+      "$ref": "#/$defs/DataAssetIndex"
+    },
+    {
+      "$ref": "#/$defs/UploadLimits"
+    }
+  ]
+}

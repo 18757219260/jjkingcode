@@ -1,0 +1,869 @@
+{
+  "$defs": {
+    "ArtifactVizFile": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Asset Id",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "type": {
+          "const": "artifact",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "asset_id",
+        "sha256"
+      ],
+      "title": "ArtifactVizFile",
+      "type": "object"
+    },
+    "Basemap": {
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "default": "none",
+          "enum": [
+            "none",
+            "tianditu-vector",
+            "tianditu-imagery",
+            "amap-vector",
+            "amap-imagery",
+            "osm",
+            "esri-imagery"
+          ],
+          "title": "Provider",
+          "type": "string"
+        }
+      },
+      "title": "Basemap",
+      "type": "object"
+    },
+    "ChartViz": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "viz.chart",
+          "title": "Kind",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/VizChartData"
+        },
+        "version": {
+          "const": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "payload"
+      ],
+      "title": "ChartViz",
+      "type": "object"
+    },
+    "FrozenVizFile": {
+      "additionalProperties": false,
+      "properties": {
+        "asset_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Asset Id",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "type": {
+          "const": "resource",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "asset_id",
+        "sha256"
+      ],
+      "title": "FrozenVizFile",
+      "type": "object"
+    },
+    "InlineVector": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Data",
+          "type": "object"
+        },
+        "type": {
+          "const": "inline",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "data"
+      ],
+      "title": "InlineVector",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "LocalVizFile": {
+      "additionalProperties": false,
+      "properties": {
+        "file_path": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "title": "File Path",
+          "type": "string"
+        },
+        "type": {
+          "const": "file",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "file_path"
+      ],
+      "title": "LocalVizFile",
+      "type": "object"
+    },
+    "MapAnnotation": {
+      "additionalProperties": false,
+      "properties": {
+        "geometry": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Geometry",
+          "type": "object"
+        },
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "label": {
+          "default": "",
+          "maxLength": 200,
+          "title": "Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "geometry"
+      ],
+      "title": "MapAnnotation",
+      "type": "object"
+    },
+    "MapOptions": {
+      "additionalProperties": false,
+      "properties": {
+        "fit_bounds": {
+          "default": true,
+          "title": "Fit Bounds",
+          "type": "boolean"
+        },
+        "show_properties": {
+          "default": true,
+          "title": "Show Properties",
+          "type": "boolean"
+        },
+        "show_scale": {
+          "default": true,
+          "title": "Show Scale",
+          "type": "boolean"
+        }
+      },
+      "title": "MapOptions",
+      "type": "object"
+    },
+    "MapPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "annotations": {
+          "items": {
+            "$ref": "#/$defs/MapAnnotation"
+          },
+          "maxItems": 50,
+          "title": "Annotations",
+          "type": "array"
+        },
+        "basemap": {
+          "$ref": "#/$defs/Basemap"
+        },
+        "layers": {
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/VectorLayer"
+              },
+              {
+                "$ref": "#/$defs/RasterLayer"
+              },
+              {
+                "$ref": "#/$defs/XyzLayer"
+              },
+              {
+                "$ref": "#/$defs/WmsLayer"
+              }
+            ]
+          },
+          "maxItems": 20,
+          "title": "Layers",
+          "type": "array"
+        },
+        "options": {
+          "$ref": "#/$defs/MapOptions"
+        },
+        "title": {
+          "default": "",
+          "maxLength": 200,
+          "title": "Title",
+          "type": "string"
+        },
+        "view": {
+          "$ref": "#/$defs/MapView"
+        }
+      },
+      "title": "MapPayload",
+      "type": "object"
+    },
+    "MapView": {
+      "additionalProperties": false,
+      "properties": {
+        "bounds": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bounds"
+        },
+        "center": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "number"
+              },
+              "maxItems": 2,
+              "minItems": 2,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Center"
+        },
+        "zoom": {
+          "default": 2,
+          "maximum": 22,
+          "minimum": 0,
+          "title": "Zoom",
+          "type": "number"
+        }
+      },
+      "title": "MapView",
+      "type": "object"
+    },
+    "MapViz": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "viz.gis.map",
+          "title": "Kind",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/MapPayload"
+        },
+        "version": {
+          "const": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "payload"
+      ],
+      "title": "MapViz",
+      "type": "object"
+    },
+    "RasterLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "opacity": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Opacity",
+          "type": "number"
+        },
+        "rendering": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/SingleBand"
+            },
+            {
+              "$ref": "#/$defs/RgbBands"
+            }
+          ],
+          "title": "Rendering"
+        },
+        "source": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/LocalVizFile"
+            },
+            {
+              "$ref": "#/$defs/ArtifactVizFile"
+            },
+            {
+              "$ref": "#/$defs/FrozenVizFile"
+            }
+          ],
+          "title": "Source"
+        },
+        "title": {
+          "default": "",
+          "maxLength": 200,
+          "title": "Title",
+          "type": "string"
+        },
+        "type": {
+          "const": "raster",
+          "title": "Type",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "title": "Visible",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "source",
+        "rendering"
+      ],
+      "title": "RasterLayer",
+      "type": "object"
+    },
+    "RasterViz": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "viz.gis.raster",
+          "title": "Kind",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/RasterLayer"
+        },
+        "version": {
+          "const": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "payload"
+      ],
+      "title": "RasterViz",
+      "type": "object"
+    },
+    "RgbBands": {
+      "additionalProperties": false,
+      "properties": {
+        "bands": {
+          "items": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "title": "Bands",
+          "type": "array"
+        },
+        "mode": {
+          "const": "rgb",
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "bands"
+      ],
+      "title": "RgbBands",
+      "type": "object"
+    },
+    "SingleBand": {
+      "additionalProperties": false,
+      "properties": {
+        "band": {
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Band",
+          "type": "integer"
+        },
+        "mode": {
+          "const": "singleband",
+          "title": "Mode",
+          "type": "string"
+        },
+        "palette": {
+          "default": "viridis",
+          "enum": [
+            "viridis",
+            "RdYlGn",
+            "terrain",
+            "hot",
+            "gray"
+          ],
+          "title": "Palette",
+          "type": "string"
+        },
+        "range": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "Range",
+          "type": "array"
+        },
+        "unit": {
+          "default": "",
+          "maxLength": 80,
+          "title": "Unit",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode",
+        "band",
+        "range"
+      ],
+      "title": "SingleBand",
+      "type": "object"
+    },
+    "VectorLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "opacity": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Opacity",
+          "type": "number"
+        },
+        "popup_fields": {
+          "items": {
+            "maxLength": 100,
+            "type": "string"
+          },
+          "maxItems": 50,
+          "title": "Popup Fields",
+          "type": "array"
+        },
+        "source": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/InlineVector"
+            },
+            {
+              "$ref": "#/$defs/LocalVizFile"
+            },
+            {
+              "$ref": "#/$defs/ArtifactVizFile"
+            },
+            {
+              "$ref": "#/$defs/FrozenVizFile"
+            }
+          ],
+          "title": "Source"
+        },
+        "style": {
+          "$ref": "#/$defs/VectorStyle"
+        },
+        "title": {
+          "default": "",
+          "maxLength": 200,
+          "title": "Title",
+          "type": "string"
+        },
+        "type": {
+          "const": "vector",
+          "title": "Type",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "title": "Visible",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "source"
+      ],
+      "title": "VectorLayer",
+      "type": "object"
+    },
+    "VectorStyle": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "default": "#2a78d6",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "title": "Color",
+          "type": "string"
+        },
+        "fill_color": {
+          "default": "#2a78d6",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "title": "Fill Color",
+          "type": "string"
+        },
+        "fill_opacity": {
+          "default": 0.12,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Fill Opacity",
+          "type": "number"
+        },
+        "radius": {
+          "default": 6,
+          "maximum": 20,
+          "minimum": 2,
+          "title": "Radius",
+          "type": "number"
+        },
+        "weight": {
+          "default": 2,
+          "maximum": 8,
+          "minimum": 0,
+          "title": "Weight",
+          "type": "number"
+        }
+      },
+      "title": "VectorStyle",
+      "type": "object"
+    },
+    "VectorViz": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "viz.gis.vector",
+          "title": "Kind",
+          "type": "string"
+        },
+        "payload": {
+          "$ref": "#/$defs/VectorLayer"
+        },
+        "version": {
+          "const": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "payload"
+      ],
+      "title": "VectorViz",
+      "type": "object"
+    },
+    "VizChartData": {
+      "additionalProperties": false,
+      "properties": {
+        "chart_type": {
+          "enum": [
+            "line",
+            "bar",
+            "scatter"
+          ],
+          "title": "Chart Type",
+          "type": "string"
+        },
+        "series": {
+          "items": {
+            "$ref": "#/$defs/VizChartSeries"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "title": "Series",
+          "type": "array"
+        },
+        "title": {
+          "default": "",
+          "maxLength": 200,
+          "title": "Title",
+          "type": "string"
+        },
+        "type": {
+          "const": "chart",
+          "title": "Type",
+          "type": "string"
+        },
+        "x": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              }
+            ]
+          },
+          "maxItems": 5000,
+          "minItems": 1,
+          "title": "X",
+          "type": "array"
+        },
+        "x_label": {
+          "default": "",
+          "maxLength": 200,
+          "title": "X Label",
+          "type": "string"
+        },
+        "y_label": {
+          "default": "",
+          "maxLength": 200,
+          "title": "Y Label",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "chart_type",
+        "x",
+        "series"
+      ],
+      "title": "VizChartData",
+      "type": "object"
+    },
+    "VizChartSeries": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "maxLength": 100,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "values": {
+          "items": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "maxItems": 5000,
+          "title": "Values",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "values"
+      ],
+      "title": "VizChartSeries",
+      "type": "object"
+    },
+    "WmsLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "layers": {
+          "items": {
+            "maxLength": 100,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 10,
+          "minItems": 1,
+          "title": "Layers",
+          "type": "array"
+        },
+        "opacity": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Opacity",
+          "type": "number"
+        },
+        "provider_id": {
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+          "title": "Provider Id",
+          "type": "string"
+        },
+        "title": {
+          "default": "",
+          "maxLength": 200,
+          "title": "Title",
+          "type": "string"
+        },
+        "type": {
+          "const": "wms",
+          "title": "Type",
+          "type": "string"
+        },
+        "version": {
+          "default": "1.3.0",
+          "enum": [
+            "1.1.1",
+            "1.3.0"
+          ],
+          "title": "Version",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "title": "Visible",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "provider_id",
+        "layers"
+      ],
+      "title": "WmsLayer",
+      "type": "object"
+    },
+    "XyzLayer": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Id",
+          "type": "string"
+        },
+        "opacity": {
+          "default": 1,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Opacity",
+          "type": "number"
+        },
+        "provider_id": {
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+          "title": "Provider Id",
+          "type": "string"
+        },
+        "title": {
+          "default": "",
+          "maxLength": 200,
+          "title": "Title",
+          "type": "string"
+        },
+        "type": {
+          "const": "xyz",
+          "title": "Type",
+          "type": "string"
+        },
+        "visible": {
+          "default": true,
+          "title": "Visible",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "provider_id"
+      ],
+      "title": "XyzLayer",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ChartViz"
+    },
+    {
+      "$ref": "#/$defs/MapViz"
+    },
+    {
+      "$ref": "#/$defs/VectorViz"
+    },
+    {
+      "$ref": "#/$defs/RasterViz"
+    }
+  ]
+}

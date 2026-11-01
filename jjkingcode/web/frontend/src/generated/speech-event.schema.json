@@ -1,0 +1,219 @@
+{
+  "$defs": {
+    "SpeechEnd": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "enum": [
+            "stopped",
+            "cancelled",
+            "completed",
+            "failed"
+          ],
+          "title": "Reason",
+          "type": "string"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "speech_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Speech Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "end",
+          "default": "end",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "speech_id",
+        "reason"
+      ],
+      "title": "SpeechEnd",
+      "type": "object"
+    },
+    "SpeechError": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "not_configured",
+            "not_supported",
+            "quota_exceeded",
+            "invalid_audio",
+            "invalid_message",
+            "provider_error",
+            "backpressure",
+            "timeout",
+            "authentication_expired",
+            "session_unavailable",
+            "service_unavailable"
+          ],
+          "title": "Code",
+          "type": "string"
+        },
+        "message": {
+          "maxLength": 300,
+          "title": "Message",
+          "type": "string"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "speech_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Speech Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "error",
+          "default": "error",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "speech_id",
+        "code",
+        "message"
+      ],
+      "title": "SpeechError",
+      "type": "object"
+    },
+    "SpeechReady": {
+      "additionalProperties": false,
+      "properties": {
+        "max_seconds": {
+          "default": 900,
+          "title": "Max Seconds",
+          "type": "integer"
+        },
+        "sample_rate": {
+          "const": 16000,
+          "default": 16000,
+          "title": "Sample Rate",
+          "type": "integer"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "speech_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Speech Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "ready",
+          "default": "ready",
+          "title": "Type",
+          "type": "string"
+        },
+        "version": {
+          "const": 1,
+          "default": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "type",
+        "version",
+        "session_id",
+        "speech_id",
+        "max_seconds",
+        "sample_rate"
+      ],
+      "title": "SpeechReady",
+      "type": "object"
+    },
+    "SpeechResult": {
+      "additionalProperties": false,
+      "properties": {
+        "final": {
+          "title": "Final",
+          "type": "boolean"
+        },
+        "segment_id": {
+          "minimum": 0,
+          "title": "Segment Id",
+          "type": "integer"
+        },
+        "session_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Session Id",
+          "type": "string"
+        },
+        "speech_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Speech Id",
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 8192,
+          "title": "Text",
+          "type": "string"
+        },
+        "type": {
+          "const": "result",
+          "default": "result",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "session_id",
+        "speech_id",
+        "segment_id",
+        "text",
+        "final"
+      ],
+      "title": "SpeechResult",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/SpeechReady"
+    },
+    {
+      "$ref": "#/$defs/SpeechResult"
+    },
+    {
+      "$ref": "#/$defs/SpeechError"
+    },
+    {
+      "$ref": "#/$defs/SpeechEnd"
+    }
+  ]
+}
