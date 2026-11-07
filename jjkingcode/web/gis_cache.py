@@ -36,6 +36,8 @@ def cache_lifetime(headers, provider, now):
             lifetime = max(0, int(directives["max-age"]) - age)
             if lifetime > 10 * 365 * 86400:
                 raise MediaError("地图缓存有效期超出受管预算，未忽略上游策略", code="gis_cache_policy", status=503)
+            if lifetime <= 0 and provider == "osm":
+                return 86400
             return lifetime
         if headers.get("expires"):
             expires = parsedate_to_datetime(headers["expires"]).timestamp()

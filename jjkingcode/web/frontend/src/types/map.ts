@@ -7,9 +7,23 @@ export interface MapLayer {
   id: string; label: string; data: FeatureCollection; sourceRefs: FileReference[]; visible: boolean; coordinateApproximate?: boolean;
   importInfo?: Pick<VectorImportResult, 'format' | 'source_crs' | 'crs_source' | 'transformed' | 'topology_checked' | 'warnings'>;
 }
+export interface MapRasterLayer {
+  id: string;
+  label: string;
+  source: 'artifact' | 'data';
+  assetId: string;
+  sha256: string;
+  url: string;
+  bounds?: [number, number, number, number] | null; // [minLng, minLat, maxLng, maxLat] WGS84
+  opacity: number;
+  visible: boolean;
+  zIndex: number;
+  bands?: Array<{ band?: number; index?: number; dtype: string }>;
+  mode?: 'singleband' | 'rgb';
+}
 export interface MapSelection { packet: MapPacketInfo; revision: number; geomType?: string; label?: string }
 export interface MapLocation {
-  source: 'device' | 'nominatim'; description: string; accuracyM: number | null; latitude: number; longitude: number;
+  source: 'device' | 'nominatim'; description: string; address?: string; accuracyM: number | null; latitude: number; longitude: number;
 }
 export interface MapDraft {
   location?: MapLocation | null;
@@ -18,6 +32,8 @@ export interface MapDraft {
   focus: MapFocusRequest | null;
   basemap: GisProviderInfo | null;
   layers: MapLayer[];
+  rasterLayers: MapRasterLayer[];
+  drawingVisible?: boolean;
   selected: string[];
   selection: MapSnapshot['origin']['selection'];
   reference: MapSelection | null;

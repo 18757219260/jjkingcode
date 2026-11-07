@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { displayGeometry, gcjToWgs, wgsToGcj } from './mapCoordinates';
+import { computeGeoJsonCenterAndZoom, displayGeometry, gcjToWgs, wgsToGcj } from './mapCoordinates';
 import { appendDrawingPoint, finishDrawing } from './mapDrawing';
 import { mapSnapshot } from './maps';
 import { EMPTY_MAP_DRAFT } from '@/store/useMapStore';
@@ -69,5 +69,64 @@ describe('shared WGS84 drawing semantics', () => {
     expect(appendDrawingPoint('point', source, [120, 34])).toEqual([[120, 34]]);
     expect(appendDrawingPoint('pan', source, [120, 34])).toBe(source);
     expect(finishDrawing('rectangle', source)).toMatchObject({ type: 'Polygon' });
+  });
+});
+
+describe('computeGeoJsonCenterAndZoom geometric centroid / bounding box centering', () => {
+  it('computes exact center for a single point geometry', () => {
+    const result = computeGeoJsonCenterAndZoom({ type: 'Point', coordinates: [119.05, 33.43] });
+    expect(result).not.toBeNull();
+    expect(result?.center).toEqual([33.43, 119.05]);
+    expect(result?.zoom).toBe(16);
+    expect(result?.bounds).toEqual([119.05, 33.43, 119.05, 33.43]);
+  });
+
+  it('computes bounding box center for a polygon instead of picking the first corner vertex', () => {
+    // Square polygon from [119.0, 33.0] to [119.1, 33.1]
+    const polygon = {
+      type: 'Polygon' as const,
+      coordinates: [
+        [
+          [119.0, 33.0],
+          [119.1, 33.0],
+          [119.1, 33.1],
+          [119.0, 33.1],
+          [119.0, 33.0],
+        ],
+      ],
+    };
+    const result = computeGeoJsonCenterAndZoom(polygon);
+    expect(result).not.toBeNull();
+    // True center must be (33.05, 119.05), NOT the corner vertex (33.0, 119.0)
+    expect(result?.center[0]).toBeCloseTo(33.05, 5);
+    expect(result?.center[1]).toBeCloseTo(119.05, 5);
+    expect(result?.bounds).toEqual([119.0, 33.0, 119.1, 33.1]);
+  });
+
+  it('computes united bounds and center for a FeatureCollection with lines and points', () => {
+    const fc = {
+      type: 'FeatureCollection' as const,
+      features: [
+        {
+          type: 'Feature' as const,
+          properties: {},
+          geometry: { type: 'Point' as const, coordinates: [118.0, 32.0] },
+        },
+        {
+          type: 'Feature' as const,
+          properties: {},
+          geometry: { type: 'LineString' as const, coordinates: [[118.2, 32.2], [118.4, 32.4]] },
+        },
+      ],
+    };
+    const result = computeGeoJsonCenterAndZoom(fc);
+    expect(result).not.toBeNull();
+    expect(result?.center[0]).toBeCloseTo(32.2, 5);
+    expect(result?.center[1]).toBeCloseTo(118.2, 5);
+    expect(result?.bounds).toEqual([118.0, 32.0, 118.4, 32.4]);
+  });
+
+  it('returns null when input has no valid points', () => {
+    expect(computeGeoJsonCenterAndZoom({ type: 'FeatureCollection', features: [] })).toBeNull();
   });
 });

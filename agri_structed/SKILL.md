@@ -1,80 +1,52 @@
 ---
 name: agri-structed
-description: 记录、补充或纠正水稻与小麦农事。用于完整田间日志、零碎口述、语音或文件中的农事事实，以及已有地块作季的追加与纠错；统一提取、预览和可选追问，用户明确确认后由外层会话保存。
+description: Use when extracting wheat or rice farming records (field logs, oral descriptions), appending/correcting operations, or looking up requested soil and historical-weather references for a plot season.
 allowed-tools: [AgriRead, AgriPreview, Read, Bash]
 ---
 
-# agri structed
+# 农事事实结构化提取与核对
 
-将农户提供的事实整理为唯一结构，展示预览与最多两个可选问题。信息不完整可以保存；明确地块、作物和作季后归档，归属不清则单独保存待补充。
+将农户口述、日志或转写文本中的水稻与小麦农事事实整理为标准结构，生成核对预览与可选追问。支持信息残缺保存和待归属记录。
 
 ## 1. 明确本次意图与上下文
 
-调用 `AgriRead(action="context")` 和 `AgriRead(action="pending")`。有附件时读取 `AgriRead(action="sources")`，使用宿主已核对的文字。
+调用 `AgriRead(action="context")` 和 `AgriRead(action="pending")`；若有附件，调用 `AgriRead(action="sources")` 读取已核对文本。
 
-- **新增**：新发生的操作，使用 `intent="add"`（默认）。同日同类作业也可能是独立操作。
-- **补充**：补齐某次操作的未知项，先读取对应记录的 `event_id`，使用 `intent="supplement"`、`target_event_id`。
-- **纠错**：改正某次操作已有值，先读取对应记录，使用 `intent="correct"`、`target_event_id`。明确要清空的错误字段可传 `null`。
-- 已选定的地块作季可沿用其标识。存在多个可能作季时保留待归属状态，不按“最新一季”猜测。
-- 继续完善已保存的待归属记录时，向 `AgriPreview` 传其 `record_id`。
-- 前轮未保存预览会在相同上下文中继承；用户明确另起一条记录时使用 `start_new=true`。
+根据用户本轮输入确定操作模式：
+- **新增**（`intent="add"`，默认）：录入新发生的农事；同日同类作业分别创建独立事件。
+- **补充**（`intent="supplement"`）：补全已有操作的未知字段；已知值冲突时核实是否属于纠错。
+- **纠错**（`intent="correct"`）：修改指定的错误值，清空字段传 `null`。
 
-完成条件：能够说明本次是新增、补充还是纠错，以及归属是否明确。归属尚不明确仍继续提取。
+补充或纠错先用 `AgriRead` 查询候选记录；“刚才那次”等指代存在多个匹配时，追问明确目标，再传入 `target_event_id`。
+
+上下文处理：明确的地块作季直接沿用，归属不清或存在多个候选时设为待归属；完善已保存的待归属记录传 `record_id`；默认继承未保存预览，另起独立记录传 `start_new=true`。
+
+完成条件：本次意图与归属状态已确定；补充或纠错已取得目标 `event_id`。
 
 ## 2. 提取已有事实
 
-唯一结构见 `$SKILL_DIR/references/schema.md`。遇到口语名称或不确定的分类时，查阅 `$SKILL_DIR/references/field_mapping.md` 和 `$SKILL_DIR/references/terminology_guide.md`。
+结构与字段语义以 `$SKILL_DIR/references/schema.md` 为准；口语归类查阅 `$SKILL_DIR/references/field_mapping.md` 和 `$SKILL_DIR/references/terminology_guide.md`。
 
-保留整地细节、建植参数、施肥、灌排、植保、巡田、稻麦生育期、收获、费用与销售。只创建有事实依据的分组和明细；选填字段未提及就省略。
+- **作物与作季**：`crop_type` 使用 `rice/wheat`，冬春麦亚类记入 `wheat_type`；`crop_year` 表示收获年。
+- **播种移栽**：育秧落谷、大田直播、移栽独立记录；建植日期原述记入对应路径的 `field_meta.raw`，通用事件日期原述使用 `date_raw`。
+- **时间参照**：相对时间依据宿主本地参照基准换算，并在元数据注明依据；基准不明时保留原话。
+- **用量与规格**：采用结构文档中的 `Measurement`，区分亩用量与总量；包装规格未知时保留袋、瓶等原始单位。近似候选在对应 `field_meta` 标注 `precision="approximate"`。
+- **分项独立**：药剂与配水、商品肥与纯养分分别记录；全季水管模式存入 `water_management.irrigation_mode`，单次作业创建灌排事件。
+- **物候观测**：按作物词表记录标准阶段；无法标准化时保留 `stage=null`，将原述记入对应路径的 `field_meta.raw` 并标记未知。
+- **辅助资料**：品种参考按需调用 `$SKILL_DIR/tools/variety.py`；用户要求土壤或历史天气参考时，按 `$SKILL_DIR/references/auxiliary_tools.md` 调用既有脚本并使用返回载荷，参考信息注明来源，用户口述优先。
 
-- 输入“小麦”可记录为 `crop_type="wheat"`，冬麦/春麦未知时不强迫追问。
-- `crop_year` 的新录入口径为收获年；不从当前系统年份替代未知年份。
-- 育秧落谷、大田直播和移栽分别记录。原述“育秧日期”含义不清时保留原述，不制造第二个精确日期。
-- 只知道月份、旬度、阶段或相对时间时，保留在 `date_raw` 或 `field_meta`。将“今天”转换为日期时采用宿主明确的本地参照日期，并记录参照依据；基准不明则保留原话。
-- 用量使用 `{raw,value,unit,basis}`，`basis=per_mu|total|unknown`。总量没有面积仍能保存，暂不计算亩用量。袋、瓶未知规格保持原单位。
-- 液体药剂保留 mL/L；药剂量与配药水量分开。商品肥料与纯养分量分开。
-- 全季“常规灌溉”写入 `water_management.irrigation_mode`，只有确实描述某次灌排时才创建事件。
-- 肥料配比、作业方式、日期、田面水层等只按已报告或核实的依据记录；计算视图不冒充农户实测事实。此技能记录事实，不根据肥料名称或固定剂量阈值推定农艺安全。
-- 一个阶段的作业不自动变成该阶段起始日的生育期观测。
-
-辅助工具默认可用。按需使用 `$SKILL_DIR/tools/variety.py`、`$SKILL_DIR/tools/geo_soil.py`、`$SKILL_DIR/tools/weather.py`。涉及联网或上传位置/数据时先取得相应许可；失败保留已有事实，不伪造结果。辅助资料注明来源，不替代用户实际管理记录。用户直接提供的土壤、费用、品种等事实始终记录。
-
-完成条件：本轮每一项有效事实都有对应字段、事件或有来源的备注；不存在为了填空而生成的默认操作。
+完成条件：仅依据明确事实提取，未提及的选填项保持缺省或按结构设为 `null`；各项事实已映射至字段或备注。
 
 ## 3. 预览与可选追问
 
-调用 `AgriPreview`，传 `{record,events,field_meta,sources,raw_inputs}` 中实际需要的内容，以及已确认的地块作季上下文。`record` 可省略；也可直接提交业务记录对象。事件字段状态使用稳定路径，如 `events["施肥.1"].quantity`；本轮输入下标会在接收时绑定事件，同一事件的已知或未知状态会随补充继承，不需每轮重发。
+按 `$SKILL_DIR/references/schema.md` 的载荷与字段路径约定，将 `{record, events, field_meta, sources}` 中所需内容组成 `data`，原话传入 `raw_inputs`，连同已确认上下文调用 `AgriPreview`。
 
-```json
-{
-  "data": {
-    "record": {
-      "basic_info": {"plot_name": "东区2号地"},
-      "season_info": {"crop_type": "rice", "season_label": "2026晚稻"}
-    },
-    "events": [{
-      "category": "fertilization",
-      "fertilizer_name": "尿素",
-      "quantity": {"raw": "40斤", "basis": "unknown"}
-    }]
-  },
-  "raw_inputs": ["东区2号地，2026晚稻，施了40斤尿素。"]
-}
-```
+按 `$SKILL_DIR/references/questioning_policy.md` 的策略，完整展示返回的核对表、`save_mode`、校验警告、疑似重复提示和最多两个可选问题。
 
-展示返回的核对表、`save_mode`、警告和最多两个可选问题。具体追问规则见 `$SKILL_DIR/references/questioning_policy.md`。
+完成条件：已获取 `preview_id`，提取事实与核对信息均已呈现。
 
-- 缺日期、面积、品种、用量等不一概阻止保存，不逐项问完全部字段。
-- 缺地块/作物/作季时，明确告知将保存为待归属记录。
-- 无效日历、非法数值、归属冲突等由校验报告；原述可保留，错误值不写成标准事实。
-- 疑似重复和已知值冲突需明确核对。
+## 4. 交付外层确认并终止
 
-完成条件：用户看得见将保存的事实、未知内容及保存归属。更新任何事实后取得新的 `preview_id`。
+输出核对表与可选问题，提示用户可确认保存或继续补充修改；将预览交给外层会话处理确认与保存，结束当前运行。
 
-## 4. 交还外层会话确认
-
-明确区分技能子运行与外层会话的职责边界：
-- **技能子运行职责**：负责农事事实提取、调用 `AgriPreview` 生成预览，返回核对表与 `preview_id`，说明“可以确认保存当前记录，也可以先补充；未知项将保持未知”。**技能子运行严禁调用 AgriCommit，完成预览返回后本技能子运行即告结束**。
-- **外层会话职责**：向用户展示预览核对表，等待用户本次明确确认。获得用户明确确认后，由外层会话负责调用 `AgriCommit`。保持宿主现有逐次审批流程；仅在工具返回 `status="saved"` 后才向用户报告保存成功，并附记录编号及是否待归属。
-
-完成条件：未提交时明确标记预览；已提交时以真实保存结果为准，后续继续追加或纠错走新的预览与确认。
+完成条件：预览与确认提示已交付，本轮运行结束。

@@ -236,11 +236,13 @@
           "default": "none",
           "enum": [
             "none",
-            "tianditu-vector",
-            "tianditu-imagery",
             "amap-vector",
             "amap-imagery",
             "osm",
+            "tianditu-vector",
+            "tianditu-imagery",
+            "mapbox-imagery",
+            "google-imagery",
             "esri-imagery"
           ],
           "title": "Basemap",

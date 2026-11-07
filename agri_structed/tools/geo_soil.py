@@ -3,14 +3,18 @@
 用法: python tools/geo_soil.py --lon 118.78 --lat 32.05 | --name 盐城大丰
 """
 import argparse
+import datetime as dt
 import json
-import math
 import os
 import re
-import tempfile
+import sys
 import time
-import urllib.parse
-import urllib.request
+
+if __package__:
+    from ._common import atomic_json, finite_number, http_json, reference_data, validate_coordinates as _validate_coordinates
+else:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from _common import atomic_json, finite_number, http_json, reference_data, validate_coordinates as _validate_coordinates
 
 SG_URL = "https://rest.isric.org/soilgrids/v2.0/properties/query"
 OM_URL = "https://api.open-meteo.com/v1/forecast"
@@ -22,10 +26,7 @@ CACHE_TTL = 30 * 86400
 
 def http_get(url, params, timeout=20):
     """通用 HTTP GET 请求，自动解析 JSON。"""
-    query = urllib.parse.urlencode(params, doseq=True)
-    req = urllib.request.Request(f"{url}?{query}" if query else url, headers={"User-Agent": "AgriSoilTool/2.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return http_json(url, params, timeout=timeout, retries=1, user_agent="AgriSoilTool/2.0")
 
 
 def get_soil_texture(sand_pct, clay_pct):
@@ -51,20 +52,39 @@ def query_soilgrids(lon, lat):
                 "property": ["clay", "sand", "soc", "phh2o", "bdod"],
                 "depth": ["0-5cm"], "value": ["mean"],
             }, timeout=20)
-        except Exception:
-            # 网络故障/超时：不再盲目发起后续偏移探测
+        except (RuntimeError, ValueError, OSError):
             if (dlon, dlat) == (0.0, 0.0):
-                return None
+                raise
             continue
 
-        # 扁平化提取 layers 数据
-        vals = {
-            l["name"]: l["depths"][0]["values"]["mean"]
-            for l in data.get("properties", {}).get("layers", [])
-            if l.get("depths") and l["depths"][0].get("values", {}).get("mean") is not None
-        }
+        properties = data.get("properties") if isinstance(data, dict) else None
+        layers = properties.get("layers") if isinstance(properties, dict) else None
+        if not isinstance(layers, list):
+            raise ValueError("SoilGrids响应缺少属性层")
+        vals = {}
+        for layer in layers:
+            if not isinstance(layer, dict):
+                raise ValueError("SoilGrids属性层格式无效")
+            depths = layer.get("depths") or []
+            if not depths:
+                continue
+            if not isinstance(depths, list) or not isinstance(depths[0], dict):
+                raise ValueError("SoilGrids深度格式无效")
+            if depths[0].get("label") != "0-5cm":
+                continue
+            values = depths[0].get("values") or {}
+            if not isinstance(values, dict):
+                raise ValueError("SoilGrids属性值格式无效")
+            value = values.get("mean")
+            if value is not None:
+                value = finite_number(value)
+                if value < 0:
+                    raise ValueError("SoilGrids属性出现负值或无效掩膜值")
+                vals[layer["name"]] = value
         if not vals:
             continue
+        if any(name in vals and vals[name] > limit for name, limit in (("phh2o", 140), ("sand", 1000), ("clay", 1000))):
+            raise ValueError("SoilGrids的pH或质地百分比超出有效范围")
 
         sand = vals.get("sand", 0) / 10.0
         clay = vals.get("clay", 0) / 10.0
@@ -73,19 +93,23 @@ def query_soilgrids(lon, lat):
             "soil_organic_matter": round(vals["soc"] / 10.0 * 1.724, 1) if "soc" in vals else None,
             "soil_ph": round(vals["phh2o"] / 10.0, 1) if "phh2o" in vals else None,
             "soil_bulk_density": round(vals["bdod"] / 100.0, 2) if "bdod" in vals else None,
+            "raw_values": vals, "depth": "0-5cm",
+            "sample_coordinates": {"lon": lon + dlon, "lat": lat + dlat},
             "offset": {"dlon": dlon, "dlat": dlat} if (dlon or dlat) else None
         }
     return None
 
 
 def query_moisture(lon, lat):
-    """查询当前 0-7cm 土壤墒情（体积百分比）。"""
-    try:
-        data = http_get(OM_URL, {"latitude": lat, "longitude": lon, "current": "soil_moisture_0_to_7cm"}, timeout=8)
-        v = (data.get("current") or {}).get("soil_moisture_0_to_7cm")
-        return round(v * 100, 1) if isinstance(v, (int, float)) else None
-    except Exception:
-        return None
+    """当前0–7cm模型墒情参考，不是地块传感器实测。"""
+    data = http_get(OM_URL, {"latitude": lat, "longitude": lon, "current": "soil_moisture_0_to_7cm", "timezone": "UTC"}, timeout=8)
+    current = data.get("current") or {}
+    value = finite_number(current.get("soil_moisture_0_to_7cm"))
+    if not 0 <= value <= 1 or not isinstance(current.get("time"), str):
+        raise ValueError("墒情缺少有效体积分数或提供方时间")
+    dt.datetime.fromisoformat(current["time"])
+    return {"value_pct": round(value * 100, 1), "time": current["time"], "timezone": data.get("timezone", "UTC"),
+            "depth": "0-7cm", "source": "open_meteo", "url": OM_URL, "kind": "model_reference"}
 
 
 # ---------------- 地名解析：内置江浙沪皖省/市/区县离线坐标表 ----------------
@@ -221,74 +245,85 @@ def manage_cache(key, data=None):
             cache = {}
     if data is None:
         item = cache.get(key)
-        if item and time.time() - item.get("ts", 0) < CACHE_TTL:
-            return item.get("data")
-        return None
+        if not isinstance(item, dict):
+            return None
+        try:
+            age = time.time() - finite_number(item.get("ts"))
+            soil = item.get("data")
+            if not 0 <= age < CACHE_TTL or not isinstance(soil, dict):
+                return None
+            json.dumps(soil, allow_nan=False)
+            for name in ("soil_organic_matter", "soil_ph", "soil_bulk_density"):
+                if soil.get(name) is not None and finite_number(soil[name]) < 0:
+                    return None
+            if soil.get("soil_ph") is not None and soil["soil_ph"] > 14:
+                return None
+            if soil.get("soil_texture") is not None and not isinstance(soil["soil_texture"], str):
+                return None
+            return soil
+        except (TypeError, ValueError):
+            return None
 
-    directory = os.path.dirname(CACHE_PATH)
-    os.makedirs(directory, exist_ok=True)
     cache[key] = {"ts": time.time(), "data": data}
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=directory,
-            prefix=".cache_geo_soil.", suffix=".tmp", delete=False,
-        ) as stream:
-            temporary = stream.name
-            json.dump(cache, stream, ensure_ascii=False, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, CACHE_PATH)
-    finally:
-        if temporary and os.path.exists(temporary):
-            os.remove(temporary)
+    atomic_json(CACHE_PATH, cache)
     return data
 
 
-def _validate_coordinates(lon, lat):
-    try:
-        lon, lat = float(lon), float(lat)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("经纬度必须是数值。") from exc
-    if not math.isfinite(lon) or not math.isfinite(lat) or not (-180 <= lon <= 180) or not (-90 <= lat <= 90):
-        raise ValueError(f"经纬度超出有效范围: lon={lon}, lat={lat}。")
-    return lon, lat
-
-
 def get_soil_snapshot(lon, lat, *, use_cache=True, include_moisture=True):
-    """获取稳定土壤属性和实时墒情；30日缓存不包含会随时间变化的墒情。"""
+    """独立获取土壤属性与墒情，返回可核对的参考载荷。"""
     lon, lat = _validate_coordinates(lon, lat)
     cache_key = f"soil:v2:{round(lon, 3)},{round(lat, 3)}"
     soil = manage_cache(cache_key) if use_cache else None
-    cache_hit = soil is not None
-    if soil is None:
-        soil = query_soilgrids(lon, lat)
+    cache_hit = isinstance(soil, dict)
+    warnings = []
+    if not cache_hit:
+        try:
+            soil = query_soilgrids(lon, lat)
+        except (RuntimeError, ValueError, TypeError, KeyError) as exc:
+            soil = None
+            warnings.append(f"SoilGrids查询失败：{exc}")
         if soil and use_cache:
             try:
                 manage_cache(cache_key, soil)
             except OSError:
-                pass
-    if not soil:
-        return {
-            "found": False,
-            "lon": round(lon, 5),
-            "lat": round(lat, 5),
-            "reason": "该区域土壤数据为空或接口无响应",
-        }
+                warnings.append("土壤缓存不可写，本次使用真实查询结果")
+    soil = soil or {}
+    moisture = None
+    if include_moisture:
+        try:
+            moisture = query_moisture(lon, lat)
+        except (RuntimeError, ValueError, TypeError, KeyError) as exc:
+            warnings.append(f"Open-Meteo墒情查询失败：{exc}")
+    mapping = {"soil_texture": "texture", "soil_organic_matter": "organic_matter_g_per_kg",
+               "soil_ph": "ph", "soil_bulk_density": "bulk_density_g_per_cm3"}
+    soil_info = {target: soil[name] for name, target in mapping.items() if soil.get(name) is not None}
+    if soil_info:
+        soil_info["data_source"] = "SoilGrids区域格点参考（0-5cm，非地块实测）"
+        if soil.get("offset"):
+            soil_info["data_source"] += f"；邻格偏移{soil['offset']}"
+    else:
+        warnings.append("该采样区域没有可用的SoilGrids属性，未填充土质或理化数值")
     result = {
-        "found": True,
-        "lon": round(lon, 5),
-        "lat": round(lat, 5),
-        "source": "soilgrids",
-        "soil_texture": soil.get("soil_texture"),
-        "soil_organic_matter": soil.get("soil_organic_matter"),
-        "soil_ph": soil.get("soil_ph"),
-        "soil_bulk_density": soil.get("soil_bulk_density"),
-        "soil_moisture_pct": query_moisture(lon, lat) if include_moisture else None,
-        "cache": cache_hit,
+        "found": bool(soil_info or moisture), "soil_found": bool(soil_info), "moisture_found": moisture is not None,
+        "partial": not soil_info or include_moisture and moisture is None,
+        "lon": round(lon, 5), "lat": round(lat, 5), "source": "soilgrids" if soil_info else "open_meteo" if moisture else None,
+        **{name: soil.get(name) for name in mapping},
+        "soil_moisture_pct": moisture["value_pct"] if moisture else None,
+        "moisture": moisture, "cache": cache_hit, "warnings": warnings,
+        "queried_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "soil_reference": {"url": SG_URL, "depth": "0-5cm", "raw_values": soil.get("raw_values"),
+                           "sample_coordinates": soil.get("sample_coordinates"),
+                           "organic_matter_method": "SOC(g/kg) × 1.724，估算有机质"},
     }
     if soil.get("offset"):
         result["offset_probe"] = soil["offset"]
+    if result["found"]:
+        extensions = {"gis_ref": f"geo:{lat:.6f},{lon:.6f}"}
+        if soil_info:
+            extensions["soil_info"] = soil_info
+        result["data"] = reference_data(extensions, result, "geo_soil")
+    else:
+        result["reason"] = "土壤属性和墒情均不可用；" + "；".join(warnings)
     return result
 
 
@@ -301,39 +336,36 @@ def main():
     parser.add_argument("--clear-cache", action="store_true")
     parser.add_argument("--skip-moisture", action="store_true")
     args = parser.parse_args()
-
-    if args.clear_cache:
-        if os.path.exists(CACHE_PATH):
-            os.remove(CACHE_PATH)
-        print(json.dumps({"cleared": True}, ensure_ascii=False))
-        return
-
-    lon, lat = args.lon, args.lat
-    out = {"found": False}
-
-    if (lon is None or lat is None) and args.name:
-        geo = geocode(args.name)
-        if not geo:
-            print(json.dumps({"found": False, "reason": f"地名 '{args.name}' 无法解析"}, ensure_ascii=False))
-            return
-        lon, lat = geo["lon"], geo["lat"]
-        out["geocode"] = geo
-
-    if lon is None or lat is None:
-        print(json.dumps({"found": False, "reason": "缺少经纬度或有效地名"}, ensure_ascii=False))
-        return
-
     try:
-        snapshot = get_soil_snapshot(
-            lon,
-            lat,
-            use_cache=not args.no_cache,
-            include_moisture=not args.skip_moisture,
-        )
-    except ValueError as exc:
-        snapshot = {"found": False, "reason": str(exc)}
-    out.update(snapshot)
-    print(json.dumps(out, ensure_ascii=False))
+        if args.clear_cache:
+            if os.path.exists(CACHE_PATH):
+                os.remove(CACHE_PATH)
+            print(json.dumps({"cleared": True}, ensure_ascii=False))
+            return
+        lon, lat = args.lon, args.lat
+        out = {}
+        if (lon is None) != (lat is None):
+            raise ValueError("经纬度必须成对提供")
+        if lon is None:
+            if not args.name:
+                raise ValueError("缺少经纬度或可解析的行政地名")
+            geo = geocode(args.name)
+            if not geo:
+                raise ValueError(f"地名“{args.name}”无法解析，请提供明确坐标")
+            lon, lat = geo["lon"], geo["lat"]
+            out["geocode"] = geo
+        out.update(get_soil_snapshot(lon, lat, use_cache=not args.no_cache, include_moisture=not args.skip_moisture))
+        if out.get("data") and "geocode" in out:
+            extensions = out["data"]["record"]["extensions"]
+            if extensions.get("soil_info"):
+                extensions["soil_info"]["data_source"] += "；行政区域中心参考"
+            out["data"] = reference_data(extensions, {key: value for key, value in out.items() if key != "data"}, "geo_soil")
+        print(json.dumps(out, ensure_ascii=False, allow_nan=False))
+        if not out["found"]:
+            raise SystemExit(1)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        print(json.dumps({"found": False, "reason": str(exc)}, ensure_ascii=False))
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":

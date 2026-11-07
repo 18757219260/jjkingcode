@@ -73,15 +73,21 @@ export function RasterAssetViewer({ target, initialState, onStateChange }: {
     }
     return { url: `${base}/raster-tiles/{z}/{x}/{y}.png?${query}`, params: query };
   }, [base, target.sha256, mode, band, range, palette, rgbBands]);
-  const rasterLayers = useMemo(() => !info?.crs || !rendering || basemap?.renderer === 'amap' ? [] : [
-    { id: 'raster-preview', url: tileReload ? `${rendering.url}&reload=${tileReload}` : rendering.url, opacity: 1, zIndex: 300 },
-  ], [info?.crs, rendering, basemap?.renderer, tileReload]);
+  const rasterLayers = useMemo(() => !info?.crs || !rendering ? [] : [
+    {
+      id: 'raster-preview',
+      url: tileReload ? `${rendering.url}&reload=${tileReload}` : rendering.url,
+      opacity: 1,
+      zIndex: 300,
+      bounds: bounds && bounds.length === 4 ? (bounds as [number, number, number, number]) : undefined,
+    },
+  ], [info?.crs, rendering, bounds, tileReload]);
   const [point, setPoint] = useState<RasterPointInfo | null>(null);
   const [pointError, setPointError] = useState<string | null>(null);
   const pointRequest = useRef<AbortController | null>(null);
   useEffect(() => () => pointRequest.current?.abort(), [target.id, target.sha256, identity]);
   const queryPoint = useCallback((longitude: number, latitude: number) => {
-    if (!info?.crs || !rendering || basemap?.renderer === 'amap') return;
+    if (!info?.crs || !rendering) return;
     pointRequest.current?.abort();
     const controller = new AbortController(); pointRequest.current = controller;
     setPoint(null); setPointError(null);
@@ -91,7 +97,7 @@ export function RasterAssetViewer({ target, initialState, onStateChange }: {
         throw new Error('像元查询响应的资产版本或坐标不匹配，已拒绝显示。');
       if (!controller.signal.aborted) setPoint(value);
     }).catch((error) => { if (!controller.signal.aborted) setPointError(error instanceof Error ? error.message : '像元查询失败。'); });
-  }, [info?.crs, rendering, basemap?.renderer, base, target.id, target.sha256]);
+  }, [info?.crs, rendering, base, target.id, target.sha256]);
   const changeBand = (value: string) => { setBand(value); if (info && /^\d+$/.test(value)) setRange(defaultRange(info, Number(value))); };
   return <section className="min-w-0 space-y-3" aria-label="GeoTIFF地图预览">
     {sessionId && <BasemapControls sid={sessionId} selected={basemap ?? null} onSelect={setBasemap} preferred="none" />}
@@ -115,7 +121,6 @@ export function RasterAssetViewer({ target, initialState, onStateChange }: {
       }}>刷新图层</Button>
     </div>
     {mode === 'singleband' && <p className="text-xs text-muted-foreground">输入范围直接用于渲染；整数波段初始范围按数据类型全量取值，不估算数据分位数。瓦片使用nearest重采样，点查显示文件原值与scale/offset换算值。</p>}
-    {basemap?.renderer === 'amap' && <p role="status" className="text-xs text-muted-foreground">高德SDK renderer 暂不支持GeoTIFF瓦片；请选择Leaflet底图或关闭高德来源。</p>}
     {info && !info.crs && <p role="status" className="text-xs text-amber-700">文件未声明CRS；不猜坐标系，不请求栅格瓦片或像元值。</p>}
     {info && !initialBounds && <p role="status" className="text-xs text-muted-foreground">无法得到有限WGS84显示范围；可手动浏览地图，但不会猜测位置。</p>}
     <RasterInfoPanel source={{ kind: target.source, assetId: target.id, sha256: target.sha256 }} onInfo={receiveInfo} />
@@ -129,7 +134,7 @@ export function RasterAssetViewer({ target, initialState, onStateChange }: {
         </tbody></table></div>
       </> : <p>该坐标位于栅格范围之外。</p>}
     </section>}
-    {info?.crs && <MapViewer geoJson={EMPTY_FEATURE_COLLECTION} sessionId={sessionId ?? undefined} basemap={basemap ?? null}
+    {info?.crs && <MapViewer readOnly geoJson={EMPTY_FEATURE_COLLECTION} sessionId={sessionId ?? undefined} basemap={basemap ?? null}
       initialState={initialState} onStateChange={onStateChange} initialBounds={initialBounds} fitData={false} showScale showProperties={false}
       rasterLayers={rasterLayers} onRasterClick={queryPoint} />}
   </section>;

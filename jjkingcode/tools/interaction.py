@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import threading
 
+from jjkingcode.tools.registry import ToolOutcome
+
 _INPUT_WAIT_TIMEOUT = 300
 
 
@@ -15,7 +17,7 @@ def _is_in_web_turn(config: dict) -> bool:
 def question_tool(params: dict, config: dict) -> str:
     allowed = {'question', 'options', 'allow_freetext', 'form', 'form_file'}
     if not isinstance(params, dict) or set(params) - allowed or 'question' not in params:
-        return 'Error: AskUserQuestion accepts question, options, allow_freetext, form or form_file only.'
+        return ToolOutcome('Error: AskUserQuestion accepts question, options, allow_freetext, form or form_file only.', 'error', 'invalid_parameters')
     return _ask_user_question(config=config, **params)
 
 
@@ -29,10 +31,10 @@ def _ask_user_question(question: str, options: list[dict] | None = None,
     control = config.get("_turn_control")
     if ctx.in_web_turn and callback and isinstance(control, runtime.TurnControl):
         if control.interaction is not None:
-            return 'Error: a user-input request is already pending for this turn.'
+            return ToolOutcome('Error: a user-input request is already pending for this turn.', 'error', 'interaction_pending')
         cancel = config.get("_cancel_check")
         if callable(cancel) and cancel():
-            return 'Denied: operation cancelled before requesting user input.'
+            return ToolOutcome('Denied: operation cancelled before requesting user input.', 'denied', 'cancelled')
         spec = {"question": question, "options": options, "allow_freetext": allow_freetext,
                 "form": form, "form_file": form_file}
         origin = {"run_id": config.get("_web_run_id"),
@@ -43,7 +45,7 @@ def _ask_user_question(question: str, options: list[dict] | None = None,
                   "workspace": config.get("_worktree_cwd")}
         interaction = callback(spec, origin)
         if not isinstance(interaction, dict) or not interaction.get("interaction_id"):
-            return json.dumps(interaction, ensure_ascii=False, allow_nan=False)
+            return ToolOutcome(json.dumps(interaction, ensure_ascii=False, allow_nan=False), 'error', 'interaction_rejected')
         control.interaction = interaction
         return json.dumps({"interaction_id": interaction["interaction_id"], "status": "pending",
                            "schema_sha256": interaction.get("schema_sha256"), "await_input": True},

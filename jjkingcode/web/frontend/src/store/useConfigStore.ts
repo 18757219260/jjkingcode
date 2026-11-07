@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { JsonValue } from '@/generated/protocol';
+import type { BudgetView, GatewayCatalogue, JsonValue } from '@/generated/protocol';
 import { apiRequest } from '@/lib/api';
 import { useChatStore } from './useChatStore';
 
@@ -7,6 +7,11 @@ export interface SafeConfig {
   model?: string; permission_mode?: string; max_tokens?: number;
   thinking?: boolean; verbose?: boolean; thinking_budget?: number;
   tool_profile?: string; optional_features?: JsonValue; input_suggest?: boolean;
+  session_token_budget?: number | null; session_cost_budget?: number | null;
+  max_model_requests_per_run?: number;
+  model_pricing?: Record<string, { input: number; output: number }>;
+  model_limits?: Record<string, { context_window: number; max_output_tokens: number }>;
+  budget?: BudgetView;
   api_keys_configured: Record<string, boolean>;
 }
 export interface ProviderInfo {
@@ -17,6 +22,8 @@ interface State {
   bySession: Record<string, SafeConfig>;
   errors: Record<string, string>;
   models: ProviderInfo[];
+  catalogues: Record<string, GatewayCatalogue>;
+  refreshGateway: (sid: string, provider: 'requesty' | 'runcrate') => Promise<void>;
   reset: () => void;
   fetchConfig: (sid: string) => Promise<void>;
   updateConfig: (sid: string, key: string, value: JsonValue) => Promise<void>;
@@ -26,8 +33,8 @@ interface State {
 const writes = new Map<string, Promise<void>>();
 const revisions = new Map<string, number>();
 export const useConfigStore = create<State>((set) => ({
-  bySession: {}, errors: {}, models: [],
-  reset() { writes.clear(); revisions.clear(); set({ bySession: {}, errors: {}, models: [] }); },
+  bySession: {}, errors: {}, models: [], catalogues: {},
+  reset() { writes.clear(); revisions.clear(); set({ bySession: {}, errors: {}, models: [], catalogues: {} }); },
   async fetchConfig(sid) {
     const uid = useChatStore.getState().userId;
     const identity = useChatStore.getState().identityVersion;
@@ -55,12 +62,25 @@ export const useConfigStore = create<State>((set) => ({
         method: 'PATCH', body: JSON.stringify({ session_id: sid, config: { [key]: value } }),
       });
       if (uid === useChatStore.getState().userId && identity === useChatStore.getState().identityVersion) {
-        set((state) => ({ bySession: { ...state.bySession, [sid]: config }, errors: { ...state.errors, [sid]: '' } }));
+        set((state) => ({ bySession: { ...state.bySession, [sid]: config }, errors: { ...state.errors, [sid]: '' },
+          ...(key.endsWith('_api_key') ? { catalogues: {} } : {}) }));
       }
     });
     writes.set(sid, work);
     try { await work; }
     finally { if (writes.get(sid) === work) writes.delete(sid); }
+  },
+  async refreshGateway(sid, provider) {
+    const uid = useChatStore.getState().userId;
+    const identity = useChatStore.getState().identityVersion;
+    await writes.get(sid)?.catch(() => {});
+    const revision = revisions.get(sid) ?? 0;
+    const result = await apiRequest<GatewayCatalogue>('/api/models/refresh', {
+      method: 'POST', body: JSON.stringify({ session_id: sid, provider }),
+    });
+    if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion
+      || revision !== (revisions.get(sid) ?? 0)) return;
+    set((state) => ({ catalogues: { ...state.catalogues, [`${sid}:${provider}`]: result } }));
   },
   async fetchModels() {
     const uid = useChatStore.getState().userId;

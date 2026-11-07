@@ -3,7 +3,7 @@ import * as L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import type { Feature, FeatureCollection, GeoJsonObject, Geometry, Position } from 'geojson';
 import type { MapPreviewState } from '@/types/preview';
-import type { MapFocusRequest } from '@/types/map';
+import type { MapFocusRequest, MapLocation } from '@/types/map';
 import type { GisProviderInfo } from '@/generated/protocol';
 import { attachBasemap } from '@/lib/mapTiles';
 import { Button } from '@/components/ui/button';
@@ -27,6 +27,7 @@ export interface RasterMapLayer {
   url: string;
   opacity: number;
   zIndex: number;
+  bounds?: [number, number, number, number] | null;
 }
 
 export interface MapViewerProps {
@@ -38,6 +39,7 @@ export interface MapViewerProps {
   popupFields?: (feature: Feature) => string[];
   featureKey?: (feature: Feature, index: number) => string;
   selectedKeys?: string[];
+  onSelectFeature?: (key: string, isMulti: boolean) => void;
   onSendFeature?: (key: string) => void;
   initialBounds?: L.LatLngBoundsExpression;
   viewRequest?: MapFocusRequest | null;
@@ -54,6 +56,9 @@ export interface MapViewerProps {
   onRasterClick?: (longitude: number, latitude: number) => void;
   deleteMode?: boolean;
   onDeleteFeature?: (key: string) => void;
+  location?: MapLocation | null;
+  readOnly?: boolean;
+  drawingVisible?: boolean;
 }
 
 export function MapViewer(props: MapViewerProps) {
@@ -108,6 +113,10 @@ function LeafletMapViewer({
   onRasterClick,
   deleteMode = false,
   onDeleteFeature,
+  onSelectFeature,
+  location,
+  readOnly = false,
+  drawingVisible = true,
 }: MapViewerProps) {
   const snapshot = useRef<MapPreviewState>({ ...initialState });
   const change = useRef(onStateChange);
@@ -122,8 +131,31 @@ function LeafletMapViewer({
   deleteModeRef.current = deleteMode;
   const onDeleteFeatureRef = useRef(onDeleteFeature);
   onDeleteFeatureRef.current = onDeleteFeature;
+  const onSelectFeatureRef = useRef(onSelectFeature);
+  onSelectFeatureRef.current = onSelectFeature;
   const onSendFeatureRef = useRef(onSendFeature);
   onSendFeatureRef.current = onSendFeature;
+  const ctrlPressed = useRef(false);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Control' || e.key === 'Meta' || e.key === 'Shift' || e.ctrlKey || e.metaKey || e.shiftKey) {
+        ctrlPressed.current = true;
+      }
+    };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        ctrlPressed.current = false;
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keyup', handleKeyUp, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keyup', handleKeyUp, true);
+    };
+  }, []);
+  const handledOriginEvents = useRef(new WeakSet<Event>());
   const [localSelectedKeys, setLocalSelectedKeys] = useState<string[]>([]);
   const activeSelectedKeys = selectedKeys ?? localSelectedKeys;
   const featureEntriesRef = useRef<Array<{ feature: Feature; layer: L.Layer; key: string }>>([]);
@@ -160,17 +192,22 @@ function LeafletMapViewer({
             color: '#ea6734',
             fillColor: '#ea6734',
             weight: 3,
-            fillOpacity: item instanceof L.CircleMarker ? 0.8 : 0.25,
+            fillOpacity: item instanceof L.CircleMarker ? 0.9 : 0.25,
           });
+          if (item instanceof L.CircleMarker) item.setRadius(10);
         } else {
           const defaultStyle = featureStyle
-            ? (item instanceof L.CircleMarker ? { ...baseStyle, radius: 6, ...featureStyle(feature) } : featureStyle(feature))
-            : (item instanceof L.CircleMarker ? { ...baseStyle, radius: 6, fillOpacity: 0.8 } : baseStyle);
+            ? (item instanceof L.CircleMarker ? { ...baseStyle, ...featureStyle(feature) } : featureStyle(feature))
+            : (item instanceof L.CircleMarker ? { ...baseStyle, fillOpacity: 0.85 } : baseStyle);
           item.setStyle(defaultStyle);
+          if (item instanceof L.CircleMarker) item.setRadius(8);
         }
       }
     });
   }, [activeSelectedKeys, featureStyle]);
+
+  const updateFeatureStylesRef = useRef(updateFeatureStyles);
+  updateFeatureStylesRef.current = updateFeatureStyles;
 
   useEffect(() => {
     updateFeatureStyles();
@@ -224,9 +261,32 @@ function LeafletMapViewer({
   const fit = () => {
     const bounds = results.current?.getBounds();
     const annoBounds = annotations.current?.getBounds();
-    if (bounds?.isValid()) map?.fitBounds(bounds, { padding: [24, 24], maxZoom: 17 });
-    else if (annoBounds?.isValid()) map?.fitBounds(annoBounds, { padding: [24, 24], maxZoom: 17 });
-    else map?.setView([0, 0], 2);
+    if (bounds?.isValid()) {
+      map?.fitBounds(bounds, { padding: [24, 24], maxZoom: 17 });
+    } else if (annoBounds?.isValid()) {
+      map?.fitBounds(annoBounds, { padding: [24, 24], maxZoom: 17 });
+    } else if (initialBounds) {
+      map?.fitBounds(initialBounds, { padding: [24, 24], maxZoom: 17 });
+    } else if (rasterLayers?.length) {
+      const validRasters = rasterLayers.filter(
+        (r) => r.bounds && r.bounds.every(Number.isFinite) && r.bounds[0] < r.bounds[2] && r.bounds[1] < r.bounds[3]
+      );
+      if (validRasters.length > 0) {
+        let minLat = Infinity, maxLat = -Infinity, minLng = Infinity, maxLng = -Infinity;
+        for (const r of validRasters) {
+          const b = r.bounds!;
+          if (b[0] < minLng) minLng = b[0];
+          if (b[2] > maxLng) maxLng = b[2];
+          if (b[1] < minLat) minLat = b[1];
+          if (b[3] > maxLat) maxLat = b[3];
+        }
+        map?.fitBounds([[minLat, minLng], [maxLat, maxLng]], { padding: [24, 24], maxZoom: 17 });
+        return;
+      }
+      map?.setView([0, 0], 2);
+    } else {
+      map?.setView([0, 0], 2);
+    }
   };
 
   const changeMode = (next: Mode, notify = true) => {
@@ -312,7 +372,13 @@ function LeafletMapViewer({
       setError('地图库版本必须为 Leaflet 1.9.4。');
       return;
     }
-    const instance = L.map(host.current!, { attributionControl: false, preferCanvas: true, fadeAnimation: false })
+    const canvasRenderer = L.canvas({ tolerance: 10 });
+    const instance = L.map(host.current!, {
+      attributionControl: false,
+      preferCanvas: true,
+      fadeAnimation: false,
+      renderer: canvasRenderer,
+    })
       .setView(initialState?.center ?? [0, 0], initialState?.zoom ?? 2);
     if (initialBounds && !initialState?.center) instance.fitBounds(initialBounds, { padding: [24, 24], maxZoom: 17 });
     if (modeRef.current !== 'pan') instance.doubleClickZoom.disable();
@@ -472,7 +538,7 @@ function LeafletMapViewer({
         if (coordinatesNonFullRef.current) coordinatesNonFullRef.current.textContent = coordText;
         if (srCoordinatesRef.current) srCoordinatesRef.current.textContent = coordText;
 
-        if (modeRef.current === 'pan' || pointsRef.current.length === 0) {
+        if ((modeRef.current !== 'polygon' && modeRef.current !== 'path') || pointsRef.current.length === 0) {
           liveGuide.current?.clearLayers();
           snappedToStart.current = false;
           return;
@@ -636,16 +702,54 @@ function LeafletMapViewer({
     if (sessionId && basemap) return attachBasemap(map, sessionId, basemap, setError);
   }, [map, sessionId, basemap]);
 
+  const activeRasterMap = useRef<Map<string, { layer: L.TileLayer; url: string; failed: () => void }>>(new Map());
+
   useEffect(() => {
-    if (!map || !rasterLayers?.length) return;
-    const layers = rasterLayers.map(({ url, opacity, zIndex }) => {
-      const layer = L.tileLayer(url, { opacity, zIndex, minZoom: 0, maxZoom: 22, maxNativeZoom: 22, noWrap: true });
-      const failed = () => setError('GeoTIFF瓦片读取失败；请核对资产版本、CRS和栅格处理依赖。');
-      layer.on('tileerror', failed);
-      layer.addTo(map);
-      return { layer, failed };
+    if (!map) return;
+    const currentMap = activeRasterMap.current;
+    const nextIds = new Set((rasterLayers ?? []).map((r) => r.id));
+
+    // Remove deleted layers
+    for (const [id, item] of Array.from(currentMap.entries())) {
+      if (!nextIds.has(id)) {
+        item.layer.off('tileerror', item.failed);
+        item.layer.remove();
+        currentMap.delete(id);
+      }
+    }
+
+    // Add or update layers
+    (rasterLayers ?? []).forEach(({ id, url, opacity, zIndex }) => {
+      const existing = currentMap.get(id);
+      if (existing) {
+        if (existing.url !== url) {
+          existing.layer.off('tileerror', existing.failed);
+          existing.layer.remove();
+          const layer = L.tileLayer(url, { opacity, zIndex, minZoom: 0, maxZoom: 22, maxNativeZoom: 22, noWrap: true });
+          const failed = () => setError('GeoTIFF瓦片读取失败；请核对资产版本、CRS和栅格处理依赖。');
+          layer.on('tileerror', failed);
+          layer.addTo(map);
+          currentMap.set(id, { layer, url, failed });
+        } else {
+          existing.layer.setOpacity(opacity);
+          existing.layer.setZIndex(zIndex);
+        }
+      } else {
+        const layer = L.tileLayer(url, { opacity, zIndex, minZoom: 0, maxZoom: 22, maxNativeZoom: 22, noWrap: true });
+        const failed = () => setError('GeoTIFF瓦片读取失败；请核对资产版本、CRS和栅格处理依赖。');
+        layer.on('tileerror', failed);
+        layer.addTo(map);
+        currentMap.set(id, { layer, url, failed });
+      }
     });
-    return () => layers.forEach(({ layer, failed }) => { layer.off('tileerror', failed); layer.remove(); });
+
+    return () => {
+      for (const [id, item] of Array.from(currentMap.entries())) {
+        item.layer.off('tileerror', item.failed);
+        item.layer.remove();
+        currentMap.delete(id);
+      }
+    };
   }, [map, rasterLayers]);
 
   useEffect(() => {
@@ -655,18 +759,128 @@ function LeafletMapViewer({
     }
   }, [map, viewRequest]);
 
+  const locationMarkerRef = useRef<L.Marker | null>(null);
+  const locationPopupRef = useRef<L.Popup | null>(null);
+  useEffect(() => {
+    if (!map) return;
+    if (!location || !Number.isFinite(location.latitude) || !Number.isFinite(location.longitude)) {
+      if (locationMarkerRef.current) {
+        locationMarkerRef.current.remove();
+        locationMarkerRef.current = null;
+      }
+      if (locationPopupRef.current) {
+        locationPopupRef.current.remove();
+        locationPopupRef.current = null;
+      }
+      return;
+    }
+
+    const isPoi = Boolean(location.address || (location.source === 'nominatim' && location.description !== '我的位置'));
+
+    if (isPoi) {
+      // 搜索地点POI标记与信息卡片 (图5)
+      const pinIcon = L.divIcon({
+        className: 'poi-location-pin',
+        html: `
+          <div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:auto;cursor:pointer;">
+            <div style="filter:drop-shadow(0 2px 5px rgba(0,0,0,0.4));">
+              <svg viewBox="0 0 24 24" width="34" height="34" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/>
+                <circle cx="12" cy="10" r="3" fill="#ffffff"/>
+              </svg>
+            </div>
+          </div>
+        `,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+
+      if (locationMarkerRef.current) {
+        locationMarkerRef.current.setLatLng([location.latitude, location.longitude]);
+        locationMarkerRef.current.setIcon(pinIcon);
+      } else {
+        locationMarkerRef.current = L.marker([location.latitude, location.longitude], {
+          icon: pinIcon,
+          zIndexOffset: 1500,
+        }).addTo(map);
+      }
+
+      const popupHtml = `
+        <div style="padding:4px 2px;min-width:180px;font-family:inherit;">
+          <div style="font-weight:600;font-size:14px;color:#0f172a;line-height:1.4;">${location.description}</div>
+          ${location.address ? `<div style="font-size:12px;color:#64748b;margin-top:4px;line-height:1.3;">${location.address}</div>` : ''}
+        </div>
+      `;
+
+      if (locationPopupRef.current) {
+        locationPopupRef.current.setLatLng([location.latitude, location.longitude]).setContent(popupHtml);
+      } else {
+        locationPopupRef.current = L.popup({
+          offset: [0, -32],
+          closeButton: true,
+          autoClose: false,
+          closeOnClick: false,
+        })
+          .setLatLng([location.latitude, location.longitude])
+          .setContent(popupHtml)
+          .openOn(map);
+      }
+    } else {
+      // 回到我的位置：无文字，纯蓝色的点 (图1要求)
+      if (locationPopupRef.current) {
+        locationPopupRef.current.remove();
+        locationPopupRef.current = null;
+      }
+
+      const dotIcon = L.divIcon({
+        className: 'current-location-dot',
+        html: `
+          <div style="position:relative;display:flex;align-items:center;justify-content:center;width:24px;height:24px;transform:translate(-50%,-50%);pointer-events:none;">
+            <div style="position:absolute;width:22px;height:22px;border-radius:50%;background:rgba(37,99,235,0.22);animation:ping 2s cubic-bezier(0, 0, 0.2, 1) infinite;"></div>
+            <div style="position:absolute;width:18px;height:18px;border-radius:50%;background:rgba(37,99,235,0.35);"></div>
+            <div style="width:12px;height:12px;border-radius:50%;background:#2563eb;border:2px solid #ffffff;box-shadow:0 2px 4px rgba(0,0,0,0.35);"></div>
+          </div>
+        `,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+
+      if (locationMarkerRef.current) {
+        locationMarkerRef.current.setLatLng([location.latitude, location.longitude]);
+        locationMarkerRef.current.setIcon(dotIcon);
+      } else {
+        locationMarkerRef.current = L.marker([location.latitude, location.longitude], {
+          icon: dotIcon,
+          zIndexOffset: 1500,
+          interactive: false,
+        }).addTo(map);
+      }
+    }
+
+    return () => {
+      if (locationMarkerRef.current) {
+        locationMarkerRef.current.remove();
+        locationMarkerRef.current = null;
+      }
+      if (locationPopupRef.current) {
+        locationPopupRef.current.remove();
+        locationPopupRef.current = null;
+      }
+    };
+  }, [map, location]);
+
   useEffect(() => {
     if (!map) return;
     const featureEntries: Array<{ feature: Feature; layer: L.Layer; key: string }> = [];
-    const hitBuffers: L.Polyline[] = [];
+    const hitBuffers: (L.Polyline | L.CircleMarker)[] = [];
     const layer = L.geoJSON(geoJson, {
       style: featureStyle ?? baseStyle,
       pointToLayer: (feature, latlng) =>
         L.circleMarker(
           latlng,
           featureStyle
-            ? { ...baseStyle, radius: 6, ...featureStyle(feature) }
-            : { ...baseStyle, radius: 6, fillOpacity: 0.8 }
+            ? { ...baseStyle, radius: 8, ...featureStyle(feature) }
+            : { ...baseStyle, radius: 8, fillOpacity: 0.85, weight: 2 }
         ),
       onEachFeature(feature, item) {
         const index = featureEntries.length;
@@ -773,13 +987,15 @@ function LeafletMapViewer({
         item.bindPopup(popupContainer);
 
         item.on('mouseover', () => {
+          if (map) map.getContainer().style.cursor = 'pointer';
           if (deleteModeRef.current && item instanceof L.Path) {
             item.setStyle({ color: '#ef4444', fillColor: '#ef4444', fillOpacity: 0.45, weight: 3 });
           }
         });
         item.on('mouseout', () => {
+          if (map) map.getContainer().style.cursor = '';
           if (deleteModeRef.current && item instanceof L.Path) {
-            updateFeatureStyles();
+            updateFeatureStylesRef.current();
           }
         });
         item.on('click', (event: L.LeafletMouseEvent) => {
@@ -791,7 +1007,23 @@ function LeafletMapViewer({
             return;
           }
           if (modeRef.current === 'pan') {
-            const isCtrl = Boolean(event.originalEvent?.ctrlKey || event.originalEvent?.metaKey);
+            const origin = (event as any).originalEvent as Event | undefined;
+            if (origin && handledOriginEvents.current.has(origin)) return;
+            if (origin) handledOriginEvents.current.add(origin);
+
+            const winEvent = typeof window !== 'undefined' ? (window.event as MouseEvent | undefined) : undefined;
+            const isCtrl = Boolean(
+              event.originalEvent?.ctrlKey ||
+              event.originalEvent?.metaKey ||
+              event.originalEvent?.shiftKey ||
+              (event as any).originEvent?.ctrlKey ||
+              (event as any).originEvent?.metaKey ||
+              (event as any).originEvent?.shiftKey ||
+              winEvent?.ctrlKey ||
+              winEvent?.metaKey ||
+              winEvent?.shiftKey ||
+              ctrlPressed.current
+            );
             if (isCtrl) {
               item.closePopup();
               setTimeout(() => item.closePopup(), 0);
@@ -800,6 +1032,9 @@ function LeafletMapViewer({
               setLocalSelectedKeys((prev) =>
                 isCtrl ? (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]) : [key]
               );
+            }
+            if (onSelectFeatureRef.current) {
+              onSelectFeatureRef.current(key, isCtrl);
             }
             setSelected(feature);
             setSelectedIndex(index);
@@ -810,6 +1045,50 @@ function LeafletMapViewer({
             (map as L.Map & { captureDrawingPoint?: (event: L.LeafletMouseEvent) => void }).captureDrawingPoint?.(event);
           }
         });
+
+        // Generous invisible hit buffer (radius 20) for point markers to prevent arrow cursor angle misses
+        if (item instanceof L.CircleMarker) {
+          const hitBuffer = L.circleMarker(item.getLatLng(), {
+            radius: 20,
+            opacity: 0,
+            fillOpacity: 0,
+            color: '#000',
+            interactive: true,
+          });
+          hitBuffer.on('mouseover', () => {
+            if (map) map.getContainer().style.cursor = 'pointer';
+            if (deleteModeRef.current && item instanceof L.Path) {
+              item.setStyle({ color: '#ef4444', fillColor: '#ef4444', fillOpacity: 0.45, weight: 3 });
+            }
+          });
+          hitBuffer.on('mouseout', () => {
+            if (map) map.getContainer().style.cursor = '';
+            if (deleteModeRef.current && item instanceof L.Path) {
+              updateFeatureStylesRef.current();
+            }
+          });
+          hitBuffer.on('click', (event: L.LeafletMouseEvent) => {
+            const winEvent = typeof window !== 'undefined' ? (window.event as MouseEvent | undefined) : undefined;
+            const isCtrl = Boolean(
+              event.originalEvent?.ctrlKey ||
+              event.originalEvent?.metaKey ||
+              event.originalEvent?.shiftKey ||
+              (event as any).originEvent?.ctrlKey ||
+              (event as any).originEvent?.metaKey ||
+              (event as any).originEvent?.shiftKey ||
+              winEvent?.ctrlKey ||
+              winEvent?.metaKey ||
+              winEvent?.shiftKey ||
+              ctrlPressed.current
+            );
+            item.fire('click', event);
+            if (!isCtrl && !deleteModeRef.current) {
+              item.openPopup(event.latlng);
+            }
+          });
+          if (initialState?.resultsVisible !== false) hitBuffer.addTo(map);
+          hitBuffers.push(hitBuffer);
+        }
 
         if (item instanceof L.Polyline && !(item instanceof L.Polygon)) {
           const hitBuffer = L.polyline(item.getLatLngs() as any, {
@@ -825,11 +1104,20 @@ function LeafletMapViewer({
           });
           hitBuffer.on('mouseout', () => {
             if (deleteModeRef.current && item instanceof L.Path) {
-              updateFeatureStyles();
+              updateFeatureStylesRef.current();
             }
           });
           hitBuffer.on('click', (event: L.LeafletMouseEvent) => {
-            const isCtrl = Boolean(event.originalEvent?.ctrlKey || event.originalEvent?.metaKey);
+            const winEvent = typeof window !== 'undefined' ? (window.event as MouseEvent | undefined) : undefined;
+            const isCtrl = Boolean(
+              event.originalEvent?.ctrlKey ||
+              event.originalEvent?.metaKey ||
+              (event as any).originEvent?.ctrlKey ||
+              (event as any).originEvent?.metaKey ||
+              winEvent?.ctrlKey ||
+              winEvent?.metaKey ||
+              ctrlPressed.current
+            );
             item.fire('click', event);
             if (!isCtrl && !deleteModeRef.current) {
               item.openPopup(event.latlng);
@@ -854,7 +1142,7 @@ function LeafletMapViewer({
 
     setEntries(featureEntries);
     featureEntriesRef.current = featureEntries;
-    updateFeatureStyles();
+    updateFeatureStylesRef.current();
     const restored =
       featureKey && initialState?.selectedKey
         ? featureEntries.find((entry, index) => featureKey(entry.feature, index) === initialState.selectedKey)
@@ -875,7 +1163,7 @@ function LeafletMapViewer({
       featureEntriesRef.current = [];
       if (results.current === layer) results.current = null;
     };
-  }, [map, geoJson, featureStyle, popupFields, featureKey, fullCanvas, updateFeatureStyles]);
+  }, [map, geoJson, featureStyle, popupFields, featureKey, fullCanvas]);
 
   useEffect(() => {
     if (!map) return;
@@ -890,17 +1178,18 @@ function LeafletMapViewer({
   useEffect(() => {
     if (!map) return;
     draft.current?.clearLayers();
+    if (drawingVisible === false) return;
     const isPathCrossing = modeRef.current === 'path' && isPathSelfIntersecting(points);
     const isPolyCrossing = modeRef.current === 'polygon' && isPolygonSelfIntersecting(points);
     const strokeColor = isPathCrossing || isPolyCrossing ? '#ef4444' : '#ea6734';
 
     points.forEach((point) =>
       L.circleMarker([point[1], point[0]], {
-        radius: 5,
+        radius: 4.5,
         color: '#ffffff',
         fillColor: strokeColor,
         fillOpacity: 1,
-        weight: 2,
+        weight: 1.5,
       }).addTo(draft.current!)
     );
     if (points.length > 1) {
@@ -912,17 +1201,17 @@ function LeafletMapViewer({
     return () => {
       draft.current?.clearLayers();
     };
-  }, [map, points]);
+  }, [map, points, drawingVisible]);
 
   useEffect(() => {
     if (!map || !annotations.current) return;
     annotations.current.clearLayers();
-    if (geometry) {
+    if (geometry && drawingVisible !== false) {
       L.geoJSON(geometry, {
         style: { color: '#f59e0b', weight: 2.5, fillColor: '#f59e0b', fillOpacity: 0.16 },
         pointToLayer: (_, location) =>
           L.circleMarker(location, {
-            radius: 6,
+            radius: 5,
             color: '#f59e0b',
             fillColor: '#f59e0b',
             fillOpacity: 0.85,
@@ -933,12 +1222,12 @@ function LeafletMapViewer({
     return () => {
       annotations.current?.clearLayers();
     };
-  }, [map, geometry]);
+  }, [map, geometry, drawingVisible]);
 
   if (fullCanvas) {
     return (
       <section
-        className="relative h-full w-full overflow-hidden"
+        className="relative h-full w-full overflow-hidden isolate"
         data-library="leaflet"
         data-library-version={L.version}
       >
@@ -975,61 +1264,69 @@ function LeafletMapViewer({
   return (
     <section className="space-y-3" data-library="leaflet" data-library-version={L.version}>
       <p className="text-xs text-muted-foreground">
-        WGS84 经纬度 · {basemap ? `当前底图：${basemap.title}；仅当前视口请求，资格/额度以来源为准。` : '离线矢量查看，不加载在线底图。'}
+        WGS84 经纬度{basemap ? ` · 当前底图：${basemap.title}` : ''}
       </p>
       <ErrorNotice message={error} />
       <div className="flex flex-wrap gap-2">
-        <Select value={mode} onValueChange={(value) => changeMode(value as Mode, true)}>
-          <SelectTrigger className="h-8 w-32 text-xs" aria-label="地图模式">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {([
-              ['pan', '浏览地图'],
-              ['point', '标记点'],
-              ['rectangle', '矩形选区'],
-              ['polygon', '多边形选区'],
-              ['path', '绘制路径'],
-            ] as const).map(([id, label]) => (
-              <SelectItem key={id} value={id}>
-                {label}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        {!readOnly && (
+          <Select value={mode} onValueChange={(value) => changeMode(value as Mode, true)}>
+            <SelectTrigger className="h-8 w-32 text-xs" aria-label="地图模式">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {([
+                ['pan', '浏览地图'],
+                ['point', '标记点'],
+                ['rectangle', '矩形选区'],
+                ['polygon', '多边形选区'],
+                ['path', '绘制路径'],
+              ] as const).map(([id, label]) => (
+                <SelectItem key={id} value={id}>
+                  {label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
         <Button size="sm" variant="outline" onClick={fit}>适合视图</Button>
-        <Button size="sm" variant="outline" disabled={points.length < minimum[mode]} onClick={finish}>完成绘制</Button>
-        <Button size="sm" variant="outline" onClick={clear}>清除临时选区</Button>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={!geometry}
-          onClick={() => {
-            if (geometry) {
-              const collection: FeatureCollection = {
-                type: 'FeatureCollection',
-                features: [{ type: 'Feature', properties: drawingProperties('临时选区', geometryApproximate.current), geometry }],
-              };
-              downloadBlob(new Blob([JSON.stringify(collection, null, 2)], { type: 'application/geo+json' }), 'selection.geojson');
-            }
-          }}
-        >
-          导出选区
-        </Button>
+        {!readOnly && (
+          <>
+            <Button size="sm" variant="outline" disabled={points.length < minimum[mode]} onClick={finish}>完成绘制</Button>
+            <Button size="sm" variant="outline" onClick={clear}>清除临时选区</Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!geometry}
+              onClick={() => {
+                if (geometry) {
+                  const collection: FeatureCollection = {
+                    type: 'FeatureCollection',
+                    features: [{ type: 'Feature', properties: drawingProperties('临时选区', geometryApproximate.current), geometry }],
+                  };
+                  downloadBlob(new Blob([JSON.stringify(collection, null, 2)], { type: 'application/geo+json' }), 'selection.geojson');
+                }
+              }}
+            >
+              导出选区
+            </Button>
+          </>
+        )}
       </div>
-      {geometry && geometryApproximate.current && (
+      {!readOnly && geometry && geometryApproximate.current && (
         <p className="text-xs text-muted-foreground">此临时选区源自GCJ02近似显示/反变换；切换到本地或其他底图不会移除其近似标记，不是测绘保证。</p>
       )}
-      <div className="relative w-full">
+      <div className="relative w-full isolate">
         <div ref={host} className={className ?? "h-[400px] min-h-[320px] w-full rounded-lg border bg-muted"} aria-label="GeoJSON结果地图" />
         <div ref={coordinatesNonFullRef} className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-[400] rounded-full bg-background/90 px-3 py-1 text-xs shadow-md border backdrop-blur text-foreground tabular-nums select-none">
           移动鼠标查看经纬度
         </div>
       </div>
       <p ref={srCoordinatesRef} className="sr-only tabular-nums">移动鼠标查看经纬度</p>
-      <p role="status" className="text-xs text-muted-foreground">
-        {mode === 'pan' ? '临时绘制只保留在当前预览；导出选区不等于保存农事。' : `当前 ${points.length} 个点；至少 ${minimum[mode]} 点后完成。`}
-      </p>
+      {!readOnly && (
+        <p role="status" className="text-xs text-muted-foreground">
+          {mode === 'pan' ? '临时绘制只保留在当前预览；导出选区不等于保存农事。' : `当前 ${points.length} 个点；至少 ${minimum[mode]} 点后完成。`}
+        </p>
+      )}
       {showProperties && (
         <section className="space-y-2" aria-label="要素属性">
           <h3 className="text-sm font-semibold">要素属性</h3>

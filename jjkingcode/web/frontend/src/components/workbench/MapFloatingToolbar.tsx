@@ -4,6 +4,8 @@ import {
   CircleDot,
   Hexagon,
   Layers,
+  LocateFixed,
+  Map as MapIcon,
   Scan,
   Search,
   Send,
@@ -33,6 +35,8 @@ interface MapFloatingToolbarProps {
   onClear: () => void;
   onSendToChat: () => void;
   onLocate: (location: MapLocation) => void;
+  searchOpen?: boolean;
+  onToggleSearch?: () => void;
   location?: MapLocation | null;
   activeBasemap: GisProviderInfo | null;
   onSelectBasemap: (provider: GisProviderInfo | null) => void;
@@ -42,6 +46,9 @@ interface MapFloatingToolbarProps {
   onUndo?: () => void;
   canUndo?: boolean;
   selectedCount?: number;
+  layersOpen?: boolean;
+  onToggleLayers?: () => void;
+  layersCount?: number;
 }
 
 export function MapFloatingToolbar({
@@ -56,6 +63,8 @@ export function MapFloatingToolbar({
   onClear,
   onSendToChat,
   onLocate,
+  searchOpen = false,
+  onToggleSearch,
   location,
   activeBasemap,
   onSelectBasemap,
@@ -65,8 +74,11 @@ export function MapFloatingToolbar({
   onUndo,
   canUndo = false,
   selectedCount = 0,
+  layersOpen = false,
+  onToggleLayers,
+  layersCount = 0,
 }: MapFloatingToolbarProps) {
-  const [activePanel, setActivePanel] = useState<'search' | 'layers' | null>(null);
+  const [activePanel, setActivePanel] = useState<'basemap' | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const isDrawing = drawMode !== 'pan';
@@ -79,13 +91,10 @@ export function MapFloatingToolbar({
     <TooltipProvider delayDuration={150}>
       <div role="toolbar" aria-label="地图浮动工具栏" className="absolute right-3 top-3 z-[1000] flex items-start gap-2">
         {/* Popover Panes */}
-        <div hidden={activePanel !== 'search'} className="max-h-[65dvh] w-[min(22rem,calc(100vw-7rem))] overflow-auto rounded-lg border bg-background/95 p-2 shadow-xl backdrop-blur">
-          <MapLocationControls sid={sid} online={!!activeBasemap} location={location} onLocate={onLocate} />
-        </div>
 
         {/* Basemap Selection Popover */}
-        <div hidden={activePanel !== 'layers'} className="max-h-[65dvh] w-[min(22rem,calc(100vw-7rem))] overflow-auto rounded-lg border bg-background/95 p-2 shadow-xl backdrop-blur">
-          <BasemapControls sid={sid} selected={activeBasemap} onSelect={onSelectBasemap} />
+        <div hidden={activePanel !== 'basemap'} className="overflow-visible">
+          <BasemapControls sid={sid} selected={activeBasemap} onSelect={(provider) => { onSelectBasemap(provider); setActivePanel(null); }} />
         </div>
 
         {/* Vertical Floating Toolbar */}
@@ -95,9 +104,9 @@ export function MapFloatingToolbar({
             <TooltipTrigger asChild>
               <Button
                 size="icon"
-                variant={activePanel === 'search' ? 'default' : 'ghost'}
+                variant={searchOpen ? 'default' : 'ghost'}
                 className="h-8 w-8"
-                onClick={() => setActivePanel(activePanel === 'search' ? null : 'search')}
+                onClick={() => onToggleSearch?.()}
                 aria-label="地址搜索"
               >
                 <Search className="h-4 w-4" />
@@ -196,6 +205,8 @@ export function MapFloatingToolbar({
               if (files.length > 0) onImportVector(files);
             }}
           />
+
+
 
           {/* 6. Complete Draw Checkmark (✓) - Only when canFinish */}
           {canFinish && (
@@ -315,20 +326,54 @@ export function MapFloatingToolbar({
             </TooltipContent>
           </Tooltip>
 
-          {/* 9. Basemap Switcher */}
+          {/* 9. GEE Layer Stack Manager */}
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
                 size="icon"
-                variant={activePanel === 'layers' ? 'default' : 'ghost'}
-                className="h-8 w-8"
-                onClick={() => setActivePanel(activePanel === 'layers' ? null : 'layers')}
-                aria-label="底图切换"
+                variant={layersOpen ? 'default' : 'ghost'}
+                className={`relative h-8 w-8 transition-colors ${
+                  layersOpen
+                    ? 'border-2 border-[#2563eb] text-[#2563eb] bg-white hover:bg-white dark:bg-zinc-900 dark:hover:bg-zinc-900 shadow-sm'
+                    : ''
+                }`}
+                onClick={() => {
+                  setActivePanel(null);
+                  onToggleLayers?.();
+                }}
+                aria-label="图层管理"
               >
                 <Layers className="h-4 w-4" />
+                {layersCount > 0 && (
+                  <span className="absolute -top-1 -right-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-1 text-[9px] font-bold text-primary-foreground shadow-xs">
+                    {layersCount}
+                  </span>
+                )}
               </Button>
             </TooltipTrigger>
-            <TooltipContent side="left">切换底图图层</TooltipContent>
+            <TooltipContent side="left">
+              图层管理 (自绘/矢量/栅格){layersCount > 0 ? ` (${layersCount})` : ''}
+            </TooltipContent>
+          </Tooltip>
+
+          {/* 10. Basemap Switcher */}
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant={activePanel === 'basemap' ? 'default' : 'ghost'}
+                className={`h-8 w-8 transition-colors ${
+                  activePanel === 'basemap'
+                    ? 'border-2 border-[#2563eb] text-[#2563eb] bg-white hover:bg-white dark:bg-zinc-900 dark:hover:bg-zinc-900 shadow-sm'
+                    : ''
+                }`}
+                onClick={() => setActivePanel(activePanel === 'basemap' ? null : 'basemap')}
+                aria-label="底图切换"
+              >
+                <MapIcon className="h-4 w-4" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="left">底图切换 (高德/卫星/天地图)</TooltipContent>
           </Tooltip>
         </div>
       </div>

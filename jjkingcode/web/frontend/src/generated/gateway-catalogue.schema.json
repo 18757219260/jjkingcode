@@ -1,0 +1,104 @@
+{
+  "$defs": {
+    "GatewayModelView": {
+      "additionalProperties": false,
+      "properties": {
+        "context_window": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Context Window"
+        },
+        "id": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "max_output_tokens": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Output Tokens"
+        },
+        "source": {
+          "const": "gateway",
+          "default": "gateway",
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "context_window",
+        "max_output_tokens",
+        "source"
+      ],
+      "title": "GatewayModelView",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "cached": {
+      "default": false,
+      "title": "Cached",
+      "type": "boolean"
+    },
+    "fetched_at": {
+      "title": "Fetched At",
+      "type": "number"
+    },
+    "inference_verified": {
+      "const": false,
+      "default": false,
+      "title": "Inference Verified",
+      "type": "boolean"
+    },
+    "models": {
+      "items": {
+        "$ref": "#/$defs/GatewayModelView"
+      },
+      "maxItems": 5000,
+      "title": "Models",
+      "type": "array"
+    },
+    "provider": {
+      "enum": [
+        "requesty",
+        "runcrate"
+      ],
+      "title": "Provider",
+      "type": "string"
+    },
+    "source": {
+      "const": "gateway",
+      "default": "gateway",
+      "title": "Source",
+      "type": "string"
+    }
+  },
+  "required": [
+    "provider",
+    "models",
+    "source",
+    "fetched_at",
+    "cached",
+    "inference_verified"
+  ],
+  "title": "GatewayCatalogue",
+  "type": "object"
+}

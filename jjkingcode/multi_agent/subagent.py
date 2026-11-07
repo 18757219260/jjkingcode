@@ -414,6 +414,12 @@ class SubAgentManager:
                 return task
 
         def _handle_event(event):
+            from jjkingcode.core.agent import QuotaPause, RunFailure
+            from jjkingcode.core.quota import QuotaExceeded
+            if isinstance(event, QuotaPause):
+                raise QuotaExceeded(event.reason, key=event.key, scope=event.scope, unit=event.unit, limit=event.limit)
+            if isinstance(event, RunFailure):
+                raise RuntimeError(event.reason)
             if event.__class__.__name__ == "PermissionRequest":
                 if permission_handler is not None:
                     try:

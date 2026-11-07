@@ -42,8 +42,8 @@ from jjkingcode.tools.interaction import (  # noqa: F401
     _sleeptimer, _INPUT_WAIT_TIMEOUT,
 )
 
-from jjkingcode.tools.registry import ToolDef, register_tool
-from jjkingcode.tools.registry import execute_tool as _registry_execute
+from jjkingcode.tools.registry import ToolDef, ToolOutcome, register_tool
+from jjkingcode.tools.registry import execute_tool_outcome as _registry_execute
 
 
 # ── Tool JSON schemas (sent to the LLM API) ───────────────────────────────
@@ -295,7 +295,7 @@ if _QuestionRequest is not None:
 
 # ── Dispatcher (backward-compatible wrapper) ──────────────────────────────
 
-def execute_tool(
+def execute_tool_outcome(
     name: str,
     inputs: dict,
     permission_mode: str = "auto",
@@ -313,7 +313,7 @@ def execute_tool(
     if name == "Read" and inputs.get("file_path"):
         denied = _check_path_allowed(inputs["file_path"], cfg)
         if denied:
-            return denied
+            return ToolOutcome(denied, 'denied', 'path_denied')
 
     def _check(desc: str) -> bool:
         if permission_mode == "accept-all":
@@ -331,20 +331,24 @@ def execute_tool(
     # `Error executing Write: KeyError: 'file_path'` instead.
     if name == "Write":
         if not _check(f"Write to {inputs.get('file_path', '<missing path>')}"):
-            return "Denied: user rejected write operation"
+            return ToolOutcome("Denied: user rejected write operation", 'denied', 'permission_denied')
     elif name == "Edit":
         if not _check(f"Edit {inputs.get('file_path', '<missing path>')}"):
-            return "Denied: user rejected edit operation"
+            return ToolOutcome("Denied: user rejected edit operation", 'denied', 'permission_denied')
     elif name == "Bash":
         cmd = inputs.get("command", "") or ""
         if permission_mode != "accept-all" and not _is_safe_bash(cmd, cfg):
             if not _check(f"Bash: {cmd or '<missing command>'}"):
-                return "Denied: user rejected bash command"
+                return ToolOutcome("Denied: user rejected bash command", 'denied', 'permission_denied')
     elif name == "NotebookEdit":
         if not _check(f"Edit notebook {inputs.get('notebook_path', '<missing path>')}"):
-            return "Denied: user rejected notebook edit operation"
+            return ToolOutcome("Denied: user rejected notebook edit operation", 'denied', 'permission_denied')
 
     return _registry_execute(name, inputs, cfg)
+
+
+def execute_tool(name: str, inputs: dict, permission_mode: str = 'auto', ask_permission=None, config=None) -> str:
+    return str(execute_tool_outcome(name, inputs, permission_mode, ask_permission, config))
 
 
 # ── Built-in tool wrappers ───────────────────────────────────────────────
@@ -366,6 +370,8 @@ def _read_with_overflow_check(p: dict, c: dict = None) -> str:
         scan_max_bytes=cfg.get("tool_read_scan_max_bytes", 2 * 1024 * 1024),
         max_output_chars=cfg.get("tool_read_max_output_chars", 50_000),
     )
+    if isinstance(result, ToolOutcome) and result.status != 'success':
+        return result
     # If caller explicitly forces raw read, bypass automatic summarizer redirect
     if p.get("force"):
         return result
@@ -381,15 +387,15 @@ def _bash_with_config(p: dict, c: dict = None) -> str:
     cfg = c or {}
     command = p.get("command")
     if not isinstance(command, str) or not command.strip():
-        return "Error: Bash requires a non-empty 'command' argument (the shell command to run). Pass it like {\"command\": \"ls -la\"}."
+        return ToolOutcome("Error: Bash requires a non-empty 'command' argument (the shell command to run). Pass it like {\"command\": \"ls -la\"}.", 'error', 'invalid_command')
     settings = cfg.get("_bwrap_runner", {"mode": "trusted"})
     mode = settings.get("mode", "trusted")
     if mode == "invalid":
-        return "Error: execution mode configuration is invalid; no command was started."
+        return ToolOutcome("Error: execution mode configuration is invalid; no command was started.", 'error', 'invalid_execution_mode')
     process_factory = terminate_process = None
     if mode == "bwrap":
         if not settings.get("configured"):
-            return "Error: Bubblewrap mode is selected but bwrap/prlimit/user namespaces are not configured; no host fallback occurred."
+            return ToolOutcome("Error: Bubblewrap mode is selected but bwrap/prlimit/user namespaces are not configured; no host fallback occurred.", 'error', 'execution_unavailable')
         runner = {}
         def spawn(command, **options):
             from jjkingcode.tools.bwrap import BwrapRunner
@@ -399,20 +405,47 @@ def _bash_with_config(p: dict, c: dict = None) -> str:
             instance = runner.get("instance")
             return bool(instance and instance.terminate(proc))
         process_factory, terminate_process = spawn, terminate
+    process_outcome = {}
     def exited(outcome):
+        process_outcome.update(outcome)
         callback = cfg.get("_on_process_exit")
         if callable(callback):
             callback(cfg.get("_tool_call_id", ""), outcome)
-    return _bash(
+    result = _bash(
         command, p.get("timeout", 30), cfg.get("_worktree_cwd"), cfg.get("shell_policy", "allow"),
         cfg.get("_session_id", "default"), cancel_check=cfg.get("_cancel_check"),
         on_unconfirmed_stop=cfg.get("_on_stop_unconfirmed"),
         on_output=(lambda stream, text: cfg["_on_process_output"](cfg.get("_tool_call_id", ""), stream, text))
             if callable(cfg.get("_on_process_output")) else None,
-        on_exit=exited if callable(cfg.get("_on_process_exit")) or mode == "bwrap" else None,
+        on_exit=exited,
         redact_output=cfg.get("_redact_process_output"), process_factory=process_factory,
         terminate_process=terminate_process,
     )
+    if process_outcome:
+        success = (process_outcome.get('exit_code') == 0
+                   and process_outcome.get('termination_confirmed') is True
+                   and process_outcome.get('reason') not in ('cancelled', 'timeout'))
+        return ToolOutcome(result, 'success' if success else 'error', None if success else 'process_failed')
+    # Only a trusted pre-launch Bash validation path has no process outcome.
+    return ToolOutcome(result, 'error', 'process_not_started')
+
+
+def _guarded_mutation(func, params: dict, config: dict):
+    path = params.get('file_path')
+    if not path:
+        return ToolOutcome("Error: missing required parameter 'file_path'", 'error', 'missing_parameter')
+    denied = _check_path_allowed(path, config, read_only=False)
+    if denied:
+        return ToolOutcome(denied, 'denied', 'path_denied')
+    return func(**params)
+
+
+def _legacy_mutation_outcome(result: str):
+    # Opt-in for the notebook mutation handler's generated diagnostics only;
+    # never used for Read/Grep/Glob or arbitrary tool/JSON data.
+    if isinstance(result, ToolOutcome):
+        return result
+    return ToolOutcome(result, 'error' if result.startswith('Error:') else 'success')
 
 
 # ── Register built-in tools with the plugin registry ─────────────────────
@@ -431,19 +464,13 @@ def _register_builtins() -> None:
         ToolDef(
             name="Write",
             schema=_schemas["Write"],
-            func=lambda p, c: (
-                "Error: missing required parameter 'file_path'" if not p.get("file_path")
-                else _check_path_allowed(p["file_path"], c, read_only=False) or _write(**p)
-            ),
+            func=lambda p, c: _guarded_mutation(_write, p, c),
             read_only=False, concurrent_safe=False,
         ),
         ToolDef(
             name="Edit",
             schema=_schemas["Edit"],
-            func=lambda p, c: (
-                "Error: missing required parameter 'file_path'" if not p.get("file_path")
-                else _check_path_allowed(p["file_path"], c, read_only=False) or _edit(**p)
-            ),
+            func=lambda p, c: _guarded_mutation(_edit, p, c),
             read_only=False, concurrent_safe=False,
         ),
         ToolDef(
@@ -514,11 +541,11 @@ def _register_builtins() -> None:
         ToolDef(
             name="NotebookEdit",
             schema=_schemas["NotebookEdit"],
-            func=lambda p, c: _notebook_edit(
+            func=lambda p, c: _legacy_mutation_outcome(_notebook_edit(
                 p["notebook_path"], p["new_source"],
                 p.get("cell_id"), p.get("cell_type"),
                 p.get("edit_mode", "replace"),
-            ),
+            )),
             read_only=False, concurrent_safe=False,
         ),
         ToolDef(

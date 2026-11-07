@@ -108,7 +108,7 @@ class UploadRepository:
 
     @staticmethod
     def update_upload_intent(user_id: int, identifier: str, *, status: str | None = None,
-                             error: str | None = None, sha256: str | None = None):
+                             error: str | None = None, sha256: str | None = None, asset_id: str | None = None):
         from .db import session_scope
         with session_scope() as db:
             row = db.scalar(select(UploadIntent).where(UploadIntent.user_id == user_id, UploadIntent.id == identifier))
@@ -120,6 +120,8 @@ class UploadRepository:
                 row.error = error
             if sha256 is not None:
                 row.sha256 = sha256
+            if asset_id is not None:
+                row.asset_id = asset_id
             row.updated_at = time.time()
             db.flush()
             return _upload(row)
@@ -182,6 +184,21 @@ class UploadRepository:
             db.add(row)
             db.flush()
             return _asset(row)
+
+    @staticmethod
+    def find_data_asset_by_hash(user_id: int, session_id: str, filename: str, size_bytes: int, sha256: str) -> dict | None:
+        from .db import session_scope
+        with session_scope() as db:
+            row = db.scalar(
+                select(DataAsset).where(
+                    DataAsset.user_id == user_id,
+                    DataAsset.session_id == session_id,
+                    DataAsset.filename == filename,
+                    DataAsset.size_bytes == size_bytes,
+                    DataAsset.sha256 == sha256,
+                ).order_by(DataAsset.created_at.desc())
+            )
+            return _asset(row) if row is not None else None
 
     @staticmethod
     def get_data_asset(user_id: int, asset_id: str) -> dict | None:

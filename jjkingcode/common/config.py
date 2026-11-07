@@ -243,7 +243,10 @@ DEFAULTS = {
     # circuit_cooldown_seconds: how long to stay OPEN before probing again.
     "circuit_cooldown_seconds": 120,
     # ── Quota / budget control ─────────────────────────────────────────────
-    # All limits are null (unlimited) by default.  Set to enforce hard caps.
+    # Token/cost limits are unlimited by default; request attempts are bounded.
+    "max_model_requests_per_run": 50,
+    "model_pricing": {},  # full model ID -> input/output USD per million (estimate)
+    "model_limits": {},  # full model ID -> explicit context/output limits
     "session_token_budget": None,  # max tokens (in+out) per session
     "session_cost_budget":  None,  # max USD per session
     "daily_token_budget":   None,  # max tokens today (all sessions)

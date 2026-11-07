@@ -1,4 +1,4 @@
-import type { Geometry, Position } from 'geojson';
+import type { Feature, FeatureCollection, Geometry, Position } from 'geojson';
 
 // Display approximation, not an EPSG transform or survey correction. Regression reference:
 // https://github.com/wandergis/coordtransform (documented 116.404,39.915 example).
@@ -34,4 +34,84 @@ export function displayGeometry(geometry: Geometry, convert = wgsToGcj): Geometr
   if (geometry.type === 'GeometryCollection') return { type: geometry.type, geometries: geometry.geometries.map((item) => displayGeometry(item, convert)) };
   const walk = (value: unknown): unknown => Array.isArray(value) && typeof value[0] === 'number' ? convert(value as Position) : (value as unknown[]).map(walk);
   return { ...geometry, coordinates: walk(geometry.coordinates) } as Geometry;
+}
+
+export interface GeoCenterResult {
+  center: [number, number]; // [lat, lng]
+  zoom: number;
+  bounds: [number, number, number, number]; // [minLng, minLat, maxLng, maxLat]
+}
+
+export function computeGeoJsonCenterAndZoom(data: FeatureCollection | Geometry | Feature): GeoCenterResult | null {
+  const points: Position[] = [];
+  const collect = (geom: Geometry | null | undefined) => {
+    if (!geom) return;
+    if (geom.type === 'GeometryCollection') {
+      geom.geometries.forEach(collect);
+      return;
+    }
+    const walk = (coords: unknown) => {
+      if (Array.isArray(coords) && typeof coords[0] === 'number' && typeof coords[1] === 'number' && Number.isFinite(coords[0]) && Number.isFinite(coords[1])) {
+        points.push(coords as Position);
+      } else if (Array.isArray(coords)) {
+        coords.forEach(walk);
+      }
+    };
+    walk(geom.coordinates);
+  };
+
+  if ('type' in data) {
+    if (data.type === 'FeatureCollection') {
+      data.features.forEach((f) => collect(f.geometry));
+    } else if (data.type === 'Feature') {
+      collect(data.geometry);
+    } else {
+      collect(data as Geometry);
+    }
+  }
+
+  if (!points.length) return null;
+
+  if (points.length === 1) {
+    return {
+      center: [points[0][1], points[0][0]],
+      zoom: 16,
+      bounds: [points[0][0], points[0][1], points[0][0], points[0][1]],
+    };
+  }
+
+  let minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
+  for (const pt of points) {
+    if (pt[0] < minLng) minLng = pt[0];
+    if (pt[0] > maxLng) maxLng = pt[0];
+    if (pt[1] < minLat) minLat = pt[1];
+    if (pt[1] > maxLat) maxLat = pt[1];
+  }
+
+  const centerLat = (minLat + maxLat) / 2;
+  const centerLng = (minLng + maxLng) / 2;
+  const latSpan = Math.abs(maxLat - minLat);
+  const lngSpan = Math.abs(maxLng - minLng);
+  const maxSpan = Math.max(latSpan, lngSpan);
+
+  let zoom = 15;
+  if (maxSpan > 20) zoom = 4;
+  else if (maxSpan > 10) zoom = 5;
+  else if (maxSpan > 5) zoom = 7;
+  else if (maxSpan > 2) zoom = 8;
+  else if (maxSpan > 1) zoom = 9;
+  else if (maxSpan > 0.5) zoom = 10;
+  else if (maxSpan > 0.2) zoom = 11;
+  else if (maxSpan > 0.1) zoom = 12;
+  else if (maxSpan > 0.05) zoom = 13;
+  else if (maxSpan > 0.02) zoom = 14;
+  else if (maxSpan > 0.005) zoom = 15;
+  else if (maxSpan > 0.001) zoom = 16;
+  else zoom = 17;
+
+  return {
+    center: [centerLat, centerLng],
+    zoom,
+    bounds: [minLng, minLat, maxLng, maxLat],
+  };
 }

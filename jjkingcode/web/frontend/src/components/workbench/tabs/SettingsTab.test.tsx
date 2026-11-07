@@ -43,6 +43,57 @@ describe('settings parity', () => {
       expect(JSON.parse(String(writes[0][1]?.body))).toEqual({ session_id: 's', config: { permission_mode: 'manual' } });
     });
   });
+  it('adds a gateway using a complete routed model ID without persisting its key in the browser', async () => {
+    localStorage.removeItem('jjkingcode_added_providers');
+    render(<SettingsDialog />);
+    fireEvent.click(await screen.findByRole('button', { name: /添加模型提供商/ }));
+    const provider = screen.getByRole('combobox', { name: '服务提供商' });
+    provider.focus();
+    fireEvent.keyDown(provider, { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('option', { name: /Requesty/ }));
+    fireEvent.change(screen.getByLabelText('API 密钥'), { target: { value: 'private-gateway-key' } });
+    fireEvent.change(screen.getByLabelText('默认生效模型（可选）'), { target: { value: 'Vendor/Family/Model@eu' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认添加' }));
+    await waitFor(() => {
+      const writes = vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
+      expect(writes.map(([, options]) => JSON.parse(String(options?.body)).config)).toContainEqual({ model: 'requesty/Vendor/Family/Model@eu' });
+    });
+    expect(document.body.textContent).not.toContain('private-gateway-key');
+    expect(localStorage.getItem('jjkingcode_added_providers')).not.toContain('private-gateway-key');
+  });
+
+  it('refreshes gateway capabilities only after an explicit click', async () => {
+    localStorage.setItem('jjkingcode_added_providers', JSON.stringify(['requesty']));
+    const previous = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, options) => {
+      if (String(input).includes('/api/models/refresh')) return json({ provider: 'requesty', source: 'gateway',
+        models: [{ id: 'Vendor/Model@eu', context_window: null, max_output_tokens: 2048, source: 'gateway' }],
+        fetched_at: 1, cached: false, inference_verified: false });
+      return previous(input, options);
+    });
+    render(<SettingsDialog />);
+    fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/api/models/refresh'))).toBe(false);
+    fireEvent.click(screen.getByRole('button', { name: '刷新网关模型与能力' }));
+    expect(await screen.findByRole('button', { name: /Vendor\/Model@eu/ })).toBeDefined();
+    const refresh = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes('/api/models/refresh'))!;
+    expect(refresh[1]?.method).toBe('POST');
+    expect(JSON.parse(String(refresh[1]?.body))).toEqual({ session_id: 's', provider: 'requesty' });
+    expect(screen.getByText(/目录可达不代表推理成功/)).toBeDefined();
+    localStorage.removeItem('jjkingcode_added_providers');
+  });
+
+  it('writes bounded model request limits from the runtime budget controls', async () => {
+    render(<SettingsDialog />);
+    const requests = await screen.findByLabelText('每任务模型请求上限');
+    fireEvent.change(requests, { target: { value: '12' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存运行预算' }));
+    await waitFor(() => {
+      const writes = vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
+      expect(writes.map(([, options]) => JSON.parse(String(options?.body)).config)).toContainEqual({ max_model_requests_per_run: 12 });
+    });
+  });
+
   it('shows independent ASR credentials for a different chat provider and clears a saved secret', async () => {
     render(<SettingsDialog />);
     fireEvent.click(await screen.findByText('媒体识别独立密钥'));

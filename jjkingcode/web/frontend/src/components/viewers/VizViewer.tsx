@@ -274,7 +274,7 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
       <p className="break-all font-mono text-[10px] text-muted-foreground">SHA-256 {pointInfo.sha256}</p>
     </section>}
     <ErrorNotice message={loaded.scope === scope ? loaded.error : undefined} onRetry={() => { setLoaded({ scope: '', items: new Map() }); setRevision((value) => value + 1); }} />
-    {loading ? <Loading text="读取并核对不可变地图资源…" /> : !loaded.error && <MapViewer geoJson={collection} sessionId={sid ?? undefined} basemap={basemap}
+    {loading ? <Loading text="读取并核对不可变地图资源…" /> : !loaded.error && <MapViewer readOnly geoJson={collection} sessionId={sid ?? undefined} basemap={basemap}
       initialState={initialMap} onStateChange={(map) => change.current({ map })} initialBounds={initialBounds}
       fitData={mapSpec.options.fit_bounds} showScale={mapSpec.options.show_scale} showProperties={mapSpec.options.show_properties}
       featureStyle={featureStyle} popupFields={popupFields} featureKey={featureKey} rasterLayers={rasterLayers} onRasterClick={queryRasterPoint} />}

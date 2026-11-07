@@ -43,6 +43,66 @@ def prepare(bridge):
     return json.loads(tool_registry.get_tool("AgriPreview").func(params, bridge.config))
 
 
+def test_invalid_fact_preview_uses_real_confirmation_before_saving(bridge):
+    params = {"data": {"events": [{"category": "cost", "event_id": "cost.1", "cost_category": "机收", "amount": "-5元"}]},
+              "context": {"plot_name": "东田", "crop_type": "rice", "season_label": "2026晚稻"}}
+    preview = json.loads(tool_registry.get_tool("AgriPreview").func(params, bridge.config))
+    assert preview["status"] == "preview" and preview["warnings"]
+    commit = {"preview_id": preview["preview_id"], "acknowledge_warnings": True}
+    denied = list(agent.run_tool_call("AgriCommit", commit, bridge.config))
+    requests = [event for event in denied if isinstance(event, agent.PermissionRequest)]
+    assert len(requests) == 1
+    assert "-5元" in requests[0].description and preview["preview_id"] in requests[0].description
+    assert not bridge.backend.storage.SQLiteStore().db_path.exists()
+
+    requests = []
+    for event in agent.run_tool_call("AgriCommit", commit, bridge.config):
+        if isinstance(event, agent.PermissionRequest):
+            requests.append(event)
+            assert preview["markdown"] in event.description
+            event.granted = True
+    assert len(requests) == 1
+    result = json.loads(tool_registry.get_tool("AgriRead").func({"action": "records"}, bridge.config))
+    assert len(result["records"]) == 1
+    saved = result["records"][0]
+    assert saved["record"]["economics_info"]["cost_records"][0]["amount"] is None
+    assert saved["field_meta"][event_path("cost.1", "amount")]["issue"]["raw"] == "-5元"
+
+
+def test_reference_record_can_be_read_with_bounded_fields(bridge):
+    preview = json.loads(tool_registry.get_tool("AgriPreview").func({"data": {
+        "record": {"extensions": {"soil_info": {"ph": 7.5, "data_source": "SoilGrids区域参考"}}},
+        "field_meta": {"extensions.soil_info.ph": {"state": "known", "source": "tool_reference"}},
+        "sources": [{"kind": "structured", "processor": "auxiliary", "raw": "区域格点参考资料" * 1000}],
+    }, "context": {"plot_name": "东田", "crop_type": "rice", "season_label": "2024"}}, bridge.config))
+    for event in agent.run_tool_call("AgriCommit", {"preview_id": preview["preview_id"]}, bridge.config):
+        if isinstance(event, agent.PermissionRequest):
+            event.granted = True
+    stored = bridge.backend.storage.SQLiteStore().list_records("7")[0]
+    events = list(agent.run_tool_call("AgriRead", {"action": "record", "record_id": stored["id"],
+        "fields": ["id", "record.extensions", "field_meta"]}, bridge.config))
+    end = next(event for event in events if isinstance(event, agent.ToolEnd))
+    assert end.status == "success"
+    result = json.loads(end.result)
+    assert set(result) == {"id", "record.extensions", "field_meta"}
+    assert result["record.extensions"]["soil_info"]["ph"] == 7.5
+    assert result["field_meta"]["extensions.soil_info.ph"]["source"] == "tool_reference"
+    assert "truncated" not in end.result
+    assert "data" in bridge.backend.storage.SQLiteStore().get_record("7", stored["id"])
+
+
+@pytest.mark.parametrize("fields", [[], ["id"] * 17, "record.extensions", [None], ["record[invalid"]])
+def test_read_field_selection_rejects_malformed_requests(bridge, fields):
+    preview = prepare(bridge)
+    params = {"preview_id": preview["preview_id"]}
+    for event in agent.run_tool_call("AgriCommit", params, bridge.config):
+        if isinstance(event, agent.PermissionRequest):
+            event.granted = True
+    record = bridge.backend.storage.SQLiteStore().list_records("7")[0]
+    result = json.loads(tool_registry.get_tool("AgriRead").func({"action": "record", "record_id": record["id"], "fields": fields}, bridge.config))
+    assert result["status"] == "error"
+
+
 def test_native_discovery_uses_installed_links_not_workspace_roots(bridge):
     skills = {skill.name: skill for skill in loader.load_skills()}
     for name in ("agri-structed",):

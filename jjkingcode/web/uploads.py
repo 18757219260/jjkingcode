@@ -241,6 +241,33 @@ class UploadService:
         fingerprint = digest(spec.model_dump(exclude={"request_key"}))
         self.reap()
         with self._lock(0, "quota"):
+            if spec.kind == "data" and spec.sha256:
+                existing = db.repo.find_data_asset_by_hash(uid, spec.session_id, spec.filename, spec.size_bytes, spec.sha256)
+                if existing:
+                    now = time.time()
+                    info = UploadInfo(
+                        id=uuid.uuid4().hex,
+                        session_id=spec.session_id,
+                        kind="data",
+                        filename=spec.filename,
+                        content_type=mime,
+                        size_bytes=spec.size_bytes,
+                        expected_sha256=spec.sha256,
+                        sha256=spec.sha256,
+                        chunk_hashes=spec.chunk_hashes,
+                        chunk_size=CHUNK_BYTES,
+                        chunk_count=math.ceil(spec.size_bytes / CHUNK_BYTES),
+                        asset_id=existing["id"],
+                        status="completed",
+                        created_at=existing.get("created_at", now),
+                        updated_at=now,
+                        error="",
+                        parts=[],
+                        expires_at=now + UPLOAD_TTL,
+                        received_bytes=spec.size_bytes,
+                    )
+                    return UploadReply(intent=info, asset=self.public_asset(existing))
+
             previous = db.repo.find_upload_request(uid, spec.request_key)
             if previous:
                 if previous["request_digest"] != fingerprint:
@@ -355,6 +382,16 @@ class UploadService:
             raise
 
     def _publish_data(self, row, directory, temporary, sha256):
+        existing = db.repo.find_data_asset_by_hash(row["user_id"], row["session_id"], row["filename"], row["size_bytes"], sha256)
+        if existing:
+            try:
+                os.unlink(temporary, dir_fd=directory)
+            except OSError:
+                pass
+            row["asset_id"] = existing["id"]
+            db.repo.update_upload_intent(row["user_id"], row["id"], asset_id=existing["id"])
+            return
+
         _, target = self.workspace._directory(("data_assets", str(row["user_id"])), create=True)
         name = row["asset_id"] + ".bin"
         try:

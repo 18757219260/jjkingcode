@@ -87,3 +87,88 @@ class MapSearchService:
                 self.busy = False
                 # Never overlap requests; wait at least a second after completion as well.
                 self.next_request = max(self.next_request, self.monotonic() + 1)
+
+
+    def suggest(self, query: str):
+        query = query.strip()
+        if not query or len(query) < 2:
+            return []
+        cache_key = f"suggest:{query}"
+        with self.lock:
+            cached = self.cache.get(cache_key)
+            if cached and cached[0] > self.clock():
+                return cached[1]
+
+        tianditu_key = (
+            os.environ.get("JJKINGCODE_TIANDITU_KEY")
+            or os.environ.get("TIANDITU_KEY")
+            or ""
+        ).strip()
+
+        if tianditu_key:
+            try:
+                import json as _json
+                import urllib.parse
+                import urllib.request
+                post_str = _json.dumps({
+                    "keyWord": query,
+                    "level": 11,
+                    "mapBound": "73,4,135,53",
+                    "queryType": 1,
+                    "count": 7,
+                    "start": 0,
+                })
+                url = f"http://api.tianditu.gov.cn/v2/search?postStr={urllib.parse.quote(post_str)}&type=query&tk={tianditu_key}"
+                proxy = os.environ.get("https_proxy") or os.environ.get("http_proxy")
+                opener = urllib.request.build_opener()
+                if proxy:
+                    opener.add_handler(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+                req = urllib.request.Request(url, headers={"User-Agent": "curl/7.68.0"})
+                with opener.open(req, timeout=4) as resp:
+                    data = _json.loads(resp.read().decode())
+                pois = data.get("pois", [])
+                results = []
+                for item in pois:
+                    name = item.get("name", "")
+                    address = item.get("address", "")
+                    lonlat = item.get("lonlat", "").split(",")
+                    if len(lonlat) == 2:
+                        try:
+                            lon, lat = float(lonlat[0]), float(lonlat[1])
+                            results.append({"name": name, "address": address, "longitude": lon, "latitude": lat})
+                        except ValueError:
+                            pass
+                if results:
+                    with self.lock:
+                        self.cache[cache_key] = (self.clock() + 3600, results)
+                    return results
+            except Exception:
+                pass
+
+        try:
+            import json as _json
+            import urllib.parse
+            import urllib.request
+            url = f"https://nominatim.openstreetmap.org/search?q={urllib.parse.quote(query)}&format=jsonv2&limit=5&addressdetails=0&accept-language=zh,en"
+            proxy = os.environ.get("https_proxy") or os.environ.get("http_proxy")
+            opener = urllib.request.build_opener()
+            if proxy:
+                opener.add_handler(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+            req = urllib.request.Request(url, headers={"User-Agent": "Antigravity/1.0"})
+            with opener.open(req, timeout=4) as resp:
+                data = _json.loads(resp.read().decode())
+            results = []
+            for item in data:
+                name = item.get("display_name", "")
+                parts = name.split(",", 1)
+                title = parts[0].strip()
+                addr = parts[1].strip() if len(parts) > 1 else ""
+                lat = float(item["lat"])
+                lon = float(item["lon"])
+                results.append({"name": title, "address": addr or name, "longitude": lon, "latitude": lat})
+            if results:
+                with self.lock:
+                    self.cache[cache_key] = (self.clock() + 3600, results)
+            return results
+        except Exception:
+            return []

@@ -129,10 +129,10 @@ def test_partial_operations_can_save_without_forced_followups(tmp_path, category
 def test_record_arrays_and_explicit_events_are_both_preserved(tmp_path):
     store = SQLiteStore(tmp_path)
     snapshot = preview(store, record={"season_info": {"crop_type": "rice"},
-        "phenology_records": [{"stage": "抽穗", "date": "2025-08-01"}]},
+        "phenology_records": [{"stage": "齐穗", "date": "2025-08-01"}]},
         events=[{"category": "observation", "date": "2025-08-02", "observation": "长势良好"}])
     saved = commit(store, snapshot)
-    assert saved["record"]["phenology_records"][0]["stage"] == "抽穗"
+    assert saved["record"]["phenology_records"][0]["stage"] == "齐穗"
     assert saved["record"]["scouting_records"][0]["observation"] == "长势良好"
 
 

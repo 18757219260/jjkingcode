@@ -12,6 +12,20 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional
 
 
+class ToolOutcome(str):
+    """Trusted handler metadata; ordinary strings/JSON never set control state."""
+    def __new__(cls, content: str, status: str = 'success', error_code: str | None = None):
+        if status not in ('success', 'error', 'denied', 'not_executed'):
+            raise ValueError('invalid tool outcome status')
+        obj = super().__new__(cls, content)
+        obj.status, obj.error_code = status, error_code
+        return obj
+
+    @property
+    def content(self):
+        return str(self)
+
+
 @dataclass
 class ToolDef:
     """Definition of a single tool plugin.
@@ -373,12 +387,12 @@ def _cache_put(key: str, value: str, generation: int) -> None:
             _cache.pop(old, None)
 
 
-def execute_tool(
+def execute_tool_outcome(
     name: str,
     params: Dict[str, Any],
     config: Dict[str, Any],
     max_output: int = 32000,
-) -> str:
+) -> ToolOutcome:
     """Dispatch a tool call by name.
 
     Args:
@@ -392,20 +406,25 @@ def execute_tool(
     """
     tool = get_tool(name)
     if tool is None:
-        return f"Error: tool '{name}' not found."
+        return ToolOutcome(f"Error: tool '{name}' not found.", 'error', 'unknown_tool')
 
     active_names = (config or {}).get("_active_tool_names")
     if active_names is not None and name not in active_names:
         profile = (config or {}).get("tool_profile", "standard")
-        return (
+        return ToolOutcome(
             f"Error: tool '{name}' is not enabled by the {profile!r} tool "
-            "profile for this turn. Select a profile that includes it and retry."
+            "profile for this turn. Select a profile that includes it and retry.", 'error', 'tool_disabled',
         )
+
+    required = tool.schema.get('input_schema', {}).get('required', [])
+    missing = [key for key in required if key not in params or params[key] is None or params[key] == '']
+    if missing:
+        return ToolOutcome('Error: missing required parameter(s): ' + ', '.join(missing), 'error', 'missing_parameter')
 
     from jjkingcode.tools.security import scoped_file_params
     params, denied = scoped_file_params(name, params, config or {})
     if denied:
-        return denied
+        return ToolOutcome(denied, 'denied', 'path_denied')
 
     output_cap = _effective_output_cap(config or {}, max_output)
 
@@ -426,7 +445,7 @@ def execute_tool(
         if cached is not None:
             # Cache values are already bounded, but cap again because a later
             # call can have a smaller context window than the original one.
-            return _truncate_result(cached, params, output_cap, config)
+            return ToolOutcome(_truncate_result(cached, params, output_cap, config))
     else:
         # State-mutating tools invalidate cache (files or DB records may have changed)
         if mutates_state:
@@ -435,7 +454,10 @@ def execute_tool(
     try:
         result = tool.func(params, config)
     except Exception as e:
-        return f"Error executing {name}: {e}"
+        from jjkingcode.core.quota import QuotaExceeded
+        if isinstance(e, (QuotaExceeded, InterruptedError)):
+            raise
+        return ToolOutcome(f"Error executing {name}: {type(e).__name__}", 'error', 'tool_exception')
     finally:
         # A Read can start after the pre-mutation invalidation but before a
         # slow Write/Bash/DB-write actually completes. Clear again so it cannot
@@ -443,11 +465,11 @@ def execute_tool(
         if mutates_state:
             clear_tool_cache()
 
-    result = _truncate_result(result, params, output_cap, config)
+    outcome = result if isinstance(result, ToolOutcome) else ToolOutcome(str(result))
+    result = _truncate_result(outcome.content, params, output_cap, config)
 
-    # Cache only a bounded post-truncation result.  This prevents a single
-    # pathological read-only response from occupying unbounded process RAM.
-    if use_cache:
+    # Cache only successful results; status survives truncation.
+    if use_cache and outcome.status == 'success':
         try:
             cache_cap = int((config or {}).get(
                 "max_tool_cache_output", _DEFAULT_CACHE_VALUE_MAX
@@ -459,7 +481,12 @@ def execute_tool(
             key, _truncate_result(result, params, cache_cap, config), generation,
         )
 
-    return result
+    return ToolOutcome(result, outcome.status, outcome.error_code)
+
+
+def execute_tool(name: str, params: Dict[str, Any], config: Dict[str, Any], max_output: int = 32000) -> str:
+    """Public string-compatible entry point for existing plugins and embedders."""
+    return str(execute_tool_outcome(name, params, config, max_output))
 
 
 def clear_registry() -> None:

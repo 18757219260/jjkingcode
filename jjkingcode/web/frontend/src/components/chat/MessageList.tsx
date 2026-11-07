@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useActiveChat } from '@/store/useChatStore';
+import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { ChatMessage } from './ChatMessage';
 import { ToolCallCard } from './ToolCallCard';
 import { ApprovalCard } from './ApprovalCard';
@@ -59,6 +60,16 @@ export function MessageList() {
         }); }}><label className="grid gap-2 text-sm">{interaction.data.prompt}<Input value={answers[interaction.id] ?? ''} onChange={(event) => setAnswers((values) => ({ ...values, [interaction.id]: event.target.value }))} placeholder={interaction.data.placeholder} disabled={interaction.submitted} /></label><Button type="submit" disabled={interaction.submitted || chat.busy || !answers[interaction.id]?.trim()}>继续</Button></form>}
       </section>)}
       {chat.notices.slice(-3).map((message, index) => <Alert key={`${index}:${message}`}><AlertDescription className="whitespace-pre-wrap break-words">{message}</AlertDescription></Alert>)}
+      {chat.budget && !chat.busy && (chat.budget.token_limit || chat.budget.cost_limit || chat.budget.unresolved_requests || chat.state?.run_status === 'failed') &&
+        <details className="space-y-2 text-xs text-muted-foreground">
+          <summary className="cursor-pointer">运行预算（仅 LLM，应用侧估算）</summary>
+          {chat.budget.available ? <>
+            <p>会话已计入 {chat.budget.session_tokens} Token，含预留 {chat.budget.reserved_tokens}；待核实／进行中请求 {chat.budget.unresolved_requests} 个。</p>
+            <p>估算费用 {chat.budget.session_cost === null ? '未知' : `$${chat.budget.session_cost.toFixed(6)}`}；本任务请求 {chat.budget.run_requests}/{chat.budget.max_requests} 次；会话限额 {chat.budget.token_limit || '不限'} Token / {chat.budget.cost_limit ? `$${chat.budget.cost_limit}` : '美元不限'}。</p>
+          </> : <p>{chat.budget.error}</p>}
+          <p>先核对已收到内容，调整额度后可在任务中使用原输入重试；这会开始新任务，不会清零累计用量。</p>
+          <Button size="sm" variant="outline" onClick={() => useWorkbenchStore.getState().setSettingsOpen(true)}>调整预算与连接</Button>
+        </details>}
       <ErrorNotice message={error} />
       {(chat.submitting || (chat.busy && !chat.streamingContent && !chat.pendingPermission && !liveTools.some((tool) => tool.status === 'running'))) && <div className="activity-indicator"><Loading text={chat.submitting ? '正在发送…' : '后台处理中…'} /></div>}
       {chat.usage && !chat.busy && <p className="text-xs text-muted-foreground">输入 {chat.usage.input_tokens} · 输出 {chat.usage.output_tokens} 个词元</p>}

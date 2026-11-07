@@ -16,6 +16,9 @@ const data: FeatureCollection = {
   ],
 };
 
+// In jsdom without native canvas, prevent Leaflet Canvas from throwing on clearRect/save
+(L.Canvas.prototype as any)._redraw = () => {};
+
 describe('MapViewer Leaflet lifecycle and memory safety', () => {
   beforeEach(() => {
     useChatStore.setState({ userId: 1, activeSessionId: 's1', identityVersion: 1, navigationVersion: 1 });
@@ -127,5 +130,43 @@ describe('MapViewer Leaflet lifecycle and memory safety', () => {
 
     view.unmount();
     expect(cancelRafSpy).toHaveBeenCalled();
+  });
+
+  it('detects ctrl/cmd key and notifies onSelectFeature on layer click', () => {
+    const onSelect = vi.fn();
+    let capturedLayer: L.GeoJSON | null = null;
+    const origAddLayer = L.Map.prototype.addLayer;
+    vi.spyOn(L.Map.prototype, 'addLayer').mockImplementation(function (this: any, layer: any) {
+      if (layer instanceof L.GeoJSON) {
+        capturedLayer = layer;
+      }
+      return origAddLayer.call(this, layer);
+    });
+
+    const view = render(
+      <MapViewer
+        geoJson={data}
+        sessionId="s1"
+        fullCanvas={true}
+        fitData={false}
+        initialState={{ center: [39.915, 116.404], zoom: 14 }}
+        onSelectFeature={onSelect}
+        featureKey={() => 'feat-test-1'}
+      />
+    );
+
+    expect(capturedLayer).not.toBeNull();
+    const sublayers = (capturedLayer as unknown as L.GeoJSON).getLayers();
+    expect(sublayers.length).toBeGreaterThan(0);
+
+    // Regular click without Ctrl
+    (sublayers[0] as L.Path).fire('click', { originalEvent: new MouseEvent('click') } as unknown as L.LeafletMouseEvent);
+    expect(onSelect).toHaveBeenCalledWith('feat-test-1', false);
+
+    // Ctrl + Click
+    (sublayers[0] as L.Path).fire('click', { originalEvent: new MouseEvent('click', { ctrlKey: true }) } as unknown as L.LeafletMouseEvent);
+    expect(onSelect).toHaveBeenCalledWith('feat-test-1', true);
+
+    view.unmount();
   });
 });

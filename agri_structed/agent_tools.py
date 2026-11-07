@@ -6,6 +6,7 @@ import datetime as dt
 import threading
 from collections import OrderedDict
 
+from .field_state import field_value
 from .storage import SQLiteStore, encode, record_payload
 from .validation import RecordError
 
@@ -148,17 +149,25 @@ def _commit(params, config):
 
 
 def _read(params, config):
-    _check_keys(params, {"action", "record_id", "plot_id", "season_id"})
+    _check_keys(params, {"action", "record_id", "plot_id", "season_id", "fields"})
     uid, sid = _identity(config)
     store = SQLiteStore()
     action = params.get("action", "records")
+    fields = params.get("fields")
+    if "fields" in params and (action != "record" or not isinstance(fields, list) or not 1 <= len(fields) <= 16
+                               or any(not isinstance(path, str) for path in fields)):
+        raise RecordError("fields仅用于单条记录读取，须为1至16个字段路径的数组")
     if action == "context":
         return store.context(uid)
     if action in {"records", "unassigned"}:
         rows = store.list_records(uid, params.get("plot_id"), params.get("season_id"))
         return {"records": [row for row in rows if action != "unassigned" or row["record"]["metadata"]["assignment_state"] == "unassigned"]}
     if action == "record":
-        return store.get_record(uid, params.get("record_id", ""))
+        record = store.get_record(uid, params.get("record_id", ""))
+        if fields is None:
+            return record
+        holder = {"result": record}
+        return {path: field_value(holder, f"result.{path}") for path in fields}
     if action == "sources":
         return {"sources": [source for source in config.get("_attachment_sources", []) if not any(source.get(key) is not None for key in ("page", "sheet", "start_seconds", "end_seconds"))]}
     if action == "pending":
@@ -202,9 +211,11 @@ def register(*, attachment_sources=None):
         ("AgriCommit", "Save the latest AgriPreview after explicit user approval. Only the outer conversation may invoke this, not a Skill sub-run. Optional questions may remain unanswered; unassigned facts are saved separately. Every call requires fresh approval.", {
             "preview_id": {"type": "string"}, "acknowledge_warnings": {"type": "boolean"},
             "allow_duplicate": {"type": "boolean"}}, ["preview_id"], _commit),
-        ("AgriRead", "Read the authenticated user's context, records, unassigned records, pending preview or verified attachment sources. Ownership is provided by the server, never by tool arguments.", {
+        ("AgriRead", "Read the authenticated user's context, records, unassigned records, pending preview or verified attachment sources. Ownership is provided by the server, never by tool arguments. For a large single record, request fields (e.g. record.extensions, field_meta) to avoid output truncation; the result maps requested paths to values.", {
             "action": {"type": "string", "enum": ["context", "records", "record", "unassigned", "pending", "sources"]},
-            "record_id": {"type": "string"}, "plot_id": {"type": "string"}, "season_id": {"type": "string"}}, [], _read),
+            "record_id": {"type": "string"}, "plot_id": {"type": "string"}, "season_id": {"type": "string"},
+            "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16,
+                       "description": "Optional field paths for action=record; returns only these values. Omit for the existing full response."}}, [], _read),
     ]
     for name, description, properties, required, function in definitions:
         register_tool(ToolDef(name=name, schema={"name": name, "description": description,

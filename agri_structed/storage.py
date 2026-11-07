@@ -13,11 +13,11 @@ from pathlib import Path
 
 from .events import (events_from_record, merge_events, normalize_events, record_with_events,
                      without_events)
-from .field_state import bind_event_fields, event_path, field_value, path_parts
+from .field_state import bind_event_fields, event_path, field_value, iter_fields, path_parts
 from .parsing import season_year
-from .schema import SourceReference, crop_identity
-from .validation import (RecordError, calculated_view, meaningful, optional_questions,
-                         validate_field_meta, validate_record)
+from .schema import BasicInfo, SeasonInfo, SourceReference, crop_identity
+from .validation import (RecordError, calculated_view, is_measurement, known_field, meaningful, optional_questions, question_suppressed,
+                         resolve_field_issues, validate_fact_model, validate_field_meta, validate_record, validation_warnings)
 
 
 PREVIEW_SECONDS = 3600
@@ -99,24 +99,32 @@ def _markdown(preview):
             value = "是" if value else "否"
         return str(value if value is not None else "未记录").replace("|", "\\|").replace("\n", " ")
 
-    def label(path):
-        return " · ".join(LABELS.get(part, part) for part in path.split("."))
+    def label(location):
+        return " · ".join(f"第{part + 1}项" if isinstance(part, int) else LABELS.get(part, part) for part in location)
 
-    def rows(value, path=""):
-        if isinstance(value, dict) and "basis" in value and ("value" in value or "raw" in value):
-            text = value.get("raw") or f"{value.get('value', '未知')} {value.get('unit') or '单位未知'}"
-            basis = {"per_mu": "每亩", "total": "总量", "unknown": "数量基准待补充"}[value.get("basis", "unknown")]
-            yield f"| {cell(label(path))} | {cell(text)}；{basis} |"
-        elif isinstance(value, dict):
-            for key, child in value.items():
-                if key not in {"metadata", "event_id", "source_ids", "plot_id", "season_id", "parent_season_id", "related_event_id"}:
-                    yield from rows(child, f"{path}.{key}".strip("."))
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                yield from rows(child, f"{path}.第{index + 1}项")
-        elif meaningful(value):
-            display = {"rice": "水稻", "wheat": "小麦", "winter": "冬小麦", "spring": "春小麦"}.get(value, value) if isinstance(value, str) else value
-            yield f"| {cell(label(path))} | {cell(display)} |"
+    def rows(value):
+        hidden = {"metadata", "event_id", "source_ids", "plot_id", "season_id", "parent_season_id", "related_event_id"}
+        for location, path, parent, key in iter_fields(value, skip=hidden):
+            child, field_meta = parent[key], preview["field_meta"].get(path, {})
+            if is_measurement(parent):
+                continue
+            if is_measurement(child):
+                text = child.get("raw") or f"{child.get('value', '未知')} {child.get('unit') or '单位未知'}"
+                if child.get("raw") and child.get("value") is not None:
+                    approximate = "约" if field_meta.get("precision") == "approximate" else ""
+                    text += f"；结构化候选：{approximate}{child['value']:g} {child.get('unit') or '单位未知'}"
+                basis = {"per_mu": "每亩", "total": "总量", "unknown": "数量基准待补充"}[child.get("basis", "unknown")]
+                text += "；" + basis
+            elif isinstance(child, (dict, list)):
+                continue
+            elif ((location[0] == "sowing_info" and isinstance(key, str) and key.endswith("_date")) or key == "stage") and field_meta.get("raw") and field_meta["raw"] != child and not field_meta.get("issue"):
+                pending = "标准阶段待确定" if key == "stage" else "标准日期待确定"
+                text = f"{child}；原述：{field_meta['raw']}" if child else f"{field_meta['raw']}（{pending}）"
+            elif meaningful(child):
+                text = {"rice": "水稻", "wheat": "小麦", "winter": "冬小麦", "spring": "春小麦"}.get(child, child) if isinstance(child, str) else child
+            else:
+                continue
+            yield f"| {cell(label(location))} | {cell(text)} |"
 
     mode = "保存到地块作季档案" if preview["save_mode"] == "assigned" else "保存为待归属记录，不写入任何猜测的地块作季"
     lines = ["### 农事记录核对（尚未保存）", f"本次保存方式：**{mode}**", "| 项目 | 内容 |", "|---|---|"]
@@ -127,9 +135,11 @@ def _markdown(preview):
     calculations = preview["calculated"]
     for path, value in calculations["measurements"].items():
         basis = {"per_mu": "/亩", "total": "（总量）", "unknown": "（基准未知）"}[value["basis"]]
-        lines.append(f"| 标准化计算 · {cell(path)} | {value['value']:g} {cell(value['unit'])}{basis} |")
+        approximate = "约" if value.get("precision") == "approximate" else ""
+        lines.append(f"| 标准化计算 · {cell(path)} | {approximate}{value['value']:g} {cell(value['unit'])}{basis} |")
     for event_id, amounts in calculations["nutrients"].items():
-        lines.append(f"| 施肥折纯计算 · {cell(event_id)} | " + cell("；".join(f"{key}={value:g}" for key, value in amounts.items())) + " |")
+        approximate = "约" if preview["field_meta"].get(event_path(event_id, "quantity"), {}).get("precision") == "approximate" else ""
+        lines.append(f"| 施肥折纯计算 · {cell(event_id)} | " + cell("；".join(f"{key}={approximate}{value:g}" for key, value in amounts.items())) + " |")
     if preview["questions"]:
         lines.extend(["\n**可以补充（不回答也能保存当前事实）：**", *[f"- {row['message']}" for row in preview["questions"]]])
     if preview["warnings"]:
@@ -296,8 +306,18 @@ class SQLiteStore:
             context["crop_type"], subtype = crop_identity(context["crop_type"])
             if subtype:
                 context.setdefault("wheat_type", subtype)
-        basic = raw_record.setdefault("basic_info", {})
-        season = raw_record.setdefault("season_info", {})
+        basic = raw_record["basic_info"] = validate_fact_model(BasicInfo, raw_record.get("basic_info", {}), meta,
+                                                               path="basic_info", tolerant=True)
+        season = raw_record["season_info"] = validate_fact_model(SeasonInfo, raw_record.get("season_info", {}), meta,
+                                                                 path="season_info", tolerant=True)
+        if "area_mu" in context:
+            checked_area = validate_fact_model(BasicInfo, {"area_mu": context["area_mu"]}, meta,
+                                               path="basic_info", tolerant=True).get("area_mu")
+            if checked_area is None:
+                context.pop("area_mu")
+            else:
+                context["area_mu"] = checked_area
+        reported_profile = {"basic_info": copy.deepcopy(basic), "season_info": copy.deepcopy(season)}
         pending = None
         if record_id:
             origin = self.get_record(str(user_id), record_id)
@@ -323,10 +343,6 @@ class SQLiteStore:
         for key in ("plot_name", "season_label"):
             if key in context and (not isinstance(context[key], str) or not context[key].strip()):
                 raise RecordError(f"{key} 必须是非空文本")
-        if "area_mu" in context:
-            area = context["area_mu"]
-            if isinstance(area, bool) or not isinstance(area, (int, float)) or not math.isfinite(area) or area <= 0:
-                raise RecordError("面积必须为正有限数值")
         if basic.get("plot_id") and plot_id and basic["plot_id"] != plot_id or season.get("season_id") and season_id and season["season_id"] != season_id:
             raise RecordError("记录与选择的地块作季标识冲突", code="context_conflict", status=409)
         pid, sid, version = self._context_snapshot(str(user_id), context, plot_id or basic.get("plot_id"), season_id or season.get("season_id"))
@@ -344,8 +360,11 @@ class SQLiteStore:
         index_offset = len(input_events) if "events" in incoming else 0
         input_events.extend(incoming.get("events", []))
         reference_year = season.get("crop_year") or season_year(context.get("season_label"))
-        input_record = validate_record(without_events(raw_record), exclude_unset=True, field_meta=meta, default_year=reference_year)
-        if not meaningful(input_record) and not input_events and not incoming.get("raw_inputs"):
+        input_record = validate_record(without_events(raw_record), exclude_unset=True, field_meta=meta, default_year=reference_year, tolerant=True)
+        reported_profile.update({key: value for key, value in input_record.items()
+                                 if key not in {"basic_info", "season_info", "metadata"}})
+        if (not meaningful(input_record) and not input_events and not incoming.get("raw_inputs")
+                and not any(info.get("raw") or info.get("issue") for info in meta.values())):
             raise RecordError("没有可保存的农事信息", code="empty_confirmation")
         previous = list(reversed(self.list_records(str(user_id), pid, sid))) if sid else []
         if pending:
@@ -359,7 +378,7 @@ class SQLiteStore:
             previous.append({"record": base_preview["record"]})
             if base_preview.get("pending_record_id") and pending is None:
                 pending = self.get_record(str(user_id), base_preview["pending_record_id"])
-        profile, old_events, inherited_meta = {}, [], {}
+        profile, old_events, inherited_meta = {}, {}, {}
         for row in previous:
             if row.get("resolved_by"):
                 continue
@@ -370,40 +389,32 @@ class SQLiteStore:
             except ValueError as exc:
                 raise RecordError(str(exc)) from exc
             profile = _merge(profile, without_events(row["record"]))
-            for event in row_events:
-                match = next((index for index, old in enumerate(old_events) if event.get("event_id") and event["event_id"] == old.get("event_id")), None)
-                if match is None:
-                    old_events.append(event)
-                else:
-                    old_events[match] = event
+            old_events.update((event["event_id"], event) for event in row_events)
         conflicts = []
         merged = _merge(profile, input_record, conflicts)
         normalized = normalize_events(input_events, meta,
                                       default_year=(merged.get("season_info") or {}).get("crop_year") or reference_year,
                                       crop_type=(merged.get("season_info") or {}).get("crop_type"),
                                       wheat_type=(merged.get("season_info") or {}).get("wheat_type"),
-                                      index_offset=index_offset, inherited_meta=inherited_meta)
-        all_events, delta, duplicates = merge_events(old_events, normalized)
-        for event in normalized:
-            if event.get("intent") == "correct":
-                for key, value in event.items():
-                    if value is None:
-                        path = event_path(event["event_id"], key)
-                        prefix = path_parts(path)
-                        for old_path in list(meta):
-                            if path_parts(old_path)[:len(prefix)] == prefix:
-                                meta.pop(old_path)
-                        meta[path] = {"state": "unknown", "raw": "用户明确清空", "source": "farmer_reported", "value": None}
-        final = validate_record(record_with_events(merged, all_events), field_meta=meta)
+                                      index_offset=index_offset, inherited_meta=inherited_meta, tolerant=True)
+        resolve_field_issues(reported_profile, meta)
+        all_events, delta, duplicates = merge_events(list(old_events.values()), normalized)
+        final = validate_record(record_with_events(merged, all_events), field_meta=meta, tolerant=True)
+        all_events = events_from_record(final)
         event_index = {event["event_id"]: event for event in all_events}
+        delta = [{**event_index[event["event_id"]], "intent": event["intent"]} for event in delta]
         holder = {**final, "events": event_index, "context": context}
         for path, info in meta.items():
             parts = path_parts(path)
             if parts[0] == ("field", "events") and parts[1][1] not in event_index:
                 raise RecordError("字段状态引用的事件不存在", code="event_not_found")
             value = field_value(holder, path)
-            known = value.get("value") is not None if isinstance(value, dict) and "basis" in value else meaningful(value)
-            if known:
+            if known_field(value):
+                if info.get("issue"):
+                    issue = info["issue"]
+                    info.clear()
+                    info.update(copy.deepcopy(inherited_meta.get(path, {})))
+                    info["issue"] = issue
                 info.update(state="known", value=copy.deepcopy(value))
                 if info.get("source") in (None, "unknown"):
                     info["source"] = "farmer_reported"
@@ -415,14 +426,17 @@ class SQLiteStore:
             final["basic_info"]["plot_id"] = pid
         if sid:
             final["season_info"]["season_id"] = sid
-        missing = []
-        for key, message in (("plot_name", "这次记录属于哪块地？暂不回答也可保存为待归属记录。"),
-                             ("crop_type", "这次记录的是水稻还是小麦？可稍后补充。"),
-                             ("season_label", "这次属于哪一季？不明确时先单独保存，避免串季。")):
+        missing, assignment_questions = [], []
+        for key, path, message in (("plot_name", "basic_info.plot_name", "这次记录属于哪块地？暂不回答也可保存为待归属记录。"),
+                                   ("crop_type", "season_info.crop_type", "这次记录的是水稻还是小麦？可稍后补充。"),
+                                   ("season_label", "season_info.season_label", "这次属于哪一季？不明确时先单独保存，避免串季。")):
             if not context.get(key):
-                missing.append({"field": f"context.{key}", "message": message, "required_for_archive": True})
-        questions = optional_questions(delta, meta)
-        warnings = conflicts
+                question = {"field": f"context.{key}", "message": message, "required_for_archive": True}
+                missing.append(question)
+                if not question_suppressed(meta, path) and not question_suppressed(meta, f"context.{key}"):
+                    assignment_questions.append(question)
+        questions = [*assignment_questions, *optional_questions(delta, meta)][:2]
+        warnings = [*conflicts, *validation_warnings(meta)]
         for path, info in meta.items():
             if info.get("source") in {"context_year", "relative_date", "model_derived"} and info.get("value"):
                 warning = {"field": path, "message": f"原述“{info.get('raw', '')}”依据已确认参照转换为 {info['value']}，请核对。"}
@@ -431,26 +445,24 @@ class SQLiteStore:
         event_sources = [{"kind": "structured", "raw": encode(incoming["events"]), "processor": "event_input"}] if incoming.get("events") else []
         if incoming.get("field_meta"):
             event_sources.append({"kind": "structured", "raw": encode(incoming["field_meta"]), "processor": "field_meta_input"})
-        sources = _sources([*(profile.get("metadata") or {}).get("sources", []),
-                            *raw_record["metadata"].get("sources", []), *incoming.get("sources", []), *event_sources])
         raw_inputs = incoming.get("raw_inputs", [])
         if not isinstance(raw_inputs, list) or any(not isinstance(text, str) for text in raw_inputs):
             raise RecordError("原始输入必须为文本数组")
         raw_inputs = list(dict.fromkeys(raw_inputs))
         if sum(len(text) for text in raw_inputs) > 32 * 1024:
             raise RecordError("原始输入超过32K字符，请拆分记录", code="input_too_large", status=413)
-        sources = _sources([*sources, *[{"kind": "text", "raw": text} for text in raw_inputs]])
+        sources = _sources([*(profile.get("metadata") or {}).get("sources", []),
+                            *raw_record["metadata"].get("sources", []), *incoming.get("sources", []), *event_sources,
+                            *[{"kind": "text", "raw": text} for text in raw_inputs]])
         current_source_ids = [source["id"] for source in sources if source.get("processor") == "event_input" and any(source["raw"] == value["raw"] for value in event_sources)]
         for event in delta:
             event["source_ids"] = list(dict.fromkeys([*event.get("source_ids", []), *current_source_ids]))
-            target = next((old for old in all_events if old["event_id"] == event["event_id"]), None)
-            if target is not None:
-                target["source_ids"] = event["source_ids"]
-        final = validate_record(record_with_events(final, all_events), field_meta=meta)
+            event_index[event["event_id"]]["source_ids"] = event["source_ids"]
+        final = record_with_events(final, all_events)
         unknowns = [path for path, value in meta.items() if value.get("state") in {"unknown", "unrecorded", "not_implemented"}]
         mode = "unassigned" if missing else "assigned"
         final["metadata"].update(schema_version=3, assignment_state=mode,
-                                  completeness="incomplete" if missing or questions or unknowns or any(not event.get("date") for event in all_events) else "complete",
+                                  completeness="incomplete" if missing or questions or unknowns or any(info.get("issue") for info in meta.values()) or any(not event.get("date") for event in all_events) else "complete",
                                   field_meta=meta, sources=sources, version=version)
         snapshot = {"id": str(uuid.uuid4()), "user_id": str(user_id), "session_id": session_id,
                     "status": "preview", "can_save": True, "save_mode": mode, "created_at": _now(),
@@ -459,7 +471,7 @@ class SQLiteStore:
                     "pending_record_id": pending["id"] if pending else None, "record": final,
                     "events": delta, "context": context, "field_meta": meta, "sources": sources,
                     "raw_inputs": raw_inputs, "warnings": warnings, "missing_fields": missing,
-                    "questions": [*missing, *questions][:2], "unknown_fields": unknowns,
+                    "questions": questions, "unknown_fields": unknowns,
                     "possible_duplicates": duplicates, "calculated": calculated_view(final)}
         snapshot["digest"] = _digest(snapshot)
         snapshot["markdown"] = _markdown(snapshot)

@@ -29,6 +29,26 @@ export class FakeOverlay implements AmapOverlay {
     Object.assign(this.options, options);
   }
 
+  setRadius(radius: number): void {
+    this.options.radius = radius;
+  }
+
+  setPath(path: unknown): void {
+    this.options.path = path;
+  }
+
+  setCenter(center: unknown): void {
+    this.options.center = center;
+  }
+
+  show(): void {
+    this.options.visible = true;
+  }
+
+  hide(): void {
+    this.options.visible = false;
+  }
+
   emit(event: string, payload: AmapEvent = {}): void {
     for (const handler of this.handlers.get(event) ?? []) handler(payload);
   }
@@ -136,6 +156,18 @@ export class FakeMap implements AmapInstance {
     }
   }
 
+  lngLatToContainer(lnglat: AmapPoint | [number, number]): { x: number; y: number; getX(): number; getY(): number } {
+    const lng = Array.isArray(lnglat) ? lnglat[0] : typeof lnglat.getLng === 'function' ? lnglat.getLng() : 0;
+    const lat = Array.isArray(lnglat) ? lnglat[1] : typeof lnglat.getLat === 'function' ? lnglat.getLat() : 0;
+    const x = Math.round((lng - this.center[0]) * 10000 + 400);
+    const y = Math.round((this.center[1] - lat) * 10000 + 300);
+    return { x, y, getX: () => x, getY: () => y };
+  }
+
+  lnglatToPixel(lnglat: AmapPoint | [number, number]): { x: number; y: number; getX(): number; getY(): number } {
+    return this.lngLatToContainer(lnglat);
+  }
+
   addControl(_control: unknown): void {}
 
   resize(): void { this.assertAlive(); }
@@ -162,7 +194,26 @@ export function createAmapFixture(): { sdk: AmapSdk; maps: FakeMap[]; overlays: 
     }
   }
   class TileLayerConstructor {
-    constructor(readonly options: Record<string, unknown> = {}) {}
+    opacity = 1;
+    zIndex = 110;
+    map: unknown = null;
+    visible = true;
+    constructor(readonly options: Record<string, unknown> = {}) {
+      if (typeof options.opacity === 'number') this.opacity = options.opacity;
+      if (typeof options.zIndex === 'number') this.zIndex = options.zIndex;
+    }
+    setOpacity(opacity: number) { this.opacity = opacity; }
+    setzIndex(zIndex: number) { this.zIndex = zIndex; }
+    setMap(map: unknown) { this.map = map; }
+    show() { this.visible = true; }
+    hide() { this.visible = false; }
+    static Satellite = class {};
+    static RoadNet = class {};
+  }
+  class FakeLngLat implements AmapPoint {
+    constructor(private readonly lng: number, private readonly lat: number) {}
+    getLng(): number { return this.lng; }
+    getLat(): number { return this.lat; }
   }
   const sdk: AmapSdk = {
     Map: MapConstructor,
@@ -170,8 +221,9 @@ export function createAmapFixture(): { sdk: AmapSdk; maps: FakeMap[]; overlays: 
     Polyline: OverlayConstructor,
     CircleMarker: OverlayConstructor,
     Bounds: FakeBounds,
+    LngLat: FakeLngLat as any,
     Scale: class {},
-    TileLayer: { Satellite: TileLayerConstructor, RoadNet: TileLayerConstructor },
+    TileLayer: TileLayerConstructor as any,
   };
   return { sdk, maps, overlays };
 }

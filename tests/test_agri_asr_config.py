@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,7 @@ def session(monkeypatch):
     value.session_id = "asr-config-test"
     value.user_id = 7
     value.title = "ASR settings"
+    value._turn_lock = threading.RLock()
     return value
 
 
@@ -26,7 +28,10 @@ def test_dashscope_setting_is_secret_and_stays_session_only(session, monkeypatch
     disk_writes = []
     database_writes = []
     monkeypatch.setattr(config, "save_config", lambda value: disk_writes.append(value))
-    monkeypatch.setattr(db, "repo", SimpleNamespace(upsert_session=lambda *args, **kwargs: database_writes.append(kwargs)))
+    monkeypatch.setattr(db, "repo", SimpleNamespace(
+        upsert_session=lambda *args, **kwargs: database_writes.append(kwargs),
+        save_settings=lambda uid, sid, conf, sec: database_writes.append({"config": conf, "secrets": sec}),
+    ))
     result = session.update_config({"dashscope_api_key": "test-asr-secret"})
     assert session.config["dashscope_api_key"] == "test-asr-secret"
     assert result["api_keys_configured"]["dashscope"] is True

@@ -6,7 +6,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 
-from .parsing import measurement, nonnegative, normalize_length_to_cm
+from .parsing import InputShapeError, measurement, nonnegative, normalize_length_to_cm
 
 def crop_identity(value: Any) -> tuple[Any, str | None]:
     aliases = {"水稻": "rice", "大米": "rice", "小麦": "wheat", "冬小麦": "winter_wheat", "春小麦": "spring_wheat"}
@@ -20,6 +20,10 @@ NonNegative = Annotated[float, BeforeValidator(nonnegative)]
 Length = Annotated[float, BeforeValidator(normalize_length_to_cm)]
 Percentage = Annotated[NonNegative, Field(le=100)]
 Basis = Literal["per_mu", "total", "unknown"]
+PHENOLOGY_STAGES = {
+    "rice": frozenset({"出苗", "三叶", "移栽返青", "分蘖", "拔节", "孕穗", "破口", "始穗", "齐穗", "扬花", "灌浆", "成熟"}),
+    "wheat": frozenset({"出苗", "三叶", "分蘖", "越冬", "返青", "起身", "拔节", "孕穗", "抽穗", "扬花", "灌浆", "成熟"}),
+}
 
 
 class StrictModel(BaseModel):
@@ -46,6 +50,8 @@ class Measurement(StrictModel):
     @model_validator(mode="before")
     @classmethod
     def parse_input(cls, value):
+        if isinstance(value, dict) and set(value) - cls.model_fields.keys():
+            raise InputShapeError("用量包含未知字段")
         return measurement(value)
 
 
@@ -206,7 +212,18 @@ class ScoutingItem(EventCommon):
 
 
 class PhenologyItem(EventCommon):
-    stage: str = Field(min_length=1)
+    stage: str | None = Field(None, min_length=1)
+
+    @field_validator("stage")
+    @classmethod
+    def standard_stage(cls, value, info):
+        if value is None:
+            return None
+        crop = (info.context or {}).get("crop_type")
+        allowed = PHENOLOGY_STAGES.get(crop, frozenset().union(*PHENOLOGY_STAGES.values()))
+        if value not in allowed:
+            raise ValueError("生育阶段不在当前作物的标准词表中；保留原述待核实")
+        return value
 
 
 class HarvestItem(EventCommon):

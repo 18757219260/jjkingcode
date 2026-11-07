@@ -28,6 +28,7 @@ class TurnControl:
     """Internal yield signal shared by foreground nested Agent calls."""
 
     interaction: dict | None = None
+    stop_event: object | None = None
 
 
 @dataclass

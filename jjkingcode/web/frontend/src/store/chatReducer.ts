@@ -1,7 +1,7 @@
 import type {
   ClientPromptCmd, MessageView, PendingPermission, RunStateData,
   RunStatusData, ServerEvent, ToolCallView, TurnDoneData,
-  InteractiveMenuData, InputRequestData, InteractionView, InteractionResponse,
+  InteractiveMenuData, InputRequestData, InteractionView, InteractionResponse, BudgetView,
 } from '@/generated/protocol';
 
 export type ChatMessage = MessageView & { thinking?: string };
@@ -57,6 +57,7 @@ export interface SessionView {
   runSequences: Record<string, number>;
   resourceVersion: number;
   usage: TurnDoneData | null;
+  budget: BudgetView | null;
 }
 
 export const terminalStatuses = new Set<RunStatus>([
@@ -70,7 +71,7 @@ export function emptySession(): SessionView {
     streamingThinking: '', toolCalls: [], pendingPermission: null,
     approvalSubmitting: null, stopSubmitting: false, activeSkill: null,
     draft: '', guideVisible: false, notices: [], interactions: [], userInteractions: [], interactionReplies: {}, outbox: {}, receipts: {}, terminalRuns: {},
-    runSequences: {}, resourceVersion: 0, usage: null,
+    runSequences: {}, resourceVersion: 0, usage: null, budget: null,
   };
 }
 
@@ -125,6 +126,7 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
       const snapshot = event.data;
       const hasNewAck = snapshot.acknowledged_keys.some((key) => key in previous.outbox);
       if (!hasNewAck && JSON.stringify(snapshot.user_interactions) === JSON.stringify(previous.userInteractions)
+          && JSON.stringify(snapshot.budget ?? null) === JSON.stringify(previous.budget)
           && snapshot.state.run_status === previous.state?.run_status && snapshot.state.busy === previous.state?.busy && snapshot.state.run_id === previous.state?.run_id) {
         return previous;
       }
@@ -152,6 +154,7 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
       messages: snapshot.messages, streamingContent: snapshot.current_output,
       streamingMessageId: snapshot.current_message_id, streamingThinking: '',
       toolCalls: snapshot.tool_calls, pendingPermission: state.pending_permission,
+      budget: snapshot.budget ?? null,
       approvalSubmitting: state.pending_permission?.request_id === previous.approvalSubmitting
         ? previous.approvalSubmitting : null,
       state, stopSubmitting: false, outbox, activeSkill,
@@ -229,7 +232,10 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
       let next = {
         ...view,
         toolCalls: view.toolCalls.map((tool) => tool.tool_call_id === call.tool_call_id
-          ? { ...tool, status: call.permitted ? 'done' as const : 'denied' as const, result: call.result } : tool),
+          ? { ...tool, status: call.status === 'error' ? 'error' as const
+            : call.status === 'not_executed' ? 'stopped' as const
+            : call.status === 'denied' || !call.permitted ? 'denied' as const : 'done' as const,
+            result: call.result } : tool),
       };
       if (call.name === 'AgriCommit' && call.permitted) {
         try {
@@ -303,14 +309,14 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
       };
     }
     case 'turn_done':
-      return { ...view, usage: event.data, resourceVersion: view.resourceVersion + 1 };
+      return { ...view, usage: event.data, budget: event.data.budget ?? view.budget, resourceVersion: view.resourceVersion + 1 };
     case 'artifact_ready':
     case 'process_exit':
       return { ...view, resourceVersion: view.resourceVersion + 1 };
     case 'run_warning':
       return notice(view, event.data.message);
     case 'error': {
-      const next = notice(view, event.data.message);
+      const next = notice({ ...view, budget: event.data.budget ?? view.budget }, event.data.message);
       const key = event.data.request_key;
       const pending = key ? next.outbox[key] : undefined;
       return pending && key ? {

@@ -35,7 +35,7 @@ class ToolCallView(PublicModel):
     tool_call_id: str
     run_id: str | None = None
     inputs: dict[str, JsonValue] = Field(default_factory=dict)
-    status: Literal["running", "done", "denied", "stopped"] = "running"
+    status: Literal["running", "done", "denied", "stopped", "error"] = "running"
     result: str = ""
 
 
@@ -79,11 +79,20 @@ class ToolStartData(PublicModel):
     skill_name: str | None = None
 
 
+def _optional_extensions(schema: dict) -> None:
+    # Additive fields remain optional for clients replaying older wire events.
+    schema['required'] = [key for key in schema.get('required', [])
+                          if key not in ('budget', 'status', 'error_code')]
+
+
 class ToolEndData(PublicModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
     name: str
     tool_call_id: str
     result: str = ""
     permitted: bool
+    status: Literal['success', 'error', 'denied', 'not_executed'] = 'success'
+    error_code: str | None = None
 
 
 class ToolStoppedData(PublicModel):
@@ -102,8 +111,10 @@ class PermissionResponseData(PublicModel):
 
 
 class TurnDoneData(PublicModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
+    budget: BudgetView | None = None
 
 
 class StatusData(PublicModel):
@@ -111,7 +122,9 @@ class StatusData(PublicModel):
 
 
 class ErrorData(PublicModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
     message: str
+    budget: BudgetView | None = None
     code: str | None = None
     request_key: str | None = None
     delivery: Literal["rejected", "unknown"] = "unknown"
@@ -190,7 +203,44 @@ class RunStateData(PublicModel):
     request_key: str | None = None
 
 
+class GatewayRefreshRequest(PublicModel):
+    session_id: Identifier
+    provider: Literal['requesty', 'runcrate']
+
+
+class GatewayModelView(PublicModel):
+    id: str = Field(min_length=1, max_length=256)
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    source: Literal['gateway'] = 'gateway'
+
+
+class GatewayCatalogue(PublicModel):
+    provider: Literal['requesty', 'runcrate']
+    models: list[GatewayModelView] = Field(max_length=5000)
+    source: Literal['gateway'] = 'gateway'
+    fetched_at: float
+    cached: bool = False
+    inference_verified: Literal[False] = False
+
+
+class BudgetView(PublicModel):
+    available: bool = True
+    session_tokens: int = Field(default=0, ge=0)
+    session_cost: float | None = None
+    reserved_tokens: int = Field(default=0, ge=0)
+    reserved_cost: float | None = None
+    unresolved_requests: int = Field(default=0, ge=0)
+    run_requests: int = Field(default=0, ge=0)
+    max_requests: int = Field(default=50, ge=1, le=500)
+    token_limit: int | None = None
+    cost_limit: float | None = None
+    price_source: str = 'unknown'
+    error: str | None = None
+
+
 class UiSnapshotData(PublicModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
     session_id: str
     event_stream: str
     event_cursor: int = Field(ge=0)
@@ -202,6 +252,7 @@ class UiSnapshotData(PublicModel):
     truncated: bool = False
     acknowledged_keys: list[str] = Field(default_factory=list)
     user_interactions: list[InteractionView] = Field(default_factory=list)
+    budget: BudgetView | None = None
 
 
 class WatermarkData(PublicModel):

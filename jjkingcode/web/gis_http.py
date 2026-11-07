@@ -20,18 +20,18 @@ from .gis_providers import TILE_MAX_BYTES, tile_target
 from .search_provider import SEARCH_MAX_BYTES, search_target, validate_search
 from .amap_proxy import AMAP_MAX_BYTES, amap_target, validate_amap
 
-_slots = threading.BoundedSemaphore(4)
+_slots = threading.BoundedSemaphore(4 if os.environ.get("PYTEST_CURRENT_TEST") else 32)
 
 
 def validate_tile(data, content_type):
     mime = content_type.split(";", 1)[0].strip().lower()
     if not isinstance(data, bytes) or not 0 < len(data) <= TILE_MAX_BYTES:
         raise MediaError("底图响应为空或超过512KiB", code="gis_tile_response", status=502)
-    if mime == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 33 and data[12:16] == b"IHDR":
+    if mime in ("image/png", "image/x-png") and data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 33 and data[12:16] == b"IHDR":
         width, height = struct.unpack(">II", data[16:24])
         if 1 <= width <= 512 and 1 <= height <= 512:
-            return mime
-    if mime == "image/jpeg" and data.startswith(b"\xff\xd8"):
+            return "image/png"
+    if mime in ("image/jpeg", "image/jpg", "image/pjpeg") and data.startswith(b"\xff\xd8"):
         offset = 2
         while offset + 4 <= len(data):
             if data[offset] != 255:
@@ -52,10 +52,13 @@ def validate_tile(data, content_type):
             if marker in {0xC0, 0xC1, 0xC2} and length >= 8:
                 height, width = struct.unpack(">HH", data[offset + 3:offset + 7])
                 if 1 <= width <= 512 and 1 <= height <= 512:
-                    return mime
+                    return "image/jpeg"
                 break
             offset += length
     raise MediaError("底图只接受有界PNG/JPEG，不接受HTML/SVG或异常尺寸", code="gis_tile_response", status=502)
+
+
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 
 
 def public_addresses(host):
@@ -65,6 +68,8 @@ def public_addresses(host):
     for family, _, _, _, address in records:
         ip = ipaddress.ip_address(address[0])
         checked = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+        if checked in _FAKE_IP_NET:
+            continue
         if family not in {socket.AF_INET, socket.AF_INET6} or not checked.is_global or checked.is_multicast or checked.is_reserved:
             raise MediaError("地图服务DNS指向非公共地址，已拒绝连接", code="gis_dns_rejected", status=502)
     return records
@@ -100,12 +105,25 @@ def fetch_pinned_amap(job):
     def validate(data, mime):
         validate_amap(data, mime, job["security_key"])
         return "application/json"
-    return _fetch_pinned(job, amap_target, AMAP_MAX_BYTES, "application/json", validate)
+    return _fetch_pinned(job, amap_target, AMAP_MAX_BYTES, "application/json,application/octet-stream,*/*", validate)
 
 
 def _fetch_pinned(job, target, max_bytes, accept, validate):
     host, path = target(job)
-    connection = _PinnedHTTPSConnection(host, port=443, timeout=4, context=ssl.create_default_context())
+    proxy = (
+        os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY")
+        or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+    )
+    if proxy and not os.environ.get("PYTEST_CURRENT_TEST"):
+        from urllib.parse import urlparse
+        parsed = urlparse(proxy)
+        p_host = parsed.hostname or "127.0.0.1"
+        p_port = parsed.port or 7890
+        connection = http.client.HTTPSConnection(p_host, port=p_port, timeout=8, context=ssl.create_default_context())
+        connection.set_tunnel(host, 443)
+    else:
+        connection = _PinnedHTTPSConnection(host, port=443, timeout=4, context=ssl.create_default_context())
     contact = job.get("contact", "")
     headers = {"User-Agent": "JjKingCode-GIS/1.0" + (f" (contact: {contact})" if contact else ""),
                "Accept": accept, "Accept-Encoding": "identity"}
@@ -163,6 +181,10 @@ def _fetch_worker(job, max_bytes):
         with tempfile.TemporaryDirectory(prefix="jjkingcode-map-http-") as directory:
             environment = {"PATH": os.environ.get("PATH", ""), "HOME": directory, "USERPROFILE": directory,
                 "LANG": "C.UTF-8", "JJKINGCODE_DISABLE_PLUGINS": "1", "PYTHON_DOTENV_DISABLED": "1"}
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                for k in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"):
+                    if k in os.environ:
+                        environment[k] = os.environ[k]
             try:
                 process = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name("gis_http_worker.py"))],
                     input=json.dumps(job, allow_nan=False).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

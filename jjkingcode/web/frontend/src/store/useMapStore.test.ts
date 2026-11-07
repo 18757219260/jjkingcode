@@ -148,4 +148,46 @@ describe('explicit, immutable map references', () => {
     expect(store().sessions.s.layers).toHaveLength(2);
     expect(store().sessions.s.selected).toContain(firstKey);
   });
+  it('manages raster layers and drawing visibility for GEE layers stack', () => {
+    // 1. Drawing visibility toggle
+    expect(store().sessions.s.drawingVisible).toBe(true);
+    store().setDrawingVisible('s', false);
+    expect(store().sessions.s.drawingVisible).toBe(false);
+    store().setDrawingVisible('s', true);
+    expect(store().sessions.s.drawingVisible).toBe(true);
+
+    // 2. Add raster layer
+    const added = store().addRasterLayer('s', {
+      id: 'raster-1',
+      label: 'NDVI 2024.tif',
+      source: 'data',
+      assetId: 'asset-123',
+      sha256: 'abc123sha',
+      url: '/api/data-assets/asset-123/raster-tiles/{z}/{x}/{y}.png',
+      bounds: [118.0, 32.0, 118.5, 32.5],
+      opacity: 1,
+      visible: true,
+      zIndex: 300,
+    });
+    expect(added).toBe(true);
+    expect(store().sessions.s.rasterLayers).toHaveLength(1);
+    expect(store().sessions.s.rasterLayers[0].opacity).toBe(1);
+
+    // 3. Opacity and visibility
+    store().setRasterOpacity('s', 'raster-1', 0.65);
+    expect(store().sessions.s.rasterLayers[0].opacity).toBe(0.65);
+
+    store().setRasterVisible('s', 'raster-1', false);
+    expect(store().sessions.s.rasterLayers[0].visible).toBe(false);
+
+    // 4. Remove raster layer
+    store().removeRasterLayer('s', 'raster-1');
+    expect(store().sessions.s.rasterLayers).toHaveLength(0);
+
+    // 5. Remove vector layer directly
+    expect(store().addDrawing('s', { type: 'Point', coordinates: [120, 30] })).toBe(true);
+    const layerId = store().sessions.s.layers[0].id;
+    store().removeLayer('s', layerId);
+    expect(store().sessions.s.layers).toHaveLength(0);
+  });
 });

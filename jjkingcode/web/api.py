@@ -52,20 +52,25 @@ def _web_handle_slash(line: str, state, config, *, session=None):
 
 _IDLE_TIMEOUT = 1800  # 30 min before session is considered stale
 
-_SAFE_CONFIG_KEYS = frozenset({
+_BUDGET_CONFIG_KEYS = frozenset({
+    'session_token_budget', 'session_cost_budget', 'max_model_requests_per_run',
+    'model_pricing', 'model_limits',
+})
+
+_SAFE_CONFIG_KEYS = _BUDGET_CONFIG_KEYS | frozenset({
     "model", "permission_mode", "max_tokens", "verbose", "thinking",
     "thinking_budget", "max_tool_output", "max_agent_depth",
     "shell_policy", "log_level", "tool_profile", "optional_features", "input_suggest",
     "ollama_base_url", "always_allow",
 })
 
-_WRITABLE_CONFIG_KEYS = frozenset({
+_WRITABLE_CONFIG_KEYS = _BUDGET_CONFIG_KEYS | frozenset({
     "model", "permission_mode", "verbose", "thinking",
     "thinking_budget", "max_tokens", "tool_profile", "optional_features", "input_suggest",
     # API keys — never exposed; web-entered DashScope credentials stay session-only.
     "anthropic_api_key", "openai_api_key", "gemini_api_key",
     "kimi_api_key", "qwen_api_key", "zhipu_api_key", "dashscope_api_key",
-    "deepseek_api_key", "minimax_api_key", "custom_api_key",
+    "deepseek_api_key", "minimax_api_key", "custom_api_key", "requesty_api_key", "runcrate_api_key",
     "custom_base_url", "ollama_base_url",
 })
 
@@ -73,7 +78,7 @@ _WRITABLE_CONFIG_KEYS = frozenset({
 _SECRET_KEYS = frozenset({
     "anthropic_api_key", "openai_api_key", "gemini_api_key",
     "kimi_api_key", "qwen_api_key", "zhipu_api_key", "dashscope_api_key",
-    "deepseek_api_key", "minimax_api_key", "custom_api_key",
+    "deepseek_api_key", "minimax_api_key", "custom_api_key", "requesty_api_key", "runcrate_api_key",
 })
 
 _API_KEY_CONFIG_MAP = {
@@ -87,6 +92,8 @@ _API_KEY_CONFIG_MAP = {
     "deepseek": "deepseek_api_key",
     "minimax": "minimax_api_key",
     "custom": "custom_api_key",
+    "requesty": "requesty_api_key",
+    "runcrate": "runcrate_api_key",
 }
 
 _CONFIG_KEY_TO_PROVIDER = {v: k for k, v in _API_KEY_CONFIG_MAP.items()}
@@ -362,13 +369,16 @@ class ChatSession:
                 item["tool_call_id"] == call_id if call_id else item["name"] == event.name
             )), None)
             private = private_tool_call(call) or (call is None and event.name in {"Read", "Grep", "Glob"} and bool(config.get("_input_files")))
-            result = (PRIVATE_READ_RESULT if event.permitted else "私有输入工具操作已拒绝。") if private else (event.result[:2000] if event.result else "")
+            private_result = (PRIVATE_READ_RESULT if event.status == 'success' else
+                              '私有输入工具操作已拒绝。' if event.status == 'denied' else '私有输入工具操作失败。')
+            result = private_result if private else (event.result[:2000] if event.result else "")
             if call is not None:
                 call_id = call["tool_call_id"]
-                call["status"] = "done" if event.permitted else "denied"
+                call["status"] = 'error' if event.status == 'error' else ('denied' if event.status == 'denied' else 'done')
                 call["result"] = result
             self._broadcast(ChatEvent("tool_end", {"name": event.name,
                 "result": result, "permitted": event.permitted,
+                "status": event.status, "error_code": event.error_code,
                 "tool_call_id": call_id}))
 
     # ── Prompt submission ──────────────────────────────────────────────
@@ -703,6 +713,7 @@ class ChatSession:
 
         def execute():
             turn_done = None
+            self._run_failure_reason = ''
             try:
                 turn_done = self._run_command(prompt) if self._execution_spec else self._run_agent(prompt)
             except Exception as exc:
@@ -722,7 +733,9 @@ class ChatSession:
                         outcome = self._execution_outcome or {}
                         db.repo.set_run_outcome(self.user_id, run["id"], termination_confirmed=not unconfirmed_stop,
                             exit_code=outcome.get("exit_code") if self._execution_spec else None)
-                        self._set_run_status(status, "子进程停止未确认，请检查本机执行环境。" if unconfirmed_stop else "")
+                        reason = ('子进程停止未确认，请检查本机执行环境。' if unconfirmed_stop else
+                                  (self._run_failure_reason or '任务执行失败，请检查运行输出。') if status == 'failed' else '')
+                        self._set_run_status(status, reason)
                         if status in {'failed', 'cancelled', 'interrupted'}:
                             from jjkingcode.web.interactions import UserInteractions
                             for interaction in db.repo.invalidate_run_interactions(self.user_id, run['id']):
@@ -978,7 +991,7 @@ class ChatSession:
     def _run_agent(self, prompt: str):
         """Iterate agent.run() cooperatively, persisting any partial reply."""
         from jjkingcode.core.agent import (run, TextChunk, ThinkingChunk, ToolStart,
-                           ToolEnd, TurnDone, PermissionRequest, UserInputRequested)
+                           ToolEnd, TurnDone, PermissionRequest, UserInputRequested, QuotaPause, RunFailure)
         from jjkingcode.common.context import build_system_prompt
         from jjkingcode.core import runtime
 
@@ -1066,6 +1079,12 @@ class ChatSession:
                 elif isinstance(event, UserInputRequested):
                     self._broadcast(ChatEvent("user_interaction", {"interaction": event.interaction}))
 
+                elif isinstance(event, (QuotaPause, RunFailure)):
+                    error = RuntimeError(event.reason)
+                    self._run_failure_reason = event.reason
+                    self._run_failed = True
+                    break
+
                 elif isinstance(event, TurnDone):
                     # run() may yield TurnDone between tool cycles. Publish one
                     # completion only after the entire generator has finished.
@@ -1118,7 +1137,7 @@ class ChatSession:
                     state_messages.append({"role": "assistant", "content": final_text})
         elif error is not None:
             from jjkingcode.web.workspace import public_text
-            self._broadcast(ChatEvent("error", {"message": public_text(str(error), 1000)}))
+            self._broadcast(ChatEvent("error", {"message": public_text(str(error), 1000), 'budget': self.budget_view()}))
 
         if selected is not None and selected.context == "fork" and final_text and not cancelled:
             self._agent_state.messages.append({"role": "assistant", "content": final_text})
@@ -1141,6 +1160,7 @@ class ChatSession:
             return {
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
+                "budget": self.budget_view(),
             }
         return None
 
@@ -1174,6 +1194,7 @@ class ChatSession:
             "pending_permission": copy.deepcopy(state["pending_permission"]),
             "tool_calls": copy.deepcopy(self._turn_tool_calls),
             "user_interactions": user_interactions,
+            "budget": self.budget_view(),
             "current_output": "" if self._view_answer_saved else self._view_output,
             "current_message_id": self._view_message_id,
             "truncated": self._view_truncated and not self._view_answer_saved,
@@ -1285,6 +1306,28 @@ class ChatSession:
                                                 "err": str(exc)})
         self._broadcast(ChatEvent("history_reset", {}))
 
+    def budget_view(self) -> dict:
+        from jjkingcode.core import quota
+        from jjkingcode.web.protocol import BudgetView
+        config = dict(getattr(self, '_run_config', None) or self.config)
+        if not config.get('_web_run_id') and getattr(self, '_last_run_id', None):
+            config['_web_run_id'] = self._last_run_id
+        try:
+            usage = quota.get_usage(self.session_id, config)
+            _, source = quota.model_price(config.get('model', ''), config)
+            return BudgetView(
+                session_tokens=usage['session_tokens'],
+                session_cost=usage['session_cost'] if usage['cost_known'] else None,
+                reserved_tokens=usage['reserved_tokens'],
+                reserved_cost=usage['reserved_cost'] if usage['cost_known'] else None,
+                unresolved_requests=usage['unknown_requests'], run_requests=usage['run_requests'],
+                max_requests=usage['run_limit'] or config.get('max_model_requests_per_run', 50),
+                token_limit=config.get('session_token_budget'), cost_limit=config.get('session_cost_budget'),
+                price_source=source,
+            ).model_dump(mode='json')
+        except quota.QuotaExceeded as exc:
+            return BudgetView(available=False, error=exc.reason).model_dump(mode='json')
+
     def get_safe_config(self) -> dict:
         result = {k: self.config.get(k) for k in _SAFE_CONFIG_KEYS
                   if k in self.config}
@@ -1311,11 +1354,21 @@ class ChatSession:
         result["custom_base_url"] = self.config.get("custom_base_url", "")
         result["ollama_base_url"] = self.config.get("ollama_base_url",
                                                      "http://localhost:11434")
+        result['budget'] = self.budget_view()
         return result
 
     def update_config(self, updates: dict) -> dict:
         if not isinstance(updates, dict):
             raise ValueError("Config update must be an object.")
+        if {'daily_token_budget', 'daily_cost_budget'} & updates.keys():
+            raise ValueError('服务每日总量限制只能由管理员在服务配置中设置。')
+        if 'model' in updates:
+            from jjkingcode.core.providers import PROVIDERS, detect_provider, bare_model
+            value = updates['model']
+            if (not isinstance(value, str) or not value.strip() or len(value) > 512
+                    or any(ord(c) < 32 for c in value)
+                    or detect_provider(value) not in PROVIDERS or not bare_model(value)):
+                raise ValueError('请输入有效的完整模型 ID；网关模型须带正确供应商前缀。')
         if "dashscope_api_key" in updates and not isinstance(updates["dashscope_api_key"], str):
             raise ValueError("DashScope API Key must be text.")
         normalized_profile = None
@@ -1340,42 +1393,45 @@ class ChatSession:
         if "tool_profile" in updates:
             from jjkingcode.tools.registry import normalize_tool_profile
             normalized_profile = normalize_tool_profile(updates["tool_profile"])
-        secret_updates = {}
-        for k, v in updates.items():
-            if k in _WRITABLE_CONFIG_KEYS:
-                if k == "tool_profile":
+        from jjkingcode.core.quota import validate_budget_config
+        validate_budget_config({**self.config, **{k: v for k, v in updates.items() if k in _BUDGET_CONFIG_KEYS}})
+        for key in _SECRET_KEYS & updates.keys():
+            value = updates[key]
+            if not isinstance(value, str) or len(value) > 8192 or any(c in value for c in ('\n', '\r', '\x00')):
+                raise ValueError('API Key 必须是有界的单行文本')
+        with self._turn_lock:
+            candidate = {**self.config}
+            secret_updates = {}
+            for k, v in updates.items():
+                if k not in _WRITABLE_CONFIG_KEYS:
+                    continue
+                if k == 'tool_profile':
                     v = normalized_profile
-                elif k == "optional_features":
+                elif k == 'optional_features':
                     v = normalized_features
-                self.config[k] = v
-                # ASR credentials entered on the web stay in this session, never in global config.
-                if k in _SECRET_KEYS and v and k != "dashscope_api_key":
-                    secret_updates[k] = v
-        from jjkingcode.common.features import sync_session_features
-        sync_session_features(self.config)
-        if secret_updates:
+                candidate[k] = v
+                if k in _SECRET_KEYS and k != 'dashscope_api_key':
+                    secret_updates[_CONFIG_KEY_TO_PROVIDER[k]] = v
+            from jjkingcode.common.features import sync_session_features
+            sync_session_features(candidate)
             try:
                 from jjkingcode.web import db as _db
-                for k, v in secret_updates.items():
-                    prov = _CONFIG_KEY_TO_PROVIDER.get(k)
-                    if prov and self.user_id:
-                        _db.repo.set_credential(self.user_id, prov, v)
+                _db.repo.save_settings(self.user_id, self.session_id,
+                    {k: v for k, v in candidate.items() if k in _SAFE_CONFIG_KEYS}, secret_updates)
             except Exception:
-                pass
-        # Persist non-secret config keys to DB (secrets stay session-only)
-        try:
-            from jjkingcode.web import db as _db
-            _db.repo.upsert_session(
-                self.session_id, self.user_id,
-                title=self.title,
-                config={k: v for k, v in self.config.items()
-                        if k in _SAFE_CONFIG_KEYS},
-            )
-        except Exception as exc:  # noqa: BLE001
-            from jjkingcode.web.logging_setup import get_logger
-            get_logger("api").exception("config persist failed",
-                                         extra={"session_id": self.session_id,
-                                                "err": str(exc)})
+                raise ValueError('设置未能保存；本次变更未应用，请重试。') from None
+            self.config = candidate
+        if secret_updates:
+            from jjkingcode.core.gateway_models import invalidate_owner
+            invalidate_owner(self.user_id)
+            # Existing accepted runs keep their frozen config; future runs in
+            # this owner's other loaded sessions use the new credential revision.
+            with _chat_lock:
+                siblings = [s for s in _chat_sessions.values() if s.user_id == self.user_id and s is not self]
+            for sibling in siblings:
+                with sibling._turn_lock:
+                    for provider, value in secret_updates.items():
+                        sibling.config[_API_KEY_CONFIG_MAP[provider]] = value
         return self.get_safe_config()
 
     def is_idle(self) -> bool:
@@ -1620,7 +1676,7 @@ def export_chat_session_markdown(sid: str, user_id: int) -> Optional[str]:
     return "\n".join(lines)
 
 
-def get_available_models() -> list[dict]:
+def get_available_models(user_id: int | None = None) -> list[dict]:
     """Return all providers and their models for the UI model picker."""
     try:
         from jjkingcode.core.providers import PROVIDERS
@@ -1632,14 +1688,25 @@ def get_available_models() -> list[dict]:
         disk_cfg = load_config()
     except Exception:
         pass
+    user_creds = {}
+    if user_id is not None:
+        from jjkingcode.web import db as _db
+        try:
+            user_creds = _db.repo.get_credentials(user_id)
+        except Exception:
+            raise MediaError('无法读取供应商凭据配置状态', code='credential_store_unavailable', status=503) from None
     result = []
     for name, info in PROVIDERS.items():
         result.append({
             "provider": name,
             "models": list(info.get("models", [])),
             "context_limit": info.get("context_limit", 128000),
+            "catalogue_source": "static_candidates",
+            "capabilities_verified": False,
+            "context_limit_source": "conservative_default" if name in ('requesty', 'runcrate') else "bundled_estimate",
             "needs_api_key": info.get("api_key_env") is not None,
             "has_api_key": bool(
+                user_creds.get(name, "") or
                 os.environ.get(info.get("api_key_env") or "", "") or
                 disk_cfg.get(f"{name}_api_key", "") or
                 info.get("api_key", "")

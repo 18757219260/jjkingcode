@@ -14,7 +14,6 @@ import { ErrorNotice } from '@/components/Feedback';
 import { UploadControls, UploadQueue } from './UploadPanel';
 import { FileReferences } from './FileReferences';
 import { ComposerMediaAttachments } from './ComposerMediaAttachments';
-import { MediaPanel } from './MediaPanel';
 import { VoiceInputControls } from './VoiceInputControls';
 import { VoiceInputButton } from './VoiceInputButton';
 import { MapReference } from './MapReference';
@@ -212,10 +211,6 @@ export function ChatInputArea() {
           <UploadQueue sid={chat.activeSessionId} compact={true} />
         </div>
 
-        {!!media.attachments.length && <details className="space-y-2 rounded-lg border p-3 text-xs">
-          <summary className="cursor-pointer font-medium">附件校对与引用（{media.attachments.length}）</summary>
-          <MediaPanel />
-        </details>}
         <VoiceInputControls field={field} />
       {chat.activeSkill && <div id="active-skill" className="flex flex-wrap items-center gap-2 text-xs text-primary"><Sparkles className="size-3.5" /><span>本次指定：{chat.activeSkill}</span><Button size="sm" variant="ghost" onClick={() => chat.setActiveSkill(null)}>恢复自动调度</Button></div>}
       {chat.guideVisible && <section id="agri-record-guide" role="status" className="rounded-lg border bg-accent/40 p-3 text-xs leading-relaxed">

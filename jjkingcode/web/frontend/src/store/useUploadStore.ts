@@ -1,10 +1,15 @@
 import { create } from 'zustand';
-import type { DataAssetInfo, UploadCreate, UploadIndex, UploadInfo, UploadLimits, UploadReply } from '@/generated/protocol';
-import { ApiError } from '@/lib/api';
+import type { DataAssetInfo, RasterInfo, UploadCreate, UploadIndex, UploadInfo, UploadLimits, UploadReply } from '@/generated/protocol';
+import type { FeatureCollection } from 'geojson';
+import { ApiError, apiRequest } from '@/lib/api';
 import { chunkHash, sendUploadChunk, uploadRequest } from '@/lib/uploads';
+import { parseVectorImport } from '@/lib/vectorImport';
+import { computeGeoJsonCenterAndZoom } from '@/lib/mapCoordinates';
 import { useChatStore } from './useChatStore';
 import { useMediaStore } from './useMediaStore';
 import { useReferenceStore } from './useReferenceStore';
+import { useMapStore } from './useMapStore';
+import { useWorkbenchStore } from './useWorkbenchStore';
 
 export type UploadMode = 'auto' | 'media' | 'data';
 export type UploadPhase = 'queued' | 'hashing' | 'checking' | 'uploading' | 'finalizing' | 'cancelling' |
@@ -14,12 +19,13 @@ export interface UploadItem {
   filename: string; contentType: string; size: number; kind: 'media' | 'data';
   file: File | null; hashes: string[]; attempted: boolean; intent: UploadInfo | null; asset: DataAssetInfo | null;
   phase: UploadPhase; confirmed: number; sent: number; hashed: number; error: string | null;
+  target?: 'chat' | 'map'; fullSha256?: string | null;
 }
 interface State {
   items: UploadItem[];
   limits: UploadLimits | null;
   error: string | null;
-  enqueue: (files: File[], sid: string, mode?: UploadMode) => void;
+  enqueue: (files: File[], sid: string, mode?: UploadMode, target?: 'chat' | 'map') => void;
   load: (sid: string) => Promise<void>;
   reselect: (id: string, file: File) => void;
   retry: (id: string) => void;
@@ -88,9 +94,124 @@ function validateFile(value: UploadItem, cap: UploadLimits) {
   }
   if (value.kind === 'media' && !mediaMime[value.filename.toLowerCase().split('.').pop() ?? '']) throw new Error('此类型请作为资料文件上传。');
 }
+async function calculateSha256(blob: Blob): Promise<string> {
+  if (typeof crypto !== 'undefined' && crypto.subtle) {
+    try {
+      const checksum = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+      return [...new Uint8Array(checksum)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
 function spec(value: UploadItem): UploadCreate {
   return { session_id: value.sid, request_key: value.requestKey, filename: value.filename,
-    content_type: value.contentType, size_bytes: value.size, kind: value.kind, chunk_hashes: value.hashes, sha256: null };
+    content_type: value.contentType, size_bytes: value.size, kind: value.kind, chunk_hashes: value.hashes, sha256: value.fullSha256 ?? null };
+}
+async function importMapLayerFromAsset(sid: string, asset: DataAssetInfo) {
+  try {
+    const isVector = /\.(geojson|json|kml|gpx|shp|zip)$/i.test(asset.filename);
+    const isRaster = /\.(tif|tiff|geotiff)$/i.test(asset.filename);
+    if (!isVector && !isRaster) return;
+
+    useMapStore.getState().ensure(sid);
+
+    if (isVector) {
+      const body = {
+        sources: [{ kind: 'data', id: asset.id, sha256: asset.sha256 }],
+        crs: null,
+        override_crs: false,
+        encoding: 'UTF-8',
+      };
+      const response = await apiRequest(`/api/map-imports/${encodeURIComponent(sid)}`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      const result = parseVectorImport(response);
+      const { format, source_crs, crs_source, transformed, topology_checked, warnings } = result;
+      const data = result.data as unknown as FeatureCollection;
+      const added = useMapStore.getState().addLayer(sid, {
+        id: crypto.randomUUID(),
+        label: asset.filename.slice(0, 100),
+        data,
+        sourceRefs: result.source_refs,
+        visible: true,
+        importInfo: { format, source_crs, crs_source, transformed, topology_checked, warnings },
+      });
+      if (added) {
+        const centerInfo = computeGeoJsonCenterAndZoom(data);
+        if (centerInfo) {
+          useMapStore.getState().focus(sid, centerInfo.center[0], centerInfo.center[1], centerInfo.zoom);
+        }
+        useWorkbenchStore.getState().setActiveTab('map');
+      }
+    } else if (isRaster) {
+      const queryParams = new URLSearchParams({ sha256: asset.sha256 });
+      const info = await apiRequest<RasterInfo>(`/api/data-assets/${encodeURIComponent(asset.id)}/raster-info?${queryParams}`);
+      const bounds = info.bounds_wgs84 && info.bounds_wgs84.length === 4
+        ? (info.bounds_wgs84 as [number, number, number, number])
+        : null;
+
+      const isRgb = (info.bands?.length ?? 0) >= 3;
+      let tileUrl: string;
+      let mode: 'singleband' | 'rgb';
+      if (isRgb) {
+        mode = 'rgb';
+        tileUrl = `/api/data-assets/${encodeURIComponent(asset.id)}/raster-tiles/{z}/{x}/{y}.png?${queryParams}&mode=rgb&bands=1,2,3`;
+      } else {
+        mode = 'singleband';
+        const integerRanges: Record<string, [number, number]> = {
+          uint8: [0, 255], int8: [-128, 127], uint16: [0, 65535], int16: [-32768, 32767],
+          uint32: [0, 4294967295], int32: [-2147483648, 2147483647],
+        };
+        const firstBand = info.bands[0];
+        const limits = integerRanges[firstBand?.dtype || ''] || [0, 255];
+        const scale = firstBand?.scale ?? 1;
+        const offset = firstBand?.offset ?? 0;
+        const a = limits[0] * scale + offset;
+        const b = limits[1] * scale + offset;
+        const vmin = Number.isFinite(a) ? a : 0;
+        const vmax = Number.isFinite(b) && b > vmin ? b : 255;
+        tileUrl = `/api/data-assets/${encodeURIComponent(asset.id)}/raster-tiles/{z}/{x}/{y}.png?${queryParams}&mode=singleband&band=1&vmin=${vmin}&vmax=${vmax}&palette=viridis`;
+      }
+
+      useMapStore.getState().addRasterLayer(sid, {
+        id: `raster_${asset.id}`,
+        label: asset.filename.slice(0, 100),
+        source: 'data',
+        assetId: asset.id,
+        sha256: asset.sha256,
+        url: tileUrl,
+        bounds: bounds ?? null,
+        opacity: 1,
+        visible: true,
+        zIndex: 300,
+        bands: info.bands.map((b) => ({ index: b.index, dtype: b.dtype })),
+        mode,
+      });
+
+      if (bounds && bounds.every(Number.isFinite) && bounds[0] < bounds[2] && bounds[1] < bounds[3]) {
+        const centerLat = (bounds[1] + bounds[3]) / 2;
+        const centerLng = (bounds[0] + bounds[2]) / 2;
+        const latSpan = Math.abs(bounds[3] - bounds[1]);
+        const lngSpan = Math.abs(bounds[2] - bounds[0]);
+        const maxSpan = Math.max(latSpan, lngSpan);
+        let zoom = 14;
+        if (maxSpan > 10) zoom = 5;
+        else if (maxSpan > 5) zoom = 7;
+        else if (maxSpan > 1) zoom = 9;
+        else if (maxSpan > 0.2) zoom = 12;
+        else if (maxSpan > 0.05) zoom = 14;
+        else if (maxSpan > 0.01) zoom = 16;
+        else zoom = 17;
+        useMapStore.getState().focus(sid, centerLat, centerLng, zoom);
+      }
+      useWorkbenchStore.getState().setActiveTab('map');
+    }
+  } catch (err) {
+    console.error('自动导入地图图层失败:', err);
+  }
 }
 function remember(id: string, reply: UploadReply) {
   const value = item(id);
@@ -105,6 +226,8 @@ function remember(id: string, reply: UploadReply) {
     useMediaStore.getState().acceptUploaded(value.sid, reply.attachment, value.identity);
   } else if (!reply.asset || reply.asset.id !== intent.asset_id) {
     throw new Error('已完成上传缺少对应资料。');
+  } else if (value.target === 'map') {
+    void importMapLayerFromAsset(value.sid, reply.asset);
   } else {
     useReferenceStore.getState().add(
       value.sid,
@@ -138,7 +261,8 @@ async function execute(id: string, job: Job) {
     if ((value.intent && !originalHashes.length) || (originalHashes.length && JSON.stringify(hashes) !== JSON.stringify(originalHashes))) {
       throw new Error('重新选择的文件与原始分块指纹不一致，或旧上传没有完整指纹；请取消后重新上传。');
     }
-    patch(id, { hashes }); check(id, job);
+    const fullSha256 = hashes.length === 1 ? hashes[0] : (await calculateSha256(value.file) || null);
+    patch(id, { hashes, fullSha256 }); check(id, job);
     let reply: UploadReply;
     if (value.intent) reply = await uploadRequest<UploadReply>(`/api/uploads/${value.intent.id}`, { signal: job.controller.signal });
     else {
@@ -223,7 +347,7 @@ export function uploadIsActive(value: UploadItem): boolean {
 
 export const useUploadStore = create<State>((set, get) => ({
   items: [], limits: null, error: null,
-  enqueue(files, sid, mode = 'auto') {
+  enqueue(files, sid, mode = 'auto', target = 'chat') {
     const state = useChatStore.getState();
     if (state.userId === null || !state.sessions[sid]) { set({ error: '请先建立当前登录用户的会话。' }); return; }
     if (get().items.length + files.length > 10) { set({ error: '上传队列最多10项，请先移除已结束项目；本次文件尚未加入。' }); return; }
@@ -233,7 +357,7 @@ export const useUploadStore = create<State>((set, get) => ({
       return { id: crypto.randomUUID(), sid, identity: state.identityVersion, revision: 0, requestKey: crypto.randomUUID(),
         filename: file.name, contentType: file.type.split(';')[0].trim().toLowerCase() || mediaMime[suffix] || 'application/octet-stream',
         size: file.size, kind, file, hashes: [], attempted: false, intent: null, asset: null,
-        phase: 'queued', confirmed: 0, sent: 0, hashed: 0, error: null };
+        phase: 'queued', confirmed: 0, sent: 0, hashed: 0, error: null, target, fullSha256: null };
     });
     set({ items: [...get().items, ...additions], error: null }); pump();
   },

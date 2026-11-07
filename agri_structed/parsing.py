@@ -14,12 +14,19 @@ MASS_UNITS = {"kg": 1, "公斤": 1, "千克": 1, "斤": .5, "市斤": .5,
 VOLUME_UNITS = {"l": 1, "升": 1, "ml": .001, "毫升": .001}
 WATER_UNITS = {"mm": 1, "毫米": 1, "cm": 10, "厘米": 10}
 MONEY_UNITS = {"元": 1, "块": 1, "块钱": 1, "yuan": 1}
+COUNT_UNITS = {"袋", "瓶", "包", "桶", "盒", "支", "粒", "片", "株", "穴", "次", "天"}
 MISSING = {"", "未知", "不知道", "不记得", "未记录", "未实施", "none", "null"}
+
+
+class InputShapeError(ValueError):
+    """载荷结构错误，不作为待核实事实吞掉。"""
 
 
 def number(value: Any) -> float | None:
     if value is None or value == "":
         return None
+    if isinstance(value, (dict, list, tuple)):
+        raise InputShapeError("数值不能是对象或数组")
     if isinstance(value, bool):
         raise ValueError("布尔值不能作为数值")
     try:
@@ -43,7 +50,7 @@ def measurement(value: Any) -> dict | None:
     if value is None or value == "":
         return None
     if isinstance(value, bool):
-        raise ValueError("布尔值不能作为用量")
+        raise InputShapeError("布尔值不能作为用量")
     if isinstance(value, (int, float)):
         return {"raw": str(value), "value": nonnegative(value), "basis": "unknown"}
     if isinstance(value, str):
@@ -51,16 +58,16 @@ def measurement(value: Any) -> dict | None:
     elif isinstance(value, dict):
         result = dict(value)
     else:
-        raise ValueError("用量必须是原始文字或数值/单位对象")
+        raise InputShapeError("用量必须是原始文字或数值/单位对象")
     raw = result.get("raw")
     if raw is not None and not isinstance(raw, str):
-        raise ValueError("用量原述必须是文本")
+        raise InputShapeError("用量原述必须是文本")
     basis = result.get("basis", "unknown")
-    if basis not in {"per_mu", "total", "unknown"}:
-        raise ValueError("数量基准仅支持 per_mu、total、unknown")
+    if not isinstance(basis, str) or basis not in {"per_mu", "total", "unknown"}:
+        raise InputShapeError("数量基准仅支持 per_mu、total、unknown")
     supplied_unit = result.get("unit")
     if supplied_unit is not None and not isinstance(supplied_unit, str):
-        raise ValueError("用量单位必须是文本")
+        raise InputShapeError("用量单位必须是文本")
     if supplied_unit and re.search(r"(?:/亩|每亩)$", supplied_unit):
         if basis == "total":
             raise ValueError("单位明确为每亩，与总量基准冲突")
@@ -82,6 +89,12 @@ def measurement(value: Any) -> dict | None:
             result["basis"] = "total"
         text = text.removesuffix("/亩")
         match = re.fullmatch(f"({_NUMBER})([^0-9]+)?", text)
+        if match:
+            unit = match[2]
+            explicit_unit = (not unit or unit_factor(unit)[0] is not None or unit in COUNT_UNITS
+                             or unit == result.get("unit") or any(unit.startswith(money + "/") for money in MONEY_UNITS))
+            if not explicit_unit:
+                match = None
         if match:
             amount, unit = nonnegative(match[1]), match[2]
             if result.get("value") is None:

@@ -101,10 +101,16 @@ def get_context_limit(model: str, config: dict | None = None) -> int:
     Returns:
         context limit in tokens
     """
+    provider_name = providers.detect_provider(model)
+    if config:
+        declared = providers.configured_model_limits(config, model)
+        if declared.get('context_window'):
+            return declared['context_window']
+        if provider_name in ('requesty', 'runcrate'):
+            return 32768
     override = providers.context_window_override(config)
     if override > 0:
         return override
-    provider_name = providers.detect_provider(model)
     base_url = ""
     api_key = ""
     if config and provider_name == "custom":
@@ -352,10 +358,12 @@ def compact_messages(messages: list, config: dict, focus: str = "") -> list:
             config=config,
         )
     except Exception as e:
+        from jjkingcode.core.quota import QuotaExceeded
+        if isinstance(e, (QuotaExceeded, InterruptedError)):
+            raise
         try:
             from jjkingcode.common import logging_utils as _log
-            _log.warn("compaction_summary_failed",
-                      error_type=type(e).__name__, error=str(e)[:200])
+            _log.warn("compaction_summary_failed", error_type=type(e).__name__)
         except Exception:
             pass
         return messages

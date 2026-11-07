@@ -60,37 +60,69 @@ def parent_paths(path: str):
         yield field_path(parts[:length])
 
 
-def field_value(value: Any, path: str):
+def field_value(value: Any, path: str, default=None):
     current = value
     for kind, part in path_parts(path):
         if isinstance(current, dict):
-            current = current.get(part)
+            if part not in current:
+                return default
+            current = current[part]
         elif isinstance(current, list) and kind == "index":
-            current = current[part] if part < len(current) else None
+            current = current[part] if part < len(current) else default
         elif isinstance(current, list) and kind == "event":
-            current = next((item for item in current if isinstance(item, dict) and item.get("event_id") == part), None)
+            current = next((item for item in current if isinstance(item, dict) and item.get("event_id") == part), default)
         else:
             return None
     return current
 
 
-def bind_event_fields(field_meta: dict, events: list[dict]) -> dict:
+def iter_fields(value: Any, location=(), path="", *, skip=frozenset({"metadata"})):
+    """依次给出业务位置、稳定路径、父容器和键；允许调用者移除当前字段。"""
+    if isinstance(value, dict):
+        items = list(value.items())
+        if value.get("event_id"):
+            path = event_path(value["event_id"])
+    elif isinstance(value, list):
+        items = enumerate(value)
+    else:
+        return
+    for key, child in items:
+        if key in skip:
+            continue
+        position = (*location, key)
+        child_path = f"{path}[{key}]" if isinstance(key, int) else f"{path}.{key}".strip(".")
+        yield position, child_path, value, key
+        yield from iter_fields(child, position, child_path, skip=skip)
+
+
+def indexed_path(location) -> str:
+    return field_path(tuple(("index" if isinstance(part, int) else "field", part) for part in location))
+
+
+def bind_field_paths(field_meta: dict, references: dict, roots: set) -> dict:
     result = {}
     for path, info in field_meta.items():
         parts = path_parts(path)
-        if parts[0] == ("field", "events"):
-            if len(parts) < 2 or parts[1][0] not in {"index", "event"}:
-                raise ValueError("事件字段状态必须绑定事件标识")
-            if parts[1][0] == "index":
-                index = parts[1][1]
-                if index >= len(events):
+        if parts[0] == ("field", "events") and (len(parts) < 2 or parts[1][0] not in {"index", "event"}):
+            raise ValueError("事件字段状态必须绑定事件标识")
+        position = next((i for i, (kind, _) in enumerate(parts) if kind in {"index", "event"}), None)
+        if position is not None and parts[:position] in roots:
+            prefix = parts[:position + 1]
+            if parts[0] != ("field", "events") or parts[position][0] == "index":
+                if prefix not in references:
                     raise ValueError("字段状态引用的输入事件不存在")
-                identifier = events[index].get("event_id")
+                identifier = references[prefix]
                 if not isinstance(identifier, str) or not identifier.strip():
                     raise ValueError("事件标识不能为空")
-                parts = (parts[0], ("event", identifier), *parts[2:])
+                parts = (("field", "events"), ("event", identifier), *parts[position + 1:])
         canonical = field_path(parts)
         if canonical in result and result[canonical] != info:
             raise ValueError("同一字段的状态存在冲突")
         result[canonical] = copy.deepcopy(info)
     return result
+
+
+def bind_event_fields(field_meta: dict, events: list[dict]) -> dict:
+    root = (("field", "events"),)
+    references = {(*root, ("index", index)): event.get("event_id") for index, event in enumerate(events)}
+    return bind_field_paths(field_meta, references, {root})

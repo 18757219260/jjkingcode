@@ -12,7 +12,7 @@ from pathlib import Path
 from .artifact_protocol import ARTIFACT_RECORD, PREVIEW_RESPONSE
 from .viz_protocol import VIZ_DOCUMENT
 from .file_protocol import FILE_BROWSER_RESPONSE, FILE_IMPORT_REQUEST
-from .protocol import CLIENT_MESSAGE, SERVER_EVENT
+from .protocol import CLIENT_MESSAGE, SERVER_EVENT, GatewayCatalogue, GatewayRefreshRequest
 from .map_protocol import MAP_PACKET_CREATE, MAP_PACKET_RESPONSE
 from .vector_protocol import VECTOR_IMPORT_REQUEST, VECTOR_IMPORT_RESULT
 from .gis_protocol import GIS_CONFIG, GIS_PROVIDERS
@@ -95,7 +95,10 @@ def render_contracts() -> dict[str, str]:
     raster_point = standard_schema(RasterPointInfo.model_json_schema(mode="serialization"))
     interaction_view = standard_schema(InteractionView.model_json_schema(mode="serialization"))
     interaction_response = standard_schema(InteractionResponse.model_json_schema(mode="validation"))
-    definitions = {**server.get("$defs", {}), **client.get("$defs", {}),
+    gateway_catalogue = standard_schema(GatewayCatalogue.model_json_schema(mode='serialization'))
+    gateway_refresh = standard_schema(GatewayRefreshRequest.model_json_schema(mode='validation'))
+    definitions = {**gateway_catalogue.get('$defs', {}), **gateway_refresh.get('$defs', {}),
+                   **server.get("$defs", {}), **client.get("$defs", {}),
                    **speech_server.get("$defs", {}), **speech_client.get("$defs", {}),
                    **upload_server.get("$defs", {}), **upload_client.get("$defs", {}),
                    **file_server.get("$defs", {}), **file_import.get("$defs", {}),
@@ -133,9 +136,13 @@ def render_contracts() -> dict[str, str]:
         "export type AmapLaunch = " + typescript(amap_launch) + ";",
         "export type RasterInfo = " + typescript(raster_info) + ";",
         "export type RasterPointInfo = " + typescript(raster_point) + ";",
+        "export type GatewayCatalogue = " + typescript(gateway_catalogue) + ";",
+        "export type GatewayRefreshRequest = " + typescript(gateway_refresh) + ";",
         "export type InteractionResponse = " + typescript(interaction_response) + ";",
     ])
     return {
+        'gateway-catalogue.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **gateway_catalogue}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
+        'gateway-refresh.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **gateway_refresh}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
         "interaction.schema.json": json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", **interaction_view},
                                                ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         "interaction-response.schema.json": json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", **interaction_response},

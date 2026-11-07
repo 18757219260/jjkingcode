@@ -255,17 +255,22 @@ class AttachmentStore:
                 raise MediaError("附件不属于当前会话", code="attachment_not_found", status=404)
             metadata = row["metadata"]
             reviewed = row["status"] == "transcript_reviewed"
-            if metadata.get("review_required") and not reviewed:
-                raise MediaError("请先校对并保存识别文字，再作为来源", code="attachment_not_reviewed")
-            if not row["text"] or row["status"] not in {"text_extracted", "transcript_reviewed"}:
-                raise MediaError("附件尚无可用文字，请先提取或手工整理", code="attachment_not_ready")
-            sources.append({"kind": "transcript" if reviewed else "attachment", "raw": row["text"],
+            suffix = Path(row["filename"]).suffix.lower()
+            is_image = row["content_type"].startswith("image/") or suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+            if not is_image:
+                if metadata.get("review_required") and not reviewed:
+                    raise MediaError("请先校对并保存识别文字，再作为来源", code="attachment_not_reviewed")
+                if not row["text"] or row["status"] not in {"text_extracted", "transcript_reviewed"}:
+                    raise MediaError("附件尚无可用文字，请先提取或手工整理", code="attachment_not_ready")
+            text = row["text"] or (f"[图片附件: {row['filename']}]" if is_image else "")
+            sources.append({"kind": "image" if is_image else ("transcript" if reviewed else "attachment"),
+                            "raw": text,
                             "attachment_id": aid, "processor": metadata.get("processor"), "reviewed": reviewed})
             for segment in metadata.get("segments", []):
                 sources.append({"kind": "attachment", "attachment_id": aid, "reviewed": reviewed,
                                 "processor": metadata.get("processor"), **{key: value for key, value in segment.items()
                                 if key in {"raw", "page", "sheet", "cell_range", "start_seconds", "end_seconds"}}})
-            texts.append(row["text"])
+            texts.append(text)
         return sources, texts
 
     @staticmethod

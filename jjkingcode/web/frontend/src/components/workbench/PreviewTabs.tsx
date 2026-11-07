@@ -19,10 +19,26 @@ export function PreviewTabs() {
     <ErrorNotice message={previewError} />
     {!!tabs.length && <Tabs value={active ?? ''} onValueChange={activatePreview}>
       <div className="flex min-w-0 items-center gap-2 px-3 pt-3">
-        <TabsList ref={list} aria-label="结果预览标签" className="h-auto min-w-0 flex-1 justify-start overflow-x-auto">
-          {tabs.map((tab) => <div className="flex shrink-0 items-center" key={tab.key}>
-            <TabsTrigger value={tab.key} data-preview-tab={tab.key} className="max-w-40 truncate" title={tab.label}>{tab.label}</TabsTrigger>
-            <Button type="button" variant="ghost" size="icon-xs" aria-label={`关闭预览：${tab.label}`} onClick={() => closePreview(tab.key)}><X /></Button>
+        <TabsList ref={list} aria-label="结果预览标签" className="h-auto min-w-0 flex-1 justify-start overflow-x-auto py-1 gap-1">
+          {tabs.map((tab) => <div className="flex shrink-0 items-center rounded-md hover:bg-accent/40" key={tab.key}>
+            <TabsTrigger
+              value={tab.key}
+              data-preview-tab={tab.key}
+              className="max-w-72 min-w-0 justify-start text-left px-2.5 py-1 text-xs"
+              title={tab.label}
+            >
+              <span className="truncate">{tab.label}</span>
+            </TabsTrigger>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              className="h-6 w-6 mr-1 text-muted-foreground hover:text-foreground shrink-0"
+              aria-label={`关闭预览：${tab.label}`}
+              onClick={() => closePreview(tab.key)}
+            >
+              <X className="h-3 w-3" />
+            </Button>
           </div>)}
         </TabsList>
         {active && <Button variant="ghost" size="icon-sm" aria-label={fullscreen ? '退出预览全屏' : '全屏预览'} onClick={() => setPreviewFullscreen(!fullscreen)}>

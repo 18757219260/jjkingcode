@@ -4,6 +4,8 @@ from __future__ import annotations
 import difflib
 from pathlib import Path
 
+from jjkingcode.tools.registry import ToolOutcome
+
 
 # A Read call should never materialize an arbitrarily large file (or even an
 # arbitrarily long single line) before the agent can apply its output cap.
@@ -190,9 +192,9 @@ def _read(
     """Stream a numbered text slice with bounded I/O and rendered output."""
     p = Path(file_path)
     if not p.exists():
-        return f"Error: file not found: {file_path}"
+        return ToolOutcome(f"Error: file not found: {file_path}", 'error', 'file_not_found')
     if p.is_dir():
-        return f"Error: {file_path} is a directory"
+        return ToolOutcome(f"Error: {file_path} is a directory", 'error', 'not_a_file')
 
     ext = p.suffix.lower()
     if not force:
@@ -207,10 +209,10 @@ def _read(
                 hint = " Use ReadImage for text extraction or multimodal visual inspection."
             elif ext == ".pdf":
                 hint = " Use ReadPDF to extract text from PDF documents."
-            return (
+            return ToolOutcome(
                 f"Error: '{ext or p.name}' is a binary or geospatial file. Do not use Read; "
                 f"use the dedicated file/domain tool instead.{hint} "
-                "(If you need to inspect raw file content anyway, pass force=True)."
+                "(If you need to inspect raw file content anyway, pass force=True).", 'error', 'binary_file',
             )
 
     try:
@@ -323,7 +325,7 @@ def _read(
             return "(empty file)"
         return "".join(rendered)
     except Exception as e:
-        return f"Error: {e}"
+        return ToolOutcome(f"Error: {e}", 'error', 'filesystem_error')
 
 
 # ── Write ─────────────────────────────────────────────────────────────────
@@ -343,7 +345,7 @@ def _write(file_path: str, content: str) -> str:
             return f"No changes in {file_path}"
         return f"File updated — {file_path}:\n\n{maybe_truncate_diff(diff)}"
     except Exception as e:
-        return f"Error: {e}"
+        return ToolOutcome(f"Error: {e}", 'error', 'filesystem_error')
 
 
 # ── Edit ──────────────────────────────────────────────────────────────────
@@ -352,7 +354,7 @@ def _edit(file_path: str, old_string: str, new_string: str,
           replace_all: bool = False) -> str:
     p = Path(file_path)
     if not p.exists():
-        return f"Error: file not found: {file_path}"
+        return ToolOutcome(f"Error: file not found: {file_path}", 'error', 'file_not_found')
     try:
         content = _read_preserving_newlines(p)
 
@@ -366,11 +368,11 @@ def _edit(file_path: str, old_string: str, new_string: str,
 
         count = content_norm.count(old_norm)
         if count == 0:
-            return ("Error: old_string not found in file. Please ensure EXACT match, "
-                    "including all exact leading spaces/indentation and trailing newlines.")
+            return ToolOutcome("Error: old_string not found in file. Please ensure EXACT match, "
+                               "including all exact leading spaces/indentation and trailing newlines.", 'error', 'edit_not_found')
         if count > 1 and not replace_all:
-            return (f"Error: old_string appears {count} times. "
-                    "Provide more context to make it unique, or use replace_all=true.")
+            return ToolOutcome(f"Error: old_string appears {count} times. "
+                               "Provide more context to make it unique, or use replace_all=true.", 'error', 'edit_ambiguous')
 
         if replace_all:
             new_content_norm = content_norm.replace(old_norm, new_norm)
@@ -388,7 +390,7 @@ def _edit(file_path: str, old_string: str, new_string: str,
         diff = generate_unified_diff(old_content_final, final_content, p.name)
         return f"Changes applied to {p.name}:\n\n{diff}"
     except Exception as e:
-        return f"Error: {e}"
+        return ToolOutcome(f"Error: {e}", 'error', 'filesystem_error')
 
 
 # ── Glob ──────────────────────────────────────────────────────────────────
@@ -401,4 +403,4 @@ def _glob(pattern: str, path: str = None, cwd: str = None) -> str:
             return "No files matched"
         return "\n".join(str(m) for m in matches[:500])
     except Exception as e:
-        return f"Error: {e}"
+        return ToolOutcome(f"Error: {e}", 'error', 'filesystem_error')

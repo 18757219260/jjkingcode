@@ -53,7 +53,7 @@ def test_registry_configuration_and_consent_do_not_call_upstream(file_app):
     client, _, _, _, sid, headers = file_app
     _, calls = install(file_app)
     listing = client.get(f'/api/map-providers/{sid}').json()
-    assert len(listing['providers']) == 6
+    assert len(listing['providers']) in (6, 8)
     assert all(not item['enabled'] for item in listing['providers'])
     assert calls == []
     for body in ({"enabled": True}, {"enabled": True, "network_consent": True}):

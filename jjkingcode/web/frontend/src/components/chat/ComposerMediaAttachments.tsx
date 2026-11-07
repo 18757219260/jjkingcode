@@ -37,7 +37,7 @@ export function ComposerMediaAttachments({ sid }: { sid: string | null }) {
                 className="absolute -top-1.5 -right-1.5 h-4 w-4 rounded-full p-0 shadow-sm"
                 onClick={(e) => {
                   e.stopPropagation();
-                  useMediaStore.getState().toggleReference(sid, id);
+                  useMediaStore.getState().removeAttachment(sid, id);
                 }}
               >
                 <X className="h-2.5 w-2.5" />
@@ -67,7 +67,7 @@ export function ComposerMediaAttachments({ sid }: { sid: string | null }) {
               className="ml-0.5 h-4 w-4 rounded-full p-0 text-muted-foreground hover:bg-destructive/15 hover:text-destructive transition-colors flex items-center justify-center"
               onClick={(e) => {
                 e.stopPropagation();
-                useMediaStore.getState().toggleReference(sid, id);
+                useMediaStore.getState().removeAttachment(sid, id);
               }}
             >
               <X className="h-3 w-3" />

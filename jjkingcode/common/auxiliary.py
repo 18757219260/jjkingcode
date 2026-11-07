@@ -35,38 +35,30 @@ def get_auxiliary_model(config: dict) -> str:
     2. Auto-detect from available API keys (cheapest/fastest first)
     3. Fall back to the user's primary model
     """
-    global _resolved
-
+    # Resolve from this caller's current credentials; a process-global model
+    # choice could outlive a key change or come from another owner.
     # Explicit config
     explicit = config.get("auxiliary_model")
     if explicit:
         return explicit
 
-    # Cached auto-detection
-    if _resolved is not None:
-        return _resolved
-
     # Check which providers have keys available
     for model, env_var in _CANDIDATES:
         if env_var is None:
-            _resolved = model
             return model
         # Check env var or config key
         pname = providers.detect_provider(model)
         key = providers.get_api_key(pname, config)
         if key:
-            _resolved = model
             return model
 
     # Check if current model is local (Ollama) — use it directly
     primary = config.get("model", "")
     pname = providers.detect_provider(primary)
     if pname in ("ollama", "lmstudio", "custom"):
-        _resolved = primary
         return primary
 
     # Final fallback: use the primary model
-    _resolved = primary
     return primary
 
 
@@ -97,8 +89,10 @@ def stream_auxiliary(
         ):
             if isinstance(event, providers.TextChunk):
                 text += event.text
-    except Exception:
-        # Auxiliary model failure should not crash the caller.
-        # Return whatever text was collected so far.
+    except Exception as exc:
+        from jjkingcode.core.quota import QuotaExceeded
+        if isinstance(exc, (QuotaExceeded, InterruptedError)):
+            raise
+        # Optional helper failure does not turn an unknown usage into free usage.
         pass
     return text

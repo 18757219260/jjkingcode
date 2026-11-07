@@ -94,6 +94,34 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
     expect(view.container.querySelector('img')).toBeNull();
     await waitFor(() => expect(view.change).toHaveBeenCalledWith(expect.objectContaining({ selectedKey: 'source-feature-1', selectedIndex: 0 })));
   });
+  it('detects ctrl/cmd key and reports multi-selection on feature click', async () => {
+    const onSelect = vi.fn();
+    const view = await mounted({ onSelectFeature: onSelect });
+    // Single click without Ctrl
+    act(() => view.fixture.overlays[0].emit('click', {}));
+    expect(onSelect).toHaveBeenCalledWith('source-feature-1', false);
+
+    // Click with originEvent.ctrlKey
+    act(() => view.fixture.overlays[0].emit('click', {
+      originEvent: { ctrlKey: true } as unknown as MouseEvent,
+    }));
+    expect(onSelect).toHaveBeenCalledWith('source-feature-1', true);
+
+    // Click with window Ctrl keydown active even when originEvent lacks ctrlKey
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }));
+    });
+    act(() => view.fixture.overlays[0].emit('click', {}));
+    expect(onSelect).toHaveBeenCalledWith('source-feature-1', true);
+
+    // Release Ctrl key
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', ctrlKey: false }));
+    });
+    act(() => view.fixture.overlays[0].emit('click', {}));
+    expect(onSelect).toHaveBeenCalledWith('source-feature-1', false);
+    view.unmount();
+  });
   it('deduplicates native clicks and inversely maps SDK drawing points to WGS84', async () => {
     const completed = vi.fn();
     const view = await mounted({ initialState: { center: [39.915, 116.404], zoom: 14, mode: 'point' }, onFinishDrawing: completed });
@@ -136,10 +164,134 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
     expect(screen.getByText('高德会话授权已过期，已销毁地图；请明确重新授权。已交付的公开Key/脚本不能收回。')).not.toBeNull();
     expect(request).toHaveBeenCalledTimes(1);
   });
+  it('renders dynamic live guide and polygon fill preview on mousemove during drawing', async () => {
+    const pt1 = wgsToGcj([116.404, 39.915]);
+    const pt2 = wgsToGcj([116.406, 39.915]);
+    const view = await mounted({
+      initialState: {
+        center: [39.915, 116.405],
+        zoom: 14,
+        mode: 'polygon',
+        points: [[116.404, 39.915], [116.406, 39.915]],
+      },
+    });
+    const map = view.fixture.maps[0];
+    const mousePt = wgsToGcj([116.405, 39.920]);
+
+    act(() => {
+      map.emit('mousemove', {
+        lnglat: { getLng: () => mousePt[0], getLat: () => mousePt[1] },
+      });
+    });
+
+    // Let requestAnimationFrame execute
+    await waitFor(() => {
+      // Should add dynamic rubber-band polyline and translucent polygon preview
+      const addedPolylines = map.added.filter((o) => (o as any).options?.strokeStyle === 'dashed' && Array.isArray((o as any).options?.path) && (o as any).options?.path.length === 2);
+      expect(addedPolylines.length).toBeGreaterThan(0);
+      const addedPolygons = map.added.filter((o) => (o as any).options?.strokeStyle === 'dashed' && Array.isArray((o as any).options?.path) && (o as any).options?.path.length === 3);
+      expect(addedPolygons.length).toBeGreaterThan(0);
+      expect((addedPolygons[0] as any).options?.fillOpacity).toBe(0.22);
+    });
+    view.unmount();
+  });
+
+  it('snaps to start vertex when cursor is close and directly finishes polygon on click', async () => {
+    const completed = vi.fn();
+    const p1: [number, number] = [116.404, 39.915];
+    const p2: [number, number] = [116.406, 39.915];
+    const p3: [number, number] = [116.406, 39.917];
+    const view = await mounted({
+      initialState: {
+        center: [39.915, 116.405],
+        zoom: 14,
+        mode: 'polygon',
+        points: [p1, p2, p3],
+      },
+      onFinishDrawing: completed,
+    });
+    const map = view.fixture.maps[0];
+    const startGcj = wgsToGcj(p1);
+
+    // Hover very close to start vertex
+    act(() => {
+      map.emit('mousemove', {
+        lnglat: { getLng: () => startGcj[0], getLat: () => startGcj[1] },
+      });
+    });
+
+    // Check snap halo ring appeared
+    await waitFor(() => {
+      const halos = map.added.filter((o) => (o as any).options?.radius === 10 && (o as any).options?.strokeColor === '#0284c7');
+      expect(halos.length).toBeGreaterThan(0);
+    });
+
+    // Click to finish drawing without right-click
+    act(() => {
+      map.emit('click', {
+        lnglat: { getLng: () => startGcj[0], getLat: () => startGcj[1] },
+        originEvent: new Event('click'),
+      });
+    });
+
+    expect(completed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'Polygon',
+        coordinates: expect.any(Array),
+      }),
+      false
+    );
+    view.unmount();
+  });
+
+  it('applies high-contrast visual feedback when selectedKeys includes the feature', async () => {
+    const view = await mounted({
+      selectedKeys: ['source-feature-1'],
+    });
+    const overlay = view.fixture.overlays[0];
+    expect(overlay.options.strokeColor).toBe('#ea6734');
+    expect(overlay.options.fillColor).toBe('#ea6734');
+    expect(overlay.options.strokeWeight).toBe(3);
+    expect(overlay.options.fillOpacity).toBe(0.9);
+    expect(overlay.options.radius).toBe(10);
+    view.unmount();
+  });
+
   it('does not fetch a launch or load SDK without public-key and secret-proxy consent', async () => {
     const request = vi.spyOn(api, 'apiRequest').mockResolvedValue(launch);
     render(<MapViewer geoJson={data} sessionId="s" basemap={{ ...provider, public_web_key_allowed: false }} />);
     await screen.findByText('尚未明确授权高德官方SDK；不会加载任何高德资源。');
     expect(request).not.toHaveBeenCalled(); expect(loadAmap).not.toHaveBeenCalled();
+  });
+
+  it('adds raster layer to AMap and preserves it across basemap switches', async () => {
+    const rasterLayers = [{ id: 'tif-1', url: '/tiles/{z}/{x}/{y}.png', opacity: 0.8, zIndex: 150 }];
+    const view = await mounted({
+      rasterLayers,
+    });
+    const map1 = view.fixture.maps[0];
+    expect(map1.added.some((item) => (item as any).options?.tileUrl === '/tiles/{z}/{x}/{y}.png')).toBe(true);
+
+    view.request.mockResolvedValue({
+      ...launch,
+      provider: 'amap-imagery',
+      service_host: `/api/map-amap/s/amap-imagery/${revision}/_AMapService`,
+    });
+
+    view.rerender(
+      <MapViewer
+        geoJson={data}
+        sessionId="s"
+        basemap={{ ...provider, provider: 'amap-imagery' }}
+        rasterLayers={rasterLayers}
+      />
+    );
+
+    await waitFor(() => {
+      expect(view.fixture.maps.length).toBeGreaterThanOrEqual(2);
+    });
+    const map2 = view.fixture.maps[view.fixture.maps.length - 1];
+    expect(map2.added.some((item) => (item as any).options?.tileUrl === '/tiles/{z}/{x}/{y}.png')).toBe(true);
+    view.unmount();
   });
 });

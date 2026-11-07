@@ -101,11 +101,14 @@ class RasterService:
 
     def _rendering(self, mode, *, band, vmin, vmax, palette, bands):
         if mode == "singleband":
-            if band is None or vmin is None or vmax is None or palette is None or bands is not None \
-                    or not math.isfinite(vmin) or not math.isfinite(vmax) or vmin >= vmax \
-                    or palette not in {"viridis", "RdYlGn", "terrain", "hot", "gray"}:
+            effective_band = 1 if band is None else band
+            effective_palette = "viridis" if palette is None else palette
+            effective_vmin = 0.0 if vmin is None else vmin
+            effective_vmax = 255.0 if vmax is None else vmax
+            if bands is not None or not math.isfinite(effective_vmin) or not math.isfinite(effective_vmax) or effective_vmin >= effective_vmax \
+                    or effective_palette not in {"viridis", "RdYlGn", "terrain", "hot", "gray"}:
                 raise MediaError("单波段渲染参数无效", code="invalid_raster_render", status=400)
-            return {"mode": mode, "band": band, "range": [vmin, vmax], "palette": palette}
+            return {"mode": mode, "band": effective_band, "range": [effective_vmin, effective_vmax], "palette": effective_palette}
         if mode == "rgb":
             if band is not None or vmin is not None or vmax is not None or palette is not None \
                     or not isinstance(bands, str) or len(bands) > 16:

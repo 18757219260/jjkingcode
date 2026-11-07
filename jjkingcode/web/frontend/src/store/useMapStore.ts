@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { Feature, FeatureCollection, Geometry } from 'geojson';
 import type { GisProviderInfo, MapPacketRequest } from '@/generated/protocol';
-import type { MapDraft, MapLayer, MapLocation, MapSelection } from '@/types/map';
+import type { MapDraft, MapLayer, MapLocation, MapRasterLayer, MapSelection } from '@/types/map';
 import type { MapPreviewState } from '@/types/preview';
 import { apiRequest } from '@/lib/api';
 import { featureKey, geometryVertices, mapSnapshot, parseMapInfo, validateMapCreate } from '@/lib/maps';
@@ -11,7 +11,7 @@ import { drawingProperties } from '@/lib/mapDrawing';
 
 const MAX_DRAFTS = 20;
 const blank = (): MapDraft => ({ label: '地图范围', view: { center: [0, 0], zoom: 2, geometry: null, points: [] }, focus: null, basemap: null,
-  layers: [], selected: [], selection: 'drawing', reference: null, references: [], pending: null, creating: false, error: null });
+  layers: [], rasterLayers: [], drawingVisible: true, selected: [], selection: 'drawing', reference: null, references: [], pending: null, creating: false, error: null });
 export const EMPTY_MAP_DRAFT = blank();
 const controllers = new Map<string, AbortController>();
 const sent = new Map<string, { sid: string; identity: number; selection: MapSelection }>();
@@ -27,6 +27,12 @@ interface State {
   acknowledgeFocus: (sid: string, revision: number) => void;
   setBasemap: (sid: string, provider: GisProviderInfo | null) => void;
   addLayer: (sid: string, layer: MapLayer) => boolean;
+  removeLayer: (sid: string, id: string) => void;
+  addRasterLayer: (sid: string, layer: MapRasterLayer) => boolean;
+  removeRasterLayer: (sid: string, id: string) => void;
+  setRasterVisible: (sid: string, id: string, visible: boolean) => void;
+  setRasterOpacity: (sid: string, id: string, opacity: number) => void;
+  setDrawingVisible: (sid: string, visible: boolean) => void;
   addDrawing: (sid: string, customGeometry?: Geometry, approximate?: boolean) => boolean;
   removeFeature: (sid: string, key: string) => { layerId: string; layerLabel: string; feature: Feature; index: number } | null;
   restoreFeature: (sid: string, item: { layerId: string; layerLabel: string; feature: Feature; index: number }) => boolean;
@@ -91,8 +97,21 @@ export const useMapStore = create<State>((set, get) => {
       if (!draft || !geometry) { patch(sid, { error: '请先完成当前绘制。' }); return false; }
       const id = `draw_${crypto.randomUUID().slice(0, 8)}`;
       const coordinateApproximate = approximate ?? draft.view.geometryApproximate ?? (draft.basemap?.renderer === 'amap');
-      const data: FeatureCollection = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: drawingProperties(draft.label, coordinateApproximate), geometry: structuredClone(geometry) }] };
-      if (!get().addLayer(sid, { id, label: draft.label, data, sourceRefs: [], visible: true, coordinateApproximate })) return false;
+
+      const existingDrawingsCount = (draft.layers ?? []).filter((l) => l.id.startsWith('draw_')).length + 1;
+      let layerLabel = draft.label;
+      if (!layerLabel || layerLabel === '地图范围') {
+        if (geometry.type === 'Point' || geometry.type === 'MultiPoint') {
+          layerLabel = `手绘标记点 ${existingDrawingsCount}`;
+        } else if (geometry.type === 'LineString' || geometry.type === 'MultiLineString') {
+          layerLabel = `手绘折线 ${existingDrawingsCount}`;
+        } else {
+          layerLabel = `手绘多边形 ${existingDrawingsCount}`;
+        }
+      }
+
+      const data: FeatureCollection = { type: 'FeatureCollection', features: [{ type: 'Feature', properties: drawingProperties(layerLabel, coordinateApproximate), geometry: structuredClone(geometry) }] };
+      if (!get().addLayer(sid, { id, label: layerLabel, data, sourceRefs: [], visible: true, coordinateApproximate })) return false;
       patch(sid, { selected: [...draft.selected, featureKey(id, 0)], selection: 'features' }); return true;
     },
     removeFeature(sid, key) {
@@ -176,6 +195,35 @@ export const useMapStore = create<State>((set, get) => {
     },
     setLayerVisible(sid, id, visible) {
       const draft = get().sessions[sid]; if (draft) patch(sid, { layers: draft.layers.map((item) => item.id === id ? { ...item, visible } : item) });
+    },
+    removeLayer(sid, id) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      const prefix = `${id}:`;
+      patch(sid, {
+        layers: draft.layers.filter((l) => l.id !== id),
+        selected: draft.selected.filter((k) => !k.startsWith(prefix)),
+      });
+    },
+    addRasterLayer(sid, layer) {
+      const draft = get().sessions[sid]; if (!draft) return false;
+      const filtered = draft.rasterLayers.filter((l) => l.id !== layer.id);
+      patch(sid, { rasterLayers: [...filtered, structuredClone(layer)], error: null });
+      return true;
+    },
+    removeRasterLayer(sid, id) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      patch(sid, { rasterLayers: draft.rasterLayers.filter((l) => l.id !== id) });
+    },
+    setRasterVisible(sid, id, visible) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      patch(sid, { rasterLayers: draft.rasterLayers.map((l) => l.id === id ? { ...l, visible } : l) });
+    },
+    setRasterOpacity(sid, id, opacity) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      patch(sid, { rasterLayers: draft.rasterLayers.map((l) => l.id === id ? { ...l, opacity: Math.max(0, Math.min(1, opacity)) } : l) });
+    },
+    setDrawingVisible(sid, visible) {
+      patch(sid, { drawingVisible: visible });
     },
     async quote(sid) {
       const chat = useChatStore.getState(), identity = chat.identityVersion;

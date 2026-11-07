@@ -1,15 +1,18 @@
 # -*- coding: utf-8 -*-
-"""天气实况档案：只保存历史实况，不把未来天气或损坏文件当作有效档案。"""
+"""历史格点天气参考：验证覆盖后保存，保留来源，不冒充田间实测。"""
 import argparse
 import datetime as dt
+import hashlib
 import json
-import math
-import os
 from pathlib import Path
-import tempfile
-import time
-import urllib.parse
-import urllib.request
+import sys
+
+if __package__:
+    from ._common import atomic_json, finite_number, http_json, query_url, reference_data, validate_coordinates as _validate_coordinates
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from _common import atomic_json, finite_number, http_json, query_url, reference_data, validate_coordinates as _validate_coordinates
+
 
 ARCHIVE_URL = "https://archive-api.open-meteo.com/v1/archive"
 TIMEOUT = 25
@@ -17,76 +20,57 @@ RETRIES = 1
 USER_AGENT = "agri-structure-note-skill/1.0"
 
 
-def _validate_coordinates(lon, lat):
-    try:
-        lon, lat = float(lon), float(lat)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("经纬度必须是数值。") from exc
-    if not math.isfinite(lon) or not math.isfinite(lat) or not (-180 <= lon <= 180) or not (-90 <= lat <= 90):
-        raise ValueError(f"经纬度超出有效范围: lon={lon}, lat={lat}。")
-    return lon, lat
-
-
 def http_get_json(url, params):
-    query = urllib.parse.urlencode(params, doseq=True)
-    full_url = f"{url}?{query}" if query else url
-    last_error = None
-    for attempt in range(RETRIES + 1):
-        try:
-            request = urllib.request.Request(full_url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except Exception as exc:
-            last_error = exc
-            if attempt < RETRIES:
-                time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"请求失败 ({full_url[:80]}...): {last_error}")
+    return http_json(url, params, timeout=TIMEOUT, retries=RETRIES, user_agent=USER_AGENT)
+
+
+def _validate_daily(rows, start, end):
+    if not isinstance(rows, list) or not rows or start > end:
+        raise ValueError("历史天气为空或日期区间无效")
+    expected = [(start + dt.timedelta(days=index)).isoformat() for index in range((end - start).days + 1)]
+    dates = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("date"), str):
+            raise ValueError("逐日天气缺少日期")
+        day = dt.date.fromisoformat(row["date"])
+        if day.isoformat() != row["date"] or day > dt.date.today():
+            raise ValueError("逐日天气日期格式无效或位于未来")
+        if row.get("kind") not in (None, "observed", "historical_reference"):
+            raise ValueError("历史档案包含不支持的天气类型")
+        tmax, tmin, precip = (finite_number(row.get(name)) for name in ("tmax", "tmin", "precip"))
+        if tmax < tmin or precip < 0:
+            raise ValueError("最高温低于最低温，或降水为负数")
+        dates.append(row["date"])
+    if dates != expected:
+        raise ValueError("天气日期存在缺日、重复、乱序或范围不一致")
 
 
 def fetch_daily(lon, lat, start, end):
     lon, lat = _validate_coordinates(lon, lat)
-    if start > end:
-        raise ValueError(f"开始日期 {start} 不能晚于结束日期 {end}。")
-    if end > dt.date.today():
-        raise ValueError(f"实况档案不能包含未来日期 {end}。")
-    data = http_get_json(ARCHIVE_URL, {
-        "latitude": lat,
-        "longitude": lon,
-        "start_date": start.isoformat(),
-        "end_date": end.isoformat(),
-        "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum",
-        "timezone": "Asia/Shanghai",
-    })
-    daily = data.get("daily")
+    if start > end or end > dt.date.today():
+        raise ValueError("历史天气日期区间无效或包含未来日期")
+    params = {"latitude": lat, "longitude": lon, "start_date": start.isoformat(), "end_date": end.isoformat(),
+              "daily": "temperature_2m_max,temperature_2m_min,precipitation_sum", "timezone": "Asia/Shanghai",
+              "temperature_unit": "celsius", "precipitation_unit": "mm"}
+    data = http_get_json(ARCHIVE_URL, params)
+    daily = data.get("daily") if isinstance(data, dict) else None
     if not isinstance(daily, dict):
-        raise ValueError("天气接口响应缺少 daily 数据。")
-    columns = {
-        "time": daily.get("time") or [],
-        "temperature_2m_max": daily.get("temperature_2m_max") or [],
-        "temperature_2m_min": daily.get("temperature_2m_min") or [],
-        "precipitation_sum": daily.get("precipitation_sum") or [],
-    }
-    lengths = {key: len(values) for key, values in columns.items()}
-    if len(set(lengths.values())) != 1:
-        raise ValueError(f"天气接口返回的逐日字段长度不一致: {lengths}。")
-    returned_dates = []
-    for value in columns["time"]:
-        try:
-            returned_date = dt.date.fromisoformat(value)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"天气接口返回了无效日期: {value!r}。") from exc
-        if not start <= returned_date <= end or returned_date in returned_dates:
-            raise ValueError("天气接口返回了范围外或重复的日期。")
-        returned_dates.append(returned_date)
-    return [
-        {"date": day, "tmax": tmax, "tmin": tmin, "precip": precip, "kind": "observed"}
-        for day, tmax, tmin, precip in zip(
-            columns["time"],
-            columns["temperature_2m_max"],
-            columns["temperature_2m_min"],
-            columns["precipitation_sum"],
-        )
-    ]
+        raise ValueError("天气接口响应缺少daily数据")
+    columns = [daily.get(name) for name in ("time", "temperature_2m_max", "temperature_2m_min", "precipitation_sum")]
+    if any(not isinstance(column, list) for column in columns) or len({len(column) for column in columns}) != 1:
+        raise ValueError("逐日天气字段缺失或长度不一致")
+    units = data.get("daily_units") or {}
+    for key, expected in (("temperature_2m_max", "°C"), ("temperature_2m_min", "°C"), ("precipitation_sum", "mm")):
+        if key in units and units[key] != expected:
+            raise ValueError(f"天气接口返回非预期单位：{key}={units[key]}")
+    rows = [{"date": day, "tmax": tmax, "tmin": tmin, "precip": precip, "kind": "historical_reference"}
+            for day, tmax, tmin, precip in zip(*columns)]
+    _validate_daily(rows, start, end)
+    return {"daily": rows, "reference": {"kind": "historical_grid_reference", "provider": "open_meteo_archive",
+            "request_url": query_url(ARCHIVE_URL, params), "requested_coordinates": {"lon": lon, "lat": lat},
+            "grid_coordinates": {"lon": data.get("longitude"), "lat": data.get("latitude")},
+            "timezone": data.get("timezone", "Asia/Shanghai"), "units": units,
+            "queried_at": dt.datetime.now(dt.timezone.utc).isoformat()}}
 
 
 def load_ref(path):
@@ -95,190 +79,111 @@ def load_ref(path):
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"天气档案已损坏，已保留原文件: {path}") from exc
-    if not isinstance(data, dict) or not isinstance(data.get("daily"), list) or not isinstance(data.get("window"), dict):
-        raise ValueError(f"天气档案结构已损坏，已保留原文件: {path}")
-    try:
+        if not isinstance(data, dict) or not isinstance(data.get("window"), dict):
+            raise ValueError("档案缺少日期窗口")
         _validate_coordinates(data.get("lon"), data.get("lat"))
-        dt.date.fromisoformat(data["window"]["from"])
-        if data["window"].get("to"):
-            dt.date.fromisoformat(data["window"]["to"])
-        if data.get("covered_until"):
-            dt.date.fromisoformat(data["covered_until"])
-        seen_dates = set()
-        for row in data["daily"]:
-            if not isinstance(row, dict) or not isinstance(row.get("date"), str):
-                raise ValueError("逐日记录缺少日期")
-            row_date = dt.date.fromisoformat(row["date"])
-            if row["date"] in seen_dates:
-                raise ValueError("逐日记录存在重复日期")
-            seen_dates.add(row["date"])
-            if row.get("kind") not in (None, "observed"):
-                raise ValueError("天气档案包含非实况记录")
-            if row_date < dt.date.fromisoformat(data["window"]["from"]):
-                raise ValueError("逐日记录早于档案起始日期")
-        expected_covered = max(seen_dates) if seen_dates else None
-        if data.get("covered_until") != expected_covered:
-            raise ValueError("covered_until 与逐日记录不一致")
-        if data.get("status") == "complete" and not data["window"].get("to"):
-            raise ValueError("已封卷档案缺少结束日期")
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ValueError(f"天气档案结构已损坏，已保留原文件: {path}") from exc
+        start = dt.date.fromisoformat(data["window"]["from"])
+        covered = dt.date.fromisoformat(data["covered_until"])
+        end = dt.date.fromisoformat(data["window"]["to"]) if data["window"].get("to") else None
+        if data.get("status") not in ("ongoing", "complete"):
+            raise ValueError("档案状态无效")
+        if data["status"] == "complete" and (end is None or end != covered):
+            raise ValueError("封卷结束日期与覆盖范围不一致")
+        _validate_daily(data.get("daily"), start, covered)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"天气档案已损坏，已保留原文件：{path}（{exc}）") from exc
     return data
 
 
 def save_ref(path, obj):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent,
-            prefix=f".{path.name}.", suffix=".tmp", delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            json.dump(obj, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None and temporary.exists():
-            temporary.unlink()
+    atomic_json(path, obj)
 
 
 def do_update(ref, lon, lat, from_date, to_date, finalize):
     lon, lat = _validate_coordinates(lon, lat)
-    today = dt.date.today()
-    to = to_date or today
-    if to > today or (from_date is not None and from_date > today):
-        raise ValueError("天气实况档案不能查询或保存未来日期。")
-    if from_date is not None and from_date > to:
-        raise ValueError(f"--from（{from_date}）不能晚于 --to（{to}）。")
-
+    to = to_date or dt.date.today()
+    if to > dt.date.today() or from_date is not None and from_date > to:
+        raise ValueError("历史天气区间无效或包含未来日期")
     obj = load_ref(ref)
     if finalize and obj is None:
-        raise ValueError(f"天气档案不存在（{ref}）：请先运行 update --from <播种日> 建档。")
-
+        raise ValueError("天气档案不存在，请先运行update建档")
     if obj is None:
         if from_date is None:
-            raise ValueError(f"首次建立天气档案（{ref}）必须提供 --from <播种日期>。")
+            raise ValueError("首次建立天气档案必须提供--from")
         start = from_date
-        obj = {
-            "crop": None,
-            "field": None,
-            "lon": lon,
-            "lat": lat,
-            "window": {"from": start.isoformat(), "to": None},
-            "source": "open_meteo_archive",
-            "status": "ongoing",
-            "covered_until": None,
-            "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
-            "daily": [],
-        }
+        obj = {"crop": None, "field": None, "lon": lon, "lat": lat,
+               "window": {"from": start.isoformat(), "to": None}, "source": "open_meteo_archive",
+               "status": "ongoing", "covered_until": None, "daily": []}
     else:
-        stored_lon, stored_lat = _validate_coordinates(obj.get("lon"), obj.get("lat"))
-        if not math.isclose(lon, stored_lon, abs_tol=1e-6) or not math.isclose(lat, stored_lat, abs_tol=1e-6):
-            raise ValueError("传入坐标与已有天气档案坐标不一致，拒绝混合不同地块数据。")
-        window_from = obj["window"].get("from")
-        if window_from and to < dt.date.fromisoformat(window_from):
-            raise ValueError("--to 不能早于天气档案的起始日期。")
-        if from_date is not None and window_from and from_date.isoformat() != window_from:
-            raise ValueError("--from 与已有天气档案的播种日期不一致。")
-        if obj.get("status") == "complete" and not finalize:
-            raise ValueError("天气档案已经封卷，不能继续追加。")
-        covered = obj.get("covered_until")
-        if covered:
-            start = dt.date.fromisoformat(covered) + dt.timedelta(days=1)
-        elif window_from:
-            start = dt.date.fromisoformat(window_from)
-        else:
-            raise ValueError("天气档案缺少 window.from，无法安全续写。")
-
+        stored = _validate_coordinates(obj["lon"], obj["lat"])
+        if not all(abs(given - previous) <= 1e-6 for given, previous in zip((lon, lat), stored)):
+            raise ValueError("传入坐标与已有天气档案不一致")
+        if from_date is not None and from_date.isoformat() != obj["window"]["from"]:
+            raise ValueError("--from与已有档案起始日期不一致")
+        if to < dt.date.fromisoformat(obj["window"]["from"]):
+            raise ValueError("--to早于档案起始日期")
+        if obj["status"] == "complete" and not finalize:
+            raise ValueError("天气档案已经封卷，不能继续追加")
+        start = dt.date.fromisoformat(obj["covered_until"]) + dt.timedelta(days=1)
     appended = 0
     if start <= to:
-        rows = fetch_daily(lon, lat, start, to)
-        daily_by_date = {
-            row["date"]: row for row in obj["daily"]
-            if isinstance(row, dict) and isinstance(row.get("date"), str)
-        }
-        for row in rows:
-            daily_by_date[row["date"]] = row
-        obj["daily"] = sorted(daily_by_date.values(), key=lambda row: row["date"])
-        appended = len(rows)
-
+        series = fetch_daily(lon, lat, start, to)
+        obj["daily"].extend(series["daily"])
+        obj["reference"] = series["reference"]
+        appended = len(series["daily"])
     if finalize:
         obj["daily"] = [row for row in obj["daily"] if row["date"] <= to.isoformat()]
         obj["window"]["to"] = to.isoformat()
     obj["covered_until"] = obj["daily"][-1]["date"] if obj["daily"] else None
-    obj["generated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    _validate_daily(obj["daily"], dt.date.fromisoformat(obj["window"]["from"]), dt.date.fromisoformat(obj["covered_until"]))
+    obj["generated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
     if finalize:
-        covered = obj.get("covered_until")
-        obj["status"] = "complete" if covered and covered >= to.isoformat() else "ongoing"
-
+        obj["status"] = "complete"
     save_ref(ref, obj)
-    return {
-        "found": True,
-        "ref": str(ref),
-        "status": obj["status"],
-        "covered_until": obj.get("covered_until"),
-        "appended": appended,
-        "daily_total": len(obj["daily"]),
-    }
+    result = {"found": True, "ref": str(ref), "status": obj["status"], "covered_until": obj["covered_until"],
+              "appended": appended, "daily_total": len(obj["daily"]), "network_fetched": appended > 0,
+              "archive_sha256": hashlib.sha256(Path(ref).read_bytes()).hexdigest(),
+              "window": obj["window"], "reference": obj.get("reference", {"kind": "legacy_archive_reference", "provider": obj.get("source")})}
+    result["data"] = reference_data({"weather_ref": str(Path(ref).resolve())}, result, "weather")
+    return result
 
 
 def do_day(lon, lat, day):
     try:
-        rows = fetch_daily(lon, lat, day, day)
-        if not rows:
-            raise ValueError("无该日实况记录")
-        return {"found": True, **rows[0]}
-    except Exception as exc:
-        return {"found": False, "date": day.isoformat(), "reason": f"实况查询失败: {exc}"}
+        series = fetch_daily(lon, lat, day, day)
+        result = {"found": True, **series["daily"][0], "reference": series["reference"], "network_fetched": True}
+        result["data"] = reference_data({"weather_ref": series["reference"]["request_url"]}, result, "weather")
+        return result
+    except (RuntimeError, ValueError, TypeError, KeyError) as exc:
+        return {"found": False, "date": day.isoformat(), "reason": f"历史天气查询失败：{exc}"}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="天气实况档案管理（只存实况）")
+    parser = argparse.ArgumentParser(description="历史格点天气参考与档案管理")
     commands = parser.add_subparsers(dest="cmd", required=True)
-
-    update = commands.add_parser("update")
-    update.add_argument("--ref", required=True)
-    update.add_argument("--lon", type=float, required=True)
-    update.add_argument("--lat", type=float, required=True)
-    update.add_argument("--from", dest="from_date")
-    update.add_argument("--to", dest="to_date")
-
-    finalize = commands.add_parser("finalize")
-    finalize.add_argument("--ref", required=True)
-    finalize.add_argument("--lon", type=float, required=True)
-    finalize.add_argument("--lat", type=float, required=True)
-    finalize.add_argument("--to", dest="to_date", required=True)
-
-    day = commands.add_parser("day")
-    day.add_argument("--lon", type=float, required=True)
-    day.add_argument("--lat", type=float, required=True)
-    day.add_argument("--date", required=True)
-
+    for name in ("update", "finalize", "day"):
+        command = commands.add_parser(name)
+        command.add_argument("--lon", type=float, required=True)
+        command.add_argument("--lat", type=float, required=True)
+        if name == "day":
+            command.add_argument("--date", required=True)
+        else:
+            command.add_argument("--ref", required=True)
+            command.add_argument("--to", required=name == "finalize")
+            if name == "update":
+                command.add_argument("--from", dest="from_date")
     args = parser.parse_args()
     try:
-        if args.cmd == "update":
-            result = do_update(
-                args.ref, args.lon, args.lat,
-                dt.date.fromisoformat(args.from_date) if args.from_date else None,
-                dt.date.fromisoformat(args.to_date) if args.to_date else None,
-                False,
-            )
-        elif args.cmd == "finalize":
-            result = do_update(
-                args.ref, args.lon, args.lat, None,
-                dt.date.fromisoformat(args.to_date), True,
-            )
-        else:
+        if args.cmd == "day":
             result = do_day(args.lon, args.lat, dt.date.fromisoformat(args.date))
-        print(json.dumps(result, ensure_ascii=False))
-        if not result.get("found"):
+        else:
+            result = do_update(args.ref, args.lon, args.lat,
+                               dt.date.fromisoformat(args.from_date) if args.cmd == "update" and args.from_date else None,
+                               dt.date.fromisoformat(args.to) if args.to else None, args.cmd == "finalize")
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        if not result["found"]:
             raise SystemExit(1)
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         print(json.dumps({"found": False, "reason": str(exc)}, ensure_ascii=False))
         raise SystemExit(1) from exc
 

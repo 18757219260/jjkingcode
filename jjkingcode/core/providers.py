@@ -37,6 +37,8 @@ import time
 import urllib.request
 from typing import Generator
 
+from jjkingcode.core.inference import accounted_adapter
+
 # ── Provider registry ──────────────────────────────────────────────────────
 
 PROVIDERS: dict[str, dict] = {
@@ -139,6 +141,18 @@ PROVIDERS: dict[str, dict] = {
             "qwen/qwen3-235b-a22b",
             "mistralai/mistral-large-latest",
         ],
+    },
+    "requesty": {
+        "type": "openai", "api_key_env": "REQUESTY_API_KEY",
+        "base_url": "https://router.requesty.ai/v1",
+        "context_limit": 32768,
+        "models": [],  # Explicit refresh returns the account's real catalogue.
+    },
+    "runcrate": {
+        "type": "openai", "api_key_env": "RUNCRATE_API_KEY",
+        "base_url": "https://api.runcrate.ai/v1",
+        "context_limit": 32768,
+        "models": [],
     },
     "minimax": {
         "type":       "openai",
@@ -590,6 +604,8 @@ def get_model_context_window(provider: str, model: str,
     # bare model name.  Without the second, every openrouter/* model fell
     # through to the provider-level 128000 default regardless of its real
     # window: too-late compaction on a 32k model, too-early on a 1M one.
+    if provider in ('requesty', 'runcrate'):
+        return 32768  # Conservative fallback, not a claimed gateway capability.
     candidates = [bare_model(model)]
     key = lookup_model_key(model)
     if key != candidates[0]:
@@ -686,6 +702,17 @@ def dynamic_cap_max_tokens(
     return min(configured, headroom)
 
 
+def configured_model_limits(config: dict, model: str) -> dict:
+    """User declarations override only this complete ID; remote fields may be absent."""
+    provider = detect_provider(model)
+    limits = {}
+    if provider in ('requesty', 'runcrate'):
+        from jjkingcode.core.gateway_models import cached_limits
+        limits = cached_limits(config.get('_authenticated_user_id', 'local'), provider,
+                               get_api_key(provider, config), bare_model(model))
+    return {**limits, **config.get('model_limits', {}).get(model, {})}
+
+
 def resolve_max_tokens(config: dict, provider: str, model: str,
                        base_url: str = "", api_key: str = "") -> int | None:
     """Return the effective max_tokens to use, auto-capping to the model's limit.
@@ -702,6 +729,13 @@ def resolve_max_tokens(config: dict, provider: str, model: str,
     requested = config.get("max_tokens")
     if not requested:
         return None  # let the caller use its own default
+
+    full_model = config.get('_budget_model') or config.get('model') or f'{provider}/{model}'
+    limits = configured_model_limits(config, full_model)
+    if limits.get('max_output_tokens'):
+        return min(requested, limits['max_output_tokens'])
+    if provider in ('requesty', 'runcrate'):
+        return min(requested, 4096)
 
     # 1. Known per-model limit
     bare = bare_model(model)
@@ -1233,7 +1267,7 @@ def _lease_anthropic_client(api_key: str, base_url: str):
             # True LRU: a hit moves the key to the end of insertion order.
             _CLIENT_CACHE[key] = _CLIENT_CACHE.pop(key)
         else:
-            client = _ant.Anthropic(api_key=api_key, base_url=base_url)
+            client = _ant.Anthropic(api_key=api_key, base_url=base_url, max_retries=0)
             _CLIENT_CACHE[key] = client
             evicted = _evict_idle_clients_locked(exclude_key=key)
         _CLIENT_LEASES[key] = _CLIENT_LEASES.get(key, 0) + 1
@@ -1273,7 +1307,7 @@ def _lease_openai_client(api_key: str, base_url: str):
             # True LRU: a hit moves the key to the end of insertion order.
             _CLIENT_CACHE[key] = _CLIENT_CACHE.pop(key)
         else:
-            client = _OpenAI(api_key=effective_key, base_url=base_url)
+            client = _OpenAI(api_key=effective_key, base_url=base_url, max_retries=0)
             _CLIENT_CACHE[key] = client
             evicted = _evict_idle_clients_locked(exclude_key=key)
         _CLIENT_LEASES[key] = _CLIENT_LEASES.get(key, 0) + 1
@@ -1414,6 +1448,7 @@ def _apply_anthropic_cache_control(kwargs: dict) -> dict:
     return out
 
 
+@accounted_adapter('anthropic')
 def stream_anthropic(
     api_key: str,
     model: str,
@@ -1438,7 +1473,7 @@ def stream_anthropic(
         "max_tokens": _mt,
         "system":     system,
         "messages":   messages_to_anthropic(messages),
-        "tools":      tool_schemas,
+        "tools":      [] if config.get('no_tools') else tool_schemas,
     }
     if config.get("thinking"):
         kwargs["thinking"] = {
@@ -1462,7 +1497,9 @@ def stream_anthropic(
             yielded    = False
 
             try:
+                config['_request_budget'].start(call_kwargs, cache=use_cache and attempt_idx == 0)
                 with client.messages.stream(**call_kwargs) as stream:
+                    config['_request_budget'].response_started = True
                     for event in stream:
                         etype = getattr(event, "type", None)
                         if etype == "content_block_delta":
@@ -1486,6 +1523,7 @@ def stream_anthropic(
                             })
 
                     cache_r, cache_w = _anthropic_cache_tokens(final.usage)
+                    config['_request_budget'].usage_received = True
                     yield AssistantTurn(
                         text, tool_calls,
                         final.usage.input_tokens,
@@ -1504,11 +1542,10 @@ def stream_anthropic(
                 # streamed text.
                 if (attempt_idx == 0 and len(attempts) > 1 and not yielded
                         and _is_cache_control_rejection(e)):
+                    config['_request_budget'].reject(e)
                     _cache_control_disabled.add(base_url)
                     from jjkingcode.common import logging_utils as _log
-                    _log.warn("prompt_cache_rejected",
-                              endpoint=base_url,
-                              error=str(e)[:200])
+                    _log.warn("prompt_cache_rejected")
                     continue
                 raise
     finally:
@@ -1543,6 +1580,7 @@ def _openai_cached_read_tokens(usage) -> int:
     return int(getattr(details, "cached_tokens", 0) or 0)
 
 
+@accounted_adapter('openai')
 def stream_openai_compat(
     api_key: str,
     base_url: str,
@@ -1650,13 +1688,21 @@ def stream_openai_compat(
         except Exception:
             pass
 
+    stream = None
     client = _lease_openai_client(api_key, base_url)
     try:
+        kwargs['stream_options'] = {'include_usage': True}
+        config['_request_budget'].start(kwargs, output_key='max_completion_tokens' if _prov == 'openai' else 'max_tokens')
         stream = client.chat.completions.create(**kwargs)
+        config['_request_budget'].response_started = True
+        finished = False
         for chunk in stream:
+            if chunk.choices and getattr(chunk.choices[0], 'finish_reason', None):
+                finished = True
             if not chunk.choices:
                 # usage-only chunk (some providers send this last)
                 if hasattr(chunk, "usage") and chunk.usage:
+                    config['_request_budget'].usage_received = True
                     in_tok  = chunk.usage.prompt_tokens
                     out_tok = chunk.usage.completion_tokens
                     cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
@@ -1738,6 +1784,7 @@ def stream_openai_compat(
 
             # Some providers include usage in the last chunk
             if hasattr(chunk, "usage") and chunk.usage:
+                config['_request_budget'].usage_received = True
                 in_tok  = chunk.usage.prompt_tokens  or in_tok
                 out_tok = chunk.usage.completion_tokens or out_tok
                 cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
@@ -1785,14 +1832,19 @@ def stream_openai_compat(
                 text += native_tool_buffer
                 yield TextChunk(native_tool_buffer)
 
+        if not finished:
+            from jjkingcode.core.inference import PartialResponseError
+            raise PartialResponseError('模型连接在结束标志之前关闭')
         yield AssistantTurn(
-            text, tool_calls, in_tok, out_tok, cache_read_tok, cache_write_tok,
+            text, tool_calls, max(0, in_tok - cache_read_tok), out_tok, cache_read_tok, cache_write_tok,
             reasoning_content=reasoning_text,
         )
     finally:
+        _close_quietly(stream)
         _release_openai_client(api_key, base_url)
 
 
+@accounted_adapter('ollama')
 def stream_ollama(
     base_url: str,
     model: str,
@@ -1837,6 +1889,7 @@ def stream_ollama(
             headers={"Content-Type": "application/json"}
         )
 
+    config['_request_budget'].start(payload, options=True)
     req = _make_request(payload)
 
     input_tokens = 0
@@ -1862,6 +1915,8 @@ def stream_ollama(
                 " Retrying in chat-only mode (no file editing, search, etc.).\033[0m"
             )
             payload.pop("tools", None)
+            config['_request_budget'].reject(e)
+            config['_request_budget'].start(payload, options=True)
             req = _make_request(payload)
             resp_cm = urllib.request.urlopen(req)
         elif e.code == 404:
@@ -1878,7 +1933,9 @@ def stream_ollama(
             f"Is it running? Start with: ollama serve\n  ({e})"
         ) from e
 
+    finished = False
     with resp_cm as resp:
+        config['_request_budget'].response_started = True
         for line in resp:
             if not line.strip(): continue
             try:
@@ -1887,6 +1944,9 @@ def stream_ollama(
                 continue
             
             if data.get("done"):
+                finished = True
+                config['_request_budget'].usage_received = all(
+                    type(data.get(key)) is int and data[key] >= 0 for key in ('prompt_eval_count', 'eval_count'))
                 try:
                     input_tokens = max(0, int(data.get("prompt_eval_count") or 0))
                 except (TypeError, ValueError):
@@ -1949,9 +2009,13 @@ def stream_ollama(
             text += native_tool_buffer
             yield TextChunk(native_tool_buffer)
 
+    if not finished:
+        from jjkingcode.core.inference import PartialResponseError
+        raise PartialResponseError('Ollama 连接在结束标志之前关闭')
     yield AssistantTurn(text, tool_calls, input_tokens, output_tokens, 0, 0)
 
 
+@accounted_adapter('litellm')
 def stream_litellm(
     api_key: str,
     model: str,
@@ -2007,40 +2071,47 @@ def stream_litellm(
         val = dynamic_cap_max_tokens(messages, system, kwargs.get("tools"), _ctx_window, val)
         kwargs["max_tokens"] = val
 
-    text         = ""
+    text = ""
     tool_buf: dict = {}
-    in_tok = out_tok = 0
+    in_tok = out_tok = cache_read_tok = 0
+    finished = False
 
+    kwargs['num_retries'] = 0
+    config['_request_budget'].start(kwargs)
     stream = litellm.completion(**kwargs)
-    for chunk in stream:
-        if not chunk.choices:
-            # Final usage-only chunk.
-            if hasattr(chunk, "usage") and chunk.usage:
-                in_tok  = chunk.usage.prompt_tokens or in_tok
+    config['_request_budget'].response_started = True
+    try:
+        for chunk in stream:
+            if chunk.choices and getattr(chunk.choices[0], 'finish_reason', None):
+                finished = True
+            if hasattr(chunk, 'usage') and chunk.usage:
+                config['_request_budget'].usage_received = True
+                in_tok = chunk.usage.prompt_tokens or in_tok
                 out_tok = chunk.usage.completion_tokens or out_tok
-            continue
-
-        delta = chunk.choices[0].delta
-        if getattr(delta, "content", None):
-            text += delta.content
-            yield TextChunk(delta.content)
-
-        if getattr(delta, "tool_calls", None):
-            for tc in delta.tool_calls:
-                idx = getattr(tc, "index", 0)
-                slot = tool_buf.setdefault(idx, {"id": "", "name": "", "args": ""})
-                if getattr(tc, "id", None):
-                    slot["id"] = tc.id
-                fn = getattr(tc, "function", None)
-                if fn:
-                    if getattr(fn, "name", None):
-                        slot["name"] += fn.name
-                    if getattr(fn, "arguments", None):
-                        slot["args"] += fn.arguments
-
-        if hasattr(chunk, "usage") and chunk.usage:
-            in_tok  = chunk.usage.prompt_tokens or in_tok
-            out_tok = chunk.usage.completion_tokens or out_tok
+                cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            if getattr(delta, 'content', None):
+                text += delta.content
+                yield TextChunk(delta.content)
+            if getattr(delta, 'tool_calls', None):
+                for tc in delta.tool_calls:
+                    idx = getattr(tc, 'index', 0)
+                    slot = tool_buf.setdefault(idx, {'id': '', 'name': '', 'args': ''})
+                    if getattr(tc, 'id', None):
+                        slot['id'] = tc.id
+                    fn = getattr(tc, 'function', None)
+                    if fn:
+                        if getattr(fn, 'name', None):
+                            slot['name'] += fn.name
+                        if getattr(fn, 'arguments', None):
+                            slot['args'] += fn.arguments
+    finally:
+        _close_quietly(stream)
+    if not finished:
+        from jjkingcode.core.inference import PartialResponseError
+        raise PartialResponseError('模型连接在结束标志之前关闭')
 
     tool_calls = []
     for idx in sorted(tool_buf):
@@ -2062,7 +2133,7 @@ def stream_litellm(
             {"id": v["id"] or f"call_{idx}", "name": v["name"], "input": inp}
         )
 
-    yield AssistantTurn(text, tool_calls, in_tok, out_tok)
+    yield AssistantTurn(text, tool_calls, max(0, in_tok - cache_read_tok), out_tok, cache_read_tok)
 
 
 def stream(
@@ -2083,10 +2154,13 @@ def stream(
     """
     from jjkingcode.common import logging_utils as _log
     from jjkingcode.core import circuit_breaker as _cb
+    from jjkingcode.tools.error_classifier import ProviderConfigurationError
 
     provider_name = detect_provider(model)
     model_name    = bare_model(model)
-    prov          = PROVIDERS.get(provider_name, PROVIDERS["openai"])
+    if provider_name not in PROVIDERS or not model_name:
+        raise ProviderConfigurationError('未知模型供应商前缀或缺少上游模型 ID')
+    prov          = PROVIDERS[provider_name]
     # OpenRouter: peel the optional "@provider[/quantization]" routing suffix
     # off the upstream model ID. Provider selection is a request-body element
     # (the `provider` object), never part of the model ID — see
@@ -2098,12 +2172,23 @@ def stream(
     # Downstream helpers get `model_name` with the provider prefix already
     # stripped and cannot re-derive the provider for multi-level IDs
     # (openrouter/, nim/, custom/), so pass it explicitly.
-    config        = {**config, "_provider_name": provider_name}
+    config        = {**config, "_provider_name": provider_name, "_budget_model": model}
     api_key       = get_api_key(provider_name, config)
     session_id    = config.get("_session_id", "default")
+    if provider_name in ('requesty', 'runcrate') and not api_key:
+        raise ProviderConfigurationError('请先配置所选网关的 API Key')
+    endpoint = prov.get('base_url') or ''
+    if provider_name == 'custom':
+        endpoint = config.get('custom_base_url') or os.environ.get('CUSTOM_BASE_URL', '')
+    elif provider_name == 'anthropic':
+        endpoint = config.get('anthropic_endpoint') or 'https://api.anthropic.com'
+    elif provider_name == 'ollama':
+        endpoint = os.environ.get('OLLAMA_BASE_URL') or config.get('ollama_base_url') or endpoint
+    if provider_name == 'custom' and not endpoint:
+        raise ProviderConfigurationError('custom provider requires a base_url')
 
     # ── Circuit breaker gate ───────────────────────────────────────────────
-    breaker = _cb.get_breaker(provider_name, config)
+    breaker = _cb.get_breaker(provider_name, config, endpoint=endpoint or '', api_key=api_key or '')
     if not breaker.allow_request():
         raise _cb.CircuitOpenError(
             f"Circuit breaker OPEN for provider '{provider_name}'. "
@@ -2157,11 +2242,19 @@ def stream(
                           cache_write_tokens=getattr(event, 'cache_write_tokens', 0))
             yield event
     except Exception as exc:
-        breaker.record_failure()
+        from jjkingcode.tools.error_classifier import classify
+        from jjkingcode.core.quota import QuotaExceeded
+        cerr = classify(exc)
+        if not isinstance(exc, (QuotaExceeded, InterruptedError)) and cerr.counts_for_circuit:
+            breaker.record_failure()
+        else:
+            breaker.release_probe()
         _log.error("api_call_error", session_id=session_id,
-                   provider=provider_name, model=model_name,
-                   error_type=type(exc).__name__, error=str(exc)[:200])
+                   provider=provider_name, category=cerr.category.value,
+                   error_type=type(exc).__name__)
         raise
+    finally:
+        breaker.release_probe()
 
 
 def list_ollama_models(base_url: str) -> list[str]:

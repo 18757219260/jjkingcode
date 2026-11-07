@@ -47,6 +47,14 @@ describe('ordered public chat projection', () => {
     expect(view.toolCalls.map((item) => item.status)).toEqual(['done', 'running']);
     expect(view.toolCalls[0].run_id).toBe('run-1');
   });
+  it('distinguishes failed execution from a permitted tool operation', () => {
+    let view = initial();
+    view = receiveEvent(view, frame('tool_start', { name: 'Bash', tool_call_id: 'failed', inputs: {}, skill_name: null }, 1));
+    view = receiveEvent(view, frame('tool_end', { name: 'Bash', tool_call_id: 'failed', result: 'exit 7', permitted: true,
+      status: 'error', error_code: 'process_failed' }, 2));
+    expect(view.toolCalls[0].status).toBe('error');
+  });
+
   it('does not clear a new approval when an old resolution arrives', () => {
     let view = initial();
     view = receiveEvent(view, frame('permission_request', { session_id: 'session-1', run_id: 'run-1', request_id: 'old', description: 'old' }, 1));

@@ -1,14 +1,19 @@
 # 数据结构与必填规则
 
-`schema.py` 是类型定义的唯一来源；本页解释字段语义与录入要求。
+`schema.py` 是类型定义的唯一代码依据；本文档说明字段语义、必填属性与录入规范。
 
-- 【必】正式归档需明确，可沿用已确认上下文。
-- 【选】非必填，说到才记录；分组可以省略，列表可以为空。
-- 【条必】创建该类明细时需指明的类别，不要求用户创建整套明细。
-- 【自】系统维护，不向农户追问。
-- 【算】从事实计算的只读视图，不是另一份可独立修改的事实。
+## 标记说明
+- **【必】**：正式归档必填字段；可沿用已确认的上下文。
+- **【选】**：可选录入字段；仅在用户明确提及时记录，未提及则缺省为 null 或空数组。
+- **【条必】**：创建该项事件时必须指明的作业类型。
+- **【自】**：系统维护的唯一标识与元数据，**禁止向用户追问**。
+- **【算】**：从事实计算得出的只读视图，仅供核对展示。
 
-地块、作物、作季归属不明确时，仍能确认保存为独立待归属记录；通过 `record_id` 继续完善后归档。任何缺失都不能靠“明确未知地块/作季”虚构正式关联。
+地块、作物、作季归属不明确时，统一保存为独立待归属记录（`assignment_state="unassigned"`），后续补齐信息后再行归档。
+
+---
+
+## 1. 核心档案结构 (AgriRecord)
 
 ```text
 AgriRecord
@@ -18,15 +23,15 @@ AgriRecord
 │  ├─ field_location 行政位置/口述地点【选】
 │  └─ area_mu 面积，亩【选】
 ├─ season_info
-│  ├─ season_id【自，正式归档需明确关联】
-│  ├─ season_label 作季名称【选，归属需明确】
+│  ├─ season_id【自】
+│  ├─ season_label 作季名称【选】
 │  ├─ crop_type rice/wheat【必】
 │  ├─ wheat_type winter/spring【选】
 │  ├─ crop_year 收获年【选】
 │  ├─ season_role 早稻/中稻/晚稻等【选】
 │  ├─ cropping_system 单季稻/双季稻/稻麦轮作等【选】
 │  ├─ variety_name 品种【选】
-│  └─ parent_season_id 关联前季，如再生稻头季【选】
+│  └─ parent_season_id 关联前季【选】
 ├─ tillage_info【选】
 │  ├─ previous_crop 前茬【选】
 │  ├─ straw_management 秸秆处理【选】
@@ -52,7 +57,7 @@ AgriRecord
 │  └─ base_seedlings_wan_per_mu 基本苗，万株/亩【选】
 ├─ fertilization_records[]【选，继承EventCommon】
 │  ├─ period 施肥时期/用途【选】
-│  ├─ fertilizer_name 肥料名称【选，缺失可优先提示】
+│  ├─ fertilizer_name 肥料名称【选】
 │  ├─ quantity 实物用量，Measurement【选】
 │  ├─ application_method 施肥方式【选】
 │  └─ npk_ratio N-P₂O₅-K₂O百分比【选】
@@ -78,85 +83,89 @@ AgriRecord
 │  ├─ observation 巡田见闻【选】
 │  └─ issue_type 问题类别【选】
 ├─ phenology_records[]【选，继承EventCommon】
-│  └─ stage 生育阶段【条必】
-├─ harvest_records[]【选，继承EventCommon，支持分批收获】
+│  └─ stage 标准生育阶段【选】
+├─ harvest_records[]【选，继承EventCommon】
 │  ├─ harvest_method 收获方式【选】
 │  ├─ quantity 收获总量或亩产，Measurement【选】
 │  ├─ harvested_area_mu 本次收获面积【选】
 │  └─ moisture_content_pct 含水量%【选】
-├─ economics_info【选，始终接收用户提供的事实】
+├─ economics_info【选】
 │  ├─ cost_records[]【选，继承EventCommon】
-│  │  ├─ category 费用类别【选，可待分类】
+│  │  ├─ category 费用类别【选】
 │  │  ├─ amount 金额，Measurement【选】
 │  │  └─ related_event_id 对应作业【选】
 │  └─ sales_records[]【选，继承EventCommon】
 │     ├─ quantity 销售数量，Measurement【选】
-│     ├─ unit_price 单价，Measurement【选，单位可为元/斤或元/kg】
+│     ├─ unit_price 单价，Measurement【选】
 │     └─ reported_revenue 报告收入，Measurement【选】
 ├─ extensions【选】
-│  ├─ soil_info【选】
-│  │  ├─ texture 土质【选】
-│  │  ├─ soil_test_available 是否测土【选】
-│  │  ├─ organic_matter_g_per_kg 有机质【选】
-│  │  ├─ available_n_mg_per_kg 碱解氮【选】
-│  │  ├─ available_p_mg_per_kg 有效磷【选】
-│  │  ├─ available_k_mg_per_kg 速效钾【选】
-│  │  ├─ ph【选】
-│  │  ├─ bulk_density_g_per_cm3 容重【选】
-│  │  └─ data_source 来源【选】
-│  ├─ gis_ref 空间资料引用【选】
-│  └─ weather_ref 天气资料引用【选】
-├─ notes[] 其他事实【选】
+│  ├─ soil_info 土壤测土数据【选】
+│  ├─ gis_ref 空间数据引用【选】
+│  └─ weather_ref 气象数据引用【选】
+├─ notes[] 其他事实备注【选】
 └─ metadata【自】
-   ├─ record_id/schema_version/user_id/created_at/updated_at/version
+   ├─ record_id / created_at / updated_at / version
    ├─ assignment_state assigned/unassigned
-   ├─ completeness complete/incomplete（本次记录，不代表全季已调查完）
-   ├─ field_meta 字段状态、原述、精度、推导依据
-   └─ sources[] 文本、转写、附件、结构化来源
-      ├─ id/kind/raw
-      ├─ field/attachment_id
-      ├─ page/sheet/cell_range/start_seconds/end_seconds
-      └─ processor/reviewed
+   ├─ field_meta 字段状态与元数据字典
+   └─ sources[] 数据来源追溯
 ```
 
-## 共用结构
+---
 
+## 2. 通用子结构定义
+
+### EventCommon（事件公用字段）
 ```text
 EventCommon
 ├─ event_id【自】稳定事件标识
-├─ date【选】明确的YYYY-MM-DD
-├─ date_raw【选】时间原述
-├─ end_date【选】持续操作的结束日
-├─ growth_stage【选】报告的作业时生育期
-├─ notes【选】
-└─ source_ids[]【自】
-
-Measurement
-├─ raw【自/选】原始表达
-├─ value【选】能确认的数值
-├─ unit【选】kg/斤/g/mL/L/袋/元/元每斤等
-└─ basis【选】per_mu/total/unknown
+├─ date【选】公历日期 (YYYY-MM-DD)
+├─ date_raw【选】时间原述（如“前天傍晚”）
+├─ end_date【选】持续作业结束日
+├─ growth_stage【选】作业时伴随的物候阶段
+├─ notes【选】备注
+└─ source_ids[]【自】关联数据源
 ```
 
-标准化量与N-P₂O₅-K₂O折纯量位于预览的 `calculated` 只读视图。原始用量与基准是唯一事实，面积或配比更新后重新计算。仅体积剂量没有密度时不转质量；田面水层高度不等同于灌水投入量。育秧用种按苗床面积还是对应大田面积不明时，保留 `seed_quantity_scope=unknown`。
+### 日期原述规范
+- **建植节点**：育秧落谷、大田直播、移栽日期原述保存在对应路径的 `field_meta.raw`（如 `field_meta["sowing_info.nursery_sowing_date"].raw="5月中旬"`）；公历转换在精度明确时填入，不明确时标准日期保持 `null`。
+- **作业事件**：时间原述统一存入其 `date_raw`。
 
-通过 `record` 的业务列表录入时直接使用上述字段。通过独立 `events` 数组提交增量时，额外使用 `category=tillage|fertilization|irrigation|protection|observation|phenology|harvest|cost|sale`、`intent=add|supplement|correct` 与可选 `target_event_id`。费用增量用 `cost_category` 表示“机收/种子”等费用类别，避免与传输字段 `category=cost` 冲突；保存到 `cost_records[]` 时仍为业务字段 `category`，不是两份事实。
+### Measurement（度量计量结构）
+```text
+Measurement
+├─ raw【选】原始口述文本（如“40斤”、“两瓶半”）
+├─ value【选】解析出的数值（如 40.0）
+├─ unit【选】计量单位（kg/斤/g/mL/L/袋/瓶/元等）
+└─ basis【选】口径基准（per_mu 每亩 / total 总量 / unknown 未知）
+```
 
-## 输入与字段状态
+---
 
-`data` 可以是业务记录对象，也可以是包含 `record`、`events`、`field_meta`、`sources`、`raw_inputs` 的载荷；各项按需提供，`record` 省略时视为空对象。类型不符或未知字段会被拒绝，不会静默删除。
+## 3. 核心护栏与提交规范
 
-`field_meta` 的每项包含 `state=known|unknown|unrecorded|not_implemented`，可附 `raw`、`precision`、`source`、`reference_date`、`value`、`basis`。记录字段使用其业务路径；事件字段的持久路径为 `events["事件标识"].字段`，事件标识按 JSON 字符串转义，例如 `events["施肥.1"].quantity`。
+### 度量护栏
+- **原话优先**：度量字段以用户的原始陈述为权威依据；亩用量换算与养分折纯仅在预览的 `calculated` 只读视图中生成。
+- **单位保持**：液体药剂保留实物单位（如 mL/L）；育秧面积口径明确时标为 `seed_quantity_scope="nursery"`，大田直播标为 `"main_field"`，其余保持 `"unknown"`。
+- **单价隔离**：费用金额（`cost_records.amount`）与销售总收入（`sales_records.reported_revenue`）仅记录总额，**严禁填入元/斤等单价**。
+- **近似标识**：原述含“约/大概/左右”时，候选数值填入 `value`，并在对应路径标注 `field_meta.precision="approximate"`。
 
-输入 `events[0].quantity` 仅指本轮独立 `events` 数组的第一项；通过业务列表提交时，使用如 `fertilization_records[0].quantity` 的路径。输入位置在事件去重或合并前绑定到 `event_id`。追问返回稳定 `field` 与 `event_id`，后续补充据此指向同一事件。
+### 增量提交载荷 (Data Payload)
+提交给 `AgriPreview` 的载荷由以下部分按需组合：
+- `record`：地块与作季基本信息；
+- `events`：增量事件数组，包含 `category` 与 `intent`（`add`/`supplement`/`correct`）；
+- `raw_inputs`：农户原始发言文本列表。
 
-同一作季、待归属记录和未保存预览会继承字段状态；本轮明确更新覆盖对应字段，已知事实补齐后更新为 known，明确清空后为 unknown。状态不依赖展示顺序，也不因其他事件被过滤而转移。
+### 字段路径定位
+- **新增项**：使用当前数组下标（如 `events[0].quantity`）。
+- **已有项**：使用稳定持久化标识（如 `events["施肥.1"].quantity`）。
+- **状态留存**：用户声明遗忘或不确定时标记 `state="unknown"`，后续会话继承该状态。
 
-肥料名称、实物量、时期和来源均按事实保存，不用名称关键词推断品类或安全剂量。预览中的核对提示来自可核验的冲突或转换依据；没有提示不代表已经作出农艺安全评估。
+---
 
-## 生育期词表
+## 4. 生育阶段词表 (phenology_records.stage)
 
-- 水稻：出苗、三叶、移栽返青、分蘖、拔节、孕穗、破口、始穗、齐穗、扬花、灌浆、成熟。
-- 小麦：出苗、三叶、分蘖、越冬、返青、起身、拔节、孕穗、抽穗、扬花、灌浆、成熟。
+物候记录仅采集田间巡查见闻；**播种、移栽、收获已由专有字段承载，不在此重复建项**：
+- **水稻**：出苗、三叶、移栽返青、分蘖、拔节、孕穗、破口、始穗、齐穗、扬花、灌浆、成熟。
+- **小麦**：出苗、三叶、分蘖、越冬、返青、起身、拔节、孕穗、抽穗、扬花、灌浆、成熟。
 
-允许保留更细的原述阶段。播种、移栽和收获已有对应事实字段，不再重复填阶段日期。生育期观测只保存实测/报告内容，模型预测不是农户事实。
+**硬护栏**：`stage` 仅录入与上述词表完全一致的标准节点；表述模糊或超出词表时，标准值设为 `stage=null`，原话完整存入 `field_meta.raw`，**严禁猜测为近似阶段**。

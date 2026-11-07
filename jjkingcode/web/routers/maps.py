@@ -80,6 +80,13 @@ def search_places(sid: SessionId, body: MapSearchRequest, request: Request, resp
     return request.app.state.gis.search.search(uid, sid, body)
 
 
+@router.get("/api/map-search/{sid}/suggest")
+def search_suggest(sid: SessionId, q: str = "", request: Request = None, uid: int = Depends(require_user)):
+    owned_chat(sid, uid, request)
+    results = request.app.state.gis.search.suggest(q)
+    return {"results": results}
+
+
 @router.post("/api/map-imports/{sid}", response_model=VectorImportResult)
 def import_vectors(sid: SessionId, body: VectorImportRequest, request: Request, uid: int = Depends(require_user)):
     owned_chat(sid, uid, request)

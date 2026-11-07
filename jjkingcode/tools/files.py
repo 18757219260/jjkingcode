@@ -236,6 +236,7 @@ def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> 
 
 def understand_image(data: bytes, config: dict) -> dict:
     import base64
+    import json
     import os
     from openai import OpenAI
     from jjkingcode.common.media import MediaError
@@ -249,9 +250,24 @@ def understand_image(data: bytes, config: dict) -> dict:
                    "数量或确定诊断。仅返回待人工核对的文字，不调用工具。")
     messages = messages_to_openai([{"role": "user", "content": instruction,
                                    "images": [base64.b64encode(png).decode("ascii")]}])
+    from jjkingcode.core import quota
+    import uuid
+    vision_config = {**config, '_budget_run_id': config.get('_budget_run_id') or uuid.uuid4().hex}
+    attempt = None
+    responded = False
     try:
+        # Include the transmitted image bytes conservatively in admission.
+        estimate = max(1, len(json.dumps(messages, ensure_ascii=False)) // 2)
+        attempt = quota.reserve_attempt(vision_config, 'zhipu/glm-4v-flash', estimate, 2048)
         with OpenAI(api_key=key, base_url="https://open.bigmodel.cn/api/paas/v4/", timeout=60, max_retries=0) as client:
-            response = client.chat.completions.create(model="glm-4v-flash", messages=messages, max_tokens=2048, stream=False)
+            response = client.chat.completions.create(model="glm-4v-flash", messages=messages, max_tokens=attempt.max_tokens, stream=False)
+        responded = True
+        usage = response.usage
+        if usage is not None:
+            attempt.settle(usage.prompt_tokens, usage.completion_tokens)
+        else:
+            attempt.abandon()
+        attempt = None
         choice = response.choices[0]
         if choice.message.tool_calls:
             raise MediaError("图片识别请求了工具，已拒绝", code="invalid_cloud_output", status=502)
@@ -260,9 +276,14 @@ def understand_image(data: bytes, config: dict) -> dict:
         text = choice.message.content
         if not isinstance(text, str) or not text.strip() or len(text) > 32 * 1024:
             raise MediaError("图片识别未返回有效完整文字", code="invalid_cloud_output", status=502)
+    except quota.QuotaExceeded as exc:
+        raise MediaError(exc.reason, code='budget_exceeded', status=409) from None
     except MediaError:
         raise
     except Exception as exc:
+        if attempt is not None:
+            status = getattr(exc, 'status_code', None)
+            attempt.abandon(rejected=not responded and type(status) is int and 400 <= status < 500)
         name = type(exc).__name__
         if name in {"APITimeoutError", "ConnectTimeout", "ReadTimeout"}:
             raise MediaError("云端识别连接超时；原附件已保留，不会自动重试", code="cloud_timeout", status=504) from exc
@@ -1103,7 +1124,10 @@ def _summarize_chunk_via_llm(text: str, focus: str, config: dict,
                 if len(ev.text) > remaining:
                     break
     except Exception as e:
-        return f"[chunk-summarize error: {type(e).__name__}: {str(e)[:200]}]"
+        from jjkingcode.core.quota import QuotaExceeded
+        if isinstance(e, (QuotaExceeded, InterruptedError)):
+            raise
+        return f"[chunk-summarize error: {type(e).__name__}]"
     return "".join(out).strip() or "[chunk-summarize: empty response]"
 
 

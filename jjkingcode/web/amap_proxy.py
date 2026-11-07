@@ -50,7 +50,9 @@ def amap_target(job):
 
 
 def validate_amap(data, content_type, security_key):
-    if not isinstance(data, bytes) or not 0 < len(data) <= AMAP_MAX_BYTES or content_type.split(";", 1)[0].strip().lower() not in {"application/json", "text/json"}:
+    mime = content_type.split(";", 1)[0].strip().lower()
+    allowed_mimes = {"application/json", "text/json", "application/octet-stream", "text/plain", "application/javascript", "text/javascript"}
+    if not isinstance(data, bytes) or not 0 < len(data) <= AMAP_MAX_BYTES or mime not in allowed_mimes:
         raise MediaError("高德SDK代理只接受128KiB以内的JSON数据，不执行上游脚本", code="gis_amap_response", status=502)
     try:
         value = json.loads(data.decode("utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))

@@ -187,6 +187,8 @@ def _skill_tool(params: dict, config: dict) -> str:
 
     # Run inline via agent and collect text output
     from jjkingcode.core import agent as _agent
+    from jjkingcode.core.quota import QuotaExceeded
+    from jjkingcode.tools.registry import ToolOutcome
     from jjkingcode.core.providers import TextChunk
     system_prompt = config.get("_system_prompt", "")
 
@@ -208,14 +210,22 @@ def _skill_tool(params: dict, config: dict) -> str:
     try:
         for event in _agent.run(message, sub_state, sub_config, system_prompt,
                                 depth=sub_config["_depth"], cancel_check=config.get("_cancel_check")):
+            if isinstance(event, _agent.QuotaPause):
+                raise QuotaExceeded(event.reason, key=event.key, scope=event.scope, unit=event.unit, limit=event.limit)
+            if isinstance(event, _agent.RunFailure):
+                return ToolOutcome(event.reason, 'error', event.category)
             if isinstance(event, TextChunk):
                 streamed.append(event.text)
             elif nested_handler and isinstance(event, (_agent.PermissionRequest, _agent.ToolStart, _agent.ToolEnd)):
                 nested_handler(event)
+    except QuotaExceeded:
+        raise
     except Exception as e:
-        return f"Skill execution error: {e}"
+        return ToolOutcome(f"Skill execution error: {type(e).__name__}", 'error', 'skill_failed')
 
     control = sub_config.get("_turn_control")
+    if isinstance(control, runtime.TurnControl) and control.stop_event is not None:
+        return ToolOutcome(control.stop_event.reason, 'error', 'nested_run_stopped')
     if isinstance(control, runtime.TurnControl) and control.interaction is not None:
         return json.dumps({"interaction_id": control.interaction["interaction_id"],
                            "status": "pending", "await_input": True}, ensure_ascii=False)

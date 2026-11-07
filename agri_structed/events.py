@@ -8,10 +8,10 @@ import uuid
 
 from pydantic import ValidationError
 
-from .field_state import bind_event_fields, event_path, field_path, path_parts
+from .field_state import bind_event_fields, bind_field_paths, event_path, field_value, indexed_path, parent_paths
 from .schema import (CostItem, FertilizationItem, HarvestItem, PhenologyItem,
                      ProtectionItem, SalesItem, ScoutingItem, TillageOperation, WaterItem)
-from .validation import RecordError, meaningful, normalize_dates
+from .validation import RecordError, meaningful, normalize_dates, resolve_field_issues, validate_fact_model
 
 
 SECTIONS = {
@@ -31,72 +31,49 @@ CONTROLS = {"category", "intent", "target_event_id"}
 
 
 def events_from_record(record: dict, field_meta: dict | None = None) -> list[dict]:
-    result = []
+    result, references = [], {}
     for category, parts in SECTIONS.items():
-        rows = record
-        for part in parts:
-            if not isinstance(rows, dict):
-                raise RecordError("农事分组必须是对象", code="invalid_events")
-            if part not in rows:
-                rows = []
-                break
-            rows = rows[part]
+        rows = field_value(record, indexed_path(parts), [])
         if not isinstance(rows, list):
             raise RecordError("农事明细必须是对象数组", code="invalid_events")
-        if isinstance(rows, list):
-            for index, row in enumerate(rows):
-                if not isinstance(row, dict):
-                    raise RecordError("农事明细必须是对象数组", code="invalid_events")
-                event = copy.deepcopy(row)
-                if event.get("event_id") is None:
-                    event["event_id"] = str(uuid.uuid4())
-                if not isinstance(event["event_id"], str) or not event["event_id"].strip():
-                    raise RecordError("事件标识必须是非空文本", code="invalid_events")
-                if field_meta is not None:
-                    prefix = tuple(("field", part) for part in parts)
-                    for path, info in list(field_meta.items()):
-                        tokens = path_parts(path)
-                        if tokens[:len(prefix)] != prefix or len(tokens) <= len(prefix):
-                            continue
-                        position = tokens[len(prefix)]
-                        if position not in {("index", index), ("event", event["event_id"])}:
-                            continue
-                        target = field_path((("field", "events"), ("event", event["event_id"]), *tokens[len(prefix) + 1:]))
-                        if target in field_meta and field_meta[target] != info:
-                            raise RecordError("同一字段的状态存在冲突")
-                        field_meta.pop(path)
-                        field_meta[target] = copy.deepcopy(info)
-                if category == "cost" and "category" in event:
-                    event["cost_category"] = event.pop("category")
-                result.append({**event, "category": category})
+        prefix = tuple(("field", part) for part in parts)
+        for index, row in enumerate(rows):
+            if not isinstance(row, dict):
+                raise RecordError("农事明细必须是对象数组", code="invalid_events")
+            event = copy.deepcopy(row)
+            if event.get("event_id") is None:
+                event["event_id"] = str(uuid.uuid4())
+            if not isinstance(event["event_id"], str) or not event["event_id"].strip():
+                raise RecordError("事件标识必须是非空文本", code="invalid_events")
+            if field_meta is not None:
+                references[(*prefix, ("index", index))] = event["event_id"]
+                references[(*prefix, ("event", event["event_id"]))] = event["event_id"]
+            if category == "cost" and "category" in event:
+                event["cost_category"] = event.pop("category")
+            result.append({**event, "category": category})
     if field_meta is not None:
-        prefixes = [tuple(("field", part) for part in parts) for parts in SECTIONS.values()]
-        for path in field_meta:
-            tokens = path_parts(path)
-            if any(tokens[:len(prefix)] == prefix and len(tokens) > len(prefix)
-                   and tokens[len(prefix)][0] in {"index", "event"} for prefix in prefixes):
-                raise RecordError("字段状态引用的输入事件不存在", code="invalid_events")
+        roots = {tuple(("field", part) for part in parts) for parts in SECTIONS.values()}
+        try:
+            bound = bind_field_paths(field_meta, references, roots)
+        except ValueError as exc:
+            raise RecordError(str(exc), code="invalid_events") from exc
+        field_meta.clear()
+        field_meta.update(bound)
     return result
 
 
 def without_events(record: dict) -> dict:
     result = copy.deepcopy(record)
     for parts in SECTIONS.values():
-        parent = result
-        for part in parts[:-1]:
-            if part not in parent:
-                parent = None
-                break
-            parent = parent[part]
-            if not isinstance(parent, dict):
-                raise RecordError("农事分组必须是对象", code="invalid_events")
-        if parent is not None:
-            parent.pop(parts[-1], None)
+        parent = field_value(result, indexed_path(parts[:-1]), {}) if len(parts) > 1 else result
+        if not isinstance(parent, dict):
+            raise RecordError("农事分组必须是对象", code="invalid_events")
+        parent.pop(parts[-1], None)
     return result
 
 
 def normalize_events(value, field_meta: dict, *, default_year=None,
-                     crop_type=None, wheat_type=None, index_offset=0, inherited_meta=None) -> list[dict]:
+                     crop_type=None, wheat_type=None, index_offset=0, inherited_meta=None, tolerant=False) -> list[dict]:
     if not isinstance(value, list):
         raise RecordError("农事事件必须是数组", code="invalid_events")
     converted = []
@@ -133,31 +110,37 @@ def normalize_events(value, field_meta: dict, *, default_year=None,
         current_meta = bind_event_fields(field_meta, converted[index_offset:])
         field_meta.clear()
         field_meta.update(copy.deepcopy(inherited_meta or {}))
+        field_meta.update(current_meta)
         for event, control in zip(converted, controls):
             for key, value in event.items():
-                if value is None or not (key == "date" or key.endswith("_date")):
-                    continue
                 path = event_path(event["event_id"], key)
-                previous = field_meta.get(path, {})
-                if path not in current_meta and (control["intent"] == "correct" or value not in (previous.get("value"), previous.get("raw"))):
-                    field_meta.pop(path, None)
-        field_meta.update(current_meta)
+                if value is None and control["intent"] == "correct":
+                    for previous in list(field_meta):
+                        if path in parent_paths(previous):
+                            field_meta.pop(previous)
+                    field_meta[path] = {"state": "unknown", "raw": "用户明确清空", "source": "farmer_reported", "value": None}
+                elif value is not None and (key == "date" or key.endswith("_date")):
+                    previous = field_meta.get(path, {})
+                    if path not in current_meta and (control["intent"] == "correct" or value not in (previous.get("value"), previous.get("raw"))):
+                        field_meta.pop(path, None)
         normalized = normalize_dates({"season_info": {"crop_type": crop_type, "wheat_type": wheat_type}, "events": converted},
-                                     field_meta, year=default_year)["events"]
+                                     field_meta, year=default_year, tolerant=tolerant)["events"]
         result = []
         for event, control in zip(normalized, controls):
             model = MODELS[control["category"]]
-            # 修改是局部补丁，类型约束在与原事件合并后完整检查。
-            if control["intent"] != "add":
-                extras = set(event) - set(model.model_fields)
-                if extras:
-                    raise ValueError("修改含未知字段：" + ",".join(sorted(extras)))
-                required = {name: "待核实" for name, field in model.model_fields.items() if field.is_required() and name not in event}
-                checked = model.model_validate({**required, **event}).model_dump(mode="json", exclude_unset=True)
-                for key in required:
-                    checked.pop(key, None)
-            else:
-                checked = model.model_validate(event).model_dump(mode="json", exclude_unset=True)
+            # 局部补丁只补齐缺失的必需项；合并原事件后执行完整校验。
+            required = {name: "待核实" for name, field in model.model_fields.items()
+                        if control["intent"] != "add" and field.is_required() and name not in event}
+            checked = validate_fact_model(model, {**required, **event}, field_meta,
+                                          path=event_path(event["event_id"]), tolerant=tolerant, context={"crop_type": crop_type})
+            for key in required:
+                checked.pop(key, None)
+            resolve_field_issues(checked, field_meta, event_path(event["event_id"]))
+            if control["category"] == "phenology" and checked.get("stage") is not None:
+                path = event_path(event["event_id"], "stage")
+                if path not in current_meta:
+                    field_meta[path] = {**field_meta.get(path, {}), "state": "known", "raw": checked["stage"],
+                                        "value": checked["stage"], "source": "farmer_reported"}
             if control["category"] == "cost" and "category" in checked:
                 checked["cost_category"] = checked.pop("category")
             result.append({**checked, **control})

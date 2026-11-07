@@ -318,3 +318,33 @@ def test_original_chunk_manifest_must_match_chunk_count(upload_app):
         "kind": "data", "chunk_hashes": ["0" * 64]})
     assert response.status_code == 400
     assert client.get("/api/uploads").json()["uploads"] == []
+
+
+def test_duplicate_upload_deduplication(upload_app):
+    client, _, _, _, sid, headers = upload_app
+    content = b'{"type":"FeatureCollection","features":[]}'
+    sha256 = hashlib.sha256(content).hexdigest()
+
+    # First upload
+    intent1, _ = create(client, sid, headers, content, name="field.geojson", mime="application/geo+json", kind="data", sha256=sha256)
+    send_all(client, intent1, content, headers)
+    result1 = finish(client, intent1["id"], headers)
+    assert result1.status_code == 200
+    asset1 = result1.json()["asset"]
+    assert asset1["sha256"] == sha256
+
+    # Second upload with same name and sha256 should deduplicate instantly
+    req2 = {"session_id": sid, "request_key": uuid.uuid4().hex, "filename": "field.geojson", "content_type": "application/geo+json",
+            "size_bytes": len(content), "kind": "data", "sha256": sha256}
+    resp2 = client.post("/api/uploads", json=req2, headers=headers)
+    assert resp2.status_code == 200
+    data2 = resp2.json()
+    assert data2["intent"]["status"] == "completed"
+    assert data2["asset"]["id"] == asset1["id"]
+
+    # Verify no duplicate assets in data_assets list
+    assets_resp = client.get(f"/api/data-assets?session_id={sid}", headers=headers)
+    assert assets_resp.status_code == 200
+    matching = [a for a in assets_resp.json()["assets"] if a["filename"] == "field.geojson"]
+    assert len(matching) == 1
+

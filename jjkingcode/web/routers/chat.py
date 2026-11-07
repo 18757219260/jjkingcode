@@ -16,6 +16,7 @@ from jjkingcode.common.media import MediaError
 from jjkingcode.web.api import create_chat_session, get_available_models
 from jjkingcode.web.asgi_bridge import ChatSessionBridge
 from jjkingcode.web.protocol import (
+    GatewayCatalogue, GatewayRefreshRequest,
     CLIENT_COMMAND, ClientSubscribeCmd, FileReference, Identifier, MapContextRef, PublicModel, RequestKey,
 )
 from jjkingcode.web.security import (
@@ -151,7 +152,17 @@ def patch_config(body: ConfigUpdateReq, request: Request, uid: int = Depends(req
 
 @router.get("/api/models")
 def get_models(uid: int = Depends(require_user)):
-    return {"providers": get_available_models()}
+    return {"providers": get_available_models(user_id=uid)}
+
+
+@router.post('/api/models/refresh')
+def refresh_models(body: GatewayRefreshRequest, request: Request, uid: int = Depends(require_user)):
+    from jjkingcode.core.gateway_models import refresh
+    chat = owned_chat(body.session_id, uid, request)
+    try:
+        return GatewayCatalogue.model_validate(refresh(uid, body.provider, dict(chat.config))).model_dump(mode='json')
+    except MediaError as exc:
+        raise HTTPException(exc.status, exc.message) from None
 
 
 @router.websocket("/ws")

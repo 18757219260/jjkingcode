@@ -49,7 +49,7 @@ let recording: { recorder: MediaRecorder; stream: MediaStream; sid: string; iden
   chunks: Blob[]; bytes: number; cancelled: boolean; release: () => void; timer: ReturnType<typeof setTimeout> } | null = null;
 
 export function referenceReady(info: AttachmentInfo): boolean {
-  if (info.content_type.startsWith('image/') && info.metadata.review_required !== true) return true;
+  if ((info.content_type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(info.filename)) && info.metadata.review_required !== true) return true;
   return typeof info.text === 'string' && !!info.text.trim() && ['text_extracted', 'extracted', 'transcript_reviewed'].includes(info.status)
     && (info.metadata.review_required !== true || info.status === 'transcript_reviewed');
 }
@@ -112,7 +112,7 @@ export const useMediaStore = create<State>((set, get) => ({
     const previous = media(sid).attachments.find((value) => value.id === attachment.id);
     if (previous && (previous.text !== attachment.text || previous.status !== attachment.status)) unselect(sid, attachment.id);
     remember(sid, attachment);
-    if (!previous && attachment.content_type.startsWith('image/')) {
+    if (!previous && (attachment.content_type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(attachment.filename) || referenceReady(attachment))) {
       select(sid, attachment.id);
     }
   },
@@ -142,7 +142,12 @@ export const useMediaStore = create<State>((set, get) => ({
         method: 'POST', signal: controller.signal, body: JSON.stringify({ session_id: sid, filename: file.name,
           content_type: contentType, data_base64: btoa(binary) }),
       });
-      if (identity === useChatStore.getState().identityVersion) remember(sid, result.attachment);
+      if (identity === useChatStore.getState().identityVersion) {
+        remember(sid, result.attachment);
+        if (result.attachment.content_type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(result.attachment.filename) || referenceReady(result.attachment)) {
+          select(sid, result.attachment.id);
+        }
+      }
     } catch (cause) {
       if (identity === useChatStore.getState().identityVersion) patch(sid, (value) => ({ ...value, error: cause instanceof Error ? cause.message : '上传失败。' }));
     } finally {

@@ -30,11 +30,8 @@ describe('media consent UI parity', () => {
   it('lets the production composer explicitly reference a reviewed document with a single upload control', () => {
     const info = { ...seed('document'), text: '已核对的文档原文', status: 'text_extracted' };
     useMediaStore.getState().acceptUploaded('s', info, useChatStore.getState().identityVersion);
+    useMediaStore.getState().selectAttachment('s', info.id);
     render(<ChatInputArea />);
-
-    expect(screen.queryByRole('button', { name: '移除附件：fixture.pdf' })).toBeNull();
-    fireEvent.click(screen.getByText(/附件校对与引用/));
-    fireEvent.click(screen.getByRole('button', { name: '引用到聊天' }));
 
     expect(screen.getByRole('button', { name: '移除附件：fixture.pdf' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '发送' }).hasAttribute('disabled')).toBe(false);

@@ -12,13 +12,15 @@ export type ArtifactRecord = { "id": string; "run_id": string; "session_id": str
 
 export type ArtifactVizFile = { "type": "artifact"; "asset_id": string; "sha256": string };
 
-export type Basemap = { "provider": "none" | "tianditu-vector" | "tianditu-imagery" | "amap-vector" | "amap-imagery" | "osm" | "esri-imagery" };
+export type Basemap = { "provider": "none" | "amap-vector" | "amap-imagery" | "osm" | "tianditu-vector" | "tianditu-imagery" | "mapbox-imagery" | "google-imagery" | "esri-imagery" };
 
 export type BrowserDocument = { "name": string; "text": (string | null); "truncated": boolean; "reason": string; "sha256": (string | null) };
 
 export type BrowserEntry = { "name": string; "path": string; "kind": "directory" | "file"; "size_bytes": (number | null); "source": "folder" | "input" | "run" | "artifact" | "history" | "upload" | "attachment"; "content_type": string; "reference": (FileReference | null); "run_id": (string | null); "artifact_id": (string | null); "attachment_id": (string | null); "session_id": (string | null); "editable": boolean };
 
 export type BrowserListing = { "space": "session" | "uploads"; "session_id": string; "path": string; "entries": Array<BrowserEntry>; "truncated": boolean };
+
+export type BudgetView = { "available": boolean; "session_tokens": number; "session_cost": (number | null); "reserved_tokens": number; "reserved_cost": (number | null); "unresolved_requests": number; "run_requests": number; "max_requests": number; "token_limit": (number | null); "cost_limit": (number | null); "price_source": string; "error": (string | null) };
 
 export type ChartPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "chart"; "data": PreviewChartData };
 
@@ -50,7 +52,7 @@ export type DocumentPreview = { "asset": PreviewAsset; "artifact": (ArtifactReco
 
 export type EmptyData = Record<string, unknown>;
 
-export type ErrorData = { "message": string; "code": (string | null); "request_key": (string | null); "delivery": "rejected" | "unknown" };
+export type ErrorData = { "message": string; "budget"?: (BudgetView | null); "code": (string | null); "request_key": (string | null); "delivery": "rejected" | "unknown" };
 
 export type ErrorEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "error"; "data": ErrorData };
 
@@ -60,9 +62,11 @@ export type FileReference = { "kind": "data" | "artifact"; "id": string; "sha256
 
 export type FrozenVizFile = { "type": "resource"; "asset_id": string; "sha256": string };
 
+export type GatewayModelView = { "id": string; "context_window": (number | null); "max_output_tokens": (number | null); "source": "gateway" };
+
 export type GeoJsonPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "geojson"; "data": Record<string, JsonValue>; "metadata": Record<string, JsonValue> };
 
-export type GisProviderInfo = { "provider": "none" | "tianditu-vector" | "tianditu-imagery" | "amap-vector" | "amap-imagery" | "osm" | "esri-imagery"; "title": string; "renderer": "leaflet" | "amap"; "implemented": boolean; "attribution": string; "terms_url": string; "max_zoom": number; "layers": Array<string>; "requires_key": boolean; "key_configured": boolean; "security_key_configured": boolean; "enabled": boolean; "status": "disabled" | "missing_key" | "license_required" | "adapter_pending" | "ready_unverified" | "error" | "rate_limited"; "message": string; "revision": (string | null); "expires_at": (number | null); "contact": string; "network_consent": boolean; "license_confirmed": boolean; "public_web_key_allowed": boolean };
+export type GisProviderInfo = { "provider": "none" | "amap-vector" | "amap-imagery" | "osm" | "tianditu-vector" | "tianditu-imagery" | "mapbox-imagery" | "google-imagery" | "esri-imagery"; "title": string; "renderer": "leaflet" | "amap"; "implemented": boolean; "attribution": string; "terms_url": string; "max_zoom": number; "layers": Array<string>; "requires_key": boolean; "key_configured": boolean; "security_key_configured": boolean; "enabled": boolean; "status": "disabled" | "missing_key" | "license_required" | "adapter_pending" | "ready_unverified" | "error" | "rate_limited"; "message": string; "revision": (string | null); "expires_at": (number | null); "contact": string; "network_consent": boolean; "license_confirmed": boolean; "public_web_key_allowed": boolean };
 
 export type HistoryResetEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "history_reset"; "data": EmptyData };
 
@@ -110,7 +114,7 @@ export type MapSearchPlace = { "name": string; "latitude": number; "longitude": 
 
 export type MapSearchResult = { "session_id": string; "provider": "nominatim"; "service_host": string; "enabled": boolean; "attribution": string; "terms_url": string; "results": Array<MapSearchPlace>; "cached": boolean };
 
-export type MapSnapshot = { "kind": "map-context"; "version": 1; "crs": "EPSG:4326"; "label": string; "viewport": MapViewport; "basemap": "none" | "tianditu-vector" | "tianditu-imagery" | "amap-vector" | "amap-imagery" | "osm" | "esri-imagery"; "origin": MapOrigin; "features": Record<string, JsonValue>; "source_refs": Array<FileReference> };
+export type MapSnapshot = { "kind": "map-context"; "version": 1; "crs": "EPSG:4326"; "label": string; "viewport": MapViewport; "basemap": "none" | "amap-vector" | "amap-imagery" | "osm" | "tianditu-vector" | "tianditu-imagery" | "mapbox-imagery" | "google-imagery" | "esri-imagery"; "origin": MapOrigin; "features": Record<string, JsonValue>; "source_refs": Array<FileReference> };
 
 export type MapView = { "center": (Array<number> | null); "zoom": number; "bounds": (Array<number> | null) };
 
@@ -204,9 +208,9 @@ export type ThinkingChunkData = { "text": string };
 
 export type ThinkingChunkEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "thinking_chunk"; "data": ThinkingChunkData };
 
-export type ToolCallView = { "name": string; "tool_call_id": string; "run_id": (string | null); "inputs": Record<string, JsonValue>; "status": "running" | "done" | "denied" | "stopped"; "result": string };
+export type ToolCallView = { "name": string; "tool_call_id": string; "run_id": (string | null); "inputs": Record<string, JsonValue>; "status": "running" | "done" | "denied" | "stopped" | "error"; "result": string };
 
-export type ToolEndData = { "name": string; "tool_call_id": string; "result": string; "permitted": boolean };
+export type ToolEndData = { "name": string; "tool_call_id": string; "result": string; "permitted": boolean; "status"?: "success" | "error" | "denied" | "not_executed"; "error_code"?: (string | null) };
 
 export type ToolEndEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "tool_end"; "data": ToolEndData };
 
@@ -218,11 +222,11 @@ export type ToolStoppedData = { "name": string; "tool_call_id": string; "result"
 
 export type ToolStoppedEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "tool_stopped"; "data": ToolStoppedData };
 
-export type TurnDoneData = { "input_tokens": number; "output_tokens": number };
+export type TurnDoneData = { "input_tokens": number; "output_tokens": number; "budget"?: (BudgetView | null) };
 
 export type TurnDoneEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "turn_done"; "data": TurnDoneData };
 
-export type UiSnapshotData = { "session_id": string; "event_stream": string; "event_cursor": number; "messages": Array<MessageView>; "state": RunStateData; "tool_calls": Array<ToolCallView>; "current_output": string; "current_message_id": (string | null); "truncated": boolean; "acknowledged_keys": Array<string>; "user_interactions": Array<InteractionView> };
+export type UiSnapshotData = { "session_id": string; "event_stream": string; "event_cursor": number; "messages": Array<MessageView>; "state": RunStateData; "tool_calls": Array<ToolCallView>; "current_output": string; "current_message_id": (string | null); "truncated": boolean; "acknowledged_keys": Array<string>; "user_interactions": Array<InteractionView>; "budget"?: (BudgetView | null) };
 
 export type UiSnapshotEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "ui_snapshot"; "data": UiSnapshotData };
 
@@ -311,5 +315,9 @@ export type AmapLaunch = { "session_id": string; "provider": "amap-vector" | "am
 export type RasterInfo = { "asset_id": string; "filename": string; "sha256": string; "driver": string; "width": number; "height": number; "pixel_count": number; "crs": (string | null); "bounds": Array<number>; "bounds_wgs84": (Array<number> | null); "transform": Array<number>; "bands": Array<RasterBandInfo> };
 
 export type RasterPointInfo = { "asset_id": string; "filename": string; "sha256": string; "longitude": number; "latitude": number; "crs": (string | null); "inside": boolean; "column": (number | null); "row": (number | null); "bands": Array<RasterBandValue> };
+
+export type GatewayCatalogue = { "provider": "requesty" | "runcrate"; "models": Array<GatewayModelView>; "source": "gateway"; "fetched_at": number; "cached": boolean; "inference_verified": false };
+
+export type GatewayRefreshRequest = { "session_id": string; "provider": "requesty" | "runcrate" };
 
 export type InteractionResponse = { "action": "submit" | "cancel"; "version": 1; "schema_sha256": string; "request_key": string; "values"?: Record<string, JsonValue> };

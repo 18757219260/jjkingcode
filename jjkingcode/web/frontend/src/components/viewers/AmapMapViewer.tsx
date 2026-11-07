@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Feature, FeatureCollection, Geometry, Position } from 'geojson';
 import type { MapPreviewState } from '@/types/preview';
 import { apiRequest } from '@/lib/api';
@@ -11,13 +11,36 @@ import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { MapViewerProps } from './MapViewer';
 
+function toLngLat(sdk: AmapSdk, lng: number, lat: number): AmapPoint {
+  if (typeof (sdk as any).LngLat === 'function') {
+    return new (sdk as any).LngLat(lng, lat);
+  }
+  return { getLng: () => lng, getLat: () => lat };
+}
+
+function getContainerPoint(map: AmapInstance, lnglat: AmapPoint | [number, number]): { x: number; y: number } | null {
+  try {
+    if (typeof (map as any).lngLatToContainer === 'function') {
+      const p = (map as any).lngLatToContainer(lnglat);
+      return { x: typeof p.getX === 'function' ? p.getX() : p.x, y: typeof p.getY === 'function' ? p.getY() : p.y };
+    }
+    if (typeof (map as any).lnglatToPixel === 'function') {
+      const p = (map as any).lnglatToPixel(lnglat);
+      return { x: typeof p.getX === 'function' ? p.getX() : p.x, y: typeof p.getY === 'function' ? p.getY() : p.y };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 function shapes(sdk: AmapSdk, geometry: Geometry, options: Record<string, unknown>): AmapOverlay[] {
   if (geometry.type === 'GeometryCollection') return geometry.geometries.flatMap((item) => shapes(sdk, item, options));
-  if (geometry.type === 'Point') return [new sdk.CircleMarker({ ...options, center: geometry.coordinates, radius: 6 })];
+  if (geometry.type === 'Point') return [new sdk.CircleMarker({ cursor: 'pointer', ...options, center: geometry.coordinates, radius: (options.radius as number) ?? 5 })];
   if (geometry.type === 'MultiPoint') return geometry.coordinates.flatMap((coordinates) => shapes(sdk, { type: 'Point', coordinates }, options));
-  if (geometry.type === 'LineString') return [new sdk.Polyline({ ...options, path: geometry.coordinates })];
+  if (geometry.type === 'LineString') return [new sdk.Polyline({ cursor: 'pointer', ...options, path: geometry.coordinates })];
   if (geometry.type === 'MultiLineString') return geometry.coordinates.flatMap((coordinates) => shapes(sdk, { type: 'LineString', coordinates }, options));
-  if (geometry.type === 'Polygon') return [new sdk.Polygon({ ...options, path: geometry.coordinates })];
+  if (geometry.type === 'Polygon') return [new sdk.Polygon({ cursor: 'pointer', ...options, path: geometry.coordinates })];
   return geometry.coordinates.flatMap((coordinates) => shapes(sdk, { type: 'Polygon', coordinates }, options));
 }
 const base = { strokeColor: '#2a78d6', fillColor: '#2a78d6', strokeWeight: 2, fillOpacity: .12, strokeOpacity: 1, bubble: false };
@@ -44,8 +67,14 @@ export function AmapMapViewer({
   onFinishDrawing,
   deleteMode = false,
   onDeleteFeature,
+  onSelectFeature,
   selectedKeys,
   onSendFeature,
+  location,
+  readOnly = false,
+  drawingVisible,
+  rasterLayers,
+  onRasterClick,
 }: MapViewerProps) {
   const host = useRef<HTMLDivElement>(null), snapshot = useRef<MapPreviewState>({ ...initialState });
   const change = useRef(onStateChange); change.current = onStateChange;
@@ -53,8 +82,47 @@ export function AmapMapViewer({
   const applied = useRef(onViewRequestApplied); applied.current = onViewRequestApplied;
   const deleteModeRef = useRef(deleteMode); deleteModeRef.current = deleteMode;
   const onDeleteFeatureRef = useRef(onDeleteFeature); onDeleteFeatureRef.current = onDeleteFeature;
+  const onSelectFeatureRef = useRef(onSelectFeature); onSelectFeatureRef.current = onSelectFeature;
+  const onRasterClickRef = useRef(onRasterClick); onRasterClickRef.current = onRasterClick;
   const onSendFeatureRef = useRef(onSendFeature); onSendFeatureRef.current = onSendFeature;
+  const ctrlPressed = useRef(false);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Control' || e.key === 'Meta' || e.key === 'Shift' || e.ctrlKey || e.metaKey || e.shiftKey) {
+        ctrlPressed.current = true;
+      }
+    };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        ctrlPressed.current = false;
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('keyup', handleKeyUp, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('keyup', handleKeyUp, true);
+    };
+  }, []);
+
+  const [localSelectedKeys, setLocalSelectedKeys] = useState<string[]>([]);
+  const activeSelectedKeys = selectedKeys ?? localSelectedKeys;
+
+  const liveLineRef = useRef<AmapOverlay | null>(null);
+  const livePolyRef = useRef<AmapOverlay | null>(null);
+  const liveHaloRef = useRef<AmapOverlay | null>(null);
+  const snappedToStart = useRef(false);
+  const handledOriginEvents = useRef(new WeakSet<Event>());
+
   const [engine, setEngine] = useState<{ sdk: AmapSdk; map: AmapInstance; isActive: () => boolean } | null>(null);
+
+  const hideLiveGuides = useCallback(() => {
+    liveLineRef.current?.hide?.();
+    livePolyRef.current?.hide?.();
+    liveHaloRef.current?.hide?.();
+    snappedToStart.current = false;
+  }, []);
   const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const coordinatesRef = useRef<HTMLDivElement>(null);
@@ -78,6 +146,11 @@ export function AmapMapViewer({
     geometryApproximate: !!geometry && geometryApproximate.current, selectedIndex, selectedKey, resultsVisible, annotationsVisible };
   useEffect(() => { change.current?.({ ...snapshot.current }); }, [mode, points, geometry, selectedIndex, selectedKey, resultsVisible, annotationsVisible]);
   useEffect(() => {
+    if (drawingVisible !== undefined) {
+      setAnnotationsVisible(drawingVisible);
+    }
+  }, [drawingVisible]);
+  useEffect(() => {
     if (initialState?.mode && initialState.mode !== modeRef.current) changeMode(initialState.mode);
   }, [initialState?.mode]);
   useEffect(() => {
@@ -88,14 +161,74 @@ export function AmapMapViewer({
   useEffect(() => {
     if (initialState?.points && initialState.points.length === 0 && points.length > 0) {
       updatePoints([]);
+      hideLiveGuides();
     }
-  }, [initialState?.points]);
+  }, [initialState?.points, hideLiveGuides]);
 
   const fit = () => {
-    if (overlays.current.flat().length) engine?.map.setFitView(overlays.current.flat(), true, [24, 24, 24, 24], 17);
-    else engine?.map.setZoomAndCenter(2, [0, 0], true);
+    if (overlays.current.flat().length) {
+      engine?.map.setFitView(overlays.current.flat(), true, [24, 24, 24, 24], 17);
+    } else if (rasterLayers?.length) {
+      const validRasters = rasterLayers.filter(
+        (r) => r.bounds && r.bounds.every(Number.isFinite) && r.bounds[0] < r.bounds[2] && r.bounds[1] < r.bounds[3]
+      );
+      if (validRasters.length > 0) {
+        let minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
+        for (const r of validRasters) {
+          const b = r.bounds!;
+          if (b[0] < minLng) minLng = b[0];
+          if (b[2] > maxLng) maxLng = b[2];
+          if (b[1] < minLat) minLat = b[1];
+          if (b[3] > maxLat) maxLat = b[3];
+        }
+        const centerLat = (minLat + maxLat) / 2;
+        const centerLng = (minLng + maxLng) / 2;
+        const centerGcj = wgsToGcj([centerLng, centerLat]);
+        const latSpan = Math.abs(maxLat - minLat);
+        const lngSpan = Math.abs(maxLng - minLng);
+        const maxSpan = Math.max(latSpan, lngSpan);
+        let zoom = 14;
+        if (maxSpan > 10) zoom = 5;
+        else if (maxSpan > 5) zoom = 7;
+        else if (maxSpan > 1) zoom = 9;
+        else if (maxSpan > 0.2) zoom = 12;
+        else if (maxSpan > 0.05) zoom = 14;
+        else if (maxSpan > 0.01) zoom = 16;
+        else zoom = 17;
+        engine?.map.setZoomAndCenter(zoom, centerGcj, true);
+        return;
+      }
+      engine?.map.setZoomAndCenter(2, [0, 0], true);
+    } else if (initialBounds && Array.isArray(initialBounds) && initialBounds.length === 2) {
+      try {
+        const minLat = Number(initialBounds[0][0]);
+        const minLng = Number(initialBounds[0][1]);
+        const maxLat = Number(initialBounds[1][0]);
+        const maxLng = Number(initialBounds[1][1]);
+        const centerLat = (minLat + maxLat) / 2;
+        const centerLng = (minLng + maxLng) / 2;
+        const centerGcj = wgsToGcj([centerLng, centerLat]);
+        const latSpan = Math.abs(maxLat - minLat);
+        const lngSpan = Math.abs(maxLng - minLng);
+        const maxSpan = Math.max(latSpan, lngSpan);
+        let zoom = 14;
+        if (maxSpan > 10) zoom = 5;
+        else if (maxSpan > 5) zoom = 7;
+        else if (maxSpan > 1) zoom = 9;
+        else if (maxSpan > 0.2) zoom = 12;
+        else if (maxSpan > 0.05) zoom = 14;
+        else if (maxSpan > 0.01) zoom = 16;
+        else zoom = 17;
+        engine?.map.setZoomAndCenter(zoom, centerGcj, true);
+      } catch {
+        engine?.map.setZoomAndCenter(2, [0, 0], true);
+      }
+    } else {
+      engine?.map.setZoomAndCenter(2, [0, 0], true);
+    }
   };
   const popVertex = () => {
+    hideLiveGuides();
     if (pointsRef.current.length > 1) {
       const next = popDrawingPoint(pointsRef.current);
       updatePoints(next);
@@ -105,6 +238,7 @@ export function AmapMapViewer({
     }
   };
   const finish = () => {
+    hideLiveGuides();
     if (modeRef.current === 'polygon' && isPolygonSelfIntersecting(pointsRef.current)) {
       setError('多边形边界自相交，无法闭合；请调整或撤销顶点。');
       return;
@@ -124,6 +258,7 @@ export function AmapMapViewer({
     }
   };
   const clear = () => {
+    hideLiveGuides();
     updatePoints([]); geometryApproximate.current = false; setGeometry(null); setError(null);
   };
   useEffect(() => {
@@ -145,13 +280,34 @@ export function AmapMapViewer({
         cancelAnimationFrame(mouseRafId);
         mouseRafId = null;
       }
+      hideLiveGuides();
       if (expires !== null) clearTimeout(expires); expires = null;
+      if (livePolyRef.current) {
+        try { (livePolyRef.current as any).destroy?.(); } catch { /* ignore */ }
+        livePolyRef.current = null;
+      }
+      if (liveLineRef.current) {
+        try { (liveLineRef.current as any).destroy?.(); } catch { /* ignore */ }
+        liveLineRef.current = null;
+      }
+      if (liveHaloRef.current) {
+        try { (liveHaloRef.current as any).destroy?.(); } catch { /* ignore */ }
+        liveHaloRef.current = null;
+      }
+      for (const [, item] of activeRasterMap.current.entries()) {
+        try {
+          if (typeof item.layer.setMap === 'function') {
+            item.layer.setMap(null);
+          }
+        } catch { /* ignore */ }
+      }
+      activeRasterMap.current.clear();
       if (instance) {
         remember?.();
         listeners.forEach(({ name, handler }) => instance?.off(name, handler)); listeners.length = 0;
         instance.destroy(); instance = null;
       }
-      if (active) { setEngine(null); setReady(false); }
+      setEngine(null); setReady(false);
     };
     const fail = (message: string) => { if (active) { setError(message); stop(); } };
     const resourceError = (event: Event) => {
@@ -193,6 +349,56 @@ export function AmapMapViewer({
         listen(map, 'moveend', remember); listen(map, 'zoomend', remember);
         listen(map, 'complete', () => { if (active) setReady(true); });
         listen(map, 'error', () => fail('高德官方SDK报告错误，已停止当前地图；不会自动重试或换源。'));
+
+        const ensureLiveGuides = () => {
+          if (liveLineRef.current) return;
+          const liveLine = new sdk.Polyline({
+            path: [],
+            strokeColor: '#f97316',
+            strokeWeight: 1.5,
+            strokeStyle: 'dashed',
+            zIndex: 135,
+            bubble: true,
+          });
+          const livePoly = new sdk.Polygon({
+            path: [],
+            strokeColor: '#38bdf8',
+            strokeWeight: 1.5,
+            strokeStyle: 'dashed',
+            fillColor: '#38bdf8',
+            fillOpacity: 0.22,
+            zIndex: 130,
+            bubble: true,
+          });
+          const liveHalo = new sdk.CircleMarker({
+            center: [0, 0],
+            radius: 10,
+            strokeColor: '#0284c7',
+            strokeWeight: 3,
+            fillColor: '#38bdf8',
+            fillOpacity: 0.85,
+            zIndex: 140,
+            cursor: 'pointer',
+            bubble: true,
+          });
+
+          liveLine.on('click', (e: AmapEvent) => capture.current(e));
+          livePoly.on('click', (e: AmapEvent) => capture.current(e));
+          liveHalo.on('click', (e: AmapEvent) => capture.current(e));
+
+          liveLine.hide?.();
+          livePoly.hide?.();
+          liveHalo.hide?.();
+
+          liveLineRef.current = liveLine;
+          livePolyRef.current = livePoly;
+          liveHaloRef.current = liveHalo;
+
+          map.add([livePoly, liveLine, liveHalo]);
+        };
+
+        listen(map, 'mouseout', () => { hideLiveGuides(); });
+
         let pendingLngLat: AmapPoint | null = null;
         const handleMouseMove = (event: AmapEvent) => {
           if (!event.lnglat) return;
@@ -202,11 +408,110 @@ export function AmapMapViewer({
             mouseRafId = null;
             if (!pendingLngLat) return;
             try {
-              const point = gcjToWgs([pendingLngLat.getLng(), pendingLngLat.getLat()]);
+              const curLng = pendingLngLat.getLng();
+              const curLat = pendingLngLat.getLat();
+              const point = gcjToWgs([curLng, curLat]);
               const text = `经度 ${point[0].toFixed(5)} · 纬度 ${point[1].toFixed(5)}（WGS84）`;
               if (coordinatesRef.current) coordinatesRef.current.textContent = text;
               if (coordinatesNonFullRef.current) coordinatesNonFullRef.current.textContent = text;
               if (srCoordinatesRef.current) srCoordinatesRef.current.textContent = text;
+
+              if (
+                (modeRef.current !== 'polygon' && modeRef.current !== 'path') ||
+                pointsRef.current.length === 0
+              ) {
+                hideLiveGuides();
+                return;
+              }
+
+              ensureLiveGuides();
+
+              const pts = pointsRef.current;
+              const lastPt = pts[pts.length - 1];
+              const lastGcj = wgsToGcj(lastPt);
+              const curGcj: [number, number] = [curLng, curLat];
+              const curWgs = point;
+
+              // Auto snap to start vertex for polygon when points >= 3
+              if (modeRef.current === 'polygon' && pts.length >= 3) {
+                const startGcj = wgsToGcj(pts[0]);
+                const p1 = getContainerPoint(map, toLngLat(sdk, startGcj[0], startGcj[1]));
+                const p2 = getContainerPoint(map, pendingLngLat);
+                let isSnap = false;
+                if (p1 && p2) {
+                  isSnap = Math.hypot(p1.x - p2.x, p1.y - p2.y) < 25;
+                } else {
+                  isSnap = Math.hypot(curLng - startGcj[0], curLat - startGcj[1]) < 0.0005;
+                }
+
+                if (isSnap) {
+                  snappedToStart.current = true;
+                  const willCross = isPolygonSelfIntersecting(pts);
+                  const snapColor = willCross ? '#ef4444' : '#0284c7';
+                  const snapFill = willCross ? '#f87171' : '#38bdf8';
+
+                  liveHaloRef.current?.setCenter?.(startGcj);
+                  liveHaloRef.current?.setOptions?.({
+                    strokeColor: snapColor,
+                    fillColor: snapFill,
+                    radius: 10,
+                  });
+                  liveHaloRef.current?.show?.();
+
+                  liveLineRef.current?.setPath?.([lastGcj, startGcj]);
+                  liveLineRef.current?.setOptions?.({
+                    strokeColor: snapColor,
+                    strokeWeight: 1.5,
+                    strokeStyle: 'dashed',
+                  });
+                  liveLineRef.current?.show?.();
+
+                  const closingPath = [...pts.map((p) => wgsToGcj(p)), startGcj];
+                  livePolyRef.current?.setPath?.(closingPath);
+                  livePolyRef.current?.setOptions?.({
+                    strokeColor: snapColor,
+                    fillColor: snapFill,
+                    fillOpacity: 0.25,
+                    strokeWeight: 1.5,
+                    strokeStyle: 'dashed',
+                  });
+                  livePolyRef.current?.show?.();
+                  return;
+                }
+              }
+
+              snappedToStart.current = false;
+              liveHaloRef.current?.hide?.();
+
+              const candidateWgs: Position[] = [...pts, curWgs];
+              const isCrossing =
+                modeRef.current === 'polygon'
+                  ? candidateWgs.length >= 4 && isPolygonSelfIntersecting(candidateWgs)
+                  : modeRef.current === 'path' && candidateWgs.length >= 3 && isPathSelfIntersecting(candidateWgs);
+              const guideColor = isCrossing ? '#ef4444' : '#f97316';
+
+              liveLineRef.current?.setPath?.([lastGcj, curGcj]);
+              liveLineRef.current?.setOptions?.({
+                strokeColor: guideColor,
+                strokeWeight: 1.5,
+                strokeStyle: 'dashed',
+              });
+              liveLineRef.current?.show?.();
+
+              if (modeRef.current === 'polygon' && pts.length >= 2) {
+                const previewPath = [...pts.map((p) => wgsToGcj(p)), curGcj];
+                livePolyRef.current?.setPath?.(previewPath);
+                livePolyRef.current?.setOptions?.({
+                  strokeColor: isCrossing ? '#ef4444' : '#38bdf8',
+                  fillColor: isCrossing ? '#ef4444' : '#38bdf8',
+                  fillOpacity: isCrossing ? 0.28 : 0.22,
+                  strokeWeight: 1.5,
+                  strokeStyle: 'dashed',
+                });
+                livePolyRef.current?.show?.();
+              } else {
+                livePolyRef.current?.hide?.();
+              }
             } catch {
               const text = '坐标超出转换范围';
               if (coordinatesRef.current) coordinatesRef.current.textContent = text;
@@ -248,9 +553,43 @@ export function AmapMapViewer({
         });
         const handled = new WeakSet<Event>();
         capture.current = (event: AmapEvent) => {
-          if (modeRef.current === 'pan' || pointsRef.current.length >= 2000 || !event.lnglat) return;
+          if (modeRef.current === 'pan') {
+            if (event.lnglat && onRasterClickRef.current) {
+              try {
+                const wgs = gcjToWgs([event.lnglat.getLng(), event.lnglat.getLat()]);
+                onRasterClickRef.current(wgs[0], wgs[1]);
+              } catch { /* ignore */ }
+            }
+            return;
+          }
+          if (pointsRef.current.length >= 2000 || !event.lnglat) return;
           const origin = event.originEvent;
           if (origin) { if (handled.has(origin)) return; handled.add(origin); }
+
+          let isClosing = modeRef.current === 'polygon' && pointsRef.current.length >= 3 && snappedToStart.current;
+          if (!isClosing && modeRef.current === 'polygon' && pointsRef.current.length >= 3 && event.lnglat) {
+            try {
+              const startGcj = wgsToGcj(pointsRef.current[0]);
+              const p1 = getContainerPoint(map, toLngLat(sdk, startGcj[0], startGcj[1]));
+              const p2 = getContainerPoint(map, event.lnglat);
+              if (p1 && p2) {
+                isClosing = Math.hypot(p1.x - p2.x, p1.y - p2.y) < 25;
+              } else {
+                isClosing = Math.hypot(event.lnglat.getLng() - startGcj[0], event.lnglat.getLat() - startGcj[1]) < 0.0005;
+              }
+            } catch { /* ignore */ }
+          }
+
+          if (isClosing) {
+            if (isPolygonSelfIntersecting(pointsRef.current)) {
+              setError('多边形边界自相交，无法闭合；请调整或撤销顶点。');
+              return;
+            }
+            hideLiveGuides();
+            finish();
+            return;
+          }
+
           try {
             const point = gcjToWgs([event.lnglat.getLng(), event.lnglat.getLat()]);
             const next = appendDrawingPoint(modeRef.current, pointsRef.current, point);
@@ -274,34 +613,49 @@ export function AmapMapViewer({
   }, [sessionId, basemap?.provider, basemap?.revision]);
 
   useEffect(() => {
-    if (!engine || !viewRequest) return;
+    if (!engine || !engine.isActive() || (engine.map as any)?.destroyed || !viewRequest) return;
     const { map } = engine, center = wgsToGcj([viewRequest.center[1], viewRequest.center[0]]);
     map.setZoomAndCenter(viewRequest.zoom, center, true);
     applied.current?.(viewRequest.revision);
   }, [engine, viewRequest]);
 
   useEffect(() => {
-    if (!engine) return;
+    if (!engine || !engine.isActive() || (engine.map as any)?.destroyed) return;
     const { sdk, map } = engine, entries: AmapOverlay[][] = [];
     const handlers: Array<[AmapOverlay, (event: AmapEvent) => void]> = [];
     try {
       features.forEach((feature, index) => {
         const key = (feature as any).__mapKey ?? (featureKey?.(feature, index) ?? String(index));
-        const isSelected = selectedKeys ? selectedKeys.includes(key) : selectionIndex === index;
         const style = featureStyle?.(feature), visible = style?.opacity !== 0;
         const options = { ...base, ...(style ? { strokeColor: style.color ?? base.strokeColor, fillColor: style.fillColor ?? style.color ?? base.fillColor,
-          strokeWeight: style.weight ?? 2, strokeOpacity: style.opacity ?? 1, fillOpacity: style.fillOpacity ?? .12, ...(style.dashArray ? { strokeStyle: 'dashed' } : {}) } : {}),
-          ...(isSelected ? { strokeColor: '#ea6734', fillColor: '#ea6734', strokeWeight: 3 } : {}) };
+          strokeWeight: style.weight ?? 2, strokeOpacity: style.opacity ?? 1, fillOpacity: style.fillOpacity ?? .12, ...(style.dashArray ? { strokeStyle: 'dashed' } : {}) } : {}) };
         if (feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint') options.fillOpacity = style?.fillOpacity ?? .8;
         const items = feature.geometry ? shapes(sdk, displayGeometry(feature.geometry), options) : [];
         if (feature.geometry?.type === 'LineString' || feature.geometry?.type === 'MultiLineString') {
           const hitItems = shapes(sdk, displayGeometry(feature.geometry), { ...options, strokeWeight: 18, strokeOpacity: 0 });
+          hitItems.forEach((h: any) => { h._isHitBuffer = true; });
+          items.push(...hitItems);
+        }
+        if (feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint') {
+          const hitItems = shapes(sdk, displayGeometry(feature.geometry), {
+            ...options,
+            radius: 20,
+            strokeWeight: 0,
+            strokeOpacity: 0,
+            fillOpacity: 0,
+            cursor: 'pointer',
+          });
+          hitItems.forEach((h: any) => { h._isHitBuffer = true; });
           items.push(...hitItems);
         }
         entries.push(items);
         items.forEach((item) => {
           const handler = (event: AmapEvent) => {
             if (!engine.isActive()) return;
+            const origin = (event as any).originEvent as (MouseEvent | PointerEvent) | undefined;
+            if (origin && handledOriginEvents.current.has(origin)) return;
+            if (origin) handledOriginEvents.current.add(origin);
+
             if (deleteModeRef.current) {
               if (key && onDeleteFeatureRef.current) {
                 onDeleteFeatureRef.current(key);
@@ -310,8 +664,27 @@ export function AmapMapViewer({
             }
             if (modeRef.current !== 'pan') capture.current(event);
             else {
-              const origin = event.originEvent as MouseEvent | undefined;
-              const isCtrl = Boolean(origin?.ctrlKey || origin?.metaKey);
+              const winEvent = typeof window !== 'undefined' ? (window.event as MouseEvent | undefined) : undefined;
+              const isCtrl = Boolean(
+                origin?.ctrlKey ||
+                origin?.metaKey ||
+                origin?.shiftKey ||
+                (event as any).originalEvent?.ctrlKey ||
+                (event as any).originalEvent?.metaKey ||
+                (event as any).originalEvent?.shiftKey ||
+                winEvent?.ctrlKey ||
+                winEvent?.metaKey ||
+                winEvent?.shiftKey ||
+                ctrlPressed.current
+              );
+              if (!selectedKeys) {
+                setLocalSelectedKeys((prev) =>
+                  isCtrl ? (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]) : [key]
+                );
+              }
+              if (onSelectFeatureRef.current) {
+                onSelectFeatureRef.current(key, isCtrl);
+              }
               setSelectedIndex(index);
               setSelectedKey(key);
               change.current?.({ ...snapshot.current, selectedKey: key, selectedIndex: index, isMultiSelect: isCtrl });
@@ -335,20 +708,53 @@ export function AmapMapViewer({
       if (!snapshot.current.center && !initialBounds && fitData && entries.flat().length) map.setFitView(entries.flat(), true, [24, 24, 24, 24], 17);
     } catch { map.remove(entries.flat()); entries.length = 0; overlays.current = []; setError('几何无法近似显示到高德，已整层拒绝显示；WGS84原件未改变。'); }
     return () => {
-      if (engine.isActive()) {
-        handlers.forEach(([item, handler]) => item.off('click', handler));
-        const flat = entries.flat();
-        map.remove(flat);
-        flat.forEach((item) => {
-          try { (item as any).destroy?.(); } catch { /* ignore */ }
-        });
-      }
+      handlers.forEach(([item, handler]) => item.off('click', handler));
+      const flat = entries.flat();
+      try {
+        if (engine.isActive() && !(map as any)?.destroyed) {
+          map.remove(flat);
+        }
+      } catch { /* ignore if already destroyed */ }
+      flat.forEach((item) => {
+        try { (item as any).destroy?.(); } catch { /* ignore */ }
+      });
       overlays.current = [];
     };
-  }, [engine, features, featureStyle, featureKey, selectionIndex, resultsVisible, selectedKeys]);
+  }, [engine, features, featureStyle, featureKey, resultsVisible]);
 
   useEffect(() => {
-    if (!engine) return;
+    if (!engine || !overlays.current.length) return;
+    features.forEach((feature, index) => {
+      const key = (feature as any).__mapKey ?? (featureKey?.(feature, index) ?? String(index));
+      const isSelected = activeSelectedKeys.length > 0
+        ? activeSelectedKeys.includes(key)
+        : (selectedKeys ? selectedKeys.includes(key) : selectionIndex === index);
+      const style = featureStyle?.(feature);
+      const items = overlays.current[index] ?? [];
+      const isPoint = feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint';
+      const opts = {
+        strokeColor: isSelected ? '#ea6734' : (style?.color ?? base.strokeColor),
+        fillColor: isSelected ? '#ea6734' : (style?.fillColor ?? style?.color ?? base.fillColor),
+        strokeWeight: isSelected ? 3 : (style?.weight ?? 2),
+        strokeOpacity: isSelected ? 1 : (style?.opacity ?? 1),
+        fillOpacity: isSelected ? (isPoint ? 0.9 : 0.35) : (style?.fillOpacity ?? (isPoint ? 0.8 : 0.12)),
+        zIndex: isSelected ? 120 : 100,
+        ...(isPoint ? { radius: isSelected ? 10 : 8 } : {}),
+      };
+      items.forEach((item, itemIdx) => {
+        if (itemIdx > 0 && (item as any)._isHitBuffer) return;
+        if ((item as any).setOptions) {
+          (item as any).setOptions(opts);
+        }
+        if (isPoint && typeof (item as any).setRadius === 'function') {
+          (item as any).setRadius(isSelected ? 10 : 8);
+        }
+      });
+    });
+  }, [engine, features, featureStyle, featureKey, activeSelectedKeys, selectionIndex]);
+
+  useEffect(() => {
+    if (!engine || !engine.isActive() || (engine.map as any)?.destroyed) return;
     const { sdk, map } = engine, items: AmapOverlay[] = [];
     try {
       const isPathCrossing = modeRef.current === 'path' && isPathSelfIntersecting(points);
@@ -357,27 +763,211 @@ export function AmapMapViewer({
         ? { ...draftStyle, strokeColor: '#ef4444', fillColor: '#ef4444' }
         : draftStyle;
 
-      points.forEach((point) => items.push(...shapes(sdk, { type: 'Point', coordinates: wgsToGcj(point) }, activeDraftStyle)));
+      points.forEach((point) => items.push(...shapes(sdk, { type: 'Point', coordinates: wgsToGcj(point) }, { ...activeDraftStyle, radius: 4.5, strokeWeight: 1.5 })));
       if (points.length > 1) items.push(...shapes(sdk, displayGeometry({ type: 'LineString', coordinates: points }), activeDraftStyle));
       if (geometry && annotationsVisible) items.push(...shapes(sdk, displayGeometry(geometry), draftStyle));
+      items.forEach((item) => {
+        item.on('click', (event: AmapEvent) => {
+          if (modeRef.current !== 'pan') {
+            capture.current(event);
+          }
+        });
+      });
       map.add(items);
     } catch { setError('临时选区显示转换未通过；不会改变原选区。'); }
     return () => {
-      if (engine.isActive()) {
-        map.remove(items);
-        items.forEach((item) => {
-          try { (item as any).destroy?.(); } catch { /* ignore */ }
-        });
-      }
+      try {
+        if (engine.isActive() && !(map as any)?.destroyed) {
+          map.remove(items);
+        }
+      } catch { /* ignore if already destroyed */ }
+      items.forEach((item) => {
+        try { (item as any).destroy?.(); } catch { /* ignore */ }
+      });
     };
   }, [engine, points, geometry, annotationsVisible]);
 
-  const changeMode = (value: MapMode) => { modeRef.current = value; setMode(value); updatePoints([]); engine?.map.setStatus({ doubleClickZoom: value === 'pan' }); };
+  const activeRasterMap = useRef<Map<string, { layer: any; url: string }>>(new Map());
+
+  useEffect(() => {
+    if (!engine || !engine.isActive() || (engine.map as any)?.destroyed) return;
+    const { sdk, map } = engine;
+    const currentMap = activeRasterMap.current;
+    const nextRasters = rasterLayers ?? [];
+    const nextIds = new Set(nextRasters.map((r) => r.id));
+
+    // Remove deleted layers
+    for (const [id, item] of Array.from(currentMap.entries())) {
+      if (!nextIds.has(id)) {
+        try {
+          if (typeof item.layer.setMap === 'function') {
+            item.layer.setMap(null);
+          } else {
+            map.remove(item.layer);
+          }
+        } catch { /* ignore */ }
+        currentMap.delete(id);
+      }
+    }
+
+    // Add or update layers
+    nextRasters.forEach(({ id, url, opacity, zIndex }) => {
+      const existing = currentMap.get(id);
+      if (existing) {
+        if (existing.url !== url) {
+          try {
+            if (typeof existing.layer.setMap === 'function') {
+              existing.layer.setMap(null);
+            } else {
+              map.remove(existing.layer);
+            }
+          } catch { /* ignore */ }
+          const getTile = (x: number, y: number, z: number) =>
+            url.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
+          const layer = new sdk.TileLayer({
+            getTileUrl: getTile,
+            tileUrl: url,
+            opacity,
+            zIndex: zIndex ?? 130,
+            zooms: [2, 22],
+          });
+          if (typeof (layer as any).setMap === 'function') {
+            (layer as any).setMap(map);
+          }
+          try {
+            map.add(layer);
+          } catch { /* ignore if setMap already attached */ }
+          currentMap.set(id, { layer, url });
+        } else {
+          if (typeof (existing.layer as any).setOpacity === 'function') {
+            (existing.layer as any).setOpacity(opacity);
+          }
+          if (typeof (existing.layer as any).setzIndex === 'function') {
+            (existing.layer as any).setzIndex(zIndex ?? 130);
+          } else if (typeof (existing.layer as any).setZIndex === 'function') {
+            (existing.layer as any).setZIndex(zIndex ?? 130);
+          }
+        }
+      } else {
+        const getTile = (x: number, y: number, z: number) =>
+          url.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
+        const layer = new sdk.TileLayer({
+          getTileUrl: getTile,
+          tileUrl: url,
+          opacity,
+          zIndex: zIndex ?? 130,
+          zooms: [2, 22],
+        });
+        if (typeof (layer as any).setMap === 'function') {
+          (layer as any).setMap(map);
+        }
+        try {
+          map.add(layer);
+        } catch { /* ignore if setMap already attached */ }
+        currentMap.set(id, { layer, url });
+      }
+    });
+
+    return () => {
+      for (const [id, item] of Array.from(currentMap.entries())) {
+        try {
+          if (typeof item.layer.setMap === 'function') {
+            item.layer.setMap(null);
+          } else {
+            map.remove(item.layer);
+          }
+        } catch { /* ignore */ }
+        currentMap.delete(id);
+      }
+    };
+  }, [engine, rasterLayers]);
+
+  useEffect(() => {
+    if (!engine || !engine.isActive() || (engine.map as any)?.destroyed) return;
+    if (!location || !Number.isFinite(location.latitude) || !Number.isFinite(location.longitude)) return;
+    const { sdk, map } = engine;
+    const gcjPoint = wgsToGcj([location.longitude, location.latitude]);
+    const items: AmapOverlay[] = [];
+    const isPoi = Boolean(location.address || (location.source === 'nominatim' && location.description !== '我的位置'));
+
+    if (isPoi) {
+      if (typeof (sdk as any).Marker === 'function') {
+        const content = document.createElement('div');
+        content.style.cssText = 'display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:auto;';
+        content.innerHTML = `
+          <div style="position:relative;display:flex;flex-direction:column;align-items:center;">
+            <div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:8px 12px;box-shadow:0 4px 12px rgba(0,0,0,0.15);min-width:180px;max-width:280px;margin-bottom:6px;">
+              <div style="font-weight:600;font-size:13px;color:#0f172a;line-height:1.4;">${location.description}</div>
+              ${location.address ? `<div style="font-size:11px;color:#64748b;margin-top:2px;line-height:1.3;">${location.address}</div>` : ''}
+            </div>
+            <div style="filter:drop-shadow(0 2px 4px rgba(0,0,0,0.35));">
+              <svg viewBox="0 0 24 24" width="32" height="32" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/>
+                <circle cx="12" cy="10" r="3" fill="#ffffff"/>
+              </svg>
+            </div>
+          </div>
+        `;
+        items.push(new (sdk as any).Marker({ position: gcjPoint, content, zIndex: 160 }));
+      } else {
+        items.push(new sdk.CircleMarker({
+          center: gcjPoint,
+          radius: 8,
+          strokeColor: '#ffffff',
+          strokeWeight: 2,
+          fillColor: '#2563eb',
+          fillOpacity: 0.9,
+          zIndex: 150,
+        }));
+      }
+    } else {
+      // 回到我的位置：纯蓝色的点，无文字
+      if (typeof (sdk as any).Marker === 'function') {
+        const content = document.createElement('div');
+        content.style.cssText = 'position:relative;display:flex;align-items:center;justify-content:center;width:24px;height:24px;transform:translate(-50%,-50%);pointer-events:none;';
+        content.innerHTML = `
+          <div style="position:absolute;width:20px;height:20px;border-radius:50%;background:rgba(37,99,235,0.3);"></div>
+          <div style="width:12px;height:12px;border-radius:50%;background:#2563eb;border:2px solid #ffffff;box-shadow:0 2px 4px rgba(0,0,0,0.35);"></div>
+        `;
+        items.push(new (sdk as any).Marker({ position: gcjPoint, content, zIndex: 150 }));
+      } else {
+        items.push(new sdk.CircleMarker({
+          center: gcjPoint,
+          radius: 7,
+          strokeColor: '#ffffff',
+          strokeWeight: 2,
+          fillColor: '#2563eb',
+          fillOpacity: 0.95,
+          zIndex: 150,
+        }));
+      }
+    }
+
+    map.add(items);
+    return () => {
+      try {
+        if (engine.isActive() && !(map as any)?.destroyed) {
+          map.remove(items);
+        }
+      } catch { /* ignore if already destroyed */ }
+      items.forEach((item) => {
+        try { (item as any).destroy?.(); } catch { /* ignore */ }
+      });
+    };
+  }, [engine, location]);
+
+  const changeMode = (value: MapMode) => {
+    modeRef.current = value;
+    setMode(value);
+    updatePoints([]);
+    hideLiveGuides();
+    engine?.map.setStatus({ doubleClickZoom: value === 'pan' });
+  };
   const fields = selected ? popupFields?.(selected) : null;
 
   if (fullCanvas) {
     return (
-      <section className="relative h-full w-full overflow-hidden" data-library="amap" data-library-version="2.0" data-display-crs="GCJ02" data-sdk-state={engine ? ready ? 'complete' : 'created' : error ? 'failed' : 'loading'}>
+      <section className="relative h-full w-full overflow-hidden isolate" data-library="amap" data-library-version="2.0" data-display-crs="GCJ02" data-sdk-state={engine ? ready ? 'complete' : 'created' : error ? 'failed' : 'loading'}>
         <ErrorNotice message={error} />
         <div ref={host} className={className ?? "h-full w-full"} aria-label="GeoJSON结果地图" />
         <div ref={coordinatesRef} className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-[400] rounded-full bg-background/90 px-3 py-1 text-xs shadow-md border backdrop-blur text-foreground tabular-nums select-none">
@@ -406,24 +996,32 @@ export function AmapMapViewer({
       <p className="text-xs text-muted-foreground">高德官方JSAPI 2.0 · GCJ02近似显示；科学原件/选区仍为WGS84。转换不是测绘保证，独立控制点套合尚未验收。官方SDK直接请求资源，不经过Leaflet瓦片缓存/并发队列。</p>
       <ErrorNotice message={error} />
       <div className="flex flex-wrap gap-2">
-        <Select value={mode} onValueChange={(value) => changeMode(value as MapMode)}>
-          <SelectTrigger className="h-8 w-32 text-xs" aria-label="地图模式"><SelectValue /></SelectTrigger>
-          <SelectContent>
-            {([['pan', '浏览地图'], ['point', '标记点'], ['rectangle', '矩形选区'], ['polygon', '多边形选区'], ['path', '绘制路径']] as const).map(([id, label]) => (
-              <SelectItem key={id} value={id}>{label}</SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
+        {!readOnly && (
+          <Select value={mode} onValueChange={(value) => changeMode(value as MapMode)}>
+            <SelectTrigger className="h-8 w-32 text-xs" aria-label="地图模式"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              {([['pan', '浏览地图'], ['point', '标记点'], ['rectangle', '矩形选区'], ['polygon', '多边形选区'], ['path', '绘制路径']] as const).map(([id, label]) => (
+                <SelectItem key={id} value={id}>{label}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        )}
         <Button size="sm" variant="outline" disabled={!engine} onClick={fit}>适合视图</Button>
-        <Button size="sm" variant="outline" disabled={!engine || points.length < minimumPoints[mode]} onClick={finish}>完成绘制</Button>
-        <Button size="sm" variant="outline" onClick={clear}>清除临时选区</Button>
-        <Button size="sm" variant="outline" disabled={!geometry} onClick={() => { if (geometry) downloadBlob(new Blob([JSON.stringify({ type: 'FeatureCollection', features: [{ type: 'Feature', properties: drawingProperties('临时选区', geometryApproximate.current), geometry }] })], { type: 'application/geo+json' }), 'selection.geojson'); }}>导出选区</Button>
+        {!readOnly && (
+          <>
+            <Button size="sm" variant="outline" disabled={!engine || points.length < minimumPoints[mode]} onClick={finish}>完成绘制</Button>
+            <Button size="sm" variant="outline" onClick={clear}>清除临时选区</Button>
+            <Button size="sm" variant="outline" disabled={!geometry} onClick={() => { if (geometry) downloadBlob(new Blob([JSON.stringify({ type: 'FeatureCollection', features: [{ type: 'Feature', properties: drawingProperties('临时选区', geometryApproximate.current), geometry }] })], { type: 'application/geo+json' }), 'selection.geojson'); }}>导出选区</Button>
+          </>
+        )}
       </div>
-      <div className="flex flex-wrap gap-3 text-xs">
-        <label><input type="checkbox" checked={resultsVisible} onChange={(event) => setResultsVisible(event.target.checked)} />结果图层</label>
-        <label><input type="checkbox" checked={annotationsVisible} onChange={(event) => setAnnotationsVisible(event.target.checked)} />临时选区（虚线）</label>
-      </div>
-      <div className="relative w-full">
+      {!readOnly && (
+        <div className="flex flex-wrap gap-3 text-xs">
+          <label><input type="checkbox" checked={resultsVisible} onChange={(event) => setResultsVisible(event.target.checked)} />结果图层</label>
+          <label><input type="checkbox" checked={annotationsVisible} onChange={(event) => setAnnotationsVisible(event.target.checked)} />临时选区（虚线）</label>
+        </div>
+      )}
+      <div className="relative w-full isolate">
         <div ref={host} className={className ?? "h-[400px] min-h-[320px] w-full rounded-lg border bg-muted"} aria-label="GeoJSON结果地图" />
         <div ref={coordinatesNonFullRef} className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-[400] rounded-full bg-background/90 px-3 py-1 text-xs shadow-md border backdrop-blur text-foreground tabular-nums select-none">
           移动鼠标查看WGS84近似经纬度
@@ -432,7 +1030,9 @@ export function AmapMapViewer({
       <p ref={srCoordinatesRef} className="sr-only tabular-nums">移动鼠标查看WGS84近似经纬度</p>
       <p className="text-xs">© 高德地图 · {engine ? '地图已创建；真实服务质量/控制点仍待验收' : '未创建地图或已停止'} · 缩放 {snapshot.current.zoom ?? 2}</p>
       <p role="status" aria-label="高德地图加载状态" className="text-xs text-muted-foreground">{ready ? 'SDK已报告地图资源加载完成；这不是独立控制点、使用资格或额度验证。' : engine ? '地图实例已创建，尚未收到SDK的complete加载完成事件；不能据此认定地图资源已可用。' : '尚未完成高德地图加载；未配置或失败时不会显示合成底图代替真实服务。'}</p>
-      <p role="status" className="text-xs text-muted-foreground">{mode === 'pan' ? '临时绘制仅保留在当前预览，导出不等于发送或保存农事。' : `当前 ${points.length} 个点；至少 ${minimumPoints[mode]} 点后完成。`}</p>
+      {!readOnly && (
+        <p role="status" className="text-xs text-muted-foreground">{mode === 'pan' ? '临时绘制仅保留在当前预览，导出不等于发送或保存农事。' : `当前 ${points.length} 个点；至少 ${minimumPoints[mode]} 点后完成。`}</p>
+      )}
       {showProperties && (
         <section aria-label="要素属性" className="space-y-2">
           <h3 className="text-sm font-semibold">要素属性</h3>

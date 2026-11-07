@@ -482,6 +482,25 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                                      api_key=api_key))
 
     @staticmethod
+    def save_settings(user_id: int, session_id: str, config: dict, credentials: dict[str, str]) -> None:
+        """Persist safe session settings and credential changes atomically."""
+        with session_scope() as db:
+            row = db.get(ChatSessionRow, session_id)
+            if row is None or row.user_id != user_id:
+                raise ValueError('会话不可用')
+            row.config_json = json.dumps(config, allow_nan=False)
+            for provider, api_key in credentials.items():
+                existing = db.scalar(select(ApiCredential).where(
+                    ApiCredential.user_id == user_id, ApiCredential.provider == provider))
+                if not api_key:
+                    if existing is not None:
+                        db.delete(existing)
+                elif existing is not None:
+                    existing.api_key = api_key
+                else:
+                    db.add(ApiCredential(user_id=user_id, provider=provider, api_key=api_key))
+
+    @staticmethod
     def get_credentials(user_id: int) -> dict[str, str]:
         with session_scope() as db:
             rows = db.scalars(

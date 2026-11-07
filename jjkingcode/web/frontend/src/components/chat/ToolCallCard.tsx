@@ -21,10 +21,10 @@ export const ToolCallCard = memo(function ToolCallCard({ tool }: { tool: ToolCal
   const [open, setOpen] = useState(false);
   const artifact = publication(tool);
   const skill = tool.name === 'Skill' && typeof tool.inputs.name === 'string' ? tool.inputs.name : null;
-  const labels = { running: '执行中', done: '已返回', denied: '已拒绝', stopped: '已停止' };
+  const labels = { running: '执行中', done: '已返回', denied: '已拒绝', stopped: '已停止', error: '执行失败' };
   return <Collapsible open={open} onOpenChange={setOpen} className="tool-card my-2 overflow-hidden rounded-lg border bg-card text-xs" data-tool-call-id={tool.tool_call_id}>
     <div className="flex flex-wrap items-center gap-1 p-1.5">
-      <CollapsibleTrigger asChild><Button variant="ghost" size="sm" className="min-w-0 flex-1 justify-start"><span className="flex min-w-0 items-center gap-2">{tool.status === 'running' ? <LoaderCircle className="animate-spin" /> : <Wrench />}<span className="truncate font-semibold">{tool.name}{skill ? ` · ${skill}` : ''}</span></span><Badge variant={tool.status === 'denied' ? 'destructive' : 'secondary'} className="ml-auto text-[10px]">{labels[tool.status]}</Badge><ChevronDown className={open ? 'rotate-180' : ''} /></Button></CollapsibleTrigger>
+      <CollapsibleTrigger asChild><Button variant="ghost" size="sm" className="min-w-0 flex-1 justify-start"><span className="flex min-w-0 items-center gap-2">{tool.status === 'running' ? <LoaderCircle className="animate-spin" /> : <Wrench />}<span className="truncate font-semibold">{tool.name}{skill ? ` · ${skill}` : ''}</span></span><Badge variant={tool.status === 'denied' || tool.status === 'error' ? 'destructive' : 'secondary'} className="ml-auto text-[10px]">{labels[tool.status]}</Badge><ChevronDown className={open ? 'rotate-180' : ''} /></Button></CollapsibleTrigger>
       {artifact && <Button size="sm" variant="outline" onClick={() => useWorkbenchStore.getState().openArtifact(artifact.id)}><FileOutput />打开结果：{artifact.filename}</Button>}
       {tool.name === 'Bash' && tool.run_id && <Button size="sm" variant="outline" onClick={() => useWorkbenchStore.getState().openFiles(tool.run_id!)}><TerminalSquare />运行输出</Button>}
     </div>

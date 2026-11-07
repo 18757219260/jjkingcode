@@ -7,6 +7,10 @@ from enum import Enum
 from typing import Optional
 
 
+class ProviderConfigurationError(ValueError):
+    """A safe local provider configuration failure, before transmission."""
+
+
 class ErrorCategory(Enum):
     AUTH = "auth"
     BILLING = "billing"
@@ -27,6 +31,8 @@ class ClassifiedError:
     should_compress: bool  # compress context before retry
     backoff_multiplier: float  # multiplied with base backoff
     hint: str  # user-facing actionable message
+    counts_for_circuit: bool = False
+    retry_after: Optional[float] = None
 
 
 # ── Patterns (compiled once) ─────────────────────────────────────────────
@@ -95,58 +101,88 @@ _HINTS = {
 
 def classify(exc: Exception) -> ClassifiedError:
     """Classify an exception into an actionable error category."""
+    from jjkingcode.core.inference import PartialResponseError
+    if isinstance(exc, PartialResponseError):
+        return ClassifiedError(ErrorCategory.UNKNOWN, False, False, 1.0,
+                               '模型流已中断，用量待核实；请检查已返回内容后手动重试。',
+                               counts_for_circuit=exc.service_failure)
     err_str = str(exc)
     err_cls = type(exc).__name__
 
-    # Check exception class name for quick classification
+    import urllib.error
+
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    if isinstance(exc, urllib.error.HTTPError):
+        status = exc.code
+    if type(status) is not int:
+        status = None
+    code = getattr(exc, "code", None)
+    provider_message = ''
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error", body)
+        if isinstance(error, dict):
+            code = error.get("code") or error.get("type") or code
+            provider_message = error.get('message', '')
+    code = str(code or "").lower()
+    context_pattern = next(p for c, p in _PATTERNS if c == ErrorCategory.CONTEXT_OVERFLOW)
+    billing_codes = {"insufficient_quota", "insufficient_balance", "credit_balance_too_low",
+                     "billing_hard_limit_reached", "payment_required"}
+    context_codes = {"context_length_exceeded", "context_window_exceeded", "prompt_too_long"}
+    billing_rejection = (isinstance(provider_message, str) and bool(re.search(
+        r'insufficient.{0,20}(?:quota|balance|credit|fund)|credit balance.{0,20}too low',
+        provider_message, re.IGNORECASE)))
     cls_lower = err_cls.lower()
-    if "ratelimit" in cls_lower:
-        cat = ErrorCategory.RATE_LIMIT
-    elif "authentication" in cls_lower or "auth" in cls_lower:
+
+    # A structured HTTP rejection wins over words quoted in the request body.
+    if status in (401, 403):
         cat = ErrorCategory.AUTH
-    elif isinstance(exc, (ConnectionError, OSError)):
-        cat = ErrorCategory.CONNECTION
-    elif isinstance(exc, TimeoutError):
+    elif status == 402 or code in billing_codes or (status in (400, 429) and billing_rejection):
+        cat = ErrorCategory.BILLING
+    elif status == 404:
+        cat = ErrorCategory.MODEL_NOT_FOUND
+    elif status in (400, 413, 422):
+        cat = (ErrorCategory.CONTEXT_OVERFLOW
+               if code in context_codes or context_pattern.search(err_str)
+               else ErrorCategory.INVALID_REQUEST)
+    elif status == 429:
+        cat = ErrorCategory.RATE_LIMIT
+    elif status == 408:
         cat = ErrorCategory.TIMEOUT
+    elif status is not None and 500 <= status <= 599:
+        cat = ErrorCategory.OVERLOADED if status not in (501, 505) else ErrorCategory.INVALID_REQUEST
+    elif status is not None:
+        cat = ErrorCategory.INVALID_REQUEST
+    elif isinstance(exc, TimeoutError) or "timeout" in cls_lower:
+        cat = ErrorCategory.TIMEOUT
+    elif isinstance(exc, (ConnectionError, urllib.error.URLError)) or cls_lower in (
+        "apiconnectionerror", "connecterror", "networkerror", "readerror", "remoteprotocolerror",
+    ):
+        cat = ErrorCategory.CONNECTION
+    elif isinstance(exc, ProviderConfigurationError):
+        cat = ErrorCategory.INVALID_REQUEST
+    elif isinstance(exc, (ValueError, TypeError, KeyError, OSError)):
+        # Filesystem/configuration/programming errors are not transport failures.
+        cat = ErrorCategory.UNKNOWN
     else:
-        # Fall back to pattern matching on error message
         cat = ErrorCategory.UNKNOWN
         for category, pattern in _PATTERNS:
             if pattern.search(err_str) or pattern.search(err_cls):
                 cat = category
                 break
 
-    # Check urllib errors
-    try:
-        import urllib.error
-        if isinstance(exc, urllib.error.URLError):
-            cat = ErrorCategory.CONNECTION
-        elif isinstance(exc, urllib.error.HTTPError):
-            code = exc.code
-            if code == 400:
-                cat = ErrorCategory.INVALID_REQUEST
-            elif code == 401 or code == 403:
-                cat = ErrorCategory.AUTH
-            elif code == 402:
-                cat = ErrorCategory.BILLING
-            elif code == 404:
-                cat = ErrorCategory.MODEL_NOT_FOUND
-            elif code == 429:
-                cat = ErrorCategory.RATE_LIMIT
-            elif code == 503:
-                cat = ErrorCategory.OVERLOADED
-    except ImportError:
-        pass
-
-    # Build recovery hints per category
-    retryable = cat not in (ErrorCategory.AUTH, ErrorCategory.BILLING,
-                            ErrorCategory.MODEL_NOT_FOUND,
-                            ErrorCategory.INVALID_REQUEST)
+    retryable = cat in (ErrorCategory.RATE_LIMIT, ErrorCategory.CONTEXT_OVERFLOW,
+                        ErrorCategory.OVERLOADED, ErrorCategory.TIMEOUT, ErrorCategory.CONNECTION)
     should_compress = cat == ErrorCategory.CONTEXT_OVERFLOW
     backoff_multiplier = 3.0 if cat in (ErrorCategory.RATE_LIMIT,
                                          ErrorCategory.OVERLOADED) else 1.0
 
     hint = _HINTS.get(cat, _HINTS[ErrorCategory.UNKNOWN])
+    if isinstance(exc, ProviderConfigurationError):
+        hint = '供应商配置不完整或无效；请检查所选网关的 API Key、端点和完整模型 ID。'
     if cat == ErrorCategory.CONNECTION and ("ollama" in err_str.lower()
             or "localhost" in err_str.lower() or "11434" in err_str):
         hint = "Cannot connect to Ollama. Is it running? Start with: ollama serve"
@@ -155,10 +191,31 @@ def classify(exc: Exception) -> ClassifiedError:
         hint = ("Ollama rejected an assistant turn with null content. "
                 "Update JjKingCode (issue #71) or run /clear to drop the bad turn.")
 
+    retry_after = None
+    headers = getattr(response, "headers", None) or getattr(exc, "headers", None)
+    if headers is not None:
+        value = headers.get("retry-after") or headers.get("Retry-After")
+        if value:
+            from datetime import datetime, timezone
+            from email.utils import parsedate_to_datetime
+            import math
+            try:
+                delay = float(value)
+            except (ValueError, TypeError):
+                try:
+                    delay = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+                except (ValueError, TypeError, OverflowError):
+                    delay = 0.0
+            if math.isfinite(delay):
+                retry_after = min(120.0, max(0.0, delay))
+
     return ClassifiedError(
         category=cat,
         retryable=retryable,
         should_compress=should_compress,
         backoff_multiplier=backoff_multiplier,
         hint=hint,
+        counts_for_circuit=cat in (ErrorCategory.OVERLOADED, ErrorCategory.TIMEOUT,
+                                   ErrorCategory.CONNECTION),
+        retry_after=retry_after,
     )

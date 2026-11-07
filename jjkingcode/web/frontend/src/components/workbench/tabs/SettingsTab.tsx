@@ -41,6 +41,8 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { ErrorNotice, Loading } from '@/components/Feedback';
+import { GatewayModels } from './GatewayModels';
+import { BudgetSettings } from './BudgetSettings';
 
 export const permissionLabels: Record<string, string> = {
   auto: '自动权限判断',
@@ -58,6 +60,8 @@ export const credentials = [
   ['qwen', 'Qwen 模型', 'qwen_api_key'],
   ['deepseek', 'DeepSeek', 'deepseek_api_key'],
   ['minimax', 'MiniMax', 'minimax_api_key'],
+  ['requesty', 'Requesty', 'requesty_api_key'],
+  ['runcrate', 'Runcrate', 'runcrate_api_key'],
   ['custom', '自定义模型', 'custom_api_key'],
   ['zhipu', '智谱图片识别', 'zhipu_api_key'],
   ['dashscope', '阿里云DashScope语音识别', 'dashscope_api_key'],
@@ -120,6 +124,14 @@ export const providerPresets: Record<string, ProviderMeta> = {
     models: ['abab6.5s-chat'],
     keyName: 'minimax_api_key',
     defaultModel: 'abab6.5s-chat',
+  },
+  requesty: {
+    name: 'Requesty', desc: '固定 HTTPS 网关；模型目录需主动刷新',
+    models: [], keyName: 'requesty_api_key', defaultModel: '',
+  },
+  runcrate: {
+    name: 'Runcrate', desc: '固定 HTTPS 网关；保留完整供应商/模型路径',
+    models: [], keyName: 'runcrate_api_key', defaultModel: '',
   },
   custom: {
     name: '自定义模型',
@@ -186,6 +198,16 @@ function MediaCredentialForm({
   </div>;
 }
 
+function routedModel(provider: string, input: string): string {
+  const value = input.trim();
+  if (!value || !['requesty', 'runcrate'].includes(provider)) return value;
+  const other = provider === 'requesty' ? 'runcrate/' : 'requesty/';
+  if (value.startsWith(other) || value === `${provider}/` || value.startsWith(`${provider}/${provider}/`)) {
+    throw new Error('请填写所选网关的完整上游模型 ID，不要重复或混用网关前缀。');
+  }
+  return value.startsWith(`${provider}/`) ? value : `${provider}/${value}`;
+}
+
 function SettingsForm({ sid }: { sid: string }) {
   const config = useConfigStore((state) => state.bySession[sid]);
   const error = useConfigStore((state) => state.errors[sid]);
@@ -245,6 +267,11 @@ function SettingsForm({ sid }: { sid: string }) {
   }, [sid]);
 
   useEffect(() => {
+    const configured = ['requesty', 'runcrate'].filter((provider) => config?.api_keys_configured[provider]);
+    if (configured.length) setAddedProviders((current) => Array.from(new Set([...current, ...configured])));
+  }, [config?.api_keys_configured.requesty, config?.api_keys_configured.runcrate]);
+
+  useEffect(() => {
     setModel(config?.model ?? '');
     setMaxTokens(String(config?.max_tokens ?? ''));
     setFeatures(JSON.stringify(config?.optional_features ?? {}, null, 2));
@@ -269,11 +296,13 @@ function SettingsForm({ sid }: { sid: string }) {
     try {
       const preset = providerPresets[addProvider];
       const keyName = preset?.keyName ?? `${addProvider}_api_key`;
+      const nextModel = routedModel(addProvider, addModel);
       await useConfigStore.getState().updateConfig(sid, keyName, addKey.trim());
+      setAddKey('');
 
-      if (addModel.trim()) {
-        await useConfigStore.getState().updateConfig(sid, 'model', addModel.trim());
-        setModel(addModel.trim());
+      if (nextModel) {
+        await useConfigStore.getState().updateConfig(sid, 'model', nextModel);
+        setModel(nextModel);
       }
       if (addProvider === 'custom' && addBaseUrl.trim()) {
         await useConfigStore.getState().updateConfig(sid, 'custom_base_url', addBaseUrl.trim());
@@ -299,7 +328,8 @@ function SettingsForm({ sid }: { sid: string }) {
   const handleStartEdit = (p: string) => {
     setEditingProvider(p);
     setEditKey('');
-    setEditModel(model || providerPresets[p]?.defaultModel || '');
+    setEditModel(['requesty', 'runcrate'].includes(p) && !model.startsWith(`${p}/`)
+      ? '' : model || providerPresets[p]?.defaultModel || '');
     setEditBaseUrl(String((config as unknown as Record<string, unknown>)?.custom_base_url ?? ''));
   };
 
@@ -311,12 +341,14 @@ function SettingsForm({ sid }: { sid: string }) {
       const preset = providerPresets[editingProvider];
       const keyName = preset?.keyName ?? `${editingProvider}_api_key`;
 
+      const nextModel = routedModel(editingProvider, editModel);
       if (editKey.trim()) {
         await useConfigStore.getState().updateConfig(sid, keyName, editKey.trim());
+        setEditKey('');
       }
-      if (editModel.trim()) {
-        await useConfigStore.getState().updateConfig(sid, 'model', editModel.trim());
-        setModel(editModel.trim());
+      if (nextModel) {
+        await useConfigStore.getState().updateConfig(sid, 'model', nextModel);
+        setModel(nextModel);
       }
       if (editingProvider === 'custom' && editBaseUrl.trim()) {
         await useConfigStore.getState().updateConfig(sid, 'custom_base_url', editBaseUrl.trim());
@@ -331,21 +363,16 @@ function SettingsForm({ sid }: { sid: string }) {
   };
 
   const handleRemoveProvider = async (p: string) => {
-    const nextProviders = addedProviders.filter((item) => item !== p);
-    setAddedProviders(nextProviders);
+    setSaving(true); setLocalError(null);
     try {
-      localStorage.setItem('jjkingcode_added_providers', JSON.stringify(nextProviders));
-    } catch {
-      // ignore
-    }
-
-    const preset = providerPresets[p];
-    const keyName = preset?.keyName ?? `${p}_api_key`;
-    try {
-      await useConfigStore.getState().updateConfig(sid, keyName, '');
-    } catch {
-      // ignore
-    }
+      const preset = providerPresets[p];
+      await useConfigStore.getState().updateConfig(sid, preset?.keyName ?? `${p}_api_key`, '');
+      const nextProviders = addedProviders.filter((item) => item !== p);
+      setAddedProviders(nextProviders);
+      try { localStorage.setItem('jjkingcode_added_providers', JSON.stringify(nextProviders)); } catch { /* names only */ }
+    } catch (cause) {
+      setLocalError(cause instanceof Error ? cause.message : '密钥未能清除，请重试。');
+    } finally { setSaving(false); }
   };
 
   if (!config) {
@@ -445,6 +472,7 @@ function SettingsForm({ sid }: { sid: string }) {
             {addedProviders.map((p) => {
               const preset = providerPresets[p];
               const isEditingThis = editingProvider === p;
+              const configured = config.api_keys_configured[p] === true;
               const isCurrentModelProvider =
                 model && (model.includes(p) || (preset && preset.models.includes(model)));
 
@@ -460,7 +488,7 @@ function SettingsForm({ sid }: { sid: string }) {
                       </span>
                       <button
                         type="button"
-                        onClick={() => setEditingProvider(null)}
+                        onClick={() => { setEditingProvider(null); setEditKey(''); }}
                         className="text-muted-foreground hover:text-foreground text-xs"
                       >
                         ✕
@@ -512,6 +540,8 @@ function SettingsForm({ sid }: { sid: string }) {
                           ))}
                         </div>
                       )}
+                      {(p === 'requesty' || p === 'runcrate') &&
+                        <GatewayModels sid={sid} provider={p} onSelect={setEditModel} />}
                       {p === 'custom' && (
                         <label className="block text-xs font-medium text-foreground">
                           API 基础地址 (Base URL)
@@ -531,7 +561,7 @@ function SettingsForm({ sid }: { sid: string }) {
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={() => setEditingProvider(null)}
+                        onClick={() => { setEditingProvider(null); setEditKey(''); }}
                         className="h-7 text-xs"
                       >
                         取消
@@ -559,9 +589,9 @@ function SettingsForm({ sid }: { sid: string }) {
                     <span className="font-semibold text-sm text-foreground">
                       {preset?.name ?? p}
                     </span>
-                    <span className="inline-block size-2 rounded-full bg-emerald-500" />
-                    <span className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
-                      已配置
+                    <span className={`inline-block size-2 rounded-full ${configured ? 'bg-emerald-500' : 'bg-muted-foreground'}`} />
+                    <span className="text-xs text-muted-foreground font-medium">
+                      {configured ? '已配置（未验证推理）' : '未配置'}
                     </span>
                     {isCurrentModelProvider && (
                       <span className="text-[11px] font-mono bg-muted text-muted-foreground px-2 py-0.5 rounded">
@@ -604,7 +634,7 @@ function SettingsForm({ sid }: { sid: string }) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setIsAdding(false)}
+                  onClick={() => { setIsAdding(false); setAddKey(''); }}
                   className="text-muted-foreground hover:text-foreground text-xs p-1"
                 >
                   <X className="size-4" />
@@ -619,12 +649,12 @@ function SettingsForm({ sid }: { sid: string }) {
                     onValueChange={(val) => {
                       setAddProvider(val);
                       const p = providerPresets[val];
-                      if (p?.defaultModel) {
+                      if (p) {
                         setAddModel(p.defaultModel);
                       }
                     }}
                   >
-                    <SelectTrigger className="h-9 text-xs mt-1">
+                    <SelectTrigger aria-label="服务提供商" className="h-9 text-xs mt-1">
                       <SelectValue placeholder="选择服务商" />
                     </SelectTrigger>
                     <SelectContent>
@@ -713,7 +743,7 @@ function SettingsForm({ sid }: { sid: string }) {
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => setIsAdding(false)}
+                  onClick={() => { setIsAdding(false); setAddKey(''); }}
                   className="h-8 text-xs"
                 >
                   取消
@@ -745,6 +775,7 @@ function SettingsForm({ sid }: { sid: string }) {
               <span>添加模型提供商</span>
             </button>
           )}
+          <BudgetSettings sid={sid} config={config} />
         </div>
 
         {/* General Settings Tab */}

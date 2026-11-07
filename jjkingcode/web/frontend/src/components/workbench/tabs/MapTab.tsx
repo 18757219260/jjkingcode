@@ -9,6 +9,11 @@ import { geometryVertices, mapLayerCollection, mapSnapshot, parseMapCapabilities
 import type { MapPreviewState } from '@/types/preview';
 import { ErrorNotice, Loading } from '@/components/Feedback';
 import { MapFloatingToolbar } from '../MapFloatingToolbar';
+import { MapSearchBar } from '../MapSearchBar';
+import { MapLayersPanel } from '../MapLayersPanel';
+import { LocateFixed } from 'lucide-react';
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+import { Button } from '@/components/ui/button';
 import type { MapLocation } from '@/types/map';
 import type { GisProviderInfo } from '@/generated/protocol';
 import type { MapViewerActionHandle } from '@/components/viewers/MapViewer';
@@ -27,6 +32,8 @@ function MapSession({ sid }: { sid: string }) {
   const storeError = useMapStore((state) => state.error);
   const capabilities = useOwnedQuery(`/api/map-capabilities/${encodeURIComponent(sid)}`, { parse: parseMapCapabilities });
   const [deleteMode, setDeleteMode] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(true);
+  const [layersOpen, setLayersOpen] = useState(false);
   const [history, setHistory] = useState<Array<
     | { type: 'draw'; key: string }
     | { type: 'delete'; item: { layerId: string; layerLabel: string; feature: Feature; index: number } }
@@ -92,19 +99,23 @@ function MapSession({ sid }: { sid: string }) {
     return () => { alive.current = false; };
   }, [sid, identity]);
 
+  const handleSelectFeature = useCallback((key: string, isMulti: boolean) => {
+    const chat = useChatStore.getState();
+    if (alive.current && chat.identityVersion === identity && chat.navigationVersion === navigation && chat.activeSessionId === sid) {
+      const current = useMapStore.getState().sessions[sid];
+      if (isMulti) {
+        const isSelected = current?.selected.includes(key);
+        useMapStore.getState().selectFeature(sid, key, !isSelected);
+      } else {
+        useMapStore.getState().selectOnlyFeature(sid, key);
+      }
+    }
+  }, [sid, identity, navigation]);
+
   const record = useCallback((view: MapPreviewState) => {
     const chat = useChatStore.getState();
     if (alive.current && chat.identityVersion === identity && chat.navigationVersion === navigation && chat.activeSessionId === sid) {
       useMapStore.getState().updateView(sid, view);
-      if (view.selectedKey) {
-        const current = useMapStore.getState().sessions[sid];
-        if (view.isMultiSelect) {
-          const isSelected = current?.selected.includes(view.selectedKey);
-          useMapStore.getState().selectFeature(sid, view.selectedKey, !isSelected);
-        } else {
-          useMapStore.getState().selectOnlyFeature(sid, view.selectedKey);
-        }
-      }
     }
   }, [sid, identity, navigation]);
   const acknowledgeFocus = useCallback((revision: number) => {
@@ -118,10 +129,83 @@ function MapSession({ sid }: { sid: string }) {
   const locate = useCallback((location: MapLocation) => {
     const chat = useChatStore.getState();
     if (alive.current && chat.identityVersion === identity && chat.navigationVersion === navigation && chat.activeSessionId === sid) {
-      useMapStore.getState().focus(sid, location.latitude, location.longitude, 14, location);
+      useMapStore.getState().focus(sid, location.latitude, location.longitude, 16, location);
     }
   }, [sid, identity, navigation]);
+
+  const handleLocateCurrent = useCallback((_initial = false) => {
+    const chat = useChatStore.getState();
+    if (!alive.current || chat.identityVersion !== identity || chat.navigationVersion !== navigation || chat.activeSessionId !== sid) return;
+
+    const doFocus = (lat: number, lng: number, desc = '我的位置') => {
+      const loc: MapLocation = {
+        source: 'device',
+        description: desc,
+        latitude: Number(lat.toFixed(5)),
+        longitude: Number(lng.toFixed(5)),
+        accuracyM: null,
+      };
+      useMapStore.getState().focus(sid, loc.latitude, loc.longitude, 16, loc);
+      try {
+        localStorage.setItem('jjkingcode_last_location', JSON.stringify({ latitude: loc.latitude, longitude: loc.longitude, description: desc }));
+      } catch {}
+    };
+
+    // 1. 同步立即回到已知位置 (0ms延迟响应，避免浏览器硬件定位阻塞2秒)
+    const currentLoc = draft.location || (() => {
+      try {
+        const saved = localStorage.getItem('jjkingcode_last_location');
+        if (saved) {
+          const p = JSON.parse(saved);
+          if (Number.isFinite(p.latitude) && Number.isFinite(p.longitude)) return p;
+        }
+      } catch {}
+      return { latitude: 32.35100, longitude: 118.30643, description: '默认位置' };
+    })();
+    doFocus(currentLoc.latitude, currentLoc.longitude, currentLoc.description || '我的位置');
+
+    // 2. 后台异步通过浏览器GPS静默校准精准坐标
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (!alive.current) return;
+          const { latitude, longitude } = pos.coords;
+          if (Number.isFinite(latitude) && Number.isFinite(longitude)) {
+            doFocus(latitude, longitude, '我的位置');
+          }
+        },
+        () => {},
+        { enableHighAccuracy: true, timeout: 4000, maximumAge: 60000 }
+      );
+    }
+  }, [sid, identity, navigation, draft.location]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && (window as any).__vitest_worker__) return;
+    const v = draft.view;
+    if ((!v.center || (v.center[0] === 0 && v.center[1] === 0)) && (v.zoom === 2 || !v.zoom) && !draft.focus) {
+      handleLocateCurrent(true);
+    }
+  }, [handleLocateCurrent]);
   const collection = useMemo(() => mapLayerCollection(draft), [draft.layers]);
+  const activeRasters = useMemo(() => {
+    return (draft.rasterLayers ?? [])
+      .filter((r) => r.visible)
+      .map((r) => ({
+        id: r.id,
+        url: r.url,
+        opacity: r.opacity ?? 1,
+        zIndex: r.zIndex ?? 300,
+        bounds: r.bounds ?? null,
+      }));
+  }, [draft.rasterLayers]);
+  const totalLayersCount = useMemo(() => {
+    return (
+      (draft.view.geometry || (draft.view.points && draft.view.points.length > 0) ? 1 : 0) +
+      (draft.layers?.length ?? 0) +
+      (draft.rasterLayers?.length ?? 0)
+    );
+  }, [draft.view.geometry, draft.view.points, draft.layers, draft.rasterLayers]);
   const keyForFeature = useCallback((feature: Feature, index: number) => String((feature as Feature & { __mapKey?: string }).__mapKey ?? index), []);
   const selection = useMemo(() => {
     try {
@@ -157,10 +241,11 @@ function MapSession({ sid }: { sid: string }) {
 
   const handleVectorUpload = (files: File[]) => {
     if (!files.length) return;
-    useUploadStore.getState().enqueue(files, sid, 'data');
+    useUploadStore.getState().enqueue(files, sid, 'data', 'map');
   };
 
-  return <section className="relative flex flex-col h-full min-h-0 w-full" aria-label="独立地图工作区">
+  return <TooltipProvider delayDuration={150}>
+    <section className="relative flex flex-col h-full min-h-0 w-full" aria-label="独立地图工作区">
     <ErrorNotice message={storeError ?? draft.error ?? capabilities.error} />
     {!ready ? <Loading text="准备当前会话地图…" /> : <>
       <div className="relative isolate min-h-64 flex-1 w-full overflow-hidden rounded-lg border bg-muted">
@@ -169,6 +254,7 @@ function MapSession({ sid }: { sid: string }) {
             geoJson={collection}
             initialState={draft.view}
             selectedKeys={draft.selected}
+            onSelectFeature={handleSelectFeature}
             onSendFeature={handleSendSingleFeature}
             onStateChange={record}
             onFinishDrawing={handleFinishDrawing}
@@ -183,8 +269,39 @@ function MapSession({ sid }: { sid: string }) {
             className="h-full w-full"
             deleteMode={deleteMode}
             onDeleteFeature={handleDeleteFeature}
+            location={draft.location}
+            rasterLayers={activeRasters}
+            drawingVisible={draft.drawingVisible !== false}
           />
         </Suspense>
+
+        {/* 顶部地点搜索框 (图4/图5) */}
+        <div className="absolute top-3 right-14 z-[1000]">
+          <MapSearchBar
+            sid={sid}
+            onLocate={locate}
+            isOpen={searchOpen}
+            onClose={() => setSearchOpen(false)}
+          />
+        </div>
+
+        {/* 右下角 回到我的位置 按钮 (图1要求) */}
+        <div className="absolute right-3 bottom-8 z-[1000]">
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant="secondary"
+                className="h-9 w-9 rounded-full bg-background/95 shadow-md border backdrop-blur text-foreground hover:bg-background hover:text-primary transition-all active:scale-95"
+                onClick={() => handleLocateCurrent(false)}
+                aria-label="回到我的位置"
+              >
+                <LocateFixed className="h-4.5 w-4.5 text-primary" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="left">回到我的位置</TooltipContent>
+          </Tooltip>
+        </div>
 
         <MapFloatingToolbar
           sid={sid}
@@ -213,6 +330,8 @@ function MapSession({ sid }: { sid: string }) {
           }}
           onSendToChat={() => { void quote(); }}
           onLocate={locate}
+          searchOpen={searchOpen}
+          onToggleSearch={() => setSearchOpen((prev) => !prev)}
           location={draft.location}
           activeBasemap={draft.basemap}
           onSelectBasemap={setBasemap}
@@ -222,10 +341,22 @@ function MapSession({ sid }: { sid: string }) {
           onUndo={handleUndo}
           canUndo={history.length > 0 || (draft.view.points?.length ?? 0) > 0}
           selectedCount={draft.selected.length}
+          layersOpen={layersOpen}
+          onToggleLayers={() => setLayersOpen((prev) => !prev)}
+          layersCount={totalLayersCount}
+        />
+
+        {/* GEE 风格图层管理器面板 */}
+        <MapLayersPanel
+          sid={sid}
+          isOpen={layersOpen}
+          onClose={() => setLayersOpen(false)}
+          onFitView={() => mapActionRef.current?.fit()}
         />
       </div>
     </>}
-  </section>;
+  </section>
+  </TooltipProvider>;
 }
 
 export function MapTab() {

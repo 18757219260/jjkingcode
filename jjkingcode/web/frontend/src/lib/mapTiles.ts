@@ -26,14 +26,15 @@ export function attachBasemap(map: L.Map, sid: string, selection: GisProviderInf
     }
     queue.length = 0;
   };
+  const maxConcurrent = typeof window !== 'undefined' && (window as unknown as { __vitest_worker__?: unknown }).__vitest_worker__ ? 2 : 10;
   const process = () => {
-    while (!closed && !paused && active < 2 && queue.length) {
+    while (!closed && !paused && active < maxConcurrent && queue.length) {
       const job = queue.shift()!;
       if (job.cancelled) { finish(job); continue; }
       active++;
       job.timer = setTimeout(() => job.controller.abort(), 16000);
       const url = `/api/map-tiles/${encodeURIComponent(sid)}/${encodeURIComponent(selection.provider)}/${encodeURIComponent(selection.revision!)}/${encodeURIComponent(job.layer)}/${job.coords.z}/${job.coords.x}/${job.coords.y}`;
-      void fetch(url, { signal: job.controller.signal, credentials: 'same-origin', cache: 'no-store', headers: { Accept: 'image/png,image/jpeg' } }).then(async (response) => {
+      void fetch(url, { signal: job.controller.signal, credentials: 'same-origin', headers: { Accept: 'image/png,image/jpeg' } }).then(async (response) => {
         if (!response.ok) {
           let message = `底图请求未完成（${response.status}）；请手动核实来源状态。`;
           try { const body: unknown = await response.json(); if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string') message = body.error; } catch { /* Do not render a proxy's HTML. */ }
@@ -55,7 +56,7 @@ export function attachBasemap(map: L.Map, sid: string, selection: GisProviderInf
   };
   class Tiles extends L.GridLayer {
     constructor(private sourceLayer: string, showAttribution: boolean) {
-      super({ tileSize: 256, keepBuffer: 0, updateWhenIdle: true, updateWhenZooming: false, noWrap: true,
+      super({ tileSize: 256, keepBuffer: 2, updateWhenIdle: false, updateWhenZooming: true, noWrap: true,
         maxNativeZoom: selection.max_zoom, maxZoom: 22, attribution: showAttribution ? escape(selection.attribution) : undefined });
       this.on('tileunload', (event: L.TileEvent) => {
         const img = event.tile as HTMLImageElement;

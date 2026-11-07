@@ -107,10 +107,13 @@ def test_providers_openai_client_caching(monkeypatch):
             chunk = MagicMock()
             chunk.choices = [MagicMock()]
             chunk.choices[0].delta = MagicMock(content="hello", reasoning_content=None, tool_calls=None)
+            chunk.choices[0].finish_reason = 'stop'
+            chunk.usage = None
             return [chunk]
 
     class DummyOpenAI:
-        def __init__(self, api_key=None, base_url=None):
+        def __init__(self, api_key=None, base_url=None, max_retries=None):
+            assert max_retries == 0
             self.api_key = api_key
             self.base_url = base_url
             self.chat = MagicMock()

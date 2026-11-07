@@ -2,14 +2,15 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 from typing import Any
 
 from pydantic import ValidationError
 
-from .field_state import event_path, field_path, parent_paths, path_parts
-from .parsing import date_value, standard_measurement
-from .schema import AgriRecord
+from .field_state import event_path, field_path, indexed_path, iter_fields, parent_paths, path_parts
+from .parsing import InputShapeError, date_value, standard_measurement
+from .schema import AgriRecord, Measurement
 
 
 class RecordError(ValueError):
@@ -27,11 +28,75 @@ def meaningful(value: Any) -> bool:
     return value is not None and value != "" and value not in ("unknown", "未知", "未记录")
 
 
+def is_measurement(value: Any) -> bool:
+    return isinstance(value, dict) and "basis" in value and ("value" in value or "raw" in value)
+
+
+def known_field(value: Any) -> bool:
+    return value.get("value") is not None if isinstance(value, dict) and "basis" in value else meaningful(value)
+
+
+def raw_text(value: Any) -> str:
+    raw = value.get("raw") if isinstance(value, dict) else value
+    return raw if isinstance(raw, str) else json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def record_issue(meta: dict, path: str, value: Any, message: str, *, code="invalid_value"):
+    raw = raw_text(value)
+    previous = meta.get(path, {})
+    meta[path] = {**previous, "state": "unknown", "raw": raw, "value": None,
+                  "source": previous.get("source") or "farmer_reported",
+                  "issue": {"code": code, "raw": raw, "message": message}}
+
+
+def resolve_field_issues(value: Any, meta: dict, path=""):
+    for _, field, parent, key in iter_fields(value, path=path):
+        child, info = parent[key], meta.get(field, {})
+        if info.get("issue") and known_field(child):
+            info.pop("issue")
+            info.update(state="known", value=copy.deepcopy(child), raw=raw_text(child))
+
+
+def validation_warnings(meta: dict) -> list[dict]:
+    return [{"field": path, "code": info["issue"]["code"],
+             "message": f"{path}：原述“{info['issue']['raw']}”未作为标准事实采纳：{info['issue']['message']}，请核对。"}
+            for path, info in meta.items() if info.get("issue")]
+
+
+def validate_fact_model(model, value: dict, meta: dict, *, path="", tolerant=False, exclude_unset=True, context=None):
+    """一次隔离全部可恢复字段，再校验；载荷形态和模型整体约束仍严格拒绝。"""
+    candidate = copy.deepcopy(value)
+    recoverable = {"value_error", "greater_than", "greater_than_equal", "less_than", "less_than_equal",
+                   "float_parsing", "int_parsing", "int_from_float"}
+    protected = {"event_id", "plot_id", "season_id", "parent_season_id", "source_ids"}
+    try:
+        checked = model.model_validate(candidate, context=context)
+    except ValidationError as exc:
+        if not tolerant:
+            raise
+        fields = {location: (field, parent, key) for location, field, parent, key in iter_fields(candidate, path=path, skip=())}
+        for error in exc.errors(include_url=False):
+            location = error["loc"]
+            if not location or error["type"] not in recoverable or location[-1] in protected or location not in fields:
+                raise
+            field, parent, key = fields[location]
+            if not isinstance(parent, dict) or isinstance(error.get("ctx", {}).get("error"), InputShapeError):
+                raise
+            if key not in parent:
+                continue
+            rejected = parent[key]
+            if isinstance(rejected, list) or isinstance(rejected, dict) and not rejected.keys() <= Measurement.model_fields.keys():
+                raise
+            record_issue(meta, field, parent.pop(key), error["msg"])
+        checked = model.model_validate(candidate, context=context)
+    return checked.model_dump(mode="json", exclude_unset=exclude_unset)
+
+
 def validate_field_meta(value: Any) -> dict:
     if not isinstance(value, dict):
         raise RecordError("字段状态必须是对象")
     result = {}
-    allowed = {"state", "raw", "precision", "source", "reference_date", "value", "basis"}
+    allowed = {"state", "raw", "precision", "source", "reference_date", "value", "basis", "issue"}
     for path, meta in value.items():
         try:
             canonical = field_path(path_parts(path))
@@ -43,66 +108,67 @@ def validate_field_meta(value: Any) -> dict:
             raise RecordError("字段状态无效")
         if meta.get("basis", "unknown") not in {"per_mu", "total", "unknown"}:
             raise RecordError("数量基准无效")
+        if "issue" in meta:
+            issue = meta["issue"]
+            if not isinstance(issue, dict) or set(issue) != {"code", "raw", "message"} or any(not isinstance(child, str) for child in issue.values()):
+                raise RecordError("字段核对问题无效")
         if canonical in result and result[canonical] != meta:
             raise RecordError("同一字段的状态存在冲突")
         result[canonical] = copy.deepcopy(meta)
     return result
 
 
-def normalize_dates(data: dict, meta: dict, *, year=None, reference_date=None) -> dict:
+def normalize_dates(data: dict, meta: dict, *, year=None, reference_date=None, tolerant=False) -> dict:
     result = copy.deepcopy(data)
     season = result.get("season_info") or {}
     winter = season.get("crop_type") == "wheat" and season.get("wheat_type") == "winter"
 
-    def walk(value, path=""):
-        if isinstance(value, dict):
-            if value.get("event_id") is not None:
-                path = event_path(value["event_id"])
-            for key, child in list(value.items()):
-                child_path = f"{path}.{key}".strip(".")
-                if key == "metadata":
-                    continue
-                if key.endswith("_date") or key == "date":
-                    if child is None or child == "":
-                        continue
-                    supplied = meta.get(child_path, meta.get(f"record.{child_path}", {}))
-                    if supplied.get("state") in {"unknown", "unrecorded", "not_implemented"} and supplied.get("precision") != "day" and supplied.get("raw") == child:
-                        parsed, raw, precision = None, str(child), supplied.get("precision", "unknown")
-                    else:
-                        chosen_year = year
-                        month = re.match(r"(\d{1,2})月", child) if isinstance(child, str) else None
-                        if winter and year and month and int(month[1]) >= 8:
-                            chosen_year = year - 1
-                        parsed, raw, precision = date_value(child, year=chosen_year, reference_date=reference_date)
-                    value[key] = parsed
-                    if raw:
-                        if parsed and supplied.get("value") == parsed and supplied.get("raw") and str(child) == parsed:
-                            raw, precision = supplied["raw"], supplied.get("precision", precision)
-                        source = supplied.get("source") or ("relative_date" if precision == "relative" and parsed else "context_year" if parsed and not re.search(r"\d{4}[-/.年]", raw) else "farmer_reported")
-                        if source == "unknown" and parsed:
-                            source = "farmer_reported"
-                        meta[child_path] = {**supplied, "raw": raw, "value": parsed, "precision": precision,
-                                            "state": "known" if parsed else supplied.get("state", "unknown"), "source": source}
-                        if key == "date" and "date_raw" not in value:
-                            value["date_raw"] = raw if parsed is None or raw != parsed else None
-                else:
-                    walk(child, child_path)
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                walk(child, f"{path}[{index}]")
-
-    walk(result)
+    for _, path, parent, key in iter_fields(result):
+        if not isinstance(key, str) or not (key.endswith("_date") or key == "date"):
+            continue
+        child = parent[key]
+        if child is None or child == "":
+            continue
+        supplied = meta.get(path, meta.get(f"record.{path}", {}))
+        try:
+            if supplied.get("state") in {"unknown", "unrecorded", "not_implemented"} and supplied.get("precision") != "day" and supplied.get("raw") == child:
+                date_value(child)
+                parsed, raw, precision = None, str(child), supplied.get("precision", "unknown")
+            else:
+                month = re.match(r"(\d{1,2})月", child) if isinstance(child, str) else None
+                chosen_year = year - 1 if winter and year and month and int(month[1]) >= 8 else year
+                parsed, raw, precision = date_value(child, year=chosen_year, reference_date=reference_date)
+        except (ValueError, TypeError) as exc:
+            if not tolerant or not isinstance(child, str):
+                raise
+            record_issue(meta, path, child, str(exc), code="invalid_date")
+            parent.pop(key)
+            continue
+        parent[key] = parsed
+        if raw:
+            if parsed and supplied.get("value") == parsed and supplied.get("raw") and str(child) == parsed:
+                raw, precision = supplied["raw"], supplied.get("precision", precision)
+            source = supplied.get("source") or ("relative_date" if precision == "relative" and parsed else "context_year" if parsed and not re.search(r"\d{4}[-/.年]", raw) else "farmer_reported")
+            if source == "unknown" and parsed:
+                source = "farmer_reported"
+            meta[path] = {**supplied, "raw": raw, "value": parsed, "precision": precision,
+                          "state": "known" if parsed else supplied.get("state", "unknown"), "source": source}
+            if key == "date" and "date_raw" not in parent:
+                parent["date_raw"] = raw if parsed is None or raw != parsed else None
     return result
 
 
-def validate_record(data: dict, *, exclude_unset=False, field_meta=None, default_year=None, reference_date=None) -> dict:
+def validate_record(data: dict, *, exclude_unset=False, field_meta=None, default_year=None, reference_date=None, tolerant=False) -> dict:
     if not isinstance(data, dict):
         raise RecordError("农事记录必须是对象")
     meta = validate_field_meta(field_meta if field_meta is not None else (data.get("metadata") or {}).get("field_meta", {}))
     year = default_year or (data.get("season_info") or {}).get("crop_year")
     try:
-        normalized = normalize_dates(data, meta, year=year, reference_date=reference_date)
-        record = AgriRecord.model_validate(normalized).model_dump(mode="json", exclude_unset=exclude_unset)
+        normalized = normalize_dates(data, meta, year=year, reference_date=reference_date, tolerant=tolerant)
+        season = normalized.get("season_info") or {}
+        context = {"crop_type": season.get("crop_type")} if isinstance(season, dict) else None
+        record = validate_fact_model(AgriRecord, normalized, meta, tolerant=tolerant,
+                                     exclude_unset=exclude_unset, context=context)
     except (ValidationError, ValueError, TypeError) as exc:
         raise RecordError(f"农事记录校验失败：{exc}") from exc
     record.setdefault("metadata", {})["field_meta"] = meta
@@ -131,15 +197,19 @@ def iter_events(record: dict):
         yield from (record.get("economics_info") or {}).get(section, []) or []
 
 
+def question_suppressed(field_meta: dict, path: str) -> bool:
+    return any(field_meta.get(parent, {}).get("state") in {"unknown", "unrecorded", "not_implemented"}
+               and field_meta[parent].get("source") not in (None, "unknown")
+               for parent in parent_paths(path))
+
+
 def optional_questions(events: list[dict], field_meta: dict) -> list[dict]:
     questions = []
 
     def ask(eid, subpath, message):
         path = event_path(eid, subpath)
-        for parent in parent_paths(path):
-            meta = field_meta.get(parent, {})
-            if meta.get("state") in {"unknown", "unrecorded", "not_implemented"} and meta.get("source") not in (None, "unknown"):
-                return
+        if question_suppressed(field_meta, path):
+            return
         questions.append({"field": path, "event_id": eid, "message": message, "required": False})
 
     for event in events:
@@ -168,32 +238,26 @@ def calculated_view(record: dict) -> dict:
     """全部结果由唯一事实计算，不作为可独立修改的第二份档案。"""
     result = {"measurements": {}, "nutrients": {}}
     area = (record.get("basic_info") or {}).get("area_mu")
+    meta = (record.get("metadata") or {}).get("field_meta", {})
 
-    def walk(value, path=""):
-        if isinstance(value, dict):
-            if "basis" in value and "value" in value:
-                conversion_area = area
-                if path == "sowing_info.seed_quantity":
-                    sowing = record.get("sowing_info") or {}
-                    if sowing.get("seed_quantity_scope") != "main_field" and (record.get("season_info") or {}).get("crop_type") != "wheat" and "直播" not in str(sowing.get("planting_method") or ""):
-                        conversion_area = None
-                harvest_match = re.fullmatch(r"harvest_records\[(\d+)\]\.quantity", path)
-                if harvest_match:
-                    conversion_area = record["harvest_records"][int(harvest_match[1])].get("harvested_area_mu")
-                converted = standard_measurement(value, area_mu=conversion_area)
-                if converted is not None:
-                    result["measurements"][path] = converted
-            else:
-                for key, child in value.items():
-                    if key != "metadata":
-                        walk(child, f"{path}.{key}".strip("."))
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                walk(child, f"{path}[{index}]")
-
-    walk(record)
-    for item in record.get("fertilization_records", []):
-        standard = standard_measurement(item.get("quantity"), area_mu=area)
+    for location, path, parent, key in iter_fields(record):
+        value = parent[key]
+        if not is_measurement(value):
+            continue
+        conversion_area = area
+        if location == ("sowing_info", "seed_quantity"):
+            sowing = record.get("sowing_info") or {}
+            if sowing.get("seed_quantity_scope") != "main_field" and (record.get("season_info") or {}).get("crop_type") != "wheat" and "直播" not in str(sowing.get("planting_method") or ""):
+                conversion_area = None
+        elif location[0] == "harvest_records" and key == "quantity":
+            conversion_area = parent.get("harvested_area_mu")
+        converted = standard_measurement(value, area_mu=conversion_area)
+        if converted is not None:
+            if meta.get(path, meta.get(indexed_path(location), {})).get("precision") == "approximate":
+                converted["precision"] = "approximate"
+            result["measurements"][indexed_path(location)] = converted
+    for index, item in enumerate(record.get("fertilization_records", [])):
+        standard = result["measurements"].get(f"fertilization_records[{index}].quantity")
         if item.get("npk_ratio") and standard and standard["unit"] == "kg" and standard["basis"] == "per_mu":
             result["nutrients"][item.get("event_id")] = {key: standard["value"] * float(part) / 100
                 for key, part in zip(("n_kg_per_mu", "p2o5_kg_per_mu", "k2o_kg_per_mu"), item["npk_ratio"].split("-"))}

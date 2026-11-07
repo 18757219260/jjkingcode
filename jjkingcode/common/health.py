@@ -82,7 +82,12 @@ def _circuit_states() -> dict[str, str]:
     try:
         from jjkingcode.core.circuit_breaker import _registry as _cb_reg, _registry_lock as _cb_lock
         with _cb_lock:
-            return {p: b.state.value for p, b in _cb_reg.items()}
+            grouped = {}
+            for breaker in _cb_reg.values():
+                grouped.setdefault(breaker.provider, []).append(breaker.state.value)
+            return {provider: ('closed' if 'closed' in states else
+                               'half_open' if 'half_open' in states else 'open')
+                    for provider, states in grouped.items()}
     except Exception:
         return {}
 
@@ -125,12 +130,12 @@ def readyz_payload(config: dict | None = None) -> dict:
 def metrics_payload(config: dict | None = None) -> dict:
     cfg = config if config is not None else _config
     circuits = _circuit_states()
-    # Today's quota usage (read from file — best effort)
-    daily_tokens = daily_cost = 0
+    daily_tokens = daily_cost = None
     try:
-        from jjkingcode.core.quota import _load_daily, _lock as _q_lock
-        with _q_lock:
-            daily_tokens, daily_cost = _load_daily()
+        from jjkingcode.core.quota import get_usage
+        usage = get_usage('health', cfg or {})
+        daily_tokens = usage['daily_tokens']
+        daily_cost = None if usage['daily_unknown_cost_requests'] else usage['daily_cost']
     except Exception:
         pass
     return {
@@ -139,7 +144,8 @@ def metrics_payload(config: dict | None = None) -> dict:
         "active_sessions": _active_sessions(),
         "circuits":        circuits,
         "daily_tokens":    daily_tokens,
-        "daily_cost_usd":  round(daily_cost, 6),
+        "daily_cost_usd":  round(daily_cost, 6) if daily_cost is not None else None,
+        "quota_available": daily_tokens is not None,
     }
 
 

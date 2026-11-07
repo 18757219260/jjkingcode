@@ -224,7 +224,10 @@ def fanout_summarize(
         try:
             return i, llm_call(effective_map_system, prompt)
         except Exception as e:
-            return i, f"[chunk {i+1} failed: {type(e).__name__}: {e}]"
+            from jjkingcode.core.quota import QuotaExceeded
+            if isinstance(e, (QuotaExceeded, InterruptedError)):
+                raise
+            return i, f"[chunk {i+1} failed: {type(e).__name__}]"
 
     summaries: list[str] = [""] * len(chunks)
     with ThreadPoolExecutor(max_workers=min(len(chunks), max_subagents)) as pool:
@@ -239,7 +242,10 @@ def fanout_summarize(
 
     try:
         merged = llm_call(effective_reduce_system, reduce_user)
-    except Exception:
+    except Exception as exc:
+        from jjkingcode.core.quota import QuotaExceeded
+        if isinstance(exc, (QuotaExceeded, InterruptedError)):
+            raise
         # Fallback: just concatenate per-chunk summaries with headers.
         merged = "\n\n".join(
             f"## Chunk {i+1}/{len(chunks)}\n{s}" for i, s in enumerate(summaries)
@@ -289,21 +295,6 @@ def make_llm_caller(config: dict) -> Callable[[str, str], str]:
             elif cls == "AssistantTurn":
                 if not text:
                     text = getattr(ev, "text", "") or ""
-                # Record usage for quota tracking and experimental budget accounting
-                session_id = sub_config.get("_session_id", "default")
-                try:
-                    from jjkingcode.core import quota
-                    quota.record_usage(
-                        session_id=session_id,
-                        model=model,
-                        in_tokens=getattr(ev, "in_tokens", 0),
-                        out_tokens=getattr(ev, "out_tokens", 0),
-                        config=sub_config,
-                        cache_read_tokens=getattr(ev, "cache_read_tokens", 0),
-                        cache_write_tokens=getattr(ev, "cache_write_tokens", 0),
-                    )
-                except Exception:
-                    pass
         return text.strip()
     return call
 

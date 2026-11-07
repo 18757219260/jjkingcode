@@ -70,6 +70,8 @@ def post_logout(request: Request, response: Response):
     uid = get_current_user_id(request)
     if uid is not None:
         request.app.state.gis.clear(uid=uid)
+        from jjkingcode.core.gateway_models import invalidate_owner
+        invalidate_owner(uid)
     response.delete_cookie(COOKIE_NAME, path="/", httponly=True, samesite="strict")
     response.delete_cookie("ccsrf", path="/", samesite="strict")
     return {"ok": True}

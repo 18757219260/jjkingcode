@@ -255,6 +255,128 @@
       "title": "ArtifactReadyEvent",
       "type": "object"
     },
+    "BudgetView": {
+      "additionalProperties": false,
+      "properties": {
+        "available": {
+          "default": true,
+          "title": "Available",
+          "type": "boolean"
+        },
+        "cost_limit": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cost Limit"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "max_requests": {
+          "default": 50,
+          "maximum": 500,
+          "minimum": 1,
+          "title": "Max Requests",
+          "type": "integer"
+        },
+        "price_source": {
+          "default": "unknown",
+          "title": "Price Source",
+          "type": "string"
+        },
+        "reserved_cost": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reserved Cost"
+        },
+        "reserved_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Reserved Tokens",
+          "type": "integer"
+        },
+        "run_requests": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Run Requests",
+          "type": "integer"
+        },
+        "session_cost": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Session Cost"
+        },
+        "session_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Session Tokens",
+          "type": "integer"
+        },
+        "token_limit": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Token Limit"
+        },
+        "unresolved_requests": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Unresolved Requests",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "available",
+        "session_tokens",
+        "session_cost",
+        "reserved_tokens",
+        "reserved_cost",
+        "unresolved_requests",
+        "run_requests",
+        "max_requests",
+        "token_limit",
+        "cost_limit",
+        "price_source",
+        "error"
+      ],
+      "title": "BudgetView",
+      "type": "object"
+    },
     "CommandResultData": {
       "additionalProperties": false,
       "properties": {
@@ -408,6 +530,17 @@
     "ErrorData": {
       "additionalProperties": false,
       "properties": {
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "code": {
           "anyOf": [
             {
@@ -2705,7 +2838,8 @@
             "running",
             "done",
             "denied",
-            "stopped"
+            "stopped",
+            "error"
           ],
           "title": "Status",
           "type": "string"
@@ -2729,6 +2863,18 @@
     "ToolEndData": {
       "additionalProperties": false,
       "properties": {
+        "error_code": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Code"
+        },
         "name": {
           "title": "Name",
           "type": "string"
@@ -2740,6 +2886,17 @@
         "result": {
           "default": "",
           "title": "Result",
+          "type": "string"
+        },
+        "status": {
+          "default": "success",
+          "enum": [
+            "success",
+            "error",
+            "denied",
+            "not_executed"
+          ],
+          "title": "Status",
           "type": "string"
         },
         "tool_call_id": {
@@ -3073,6 +3230,17 @@
     "TurnDoneData": {
       "additionalProperties": false,
       "properties": {
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "input_tokens": {
           "default": 0,
           "minimum": 0,
@@ -3185,6 +3353,17 @@
           },
           "title": "Acknowledged Keys",
           "type": "array"
+        },
+        "budget": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "current_message_id": {
           "anyOf": [

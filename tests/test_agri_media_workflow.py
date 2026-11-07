@@ -153,3 +153,17 @@ def test_same_attachment_concurrent_processing_and_manual_review_are_protected(t
     row = store.metadata("u", saved["id"])["attachment"]
     assert row["text"] == "农户已经校对的文字"
     assert row["status"] == "transcript_reviewed"
+
+
+def test_direct_image_attachment_in_sources(tmp_path):
+    store = AttachmentStore(tmp_path / "agri.sqlite3")
+    image_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 30
+    saved = store.save("u", "s", "field.png", "image/png", image_bytes)["attachment"]
+    assert saved["status"] == "uploaded_pending"
+    assert saved["text"] is None
+    sources, texts = store.sources("u", "s", [saved["id"]])
+    assert len(sources) == 1
+    assert sources[0]["kind"] == "image"
+    assert "[图片附件: field.png]" in sources[0]["raw"]
+    assert texts == ["[图片附件: field.png]"]
+

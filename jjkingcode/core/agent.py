@@ -11,7 +11,8 @@ from jjkingcode.tools.registry import (
     get_tool_schemas,
     normalize_tool_profile,
 )
-from jjkingcode.tools import execute_tool
+from jjkingcode.tools import execute_tool_outcome as execute_tool
+from jjkingcode.tools.registry import ToolOutcome
 from jjkingcode import tools as _tools_init  # ensure built-in tools are registered on import
 from jjkingcode.core.providers import stream, AssistantTurn, TextChunk, ThinkingChunk, detect_provider, nim_next_model
 from jjkingcode.core.compaction import maybe_compact, estimate_tokens, get_context_limit, compact_messages, sanitize_history
@@ -51,6 +52,15 @@ class ToolEnd:
     result:    str
     permitted: bool = True
     tool_call_id: str = ""
+    status: str = 'success'
+    error_code: str | None = None
+
+    def __post_init__(self):
+        if isinstance(self.result, ToolOutcome):
+            self.status, self.error_code = self.result.status, self.result.error_code
+        if not self.permitted:
+            self.status = 'denied'
+        self.result = str(self.result)
 
 @dataclass
 class UserInputRequested:
@@ -70,6 +80,12 @@ class PermissionRequest:
     # "Bash:git push" or "Edit:/repo/src/app.py". Empty when the front end
     # should offer approve/reject only. See agent._permission_signature.
     signature: str = ""
+
+@dataclass
+class RunFailure:
+    reason: str
+    category: str = 'model_error'
+
 
 @dataclass
 class QuotaPause:
@@ -108,7 +124,8 @@ def run(
     owns_control = not isinstance(control, runtime.TurnControl)
     if owns_control:
         control = runtime.TurnControl()
-    config = {**config, "_turn_control": control}
+    config = {**config, "_turn_control": control,
+              "_budget_run_id": config.get('_budget_run_id') or uuid.uuid4().hex}
     # Append user turn in neutral format
     user_msg = {"role": "user", "content": user_message}
     # Attach pending images from /image command or tools if present
@@ -175,8 +192,12 @@ def run(
         # Compact context if approaching window limit
         try:
             maybe_compact(state, config)
+        except _quota.QuotaExceeded as exc:
+            control.stop_event = QuotaPause(exc.reason, key=exc.key, scope=exc.scope, unit=exc.unit, limit=exc.limit)
+            yield control.stop_event
+            return
         except Exception as _compact_err:
-            _log.warn("compact_failed", error=str(_compact_err))
+            _log.warn("compact_failed", error_type=type(_compact_err).__name__)
 
         # Enforce tool_calls ↔ tool-response pairing before every API call.
         # Defends against compaction artifacts, crashed tool execs, or any
@@ -207,7 +228,7 @@ def run(
         disabled_tools = config.get("disabled_tools") or ()
         if not isinstance(disabled_tools, (list, tuple, set, frozenset)):
             disabled_tools = ()
-        active_tool_schemas = get_tool_schemas(active_profile, disabled_tools)
+        active_tool_schemas = [] if config.get('no_tools') else get_tool_schemas(active_profile, disabled_tools)
         allowed_tools = config.get("_allowed_tools")
         if allowed_tools is not None:
             allowed_names = set(allowed_tools) if isinstance(allowed_tools, (list, tuple, set, frozenset)) \
@@ -224,48 +245,9 @@ def run(
             "_active_tool_names": active_tool_names,
         }
 
-        # ── Quota check — before spending tokens ──────────────────────────
-        # Project this request's INPUT so a single large (tool-heavy) call can't
-        # blow past the cap, then clamp the OUTPUT cap to the remaining headroom
-        # so the response can't either — keeping the overshoot near zero.
-        _proj_tokens, _proj_cost = 0, 0.0
+        # Each actual adapter request performs atomic admission, including
+        # retries and helper models. No parallel, optimistic pre-check here.
         _call_config = config
-        if any(config.get(k) for k in ("session_token_budget", "session_cost_budget",
-                                       "daily_token_budget", "daily_cost_budget")):
-            try:
-                from jjkingcode.core.compaction import estimate_tokens as _est_tok
-                from jjkingcode.core.providers import calc_cost as _calc_cost
-                _proj_tokens = (_est_tok(state.messages)
-                                + _est_tok([{"role": "system", "content": system_prompt}]))
-                _proj_cost = _calc_cost(config["model"], _proj_tokens, 0)
-                # Prompt caching bills cache-writes at 1.25x the input rate,
-                # and a full-miss request writes its entire prefix. Reserve
-                # that worst case up front so a permitted call can't overshoot
-                # the cost budget (token projection needs no bump — the
-                # estimate already covers the whole prompt, which the API
-                # merely splits into input/cache_read/cache_write).
-                # is_prompt_cache_active mirrors what stream_anthropic will
-                # really send: once a proxy rejection disables the endpoint,
-                # requests go out raw and the premium must not be reserved.
-                from jjkingcode.core.providers import is_prompt_cache_active as _pc_active
-                if (_pc_active(config)
-                        and detect_provider(config.get("model", "")) == "anthropic"):
-                    _proj_cost *= 1.25
-            except Exception:
-                _proj_tokens, _proj_cost = 0, 0.0
-        try:
-            _quota.check_quota(session_id, config,
-                               projected_tokens=_proj_tokens, projected_cost=_proj_cost)
-        except _quota.QuotaExceeded as qe:
-            _log.warn("quota_exceeded", session_id=session_id, reason=qe.reason)
-            yield QuotaPause(qe.reason, _quota.get_usage(session_id),
-                             key=qe.key, scope=qe.scope, unit=qe.unit, limit=qe.limit)
-            break
-        _room = _quota.output_room(session_id, config, _proj_tokens, _proj_cost)
-        if _room is not None:
-            _cur_cap = config.get("max_tokens") or 4096
-            if _room < _cur_cap:
-                _call_config = {**config, "max_tokens": max(256, int(_room))}
 
         # NIM-only: when build.nvidia.com rate-limits a model, cycle to
         # the next free-tier model before consuming a regular retry. Capped
@@ -278,11 +260,15 @@ def run(
         # too big) eventually surfaces instead of looping. See
         # `_try_reduce_output_cap_from_error` for the parser.
         _output_cap_reduced_this_turn = False
+        _overflow_recovered = False
 
         # Stream from provider — retry on ANY error (never crash the session)
         max_retries = 3
         for attempt in range(max_retries + 1):
+            if cancel_check and cancel_check():
+                return
             try:
+                _call_config = config
                 for event in stream(
                     model=config["model"],
                     system=system_prompt,
@@ -294,19 +280,24 @@ def run(
                         yield event
                     elif isinstance(event, AssistantTurn):
                         assistant_turn = event
-                        # Record usage for quota tracking
-                        _quota.record_usage(
-                            session_id, config["model"],
-                            event.in_tokens, event.out_tokens,
-                            cache_read_tokens=getattr(event, "cache_read_tokens", 0),
-                            cache_write_tokens=getattr(event, "cache_write_tokens", 0),
-                        )
                 break  # success — exit retry loop
+
+            except _quota.QuotaExceeded as qe:
+                try:
+                    usage = _quota.get_usage(session_id, config)
+                except _quota.QuotaExceeded:
+                    usage = {}
+                control.stop_event = QuotaPause(qe.reason, usage, key=qe.key, scope=qe.scope, unit=qe.unit, limit=qe.limit)
+                yield control.stop_event
+                return
+            except InterruptedError:
+                return
 
             except _CircuitOpenError as e:
                 _log.warn("circuit_open_skip", session_id=session_id,
                           error=str(e)[:200])
                 yield TextChunk(f"\n[{e}]\n")
+                yield RunFailure('供应商熔断中，请稍后重试。', 'circuit_open')
                 return  # circuit manages its own cooldown — don't retry
 
             except Exception as e:
@@ -338,16 +329,16 @@ def run(
                         )
                         continue   # retry without consuming attempt budget
 
-                if attempt >= max_retries or not cerr.retryable:
+                if attempt >= max_retries or not cerr.retryable or (cerr.should_compress and _overflow_recovered):
                     _log.error("api_failed", session_id=session_id,
-                               error_type=type(e).__name__,
-                               category=cerr.category.value,
-                               error=_truncate_err(str(e)))
-                    hint = f" Hint: {cerr.hint}" if cerr.hint else ""
-                    yield TextChunk(f"\n[Failed — {type(e).__name__}: {_truncate_err(str(e))}.{hint}]\n")
+                               error_type=type(e).__name__, category=cerr.category.value)
+                    yield TextChunk(f"\n[模型请求失败：{cerr.hint}]\n")
+                    control.stop_event = RunFailure(cerr.hint, cerr.category.value)
+                    yield control.stop_event
                     break
 
                 if cerr.should_compress:
+                    _overflow_recovered = True
                     # Before compacting, try to PARSE the error message
                     # for explicit token counts. Many providers return:
                     #   "max context 32768. requested 8192 output tokens
@@ -374,20 +365,27 @@ def run(
                                 f"{attempt+1}/{max_retries})]\n"
                             )
                             continue
-                    _force_compact(state, config)
+                    try:
+                        _force_compact(state, config)
+                    except _quota.QuotaExceeded as qe:
+                        control.stop_event = QuotaPause(qe.reason, key=qe.key, scope=qe.scope, unit=qe.unit, limit=qe.limit)
+                        yield control.stop_event
+                        return
                     yield TextChunk(f"\n[Context too long — compacted and retrying (attempt {attempt+1}/{max_retries})]\n")
                     continue
 
-                backoff = int(2 ** (attempt + 1) * cerr.backoff_multiplier)
-                backoff = min(backoff, 30)
+                backoff = min(2 ** (attempt + 1) * cerr.backoff_multiplier, 30)
+                if cerr.retry_after is not None:
+                    backoff = max(backoff, cerr.retry_after)
                 _log.warn("api_retry", session_id=session_id,
                           attempt=attempt + 1, max_retries=max_retries,
-                          category=cerr.category.value,
-                          error_type=type(e).__name__,
-                          error=_truncate_err(str(e)),
-                          backoff_s=backoff)
-                yield TextChunk(f"\n[Retry {attempt+1}/{max_retries} after {backoff}s — {cerr.category.value}: {_truncate_err(str(e))}]\n")
-                time.sleep(backoff)
+                          category=cerr.category.value, backoff_s=backoff)
+                yield TextChunk(f"\n[Retry {attempt+1}/{max_retries} after {backoff:g}s — {cerr.category.value}]\n")
+                deadline = time.monotonic() + backoff
+                while time.monotonic() < deadline:
+                    if cancel_check and cancel_check():
+                        return
+                    time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
         if assistant_turn is None:
             break
@@ -433,6 +431,9 @@ def run(
                 continue   # retry the loop with the nudge in history
             break   # No tools → conversation turn complete
 
+        # Tool use satisfies the nudge; let later text-only summaries finish.
+        _nudges_remaining = 0
+
         # ── Execute tools (parallel when safe) ────────────────────────────
         tool_calls = assistant_turn.tool_calls
 
@@ -472,9 +473,14 @@ def run(
                        tools=_names,
                        repeats=_loop_repeat_count)
             yield TextChunk(_loop_msg)
+            for call in tool_calls:
+                state.messages.append({'role': 'tool', 'tool_call_id': call['id'], 'name': call['name'],
+                                       'content': 'Not executed: loop guard stopped this batch.'})
             state.messages.append({
                 "role": "assistant", "content": _loop_msg.strip(),
             })
+            control.stop_event = RunFailure('模型重复相同工具调用，已停止本任务；请检查结果后重试。', 'loop_guard')
+            yield control.stop_event
             break
 
         # Read-only dedup: walk the batch first, mark any read-only call
@@ -540,8 +546,8 @@ def run(
             if tc["name"] not in active_tool_names:
                 return (
                     tc,
-                    f"Error: tool '{tc['name']}' is not enabled by the "
-                    f"{active_profile!r} tool profile for this turn.",
+                    ToolOutcome(f"Error: tool '{tc['name']}' is not enabled by the "
+                                f"{active_profile!r} tool profile for this turn.", 'error', 'tool_disabled'),
                     True,
                 )
             # Read-only dedup short-circuit: skip the actual execute_tool
@@ -551,7 +557,11 @@ def run(
             if tid in _redundant_tcs:
                 return tc, _redundant_tcs[tid], True
             permitted = permissions[tid]
-            result = _execute_approved_tool(tc, config, event_ids[tid], permitted, active_tool_names)
+            try:
+                result = _execute_approved_tool(tc, config, event_ids[tid], permitted, active_tool_names)
+            except _quota.QuotaExceeded as exc:
+                control.stop_event = QuotaPause(exc.reason, key=exc.key, scope=exc.scope, unit=exc.unit, limit=exc.limit)
+                result = ToolOutcome(exc.reason, 'error', 'budget_exceeded')
             return tc, result, permitted
 
         results_ordered = []
@@ -574,6 +584,10 @@ def run(
         # Run sequential batch one by one
         deferred = set()
         for tc in sequential_batch:
+            if control.stop_event is not None:
+                deferred.add(tc['id'])
+                results_ordered.append((tc, ToolOutcome('Not executed: model run stopped.', 'not_executed'), True))
+                continue
             if control.interaction is not None:
                 import json
                 deferred.add(tc["id"])
@@ -610,9 +624,7 @@ def run(
             # fires for permitted, oversize, non-error results — denials and
             # error strings are tiny and would just waste sub-calls.
             if permitted and isinstance(result, str):
-                _res_low = result.lstrip()[:24].lower()
-                _is_err = (_res_low.startswith("error")
-                           or _res_low.startswith("denied"))
+                _is_err = isinstance(result, ToolOutcome) and result.status != 'success'
                 if not _is_err:
                     try:
                         from jjkingcode.multi_agent.fanout import (
@@ -651,11 +663,11 @@ def run(
                         # path on a fanout failure.  Log + fall through with
                         # the original result; downstream compaction / dynamic
                         # cap can still try.
-                        _log.warn("auto_fanout_failed",
-                                   session_id=session_id,
-                                   tool=tc["name"],
-                                   error_type=type(_fanout_err).__name__,
-                                   error=_truncate_err(str(_fanout_err)))
+                        if isinstance(_fanout_err, _quota.QuotaExceeded):
+                            control.stop_event = QuotaPause(_fanout_err.reason, key=_fanout_err.key,
+                                scope=_fanout_err.scope, unit=_fanout_err.unit, limit=_fanout_err.limit)
+                        _log.warn("auto_fanout_failed", session_id=session_id,
+                                   tool=tc["name"], error_type=type(_fanout_err).__name__)
             state.messages.append({
                 "role":         "tool",
                 "tool_call_id": tc["id"],
@@ -663,13 +675,13 @@ def run(
                 "content":      result,
             })
             # Loop guard: track whether this batch was all errors.
-            res_str = result if isinstance(result, str) else str(result)
-            res_low = res_str.lstrip()[:24].lower()
-            if not (res_low.startswith("error")
-                    or res_low.startswith("denied")
-                    or "keyerror" in res_low):
+            if permitted and (not isinstance(result, ToolOutcome) or result.status == 'success'):
                 _all_errors = False
 
+        if control.stop_event is not None:
+            if owns_control:
+                yield control.stop_event
+            break
         if control.interaction is not None:
             if owns_control:
                 yield UserInputRequested(control.interaction)
@@ -700,6 +712,8 @@ def run(
             state.messages.append({
                 "role": "assistant", "content": _err_msg.strip(),
             })
+            control.stop_event = RunFailure('工具连续执行失败，已停止本任务；请核对输入、权限与运行环境。', 'tool_failure_limit')
+            yield control.stop_event
             break
 
 
@@ -928,7 +942,7 @@ def _authorize_tool_call(tc: dict, config: dict, active_names) -> Generator:
 
 def _execute_approved_tool(tc: dict, config: dict, event_id: str, permitted: bool, active_names) -> str:
     if tc["name"] not in active_names:
-        return f"Error: tool '{tc['name']}' is not enabled by the {config.get('tool_profile', 'standard')!r} tool profile for this turn."
+        return ToolOutcome(f"Error: tool '{tc['name']}' is not enabled by the {config.get('tool_profile', 'standard')!r} tool profile for this turn.", 'error', 'tool_disabled')
     if not permitted:
         if config.get("permission_mode") == "plan":
             plan_file = runtime.get_ctx(config).plan_file or ""
