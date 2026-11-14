@@ -3,6 +3,7 @@ import { useChatStore } from './useChatStore';
 import { emptySession } from './chatReducer';
 import { useMapStore } from './useMapStore';
 import { mapPacket, jsonMapResponse, mapPoint } from '@/test/mapFixtures';
+import { selectedMapFeatures } from '@/lib/maps';
 
 beforeEach(() => {
   useChatStore.getState().bindUser(null); useChatStore.getState().bindUser(1);
@@ -147,6 +148,67 @@ describe('explicit, immutable map references', () => {
     expect(store().restoreFeature('s', removed!)).toBe(true);
     expect(store().sessions.s.layers).toHaveLength(2);
     expect(store().sessions.s.selected).toContain(firstKey);
+  });
+  it('keeps selected feature identities after deleting an earlier feature', () => {
+    store().addLayer('s', { id: 'layer', label: '地块', sourceRefs: [], visible: true,
+      data: { type: 'FeatureCollection', features: ['A', 'B', 'C'].map((name, index) => ({
+        type: 'Feature', properties: { name }, geometry: { type: 'Point', coordinates: [120 + index, 30] },
+      })) } });
+    store().selectOnlyFeature('s', 'layer:1');
+    store().selectFeature('s', 'layer:2', true);
+    store().updateView('s', { ...store().sessions.s.view, selectedIndex: 1 });
+
+    store().removeFeature('s', 'layer:0');
+
+    const draft = store().sessions.s;
+    expect(draft.selected).toEqual(['layer:0', 'layer:1']);
+    expect(draft.view.selectedKey).toBe('layer:0');
+    expect(draft.view.selectedIndex).toBeNull();
+    expect(selectedMapFeatures(draft).data.features.map((feature) => feature.properties?.name)).toEqual(['B', 'C']);
+  });
+  it('reindexes existing selections when undo inserts an earlier feature', () => {
+    store().addLayer('s', { id: 'layer', label: '地块', sourceRefs: [], visible: true,
+      data: { type: 'FeatureCollection', features: ['A', 'B', 'C'].map((name, index) => ({
+        type: 'Feature', properties: { name }, geometry: { type: 'Point', coordinates: [120 + index, 30] },
+      })) } });
+    store().selectOnlyFeature('s', 'layer:2');
+    const removed = store().removeFeature('s', 'layer:0')!;
+    expect(store().sessions.s.selected).toEqual(['layer:1']);
+    expect(store().restoreFeature('s', removed)).toBe(true);
+
+    const draft = store().sessions.s;
+    expect(draft.selected).toEqual(['layer:2', 'layer:0']);
+    expect(draft.view.selectedKey).toBe('layer:2');
+    expect(selectedMapFeatures(draft).data.features.map((feature) => feature.properties?.name)).toEqual(['A', 'C']);
+  });
+  it('clears deleted-layer view selection without touching a similarly named layer', () => {
+    for (const id of ['layer', 'layer:other']) {
+      store().addLayer('s', { id, label: id, sourceRefs: [], visible: true,
+        data: { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: structuredClone(mapPoint) }] } });
+      store().selectFeature('s', `${id}:0`, true);
+    }
+    store().updateView('s', { ...store().sessions.s.view, selectedKey: 'layer:0', selectedIndex: 0 });
+    store().removeLayer('s', 'layer');
+    expect(store().sessions.s.selected).toEqual(['layer:other:0']);
+    expect(store().sessions.s.view.selectedKey).toBeNull();
+    expect(store().sessions.s.view.selectedIndex).toBeNull();
+  });
+  it('retains provenance and coordinate approximation when undo restores a removed layer', () => {
+    const layer = { id: 'imported', label: '导入地块', sourceRefs: [{ kind: 'data' as const, id: 'source-asset', sha256: 'a'.repeat(64) }],
+      visible: false, coordinateApproximate: true,
+      data: { type: 'FeatureCollection' as const, features: [{ type: 'Feature' as const, properties: {}, geometry: structuredClone(mapPoint) }] } };
+    store().addLayer('s', layer);
+    const removed = store().removeFeature('s', 'imported:0')!;
+    expect(store().sessions.s.layers).toHaveLength(0);
+    expect(store().restoreFeature('s', removed)).toBe(true);
+    expect(store().sessions.s.layers[0]).toEqual(layer);
+    expect(store().sessions.s.layers[0].sourceRefs).not.toBe(removed.layerMetadata?.sourceRefs);
+  });
+  it('rejects malformed feature indices instead of deleting a different feature', () => {
+    store().addDrawing('s', { type: 'Point', coordinates: [120, 30] });
+    const id = store().sessions.s.layers[0].id;
+    for (const suffix of ['0trailing', '', '-1', '0.5', '00']) expect(store().removeFeature('s', `${id}:${suffix}`)).toBeNull();
+    expect(store().sessions.s.layers[0].data.features).toHaveLength(1);
   });
   it('manages raster layers and drawing visibility for GEE layers stack', () => {
     // 1. Drawing visibility toggle

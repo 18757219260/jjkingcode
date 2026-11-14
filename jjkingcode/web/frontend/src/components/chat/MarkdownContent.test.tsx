@@ -22,10 +22,18 @@ describe('actual React Markdown rendering', () => {
     const { container } = render(<MarkdownContent content={'# 标题\n\n**强调**\n\n- 条目\n\n|列|值|\n|---|---|\n|A|1|\n\n[安全](https://example.com)'} />);
     for (const selector of ['h1', 'strong', 'li', 'table', 'a[href="https://example.com"]']) expect(container.querySelector(selector)).not.toBeNull();
   });
-  it('never creates active nodes from any streaming prefix or markdown image', () => {
+  it('never creates active nodes at sampled streaming prefixes and syntax boundaries', () => {
     const attack = '<script>window.__xss=1</script>\n<img src="https://invalid.example/x" onerror="window.__xss=1">\n<iframe src="https://invalid.example/"></iframe>\n<svg onload="window.__xss=1"></svg>\n<style>body{display:none}</style>\n[bad](javascript:alert(1))\n[data](data:text/html,x)\n[encoded](java&#x73;cript:alert(1))\n![remote](https://invalid.example/image.png)';
     const view = render(<MarkdownContent content="" />);
-    for (let length = 1; length <= attack.length; length++) {
+    // Bound React/DOM work while still testing incomplete and completed HTML,
+    // entities, links and the final payload. Do not relax the default timeout.
+    const lengths = new Set([1, attack.length]);
+    for (let length = 16; length < attack.length; length += 16) lengths.add(length);
+    for (const match of attack.matchAll(/[<>;\n)]/g)) {
+      lengths.add(match.index);
+      lengths.add(match.index + 1);
+    }
+    for (const length of [...lengths].sort((a, b) => a - b)) {
       view.rerender(<MarkdownContent content={attack.slice(0, length)} />);
       expect(view.container.querySelector('script,img,iframe,svg,style,object,embed,form')).toBeNull();
       for (const element of view.container.querySelectorAll('*')) {

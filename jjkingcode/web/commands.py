@@ -6,6 +6,7 @@ from importlib import import_module
 from typing import Any
 
 from jjkingcode.tools.command_output import collect_output
+from jjkingcode.web.config_policy import safe_session_config, validate_command_updates
 from jjkingcode.common.features import disabled_command_message, optional_command_meta, optional_commands
 
 
@@ -16,10 +17,7 @@ class CommandContext:
     session: Any = None
 
     def update(self, values: dict) -> None:
-        from jjkingcode.web.api import _SECRET_KEYS, _WRITABLE_CONFIG_KEYS
-        invalid = set(values) - (_WRITABLE_CONFIG_KEYS - _SECRET_KEYS)
-        if invalid:
-            raise ValueError("此配置请使用网页设置面板，或不是可写的会话配置。")
+        validate_command_updates(values)
         if self.session is not None:
             self.session.update_config(values)
         else:
@@ -28,8 +26,7 @@ class CommandContext:
     def safe_config(self) -> dict:
         if self.session is not None:
             return self.session.get_safe_config()
-        from jjkingcode.web.api import _SAFE_CONFIG_KEYS
-        return {key: value for key, value in self.config.items() if key in _SAFE_CONFIG_KEYS}
+        return safe_session_config(self.config)
 
 
 @dataclass(frozen=True)

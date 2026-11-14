@@ -100,8 +100,7 @@ class ChatSessionBridge:
         return result
 
     def watermark(self) -> dict:
-        with self.session._sub_lock:
-            head = self.session._event_cursor
+        head, _ = self.session.event_checkpoint()
         return self._envelope("watermark", {"head_cursor": head})
 
     def format_event(self, event: ChatEvent) -> dict:
@@ -157,24 +156,18 @@ class ChatSessionBridge:
                     "request_key": command.request_key,
                     "delivery": "unknown" if existing else "rejected",
                 })
-        with self.session._turn_lock:
-            active = getattr(self.session, "_active_run", None)
-            run_id = active["id"] if active else None
-            if isinstance(command, ClientApproveCmd):
-                pending = getattr(self.session, "_pending_permission", None)
-                ok = bool(pending and pending.get("run_id") == command.run_id
-                    and command.run_id == run_id
-                    and pending.get("request_id") == command.request_id
-                    and self.session.approve_permission(command.granted, command.request_id))
-                return self._envelope("action_result", {
-                    "action": "approve", "ok": ok, "run_id": command.run_id,
-                    "request_id": command.request_id,
-                    "message": "" if ok else "审批已结束或不再属于此任务。",
-                })
-            if isinstance(command, ClientStopCmd):
-                ok = command.run_id == run_id and self.session.request_stop(run_id=command.run_id)
-                return self._envelope("action_result", {
-                    "action": "stop", "ok": bool(ok), "run_id": command.run_id,
-                    "message": "" if ok else "此任务已结束或不再是当前任务。",
-                })
+        if isinstance(command, ClientApproveCmd):
+            ok = self.session.approve_permission(command.granted, command.request_id,
+                run_id=command.run_id, match_run_id=True)
+            return self._envelope("action_result", {
+                "action": "approve", "ok": ok, "run_id": command.run_id,
+                "request_id": command.request_id,
+                "message": "" if ok else "审批已结束或不再属于此任务。",
+            })
+        if isinstance(command, ClientStopCmd):
+            ok = self.session.request_stop(run_id=command.run_id, match_run_id=True)
+            return self._envelope("action_result", {
+                "action": "stop", "ok": bool(ok), "run_id": command.run_id,
+                "message": "" if ok else "此任务已结束或不再是当前任务。",
+            })
         raise ValueError("unsupported client command")

@@ -3,6 +3,7 @@ import type { Feature, FeatureCollection, Geometry, Position } from 'geojson';
 import type { MapPreviewState } from '@/types/preview';
 import { apiRequest } from '@/lib/api';
 import { usableBasemap } from '@/lib/gis';
+import { createLocationLabel } from '@/lib/mapLocation';
 import { loadAmap, parseAmapLaunch, type AmapEvent, type AmapInstance, type AmapOverlay, type AmapPoint, type AmapSdk } from '@/lib/amapSdk';
 import { displayGeometry, gcjToWgs, wgsToGcj } from '@/lib/mapCoordinates';
 import { appendDrawingPoint, drawingProperties, finishDrawing, isPathSelfIntersecting, isPolygonSelfIntersecting, minimumPoints, popDrawingPoint, type MapMode } from '@/lib/mapDrawing';
@@ -894,20 +895,15 @@ export function AmapMapViewer({
       if (typeof (sdk as any).Marker === 'function') {
         const content = document.createElement('div');
         content.style.cssText = 'display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);pointer-events:auto;';
-        content.innerHTML = `
-          <div style="position:relative;display:flex;flex-direction:column;align-items:center;">
-            <div style="background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:8px 12px;box-shadow:0 4px 12px rgba(0,0,0,0.15);min-width:180px;max-width:280px;margin-bottom:6px;">
-              <div style="font-weight:600;font-size:13px;color:#0f172a;line-height:1.4;">${location.description}</div>
-              ${location.address ? `<div style="font-size:11px;color:#64748b;margin-top:2px;line-height:1.3;">${location.address}</div>` : ''}
-            </div>
-            <div style="filter:drop-shadow(0 2px 4px rgba(0,0,0,0.35));">
-              <svg viewBox="0 0 24 24" width="32" height="32" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/>
-                <circle cx="12" cy="10" r="3" fill="#ffffff"/>
-              </svg>
-            </div>
-          </div>
+        const pin = document.createElement('div');
+        pin.style.cssText = 'filter:drop-shadow(0 2px 4px rgba(0,0,0,0.35));';
+        pin.innerHTML = `
+          <svg viewBox="0 0 24 24" width="32" height="32" fill="#2563eb" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/>
+            <circle cx="12" cy="10" r="3" fill="#ffffff"/>
+          </svg>
         `;
+        content.append(createLocationLabel(location, 'marker'), pin);
         items.push(new (sdk as any).Marker({ position: gcjPoint, content, zIndex: 160 }));
       } else {
         items.push(new sdk.CircleMarker({

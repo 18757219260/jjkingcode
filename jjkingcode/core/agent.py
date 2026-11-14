@@ -80,6 +80,7 @@ class PermissionRequest:
     # "Bash:git push" or "Edit:/repo/src/app.py". Empty when the front end
     # should offer approve/reject only. See agent._permission_signature.
     signature: str = ""
+    denial_reason: str = ""
 
 @dataclass
 class RunFailure:
@@ -234,10 +235,6 @@ def run(
             allowed_names = set(allowed_tools) if isinstance(allowed_tools, (list, tuple, set, frozenset)) \
                 and all(isinstance(name, str) for name in allowed_tools) else set()
             active_tool_schemas = [schema for schema in active_tool_schemas if schema["name"] in allowed_names]
-        is_web_turn = getattr(sctx, "in_web_turn", False) or config.get("_in_web_turn") or config.get("_command_surface") == "web"
-        if is_web_turn or active_profile in ("agriculture", "agri") or config.get("domain") == "agri":
-            from jjkingcode.tools.registry import is_terminal_tool
-            active_tool_schemas = [schema for schema in active_tool_schemas if not is_terminal_tool(schema["name"])]
         active_tool_names = frozenset(schema["name"] for schema in active_tool_schemas)
         config = {
             **config,
@@ -937,6 +934,8 @@ def _authorize_tool_call(tc: dict, config: dict, active_names) -> Generator:
     request = PermissionRequest(description=_permission_desc(tc, config),
                                 signature=_permission_signature(tc))
     yield request
+    if getattr(request, "denial_reason", ""):
+        tc["denial_reason"] = request.denial_reason
     return request.granted is True
 
 
@@ -949,6 +948,11 @@ def _execute_approved_tool(tc: dict, config: dict, event_id: str, permitted: boo
             return (f"[Plan mode] Write operations are blocked except to the plan file: {plan_file}\n"
                     "Finish your analysis and write the plan to the plan file. "
                     "The user will run /plan done to exit plan mode and begin implementation.")
+        denial = tc.get("denial_reason")
+        if denial == "timeout":
+            return "Denied: permission request timed out"
+        if denial == "cancelled":
+            return "Denied: operation cancelled before execution"
         return "Denied: user rejected this operation"
     cancel = config.get("_cancel_check")
     if callable(cancel) and cancel():

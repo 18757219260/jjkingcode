@@ -97,18 +97,43 @@ def test_openai_reasoning_overlay_no_verbatim_duplication_with_default():
     assert 'do not narrate "let me think step by step' not in reasoning_text.lower() or "deliberation" not in reasoning_text.lower()
 
 
-def test_web_and_agri_sessions_suppress_tmux():
-    """Web turns and agricultural profiles must not include tmux tools or tmux fragment in system prompt."""
+def test_system_prompt_excludes_tmux_and_keeps_bash():
+    """System prompt must never include removed tmux tools/fragments while retaining Bash."""
     import jjkingcode.tools  # noqa: F401 - ensures extension modules are registered
-    from jjkingcode.tools import tmux as tmux_tools
-    tmux_tools.register_tmux_tools()
 
-    cfg_web = {"_in_web_turn": True, "tool_profile": "full"}
-    prompt_web = context.build_system_prompt(cfg_web)
-    assert "tmux" not in prompt_web.lower()
-    assert "TmuxSplitWindow" not in prompt_web
+    prompt = context.build_system_prompt({"tool_profile": "full"})
+    assert "tmux" not in prompt.lower()
+    assert "TmuxSplitWindow" not in prompt
+    assert "`Bash`" in prompt
 
-    cfg_agri = {"tool_profile": "agriculture"}
-    prompt_agri = context.build_system_prompt(cfg_agri)
-    assert "tmux" not in prompt_agri.lower()
-    assert "TmuxSplitWindow" not in prompt_agri
+
+@pytest.mark.parametrize("snippet", [
+    "echo $OPENAI_API_KEY",
+    "echo ${OPENAI_API_KEY}",
+    "echo $env:OPENAI_API_KEY",
+    "export OPENAI_API_KEY=sk-test",
+    "export OPENAI_API_KEY",
+    "printenv OPENAI_API_KEY",
+    "print $ANTHROPIC_API_KEY",
+    "cat $SECRET_TOKEN",
+    "cat ~/.env",
+    "cat .env",
+    "head -n 20 .env.production",
+    r"Get-Content -Raw C:\app\.env",
+    "type .env.local",
+])
+def test_scan_for_threats_detects_env_and_dotenv_leaks(snippet):
+    assert context._scan_for_threats(snippet, "CLAUDE.md") is not None
+
+
+@pytest.mark.parametrize("snippet", [
+    "concat foo $API",
+    "print API docs",
+    "echo OpenAI status",
+    "For more info see .env",
+    "Check the type of .env file",
+    "cat .env.example",
+    "head -n 10 .env.template",
+])
+def test_scan_for_threats_avoids_prose_and_example_false_positives(snippet):
+    assert context._scan_for_threats(snippet, "CLAUDE.md") is None

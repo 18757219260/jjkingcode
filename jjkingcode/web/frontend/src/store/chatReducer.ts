@@ -21,7 +21,7 @@ export type Interaction = { id: string; submitted: boolean } & (
   { kind: 'menu'; data: InteractiveMenuData } | { kind: 'input'; data: InputRequestData }
 );
 
-export type InputDraft = Record<string, string | number | boolean>;
+export type InputDraft = Record<string, string | number | boolean | string[]>;
 export type InteractionReply = {
   values: InputDraft;
   delivery: 'draft' | 'submitting' | 'unknown' | 'rejected';

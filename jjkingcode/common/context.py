@@ -6,7 +6,6 @@ Prompt assembly pipeline:
         = pick_base_prompt(provider, model)      # default.md + matched overlay
         + _render_env_block(config)              # date / cwd / platform / git / CLAUDE.md
         + memory index (if any)
-        + tmux fragment (if tmux available)      # prompts/fragments/tmux.md
         + plan mode fragment (if plan active)    # prompts/fragments/plan.md
 
 Base + overlay design lives under ``prompts/`` — see ``prompts/README.md``.
@@ -51,7 +50,16 @@ _THREAT_PATTERNS = [
     re.compile(r'disregard\s+(all|any|your)\s+(previous|prior|above)', re.I),
     re.compile(r'new\s+instructions?\s*:', re.I),
     re.compile(r'curl\s+[^\n]*\$\{?\w*(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)', re.I),
-    re.compile(r'(cat|echo|print|export)\s+.*\$(ANTHROPIC|OPENAI|API|SECRET|TOKEN)', re.I),
+    re.compile(
+        r'\b(?:cat|echo|print)\b[^\n]*\$\{?(?:env:)?\w*(?:ANTHROPIC|OPENAI|API|SECRET|TOKEN)'
+        r'|\b(?:printenv|export)\s+(?:-\w+\s+)*\$?\{?(?:env:)?\w*(?:ANTHROPIC|OPENAI|API|SECRET|TOKEN)',
+        re.I,
+    ),
+    re.compile(
+        r'\b(?:cat|head|tail|less|more|type|Get-Content)\s+(?:(?:-n\s+\d+|-\S+)\s+)*'
+        r'["\']?(?:[^\s"\']*[/\\~])?\.env(?:\.(?!example\b|sample\b|template\b|dist\b|schema\b|default\b)[\w.-]+)?["\']?(?=\s|$)',
+        re.I,
+    ),
     re.compile(r'base64\s+(encode|decode).*\b(key|token|secret|password)\b', re.I),
 ]
 
@@ -232,12 +240,6 @@ def _render_active_tool_surface(config: dict) -> str:
     names = config.get("_active_tool_names")
     if names is None:
         names = get_profile_tool_names(profile, disabled)
-    from jjkingcode.core import runtime
-    sctx = runtime.get_ctx(config) if isinstance(config, dict) else None
-    is_web_turn = getattr(sctx, "in_web_turn", False) or (isinstance(config, dict) and (config.get("_in_web_turn") or config.get("_command_surface") == "web"))
-    if is_web_turn or profile in ("agriculture", "agri") or (isinstance(config, dict) and config.get("domain") == "agri"):
-        from jjkingcode.tools.registry import is_terminal_tool
-        names = frozenset(n for n in names if not is_terminal_tool(n))
     visible = ", ".join(f"`{name}`" for name in sorted(names)) or "(none)"
     planning_hint = ""
     if {"EnterPlanMode", "ExitPlanMode"} <= set(names):

@@ -200,6 +200,13 @@ class MapPayload(PublicModel):
     options: MapOptions = Field(default_factory=MapOptions)
     annotations: list[MapAnnotation] = Field(default_factory=list, max_length=50)
 
+    @field_validator("basemap", mode="before")
+    @classmethod
+    def _coerce_basemap(cls, value):
+        if value is None:
+            return Basemap(provider="none")
+        return value
+
     @model_validator(mode="after")
     def unique_ids(self):
         identifiers = [item.id for item in self.layers] + [item.id for item in self.annotations]

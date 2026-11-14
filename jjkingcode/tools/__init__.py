@@ -230,13 +230,15 @@ TOOL_SCHEMAS = [
     {
         "name": "AskUserQuestion",
         "description": (
-            "Ask only for required information or a user decision that is genuinely missing. "
-            "Use facts already supplied in the conversation or verified inputs; do not show a form when enough information is known. "
+            "Request clarification, editable parameters, choices, or a decision when useful for the current task. "
+            "Use verified facts for defaults and choose whether to ask based on user intent and available context. "
             "In an authenticated Web run, creates an owned interaction and ends this turn without blocking. "
-            "Returns a receipt, not an answer; a validated user submission starts a linked follow-up turn. "
+            "Returns an interaction receipt; a validated user submission starts a linked follow-up turn. "
             "Use question/options for simple clarification, or version-1 form fields for structured input. "
+            "A multiselect field returns an array of declared option values, bounded by min_selected/max_selected. "
+            "The form may set submit_label; confirmation intent can use a summary in description and a radio decision. "
             "Large declarations may use form_file, a JSON file relative to this run's workspace. "
-            "This does not replace tool approval or confirmation of business records."
+            "Tool execution follows the host's permission policy."
         ),
         "input_schema": {
             "type": "object",
@@ -583,7 +585,6 @@ _EXTENSION_MODULES = [
     "jjkingcode.skill.tools",
     "jjkingcode.mcp_client.tools",
     "jjkingcode.task.tools",
-    "jjkingcode.tools.tmux",
 ]
 
 for _mod_name in _EXTENSION_MODULES:

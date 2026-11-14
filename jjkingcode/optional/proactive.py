@@ -10,12 +10,6 @@ from jjkingcode.common.features import feature_enabled
 from jjkingcode.tools.command_output import emit as info, emit as err
 
 
-def _is_agri_session(config: dict | None) -> bool:
-    if not config:
-        return False
-    return config.get("domain") == "agri" or config.get("tool_profile") in ("agriculture", "agri")
-
-
 def _has_pending_work(config: dict) -> tuple[bool, list[str]]:
     """Check task store and jobs registry for active or pending tasks."""
     descriptions: list[str] = []
@@ -102,14 +96,8 @@ def _watcher_loop(config: dict, ctx) -> None:
                 if now - ctx.last_interaction_time >= ctx.proactive_interval:
                     ctx.last_interaction_time = now
 
-                    # Task-aware smart throttling: in agri sessions or unless forced,
-                    # verify there are real pending tasks before triggering LLM query
-                    has_work, pending_items = _has_pending_work(config)
-                    if _is_agri_session(config) and not getattr(ctx, "proactive_force", False):
-                        if not has_work:
-                            continue
-
                     # Determine prompt to run
+                    has_work, pending_items = _has_pending_work(config)
                     prompt = getattr(ctx, "proactive_custom_prompt", "")
                     if not prompt:
                         if has_work:
@@ -142,8 +130,6 @@ def start_watcher(config: dict, force: bool = False) -> bool:
     if not feature_enabled(config, "proactive"):
         return False
     ctx = runtime.get_ctx(config)
-    if _is_agri_session(config) and not force and not getattr(ctx, "proactive_force", False):
-        return False
     if ctx.proactive_thread is not None and ctx.proactive_thread.is_alive():
         return False
     ctx.last_interaction_time = time.time()
@@ -209,10 +195,6 @@ def cmd_proactive(args: str, state, config) -> bool:
             target = "daemon"
         else:
             clean_tokens.append(t)
-
-    if _is_agri_session(config) and not is_force:
-        err("Proactive polling is disabled in agricultural sessions by default to prevent unprompted event pollution. Use --force to override.")
-        return True
 
     duration_str = clean_tokens[0] if clean_tokens else ""
     custom_prompt = " ".join(clean_tokens[1:]) if len(clean_tokens) > 1 else ""

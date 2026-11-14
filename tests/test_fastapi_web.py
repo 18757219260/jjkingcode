@@ -71,6 +71,38 @@ def hello(client, sid):
             "event_cursor": 0}
 
 
+def test_stop_with_explicit_null_cannot_cancel_a_current_run(web_app, monkeypatch):
+    client, _, _ = web_app
+    _, headers = register(client)
+    sid = new_session(client, headers)
+    started, release = threading.Event(), threading.Event()
+
+    def waiting_stream(**kwargs):
+        started.set()
+        if not release.wait(5):
+            raise AssertionError('control test did not release provider')
+        yield agent.AssistantTurn(text='done', tool_calls=[], in_tokens=1, out_tokens=1)
+
+    monkeypatch.setattr(agent, 'stream', waiting_stream)
+    try:
+        accepted = client.post('/api/prompt', headers=headers,
+            json={'session_id': sid, 'prompt': 'check stop identity', 'request_key': 'control-stop-identity'})
+        assert accepted.status_code == 200, accepted.text
+        rid = accepted.json()['run_id']
+        assert started.wait(3)
+        rejected = client.post('/api/stop', headers=headers, json={'session_id': sid, 'run_id': None})
+        assert rejected.status_code == 200 and rejected.json() == {'stopping': False}
+        assert client.get(f'/api/sessions/{sid}').json()['busy'] is True
+        stopped = client.post('/api/stop', headers=headers, json={'session_id': sid, 'run_id': rid})
+        assert stopped.status_code == 200 and stopped.json() == {'stopping': True}
+    finally:
+        release.set()
+        chat = api.get_chat_session(sid)
+        deadline = time.monotonic() + 5
+        while chat is not None and not chat.is_idle() and time.monotonic() < deadline:
+            time.sleep(.01)
+
+
 def test_health_and_metrics_use_real_database(web_app):
     client, _, _ = web_app
     response = client.get("/health")

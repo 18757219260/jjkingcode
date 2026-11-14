@@ -21,13 +21,12 @@ from jjkingcode.tools.registry import (
     _STANDARD_TOOLS,
     get_profile_tool_names,
     get_tool_schemas,
-    is_terminal_tool,
 )
 
 
-# ── Defect 1: Web turn filters terminal (Tmux*) tools ─────────────────────────
+# ── Defect 1: Legacy terminal (Tmux*) tools removed while keeping Bash ────────
 
-def test_web_turn_filters_terminal_tools_in_agent_run():
+def test_agent_run_excludes_removed_tmux_tools_and_keeps_bash():
     config = {
         "model": "test-model",
         "tool_profile": "full",
@@ -48,12 +47,12 @@ def test_web_turn_filters_terminal_tools_in_agent_run():
         list(run("Hello web", state, config, "System"))
 
     schema_names = [s["name"] for s in captured_schemas]
-    assert len(schema_names) > 0, "Should have active tool schemas"
-    tmux_tools = [n for n in schema_names if is_terminal_tool(n)]
-    assert tmux_tools == [], f"Terminal tools should be filtered out in web turn, but found: {tmux_tools}"
+    assert "Bash" in schema_names
+    tmux_tools = [n for n in schema_names if n.startswith("Tmux")]
+    assert tmux_tools == [], f"Tmux tools should not exist, found: {tmux_tools}"
 
 
-def test_web_turn_filters_terminal_tools_in_context_surface():
+def test_context_surface_excludes_removed_tmux_tools_and_keeps_bash():
     config = {
         "tool_profile": "full",
         "_command_surface": "web",
@@ -63,6 +62,7 @@ def test_web_turn_filters_terminal_tools_in_context_surface():
     sctx.in_web_turn = True
 
     surface = _render_active_tool_surface(config)
+    assert "`Bash`" in surface
     assert "TmuxNewSession" not in surface
     assert "TmuxSplitWindow" not in surface
 
@@ -125,8 +125,8 @@ def test_publish_artifact_in_standard_tools_and_profiles():
     std_names = get_profile_tool_names("standard")
     assert "PublishArtifact" in std_names
 
-    agri_names = get_profile_tool_names("agriculture")
-    assert "PublishArtifact" in agri_names
+    full_names = get_profile_tool_names("full")
+    assert "PublishArtifact" in full_names
 
 
 # ── Defect 5: Flexible default model resolution in config.py ──────────────────

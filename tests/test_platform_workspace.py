@@ -38,6 +38,118 @@ def write_output(run, filename, data):
     return path
 
 
+def test_batch_publication_returns_owned_receipts_in_declared_order(workspace):
+    from jjkingcode.tools.artifacts import register_artifact_tools
+    from jjkingcode.tools.registry import execute_tool_outcome
+
+    store, config, run, other = workspace
+    register_artifact_tools()
+    write_output(run, 'selection.csv', b'value\nsample_b\nsample_a\n')
+    write_output(run, 'summary.md', '# 演示说明\n'.encode())
+    params = {'title': '演示成果', 'items': [
+        {'file_path': 'selection.csv', 'title': '选择结果', 'group': '数据', 'actions': ['download']},
+        {'file_path': 'summary.md', 'title': '演示说明', 'group': '报告', 'actions': ['preview', 'download']},
+    ]}
+    outcome = execute_tool_outcome('PublishArtifact', params, config)
+    result = json.loads(outcome)
+    assert result['status'] == 'published'
+    assert result['version'] == 1 and result['errors'] == []
+    assert [item['index'] for item in result['artifacts']] == [0, 1]
+    assert [item['actions'] for item in result['artifacts']] == [['download'], ['preview', 'download']]
+    first, second = result['artifacts']
+    assert store.preview(config['_authenticated_user_id'], first['id'])['rows'] == [['sample_b'], ['sample_a']]
+    assert store.artifact(config['_authenticated_user_id'], second['id'], read=True)['data'] == '# 演示说明\n'.encode()
+    with pytest.raises(MediaError):
+        store.artifact(other, first['id'], read=True)
+    repeated = json.loads(execute_tool_outcome('PublishArtifact', params, config))
+    assert repeated == result
+    assert len(store.get_run(config['_authenticated_user_id'], run['id'])['artifacts']) == 2
+
+
+def test_batch_partial_success_keeps_real_assets_and_can_retry_failed_file(workspace):
+    from jjkingcode.tools.artifacts import register_artifact_tools
+    from jjkingcode.tools.registry import execute_tool_outcome
+
+    store, config, run, _ = workspace
+    register_artifact_tools()
+    write_output(run, 'ready.csv', b'value\n1\n')
+    params = {'items': [{'file_path': 'ready.csv'}, {'file_path': 'later.md'}]}
+    outcome = execute_tool_outcome('PublishArtifact', params, config)
+    result = json.loads(outcome)
+    assert result['status'] == 'partial'
+    assert outcome.status == 'error' and outcome.error_code == 'artifact_partial'
+    assert [item['index'] for item in result['artifacts']] == [0]
+    assert [item['index'] for item in result['errors']] == [1]
+    first = result['artifacts'][0]['id']
+    assert store.artifact(config['_authenticated_user_id'], first, read=True)['data'] == b'value\n1\n'
+    write_output(run, 'later.md', b'# Ready\n')
+    retry = json.loads(execute_tool_outcome('PublishArtifact', {'items': [{'file_path': 'later.md'}]}, config))
+    assert retry['status'] == 'published'
+    complete = json.loads(execute_tool_outcome('PublishArtifact', params, config))
+    assert complete['status'] == 'published' and complete['artifacts'][0]['id'] == first
+    assert len(store.get_run(config['_authenticated_user_id'], run['id'])['artifacts']) == 2
+
+
+def test_batch_receipt_stays_valid_json_at_the_web_result_limit(workspace):
+    from jjkingcode.tools.artifacts import register_artifact_tools
+    from jjkingcode.tools.registry import execute_tool_outcome
+
+    _, config, run, _ = workspace
+    register_artifact_tools()
+    items = []
+    for index in range(20):
+        filename = f'result-{index}.csv'
+        write_output(run, filename, b'value\n1\n')
+        items.append({'file_path': filename, 'title': '结果' * 100, 'group': '组' * 120})
+    outcome = execute_tool_outcome('PublishArtifact', {'title': '成果' * 100, 'items': items}, config, max_output=2000)
+    assert len(outcome) <= 2000
+    result = json.loads(outcome)
+    assert result['status'] == 'published'
+    assert len(result['artifacts']) == 20 and result['errors'] == []
+    assert [item['index'] for item in result['artifacts']] == list(range(20))
+    assert len({item['id'] for item in result['artifacts']}) == 20
+
+
+def test_batch_validates_every_item_before_publishing_a_title_or_unsafe_path(workspace):
+    from jjkingcode.tools.artifacts import register_artifact_tools
+    from jjkingcode.tools.registry import execute_tool_outcome
+
+    store, config, run, _ = workspace
+    register_artifact_tools()
+    write_output(run, 'ready.csv', b'value\n1\n')
+    for invalid in ({'title': '一、结果文件', 'type': 'group'}, {'file_path': '../outside.csv'},
+                    {'file_path': 'ready.csv', 'actions': ['execute']}):
+        result = json.loads(execute_tool_outcome('PublishArtifact', {'items': [{'file_path': 'ready.csv'}, invalid]}, config))
+        assert result['status'] == 'error'
+        assert store.get_run(config['_authenticated_user_id'], run['id'])['artifacts'] == []
+
+
+def test_batch_stop_retains_published_file_and_marks_the_rest_unexecuted(workspace):
+    import threading
+    from jjkingcode.tools.artifacts import register_artifact_tools
+    from jjkingcode.tools.registry import execute_tool_outcome
+
+    store, config, run, _ = workspace
+    register_artifact_tools()
+    for filename in ('first.csv', 'second.csv'):
+        write_output(run, filename, b'value\n1\n')
+    cancelled = threading.Event()
+    config['_cancel_check'] = cancelled.is_set
+    context = runtime.get_ctx(config)
+    previous = context.on_artifact
+    context.on_artifact = lambda artifact: cancelled.set()
+    try:
+        result = json.loads(execute_tool_outcome('PublishArtifact', {'items': [
+            {'file_path': 'first.csv'}, {'file_path': 'second.csv'},
+        ]}, config))
+    finally:
+        context.on_artifact = previous
+    assert result['status'] == 'partial'
+    assert [item['index'] for item in result['artifacts']] == [0]
+    assert result['errors'] == [{'index': 1, 'code': 'not_executed'}]
+    assert len(store.get_run(config['_authenticated_user_id'], run['id'])['artifacts']) == 1
+
+
 def test_publish_snapshot_is_owned_immutable_and_idempotent(workspace):
     store, config, run, other = workspace
     source = write_output(run, "summary.csv", "方案,产量\nA,600\nB,650\n".encode())

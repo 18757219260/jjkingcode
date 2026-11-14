@@ -21,6 +21,20 @@ class PreparedViz:
     bundle_sha256: str
 
 
+def _normalize_title_alias(source: dict, target: dict, alias: str) -> None:
+    """Accept display-name aliases without hiding malformed or conflicting values."""
+    if alias not in source:
+        return
+    label = source[alias]
+    if not isinstance(label, str):
+        raise ValueError("visualization title aliases must be strings")
+    if "title" not in target or target["title"] == "":
+        target["title"] = label
+    elif label and target["title"] != label:
+        raise ValueError("conflicting visualization titles")
+    del source[alias]
+
+
 def parse_viz(data: bytes) -> dict:
     if len(data) > artifact_preview.PREVIEW_BYTES:
         raise MediaError("可视化声明超过2MiB，请拆分", code="viz_too_large", status=413)
@@ -28,8 +42,16 @@ def parse_viz(data: bytes) -> dict:
     if not isinstance(value, dict) or type(value.get("version")) is not int:
         raise MediaError("可视化声明须提供整数版本号", code="invalid_viz")
     try:
+        payload = value.get("payload")
+        if isinstance(payload, dict):
+            _normalize_title_alias(value, payload, "title")
+            raw_layers = payload.get("layers")
+            if isinstance(raw_layers, list):
+                for layer in raw_layers:
+                    if isinstance(layer, dict):
+                        _normalize_title_alias(layer, layer, "label")
         return VIZ_DOCUMENT.validate_python(value).model_dump(mode="json")
-    except ValidationError as exc:
+    except (ValidationError, ValueError) as exc:
         raise MediaError("可视化声明无效，请核对类型、版本及允许字段", code="invalid_viz") from exc
 
 

@@ -18,6 +18,7 @@ from test_agri_web import request, response_json, status, web
 from jjkingcode.core import agent
 from jjkingcode.tools.permissions import PERMISSION_MODES
 from jjkingcode.web import api, db
+from jjkingcode.web.asgi_bridge import ChatSessionBridge
 
 
 # ── Defect 1: /clear clears in-memory messages and SQLite DB messages ────────
@@ -31,8 +32,19 @@ def test_web_clear_clears_memory_and_db_and_does_not_resurrect(web):
     assert len(db.repo.get_messages(web.sid)) == 2
     assert len(db.repo.get_model_messages(web.sid, web.uid)) == 2
 
-    # Execute /clear
-    events = web.session.handle_slash_sync("/clear")
+    # Use the same subscription path as HTTP/WS, never replace _broadcast.
+    bridge = ChatSessionBridge(web.session)
+    bridge.attach()
+    events = []
+    try:
+        assert web.session.submit_prompt('/clear') is True
+        cursor, _ = web.session.event_checkpoint()
+        while bridge.cursor < cursor:
+            event = bridge.poll()
+            assert event is not None
+            events.append(event)
+    finally:
+        bridge.unsubscribe()
     assert any(e.get("type") == "command_result" and "Conversation cleared." in e.get("data", {}).get("output", "")
                for e in events)
 

@@ -1,0 +1,49 @@
+"""Shared Web session configuration policy, independent of runtime and transport."""
+from __future__ import annotations
+
+BUDGET_CONFIG_KEYS = frozenset({
+    'session_token_budget', 'session_cost_budget', 'max_model_requests_per_run',
+    'model_pricing', 'model_limits',
+})
+SAFE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | frozenset({
+    'model', 'permission_mode', 'max_tokens', 'verbose', 'thinking',
+    'thinking_budget', 'max_tool_output', 'max_agent_depth',
+    'shell_policy', 'log_level', 'tool_profile', 'optional_features', 'input_suggest',
+    'ollama_base_url', 'always_allow',
+})
+SECRET_KEYS = frozenset({
+    'anthropic_api_key', 'openai_api_key', 'gemini_api_key',
+    'kimi_api_key', 'qwen_api_key', 'zhipu_api_key', 'dashscope_api_key',
+    'deepseek_api_key', 'minimax_api_key', 'custom_api_key', 'requesty_api_key', 'runcrate_api_key',
+})
+WRITABLE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SECRET_KEYS | frozenset({
+    'model', 'permission_mode', 'verbose', 'thinking',
+    'thinking_budget', 'max_tokens', 'tool_profile', 'optional_features', 'input_suggest',
+    'custom_base_url', 'ollama_base_url',
+})
+API_KEY_CONFIG_MAP = {
+    'anthropic': 'anthropic_api_key',
+    'openai': 'openai_api_key',
+    'gemini': 'gemini_api_key',
+    'kimi': 'kimi_api_key',
+    'qwen': 'qwen_api_key',
+    'dashscope': 'dashscope_api_key',
+    'zhipu': 'zhipu_api_key',
+    'deepseek': 'deepseek_api_key',
+    'minimax': 'minimax_api_key',
+    'custom': 'custom_api_key',
+    'requesty': 'requesty_api_key',
+    'runcrate': 'runcrate_api_key',
+}
+CONFIG_KEY_TO_PROVIDER = {value: key for key, value in API_KEY_CONFIG_MAP.items()}
+
+
+def safe_session_config(config: dict) -> dict:
+    """Return only persistable/public settings; never include provider secrets."""
+    return {key: value for key, value in config.items() if key in SAFE_CONFIG_KEYS}
+
+
+def validate_command_updates(values: dict) -> None:
+    """Commands cannot write secrets; use the authenticated Web settings flow."""
+    if set(values) - (WRITABLE_CONFIG_KEYS - SECRET_KEYS):
+        raise ValueError('此配置请使用网页设置面板，或不是可写的会话配置。')

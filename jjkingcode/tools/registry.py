@@ -69,7 +69,7 @@ _registry: Dict[str, ToolDef] = {}
 # Other profiles extend it rather than making the model choose among every
 # optional integration on every turn.  Unknown/plugin tools remain opt-in via
 # ``full`` unless their author explicitly sets ``ToolDef.profiles``.
-_PROFILE_NAMES = frozenset({"standard", "research", "orchestration", "agriculture", "agri", "full"})
+_PROFILE_NAMES = frozenset({"standard", "research", "orchestration", "full"})
 _STANDARD_TOOLS = frozenset({
     "Read", "Write", "Edit", "Bash", "Glob", "Grep", "GetDiagnostics",
     "AskUserQuestion", "NotebookEdit", "PublishArtifact",
@@ -84,16 +84,6 @@ _ORCHESTRATION_TOOLS = frozenset({
     "ListAgentTypes", "Skill", "SkillList", "TaskCreate", "TaskUpdate",
     "TaskGet", "TaskList", "EnterPlanMode", "ExitPlanMode", "SleepTimer",
 })
-_TERMINAL_TOOLS = frozenset({
-    "TmuxNewSession", "TmuxNewWindow", "TmuxSplitWindow", "TmuxSendKeys",
-    "TmuxCapture", "TmuxListSessions", "TmuxListWindows", "TmuxListPanes",
-    "TmuxSelectPane", "TmuxKillPane", "TmuxResizePane",
-})
-
-
-def is_terminal_tool(name: str) -> bool:
-    """Return True if the tool requires an attached interactive terminal session."""
-    return name in _TERMINAL_TOOLS or name.startswith("Tmux")
 
 
 def _default_profiles(name: str) -> FrozenSet[str]:
@@ -126,21 +116,13 @@ def normalize_tool_profile(profile: str | None) -> str:
 
 
 def get_tool_profiles() -> list[str]:
-    """Canonical profile names for clients; omit the legacy agriculture alias."""
-    return sorted(_PROFILE_NAMES - {"agri"})
+    """Canonical profile names for clients."""
+    return sorted(_PROFILE_NAMES)
 
 
 def _profile_allows(tool: ToolDef, profile: str) -> bool:
     if profile == "full":
         return True
-    if profile in ("agriculture", "agri"):
-        if tool.name in {"Skill", "SkillList"}:
-            return True
-        # Agriculture profile explicitly blocks developer/monitoring and terminal multiplexer tools
-        if tool.name in ("SleepTimer", "NotebookEdit", "GetDiagnostics") or is_terminal_tool(tool.name):
-            return False
-        labels = tool.profiles or _default_profiles(tool.name)
-        return bool(labels.intersection({"standard", "research", "agriculture", "agri"}))
     labels = tool.profiles or _default_profiles(tool.name)
     if "standard" in labels:
         return True
@@ -209,9 +191,6 @@ def clear_tool_cache() -> None:
 
 _DEFAULT_CACHE_INVALIDATING_TOOLS = frozenset({
     "Write", "Edit", "Bash", "NotebookEdit",
-    # Agricultural record mutations
-    "AgriWrite", "AgriConfirmDraft", "AgriSaveRecord", "AgriUpdateDraft",
-    "AgriCreateDraft", "AgriDeleteRecord", "AgriRecordSave",
 })
 _custom_invalidating_tools: set[str] = set()
 
@@ -226,9 +205,6 @@ def _tool_invalidates_cache(tool: ToolDef | None, name: str) -> bool:
     if tool is not None and tool.invalidates_cache:
         return True
     if name in _DEFAULT_CACHE_INVALIDATING_TOOLS or name in _custom_invalidating_tools:
-        return True
-    lower = name.lower()
-    if lower.startswith(("agri_write", "agri_save", "agri_confirm", "agri_update", "agri_create", "agri_delete")):
         return True
     return False
 
@@ -294,11 +270,6 @@ def get_profile_tool_names(
         names.update(_ORCHESTRATION_TOOLS)
     if active_profile == "full":
         names.update(_registry)
-    if active_profile in {"agri", "agriculture"}:
-        names.update({"Skill", "SkillList"})
-        names.update(tool.name for tool in _registry.values() if _profile_allows(tool, active_profile))
-        names.difference_update({"SleepTimer", "NotebookEdit", "GetDiagnostics"})
-        names.difference_update(_TERMINAL_TOOLS)
     for tool in _registry.values():
         if _profile_allows(tool, active_profile):
             names.add(tool.name)

@@ -138,6 +138,7 @@ def agri_checks(page, output: Path, home: Path, checks: list[str], frames):
     page.screenshot(path=str(output / '03-modern-preview.png'), full_page=True)
     checks.extend(['native_unified_agri_skill', 'missing_dose_followup', 'stable_event_id_and_jin_to_kg', 'compact_user_attachment_bubble', 'no_record_before_commit'])
 
+    request(page, '/api/config', method='PATCH', body={'session_id': sid, 'config': {'permission_mode': 'auto'}})
     old_approval = None
     for accepted in (False, True):
         before = [run['id'] for run in request(page, f'/api/runs?session_id={sid}')['data']['runs']]
@@ -166,7 +167,7 @@ def agri_checks(page, output: Path, home: Path, checks: list[str], frames):
     assert len(events) == 1 and events[0]['event_id'] == initial['event_id']
     assert events[0]['quantity']['value'] == 2 and events[0]['quantity']['unit'] == '斤'
     assert len((home / 'asr-calls.jsonl').read_text().splitlines()) == 1
-    checks.extend(['deny_commit_no_write', 'fresh_exact_approval_even_accept_all', 'sqlite_one_confirmed_event_with_source', 'record_workspace_refresh'])
+    checks.extend(['deny_commit_no_write', 'external_host_approval_in_auto_mode', 'sqlite_one_confirmed_event_with_source', 'record_workspace_refresh'])
 
     new_sid = new_conversation(page)
     assert new_sid != sid

@@ -67,6 +67,112 @@ def response_body(interaction, **changes):
             'values': {'start_date': '2026-10-01', 'end_date': '2026-10-22', 'make_report': False}, **changes}
 
 
+def test_multiselect_rejects_over_limit_without_consuming_then_continues_with_values(web_app, monkeypatch):
+    client, _, _ = web_app
+    _, headers = register(client)
+    sid = new_session(client, headers)
+    form = {'version': 1, 'title': '选择演示样例', 'fields': [
+        {'name': 'samples', 'label': '样例', 'type': 'multiselect', 'required': True,
+         'min_selected': 1, 'max_selected': 2,
+         'options': [{'label': '样例 A', 'value': 'sample_a'},
+                     {'label': '样例 B', 'value': 'sample_b'},
+                     {'label': '样例 C', 'value': 'sample_c'}]},
+    ]}
+    interaction, calls = requested_form(client, headers, sid, monkeypatch, form)
+    path = f'/api/interactions/{interaction["interaction_id"]}'
+    before = {row['id'] for row in client.get('/api/runs').json()['runs']}
+    for values in ({'samples': ['sample_a', 'sample_b', 'sample_c']},
+                   {'samples': ['sample_a', 'sample_a']}, {'samples': ['unknown']},
+                   {'samples': 'sample_a'}, {'samples': [True]}, {'samples': []}, {}):
+        invalid = client.post(path + '/responses', headers=headers,
+            json=response_body(interaction, values=values))
+        assert invalid.status_code == 400, invalid.text
+        assert client.get(path).json()['status'] == 'pending'
+        assert {row['id'] for row in client.get('/api/runs').json()['runs']} == before
+        assert len(calls) == 1
+
+    selected = ['sample_b', 'sample_a']
+    body = response_body(interaction, values={'samples': selected})
+    accepted = client.post(path + '/responses', headers=headers, json=body)
+    assert accepted.status_code == 200, accepted.text
+    rid = accepted.json()['response_run_id']
+    assert completed(client, rid)['status'] == 'completed'
+    detail = client.get(path).json()
+    assert detail['values'] == {'samples': selected}
+    assert detail['response_run_id'] == rid
+    assert len(calls) == 2
+    assert '"samples": ["sample_b", "sample_a"]' in calls[-1][-1]['content']
+    repeated = client.post(path + '/responses', headers=headers, json=body)
+    assert repeated.status_code == 200, repeated.text
+    assert repeated.json()['response_run_id'] == rid
+    assert len(calls) == 2
+
+
+def test_confirmation_form_preserves_custom_submit_label_and_decision(web_app, monkeypatch):
+    client, _, _ = web_app
+    _, headers = register(client)
+    sid = new_session(client, headers)
+    form = {'version': 1, 'title': '确认执行', 'description': '本地界面演示',
+            'submit_label': '确认我的选择', 'fields': [
+                {'name': 'decision', 'label': '处理方式', 'type': 'radio', 'required': True,
+                 'options': [{'label': '继续', 'value': 'yes'}, {'label': '返回修改', 'value': 'no'}]},
+            ]}
+    interaction, calls = requested_form(client, headers, sid, monkeypatch, form)
+    assert interaction['form']['submit_label'] == '确认我的选择'
+    path = f'/api/interactions/{interaction["interaction_id"]}'
+    accepted = client.post(path + '/responses', headers=headers,
+        json=response_body(interaction, values={'decision': 'no'}))
+    assert accepted.status_code == 200, accepted.text
+    assert completed(client, accepted.json()['response_run_id'])['status'] == 'completed'
+    assert client.get(path).json()['values'] == {'decision': 'no'}
+    assert len(calls) == 2
+
+
+def test_batch_publication_survives_history_projection_and_downloads_real_bytes(web_app, monkeypatch):
+    client, _, _ = web_app
+    _, headers = register(client)
+    sid = new_session(client, headers)
+    configured = client.patch('/api/config', headers=headers,
+        json={'session_id': sid, 'config': {'permission_mode': 'accept-all'}})
+    assert configured.status_code == 200, configured.text
+    params = {'title': '选择成果', 'items': [
+        {'file_path': 'selection.csv', 'title': '选择结果', 'group': '数据', 'actions': ['download']},
+        {'file_path': 'summary.md', 'title': '说明', 'group': '报告', 'actions': ['preview', 'download']},
+    ]}
+    calls = []
+
+    def stream(**kwargs):
+        calls.append(kwargs)
+        tools = [] if len(calls) > 1 else [
+            {'id': 'write-selection', 'name': 'Write', 'input': {'file_path': 'selection.csv', 'content': 'item,value\nB,2\nA,1\n'}},
+            {'id': 'write-summary', 'name': 'Write', 'input': {'file_path': 'summary.md', 'content': '# 演示说明\n'}},
+            {'id': 'publish-selection', 'name': 'PublishArtifact', 'input': params},
+        ]
+        yield agent.AssistantTurn(text='成果就绪。' if not tools else '', tool_calls=tools, in_tokens=1, out_tokens=1)
+
+    monkeypatch.setattr(agent, 'stream', stream)
+    accepted = client.post('/api/prompt', headers=headers,
+        json={'session_id': sid, 'prompt': '生成并交付本地演示文件。', 'request_key': 'batch-publication-history'})
+    assert accepted.status_code == 200, accepted.text
+    assert completed(client, accepted.json()['run_id'])['status'] == 'completed'
+    data = snapshot(client, sid)
+    publication = next(call for message in data['messages'] for call in message.get('tool_calls', [])
+                       if call['name'] == 'PublishArtifact')
+    assert publication['inputs'] == params
+    result = json.loads(publication['result'])
+    assert result['status'] == 'published' and len(result['artifacts']) == 2
+    assert len(publication['result']) <= 2000
+    expected = [b'item,value\nB,2\nA,1\n', '# 演示说明\n'.encode()]
+    for item in result['artifacts']:
+        downloaded = client.get(f'/api/artifacts/{item["id"]}/download')
+        assert downloaded.status_code == 200
+        assert downloaded.content == expected[item['index']]
+    history = client.get(f'/api/sessions/{sid}').json()['messages']
+    restored = next(call for message in history for call in message.get('tool_calls', [])
+                    if call['name'] == 'PublishArtifact')
+    assert restored['inputs'] == params and restored['result'] == publication['result']
+
+
 def test_boolean_is_not_an_interaction_protocol_version(web_app, monkeypatch):
     client, _, _ = web_app
     _, headers = register(client)

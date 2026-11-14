@@ -8,7 +8,8 @@ from pathlib import Path
 
 # ── Global agricultural keyterms ──────────────────────────────────────────
 # High-frequency agricultural terms (Jiangsu, Zhejiang, Anhui, Shanghai rice/wheat production)
-# from terminology_guide.md that speech engines frequently mishear due to homophones.
+# Maintained fallback vocabulary; current farming terminology and mappings live
+# in agri_structed/references/schema_and_mapping.md.
 
 AGRI_KEYTERMS: list[str] = [
     # 肥料与养分
@@ -134,12 +135,7 @@ def _is_agri_project(root: Path | None = None) -> bool:
     name = target.name.lower()
     if "agri" in name or "crop" in name or "farm" in name:
         return True
-    for p in (target, target.parent):
-        if any((p / indicator).exists() for indicator in (
-            "agri_structed", "terminology_guide.md"
-        )):
-            return True
-    return False
+    return any((p / 'agri_structed').is_dir() for p in (target, target.parent))
 
 
 def _recent_py_files(root: Path, limit: int = 20) -> list[Path]:
@@ -213,8 +209,8 @@ def get_voice_keyterms(
            -> provides GLOBAL_KEYTERMS + identifiers
          - domain='all' / config['voice_domain'] == 'all'
            -> combines both AGRI_KEYTERMS and GLOBAL_KEYTERMS
-         - Default / auto-detection:
-           If working in an agricultural project workspace, automatically loads AGRI_KEYTERMS.
+         - Default: agriculture keyterms unless voice_agri_keyterms is explicitly False.
+           This does not detect the workspace or enable a transcription provider.
     """
     cfg = config or {}
     if cfg.get("voice_keyterms"):
@@ -236,8 +232,8 @@ def get_voice_keyterms(
         use_agri = True
         use_coding = True
     else:
-        # Auto-detect domain
-        if _is_agri_project():
+        # Default for Agronomy & GIS specialized agent: agriculture keyterms are enabled by default
+        if cfg.get("voice_agri_keyterms") is not False:
             use_agri = True
         if cfg.get("voice_coding_keyterms") is True:
             use_coding = True

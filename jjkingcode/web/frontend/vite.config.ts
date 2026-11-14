@@ -12,6 +12,21 @@ export default defineConfig({
     outDir: '../dist',
     emptyOutDir: true,
     manifest: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          const module = id.replaceAll('\\', '/');
+          if (!module.includes('/node_modules/')) return;
+          if (/\/node_modules\/zrender\//.test(module)) return 'vendor-zrender';
+          if (/\/node_modules\/echarts\//.test(module)) return 'vendor-echarts';
+          if (/\/node_modules\/leaflet\//.test(module)) return 'vendor-leaflet';
+          if (/\/node_modules\/(react|react-dom|scheduler)\//.test(module)) return 'vendor-react';
+          if (/\/node_modules\/(radix-ui|@radix-ui\/[^/]+|lucide-react)\//.test(module)) return 'vendor-ui';
+          if (/\/node_modules\/(react-markdown|remark-gfm)\//.test(module)) return 'vendor-markdown';
+          if (/\/node_modules\/ajv\//.test(module)) return 'vendor-validation';
+        },
+      },
+    },
   },
   server: {
     host: '127.0.0.1',

@@ -81,23 +81,13 @@ def test_checkpoint_hooks_session_isolation(tmp_path, monkeypatch):
     assert str(file_a) not in edits_2, "file_a from sess_1 must NOT leak into sess_2"
 
 
-def test_tmux_tools_registered_when_available(monkeypatch):
-    """Tmux tools must register into the central tool registry when tmux binary is present."""
-    from jjkingcode.tools import tmux as tmux_tools
-    from jjkingcode.tools.registry import get_tool
-
-    monkeypatch.setattr(tmux_tools, "tmux_available", lambda: True)
-    count = tmux_tools.register_tmux_tools()
-    assert count > 0
-
-    for tool_name in ("TmuxListSessions", "TmuxNewSession", "TmuxSplitWindow", "TmuxSendKeys", "TmuxCapture"):
-        assert get_tool(tool_name) is not None, f"{tool_name} was not registered!"
-
-
-def test_tools_extension_modules_includes_tmux():
-    """jjkingcode.tools must include jjkingcode.tmux_tools in _EXTENSION_MODULES."""
+def test_tmux_module_removed():
+    """Legacy tmux tools module must be removed and excluded from _EXTENSION_MODULES."""
+    import importlib
     from jjkingcode.tools import _EXTENSION_MODULES
-    assert "jjkingcode.tools.tmux" in _EXTENSION_MODULES
+    assert "jjkingcode.tools.tmux" not in _EXTENSION_MODULES
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("jjkingcode.tools.tmux")
 
 
 def test_dead_code_modules_removed():

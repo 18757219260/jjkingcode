@@ -3,6 +3,7 @@
 Node is a build-machine concern: Python packaging never downloads dependencies
 or invokes npm, and refuses to publish a wheel with a missing/incomplete UI.
 """
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -22,8 +23,19 @@ def require_workbench():
         if not (dist / name).is_file():
             raise RuntimeError(f'工作台构建产物缺失：{name}。{hint}')
     value = json.loads((dist / 'build-info.json').read_text(encoding='utf-8'))
-    if value.get('schema_version') != 1 or value.get('frontend') != 'react':
+    if not isinstance(value, dict) or value.get('schema_version') != 1 or value.get('frontend') != 'react':
         raise RuntimeError('工作台构建元数据无效。' + hint)
+    fingerprint = value.get('protocol_sha256')
+    if not isinstance(fingerprint, str) or not re.fullmatch(r'[0-9a-f]{64}', fingerprint):
+        raise RuntimeError('工作台缺少有效的协议指纹。' + hint)
+    generated = ROOT / 'jjkingcode/web/frontend/src/generated'
+    if generated.is_dir():
+        digest = hashlib.sha256()
+        for path in sorted(generated.iterdir()):
+            if path.suffix in {'.json', '.ts'}:
+                digest.update(path.name.encode('utf-8') + b'\0' + path.read_text(encoding='utf-8').encode('utf-8') + b'\0')
+        if digest.hexdigest() != fingerprint:
+            raise RuntimeError('工作台与当前生成协议不匹配。' + hint)
     for name, version in {'echarts': '5.6.0', 'leaflet': '1.9.4'}.items():
         library = value.get('libraries', {}).get(name, {})
         files = library.get('files', [])

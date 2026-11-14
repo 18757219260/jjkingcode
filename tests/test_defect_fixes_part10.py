@@ -103,47 +103,6 @@ def test_watcher_loop_skips_when_turn_is_busy():
         mock_run_query.assert_not_called()
 
 
-# ── Defect 4: Proactive disabled in agricultural sessions ──────────────────────
-
-def test_proactive_disabled_in_agricultural_sessions():
-    """Proactive polling must be disabled when domain is agri or tool_profile is agriculture."""
-    agri_config = {
-        "domain": "agri",
-        "tool_profile": "agriculture",
-        "optional_features": ["proactive"],
-        "_session_id": "agri_test_sess",
-    }
-    ctx = runtime.get_ctx(agri_config)
-
-    with patch("jjkingcode.optional.proactive.err") as mock_err:
-        ret = proactive.cmd_proactive("5m", None, agri_config)
-        assert ret is True
-        mock_err.assert_called_once()
-        assert "agricultural" in mock_err.call_args[0][0].lower()
-        assert ctx.proactive_enabled is False
-
-    started = proactive.start_watcher(agri_config)
-    assert started is False
-
-
-def test_cmd_proactive_agri_force_override():
-    """--force flag must allow explicit override in agricultural sessions."""
-    agri_config = {
-        "domain": "agri",
-        "tool_profile": "agriculture",
-        "optional_features": ["proactive"],
-        "_session_id": "agri_force_sess",
-    }
-    ctx = runtime.get_ctx(agri_config)
-    with patch.object(proactive, "_proactive_daemon_running", return_value=False), \
-         patch("jjkingcode.optional.proactive.info") as mock_info:
-        ret = proactive.cmd_proactive("5m --force --local", None, agri_config)
-        assert ret is True
-        assert ctx.proactive_enabled is True
-        assert ctx.proactive_force is True
-        assert ctx.proactive_target == "local"
-
-
 def test_cmd_proactive_custom_prompt_and_local_target():
     """cmd_proactive parses custom prompt and --local target."""
     config = {"optional_features": ["proactive"], "_session_id": "custom_prompt_sess"}

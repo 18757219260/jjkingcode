@@ -5,12 +5,10 @@ import copy
 
 import pytest
 
-from agri_structed.events import events_from_record, normalize_events
-from agri_structed.field_state import event_path
-from agri_structed.parsing import date_value, measurement, standard_measurement
-from agri_structed.schema import AgriRecord
+from agri_structed.schema import AgriRecord, date_value, measurement, standard_measurement
 from agri_structed.storage import SQLiteStore
-from agri_structed.validation import RecordError, calculated_view, validate_record
+from agri_structed.validation import (RecordError, calculated_view, event_path, events_from_record,
+                                      normalize_events, validate_record)
 
 
 CONTEXT = {"plot_name": "田块甲", "season_label": "2025", "area_mu": 2}

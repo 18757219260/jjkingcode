@@ -3,7 +3,7 @@ import { act, fireEvent, render } from '@testing-library/react';
 import type { FeatureCollection } from 'geojson';
 import * as L from 'leaflet';
 import { useChatStore } from '@/store/useChatStore';
-import { MapViewer } from './MapViewer';
+import { LeafletMapViewer as MapViewer } from './LeafletMapViewer';
 
 const data: FeatureCollection = {
   type: 'FeatureCollection',
@@ -57,6 +57,20 @@ describe('MapViewer Leaflet lifecycle and memory safety', () => {
         Number(extent.getEast().toFixed(5)), Number(extent.getNorth().toFixed(5)),
       ]);
     } finally { view.unmount(); globalThis.ResizeObserver = OriginalObserver; }
+  });
+
+  it('renders untrusted location descriptions and addresses as literal popup text', () => {
+    const description = '<img src=x onerror="alert(1)">试验田';
+    const address = '<svg onload="alert(2)"> & 北区';
+    const empty: FeatureCollection = { type: 'FeatureCollection', features: [] };
+    const view = render(<MapViewer geoJson={empty} fitData={false}
+      location={{ source: 'nominatim', description, address, latitude: 30, longitude: 120, accuracyM: null }} />);
+    try {
+      const popup = view.container.querySelector('.leaflet-popup-content');
+      expect(popup).not.toBeNull();
+      expect(popup?.textContent).toBe(description + address);
+      expect(popup?.querySelector('img,svg,script,iframe')).toBeNull();
+    } finally { view.unmount(); }
   });
 
   it('mounts and cleans up Leaflet map instance and listeners without throwing', () => {

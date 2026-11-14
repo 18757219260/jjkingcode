@@ -118,23 +118,13 @@ def test_fs_read_rejects_geospatial_and_binary_formats(tmp_path):
         assert "binary" in res.lower() or "geospatial" in res.lower()
 
 
-# ── 4. SleepTimer Disabled in Agri / Web Sessions ──────────────────────────────
+# ── 4. SleepTimer Disabled in Web Sessions & Generic Tool Profiles ──────────────
 
-def test_sleeptimer_disabled_in_web_and_agri_sessions():
-    """Verify SleepTimer refuses to start in web turns and agricultural profile."""
-    # 1. Web session
+def test_sleeptimer_disabled_in_web_sessions_and_generic_profiles():
+    """Verify SleepTimer refuses to start in web turns and registry uses generic profiles."""
     cfg_web = {"_in_web_turn": True, "_session_id": "web_user_1"}
     res_web = interaction._sleeptimer(10, cfg_web)
     assert res_web.startswith("Error:"), "SleepTimer should be blocked in web session!"
 
-    # 2. Agri profile / domain
-    cfg_agri = {"tool_profile": "agriculture", "_session_id": "agri_user_1"}
-    res_agri = interaction._sleeptimer(10, cfg_agri)
-    assert res_agri.startswith("Error:"), "SleepTimer should be blocked in agriculture profile!"
-
-    # 3. Agriculture tool profile in registry
-    assert "agriculture" in tool_registry._PROFILE_NAMES
-    assert "agri" in tool_registry._PROFILE_NAMES
-    tdef_sleep = tool_registry.get_tool("SleepTimer")
-    assert not tool_registry._profile_allows(tdef_sleep, "agriculture")
-    assert not tool_registry._profile_allows(tdef_sleep, "agri")
+    assert tool_registry._PROFILE_NAMES == frozenset({"standard", "research", "orchestration", "full"})
+    assert tool_registry.get_tool_profiles() == ["full", "orchestration", "research", "standard"]

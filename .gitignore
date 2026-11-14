@@ -50,6 +50,10 @@ eval_results/
 tmp/
 skill_outputs/
 tests
+# Preserve the test-directory ignore policy while retaining this regression.
+!/tests/
+/tests/*
+!/tests/test_permission_denial_reasons.py
 # ==========================================
 # 6. 本地实验与个人研究笔记（按需保留）
 # ==========================================

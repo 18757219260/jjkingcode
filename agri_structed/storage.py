@@ -1,6 +1,7 @@
 """只读预览、明确确认、原子保存；归属不明的记录单独暂存。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import copy
 import datetime as dt
 import hashlib
@@ -8,19 +9,22 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import uuid
 from pathlib import Path
 
-from .events import (events_from_record, merge_events, normalize_events, record_with_events,
-                     without_events)
-from .field_state import bind_event_fields, event_path, field_value, iter_fields, path_parts
-from .parsing import season_year
-from .schema import BasicInfo, SeasonInfo, SourceReference, crop_identity
-from .validation import (RecordError, calculated_view, is_measurement, known_field, meaningful, optional_questions, question_suppressed,
-                         resolve_field_issues, validate_fact_model, validate_field_meta, validate_record, validation_warnings)
+from .schema import BasicInfo, SeasonInfo, SourceReference, crop_identity, season_year
+from .validation import (RecordError, bind_event_fields, calculated_view, event_path, events_from_record,
+                         field_value, is_measurement, iter_fields, known_field, meaningful, merge_events,
+                         normalize_events, optional_questions, path_parts, question_suppressed, record_with_events,
+                         resolve_field_issues, validate_fact_model, validate_field_meta, validate_record,
+                         validation_warnings, without_events)
 
 
 PREVIEW_SECONDS = 3600
+_DDL_VERSION = 2
+_init_lock = threading.Lock()
+_initialized_dbs: set[tuple[str, int, int, int]] = set()
 
 
 def encode(value):
@@ -192,6 +196,8 @@ class SQLiteStore:
                     raw_inputs TEXT NOT NULL, created_at TEXT NOT NULL,
                     FOREIGN KEY(plot_id) REFERENCES plots(id), FOREIGN KEY(season_id) REFERENCES seasons(id));
                 CREATE INDEX IF NOT EXISTS records_owner_plot ON records(user_id,plot_id,season_id);
+                CREATE INDEX IF NOT EXISTS records_owner_plot_latest ON records(user_id,plot_id,season_id,created_at);
+                CREATE INDEX IF NOT EXISTS records_owner_season_latest ON records(user_id,season_id,created_at);
                 CREATE TABLE IF NOT EXISTS pending_records (
                     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, draft_id TEXT NOT NULL UNIQUE,
                     plot_id TEXT, season_id TEXT, data TEXT NOT NULL, events TEXT NOT NULL,
@@ -201,11 +207,35 @@ class SQLiteStore:
             """)
         self.db_path.chmod(0o600)
 
-    def _has_table(self, table):
+    def _ensure_initialized(self):
+        resolved = str(self.db_path.resolve())
+        with _init_lock:
+            try:
+                st = os.stat(self.db_path)
+            except FileNotFoundError:
+                st = None
+            if st is not None and st.st_size > 0 and (resolved, st.st_dev, st.st_ino, _DDL_VERSION) in _initialized_dbs:
+                return
+            for entry in [item for item in _initialized_dbs if item[0] == resolved]:
+                _initialized_dbs.discard(entry)
+            self._initialize()
+            st = os.stat(self.db_path)
+            _initialized_dbs.add((resolved, st.st_dev, st.st_ino, _DDL_VERSION))
+
+    @contextmanager
+    def _read_tx(self):
         if not self.db_path.is_file():
-            return False
+            yield None, set()
+            return
         with self._connect(readonly=True) as db:
-            return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
+            db.execute("BEGIN")
+            try:
+                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                yield db, tables
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
 
     @staticmethod
     def _record_row(row):
@@ -219,12 +249,12 @@ class SQLiteStore:
         result["record"] = copy.deepcopy(original)
         return result
 
-    def context(self, user_id):
-        if not self._has_table("plots"):
+    @staticmethod
+    def _read_context_rows(db, tables, user_id):
+        if db is None or not {"plots", "seasons"} <= tables:
             return {"plots": [], "seasons": []}
-        with self._connect(readonly=True) as db:
-            plots = db.execute("SELECT id,name,area_mu FROM plots WHERE user_id=? ORDER BY name", (str(user_id),)).fetchall()
-            seasons = db.execute("SELECT id,plot_id,label,crop_type,version FROM seasons WHERE user_id=? ORDER BY label", (str(user_id),)).fetchall()
+        plots = db.execute("SELECT id,name,area_mu FROM plots WHERE user_id=? ORDER BY name", (str(user_id),)).fetchall()
+        seasons = db.execute("SELECT id,plot_id,label,crop_type,version FROM seasons WHERE user_id=? ORDER BY label", (str(user_id),)).fetchall()
         rows = [dict(row) for row in seasons]
         for row in rows:
             row["crop_type"], subtype = crop_identity(row["crop_type"])
@@ -232,33 +262,56 @@ class SQLiteStore:
                 row["wheat_type"] = subtype
         return {"plots": [dict(row) for row in plots], "seasons": rows}
 
+    def _find_record(self, db, tables, user_id, record_id, *, search_tables=("records", "pending_records")):
+        if db is None:
+            return None
+        for table in search_tables:
+            if table in tables:
+                row = db.execute(f"SELECT * FROM {table} WHERE id=? AND user_id=?", (record_id, str(user_id))).fetchone()
+                if row:
+                    return self._record_row(row)
+        return None
+
+    def _read_latest_record(self, db, tables, user_id, plot_id, season_id):
+        if db is None or "records" not in tables or not season_id:
+            return None
+        row = db.execute(
+            "SELECT * FROM records WHERE user_id=? AND plot_id=? AND season_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            (str(user_id), plot_id, season_id),
+        ).fetchone()
+        return self._record_row(row) if row else None
+
+    def context(self, user_id):
+        with self._read_tx() as (db, tables):
+            return self._read_context_rows(db, tables, user_id)
+
     def list_records(self, user_id, plot_id=None, season_id=None):
         rows = []
-        for table in ("records", "pending_records"):
-            if not self._has_table(table):
-                continue
-            query, args = f"SELECT * FROM {table} WHERE user_id=?", [str(user_id)]
-            if table == "pending_records":
-                query += " AND resolved_by IS NULL"
-            for key, value in (("plot_id", plot_id), ("season_id", season_id)):
-                if value:
-                    query += f" AND {key}=?"
-                    args.append(value)
-            with self._connect(readonly=True) as db:
+        with self._read_tx() as (db, tables):
+            if db is None:
+                return []
+            for table in ("records", "pending_records"):
+                if table not in tables:
+                    continue
+                query, args = f"SELECT * FROM {table} WHERE user_id=?", [str(user_id)]
+                if table == "pending_records":
+                    query += " AND resolved_by IS NULL"
+                for key, value in (("plot_id", plot_id), ("season_id", season_id)):
+                    if value:
+                        query += f" AND {key}=?"
+                        args.append(value)
                 rows.extend(self._record_row(row) for row in db.execute(query + " ORDER BY created_at DESC,rowid DESC", args).fetchall())
         return sorted(rows, key=lambda row: row["created_at"], reverse=True)
 
     def get_record(self, user_id, record_id):
-        for table in ("records", "pending_records"):
-            if self._has_table(table):
-                with self._connect(readonly=True) as db:
-                    row = db.execute(f"SELECT * FROM {table} WHERE id=? AND user_id=?", (record_id, str(user_id))).fetchone()
-                if row:
-                    return self._record_row(row)
+        with self._read_tx() as (db, tables):
+            found = self._find_record(db, tables, user_id, record_id)
+        if found is not None:
+            return found
         raise RecordError("农事记录不存在或无权访问", code="record_not_found", status=404)
 
-    def _context_snapshot(self, user_id, context, plot_id, season_id):
-        state = self.context(user_id)
+    @staticmethod
+    def _resolve_context(state, context, plot_id, season_id):
         season = next((row for row in state["seasons"] if row["id"] == season_id), None) if season_id else None
         if season_id and season is None:
             raise RecordError("作季不存在或无权访问", code="context_conflict", status=409)
@@ -287,6 +340,57 @@ class SQLiteStore:
                 if old:
                     context.setdefault(key, old)
         return (plot["id"] if plot else None, season["id"] if season else None, season["version"] if season else 0)
+
+    def _read_preview_snapshot(self, user_id, raw_record, incoming, meta, context,
+                               plot_id, season_id, record_id, base_preview):
+        basic = raw_record["basic_info"]
+        season = raw_record["season_info"]
+        pending = None
+        pairs = (("plot_name", basic, "plot_name"), ("area_mu", basic, "area_mu"),
+                 ("season_label", season, "season_label"), ("crop_type", season, "crop_type"), ("wheat_type", season, "wheat_type"))
+        with self._read_tx() as (db, tables):
+            if record_id:
+                origin = self._find_record(db, tables, str(user_id), record_id)
+                if origin is None:
+                    raise RecordError("农事记录不存在或无权访问", code="record_not_found", status=404)
+                if origin.get("resolved_by"):
+                    raise RecordError("待归属记录已被处理，请读取最新版本", code="pending_conflict", status=409)
+                if "resolved_by" not in origin:
+                    if season_id and season_id != origin["season_id"]:
+                        raise RecordError("所选记录与作季不符", code="context_conflict", status=409)
+                    plot_id, season_id = origin["plot_id"], origin["season_id"]
+                else:
+                    pending = origin
+                    for group, values in ((basic, origin["record"].get("basic_info", {})), (season, origin["record"].get("season_info", {}))):
+                        for key, value in values.items():
+                            if value is not None:
+                                group.setdefault(key, value)
+            for key, group, field in pairs:
+                if context.get(key) is not None and group.get(field) is not None and context[key] != group[field]:
+                    raise RecordError(f"上下文 {key} 与本次事实冲突", code="context_conflict", status=409)
+                if group.get(field) is not None:
+                    context.setdefault(key, group[field])
+            for key in ("plot_name", "season_label"):
+                if key in context and (not isinstance(context[key], str) or not context[key].strip()):
+                    raise RecordError(f"{key} 必须是非空文本")
+            if basic.get("plot_id") and plot_id and basic["plot_id"] != plot_id or season.get("season_id") and season_id and season["season_id"] != season_id:
+                raise RecordError("记录与选择的地块作季标识冲突", code="context_conflict", status=409)
+            state = self._read_context_rows(db, tables, str(user_id))
+            pid, sid, version = self._resolve_context(state, context, plot_id or basic.get("plot_id"), season_id or season.get("season_id"))
+            for key, group, field in pairs:
+                if context.get(key) is not None:
+                    if group.get(field) is None:
+                        prefix = "basic_info" if group is basic else "season_info"
+                        meta.setdefault(f"{prefix}.{field}", {"state": "known", "source": "context", "value": context[key], "raw": str(context[key])})
+                    group[field] = context[key]
+            if season.get("parent_season_id"):
+                parent = next((row for row in state["seasons"] if row["id"] == season["parent_season_id"]), None)
+                if not parent or not pid or parent["plot_id"] != pid:
+                    raise RecordError("关联前季不存在或不属于本地块", code="context_conflict", status=409)
+            latest_row = self._read_latest_record(db, tables, str(user_id), pid, sid) if sid else None
+            base_pending_id = base_preview.get("pending_record_id") if base_preview is not None else None
+            base_pending = self._find_record(db, tables, str(user_id), base_pending_id, search_tables=("pending_records",)) if (base_pending_id and pending is None) else None
+        return pid, sid, version, pending, latest_row, base_pending
 
     def preview(self, user_id, session_id, data, *, context=None, plot_id=None, season_id=None,
                 record_id=None, base_preview=None):
@@ -318,55 +422,20 @@ class SQLiteStore:
             else:
                 context["area_mu"] = checked_area
         reported_profile = {"basic_info": copy.deepcopy(basic), "season_info": copy.deepcopy(season)}
-        pending = None
-        if record_id:
-            origin = self.get_record(str(user_id), record_id)
-            if origin.get("resolved_by"):
-                raise RecordError("待归属记录已被处理，请读取最新版本", code="pending_conflict", status=409)
-            if "resolved_by" not in origin:
-                if season_id and season_id != origin["season_id"]:
-                    raise RecordError("所选记录与作季不符", code="context_conflict", status=409)
-                plot_id, season_id = origin["plot_id"], origin["season_id"]
-            else:
-                pending = origin
-                for group, values in ((basic, origin["record"].get("basic_info", {})), (season, origin["record"].get("season_info", {}))):
-                    for key, value in values.items():
-                        if value is not None:
-                            group.setdefault(key, value)
-        pairs = (("plot_name", basic, "plot_name"), ("area_mu", basic, "area_mu"),
-                 ("season_label", season, "season_label"), ("crop_type", season, "crop_type"), ("wheat_type", season, "wheat_type"))
-        for key, group, field in pairs:
-            if context.get(key) is not None and group.get(field) is not None and context[key] != group[field]:
-                raise RecordError(f"上下文 {key} 与本次事实冲突", code="context_conflict", status=409)
-            if group.get(field) is not None:
-                context.setdefault(key, group[field])
-        for key in ("plot_name", "season_label"):
-            if key in context and (not isinstance(context[key], str) or not context[key].strip()):
-                raise RecordError(f"{key} 必须是非空文本")
-        if basic.get("plot_id") and plot_id and basic["plot_id"] != plot_id or season.get("season_id") and season_id and season["season_id"] != season_id:
-            raise RecordError("记录与选择的地块作季标识冲突", code="context_conflict", status=409)
-        pid, sid, version = self._context_snapshot(str(user_id), context, plot_id or basic.get("plot_id"), season_id or season.get("season_id"))
-        for key, group, field in pairs:
-            if context.get(key) is not None:
-                if group.get(field) is None:
-                    prefix = "basic_info" if group is basic else "season_info"
-                    meta.setdefault(f"{prefix}.{field}", {"state": "known", "source": "context", "value": context[key], "raw": str(context[key])})
-                group[field] = context[key]
-        if season.get("parent_season_id"):
-            parent = next((row for row in self.context(str(user_id))["seasons"] if row["id"] == season["parent_season_id"]), None)
-            if not parent or not pid or parent["plot_id"] != pid:
-                raise RecordError("关联前季不存在或不属于本地块", code="context_conflict", status=409)
+        pid, sid, version, pending, latest_row, base_pending = self._read_preview_snapshot(
+            str(user_id), raw_record, incoming, meta, context, plot_id, season_id, record_id, base_preview
+        )
+        reference_year = season.get("crop_year") or season_year(context.get("season_label"))
         input_events = events_from_record(raw_record, meta)
         index_offset = len(input_events) if "events" in incoming else 0
         input_events.extend(incoming.get("events", []))
-        reference_year = season.get("crop_year") or season_year(context.get("season_label"))
         input_record = validate_record(without_events(raw_record), exclude_unset=True, field_meta=meta, default_year=reference_year, tolerant=True)
         reported_profile.update({key: value for key, value in input_record.items()
                                  if key not in {"basic_info", "season_info", "metadata"}})
         if (not meaningful(input_record) and not input_events and not incoming.get("raw_inputs")
                 and not any(info.get("raw") or info.get("issue") for info in meta.values())):
             raise RecordError("没有可保存的农事信息", code="empty_confirmation")
-        previous = list(reversed(self.list_records(str(user_id), pid, sid))) if sid else []
+        previous = [latest_row] if latest_row else []
         if pending:
             previous.append(pending)
         if base_preview is not None:
@@ -376,8 +445,8 @@ class SQLiteStore:
             if any(context.get(key) != value for key, value in old_context.items() if value is not None) or base_preview.get("season_id") and (base_preview["season_id"] != sid or base_preview.get("base_version") != version):
                 raise RecordError("前轮预览的作季已变化，请重新核对", code="preview_changed", status=409)
             previous.append({"record": base_preview["record"]})
-            if base_preview.get("pending_record_id") and pending is None:
-                pending = self.get_record(str(user_id), base_preview["pending_record_id"])
+            if base_pending is not None:
+                pending = base_pending
         profile, old_events, inherited_meta = {}, {}, {}
         for row in previous:
             if row.get("resolved_by"):
@@ -492,7 +561,7 @@ class SQLiteStore:
             raise RecordError("存在修改冲突或警告，请明确核对", code="warnings_unacknowledged")
         if preview["possible_duplicates"] and allow_duplicate is not True:
             raise RecordError("发现疑似重复事件，请确认是否为另一次操作", code="possible_duplicate", status=409)
-        self._initialize()
+        self._ensure_initialized()
         now, rid = _now(), str(uuid.uuid4())
         assigned = preview["save_mode"] == "assigned"
         with self._connect() as db:

@@ -1,4 +1,4 @@
-"""agri structed 的三个工具；身份、附件来源与逐次用户确认由宿主绑定。"""
+"""agri structed 的三个工具；身份与附件来源由服务端绑定，交互与权限由宿主负责。"""
 from __future__ import annotations
 
 import copy
@@ -6,9 +6,8 @@ import datetime as dt
 import threading
 from collections import OrderedDict
 
-from .field_state import field_value
 from .storage import SQLiteStore, encode, record_payload
-from .validation import RecordError
+from .validation import RecordError, field_value
 
 
 _lock = threading.RLock()
@@ -16,6 +15,20 @@ _previews: OrderedDict[tuple, dict] = OrderedDict()
 _latest: dict[tuple, str] = {}
 _committed: set[tuple] = set()
 _attachment_sources = None
+
+_PAYLOAD_KEYS = {"data", "context", "plot_id", "season_id", "record_id", "field_meta",
+                 "attachment_ids", "raw_inputs", "start_new"}
+_PAYLOAD_PROPERTIES = {
+    "data": {"type": "object"},
+    "context": {"type": "object"},
+    "plot_id": {"type": "string"},
+    "season_id": {"type": "string"},
+    "record_id": {"type": "string", "description": "Existing record to read as context or promote from unassigned storage."},
+    "start_new": {"type": "boolean"},
+    "field_meta": {"type": "object"},
+    "attachment_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
+    "raw_inputs": {"type": "array", "items": {"type": "string"}},
+}
 
 
 def _identity(config):
@@ -45,8 +58,8 @@ def _lookup(params, config):
         return key, copy.deepcopy(preview)
 
 
-def _prepare(params, config):
-    _check_keys(params, {"data", "context", "plot_id", "season_id", "record_id", "field_meta", "attachment_ids", "raw_inputs", "start_new"})
+def _build_snapshot(params, config):
+    _check_keys(params, _PAYLOAD_KEYS)
     uid, sid = _identity(config)
     if not isinstance(params.get("start_new", False), bool):
         raise RecordError("start_new 必须为布尔值")
@@ -62,8 +75,9 @@ def _prepare(params, config):
         if value is not None:
             requested_context.setdefault(key, value)
     with _lock:
-        previous_key = (uid, sid, _latest.get((uid, sid)))
-        previous = copy.deepcopy(_previews.get(previous_key)) if previous_key not in _committed else None
+        latest_id = _latest.get((uid, sid))
+        previous_key = (uid, sid, latest_id) if latest_id is not None else None
+        previous = copy.deepcopy(_previews.get(previous_key)) if previous_key and previous_key not in _committed else None
     if params.get("start_new") or params.get("record_id") or previous and (
         dt.datetime.fromisoformat(previous["expires_at"]) <= dt.datetime.now(dt.timezone.utc)
         or any(key in previous["context"] and previous["context"][key] != value for key, value in requested_context.items())
@@ -71,6 +85,7 @@ def _prepare(params, config):
         or params.get("season_id") and previous.get("season_id") != params["season_id"]
     ):
         previous = None
+        previous_key = None
     context = {**(previous["context"] if previous else {}), **requested_context}
     inherited_sources = previous["sources"] if previous else []
     inherited_inputs = previous["raw_inputs"] if previous else []
@@ -105,10 +120,17 @@ def _prepare(params, config):
     data["record"].setdefault("metadata", {}).pop("sources", None)
     if len(encode(data)) > 128 * 1024:
         raise RecordError("预览输入过大，请拆分记录", code="input_too_large", status=413)
-    preview = SQLiteStore().preview(uid, sid, data, context=context,
+    preview = SQLiteStore().preview(
+        uid, sid, data, context=context,
         plot_id=params.get("plot_id") or (previous.get("plot_id") if previous else None),
         season_id=params.get("season_id") or (previous.get("season_id") if previous else None),
-        record_id=params.get("record_id"), base_preview=previous)
+        record_id=params.get("record_id"), base_preview=previous,
+    )
+    return uid, sid, preview, previous_key
+
+
+def _prepare(params, config):
+    uid, sid, preview, _ = _build_snapshot(params, config)
     key = (uid, sid, preview["id"])
     with _lock:
         now = dt.datetime.now(dt.timezone.utc)
@@ -131,19 +153,35 @@ def _prepare(params, config):
 
 
 def _commit(params, config):
-    _check_keys(params, {"preview_id", "acknowledge_warnings", "allow_duplicate"})
-    proof = config.get("_tool_confirmation")
-    if not isinstance(proof, dict) or proof.get("name") != "AgriCommit" or proof.get("input") != params:
-        raise RecordError("提交必须经过当前聊天的逐次用户确认", code="confirmation_required", status=403)
+    _check_keys(params, _PAYLOAD_KEYS | {"preview_id", "acknowledge_warnings", "allow_duplicate"})
     for key in ("acknowledge_warnings", "allow_duplicate"):
         if key in params and not isinstance(params[key], bool):
             raise RecordError("确认选项必须为布尔值")
-    key, preview = _lookup(params, config)
-    result = SQLiteStore().commit(key[0], key[1], preview, confirmed=True,
-        acknowledge_warnings=params.get("acknowledge_warnings", bool(preview["warnings"])),
-        allow_duplicate=params.get("allow_duplicate", False))
-    with _lock:
-        _committed.add(key)
+    has_preview = params.get("preview_id") is not None
+    has_data = params.get("data") is not None
+    if has_preview and has_data:
+        raise RecordError("preview_id 与 data 不能同时传入", code="invalid_payload")
+    if not has_preview and not has_data:
+        raise RecordError("请提供 preview_id 或 data", code="invalid_payload")
+    if has_preview:
+        extra = set(params) - {"preview_id", "acknowledge_warnings", "allow_duplicate"}
+        if extra:
+            raise RecordError("使用 preview_id 提交时不能再附加预览修改参数", code="invalid_payload")
+        key, preview = _lookup(params, config)
+        uid, sid = key[0], key[1]
+        default_ack = bool(preview["warnings"])
+    else:
+        payload = {name: value for name, value in params.items() if name in _PAYLOAD_KEYS}
+        uid, sid, preview, key = _build_snapshot(payload, config)
+        default_ack = False
+    result = SQLiteStore().commit(
+        uid, sid, preview, confirmed=True,
+        acknowledge_warnings=params.get("acknowledge_warnings", default_ack),
+        allow_duplicate=params.get("allow_duplicate", False),
+    )
+    if key is not None:
+        with _lock:
+            _committed.add(key)
     return {"status": "saved", "record_id": result["id"], "plot_id": result.get("plot_id"),
             "season_id": result.get("season_id"), "save_mode": result["record"]["metadata"]["assignment_state"]}
 
@@ -178,14 +216,6 @@ def _read(params, config):
     raise RecordError("不支持的农事查询类型")
 
 
-def _description(params, config):
-    try:
-        _, preview = _lookup(params, config)
-        return preview["markdown"] + "\n\n是否按这份预览保存当前事实？未知项保持未知。拒绝不会写入。"
-    except RecordError as exc:
-        return f"无法提交：{exc.message}。请拒绝并重新预览。"
-
-
 def _tool(function):
     def invoke(params, config):
         try:
@@ -202,15 +232,13 @@ def register(*, attachment_sources=None):
     global _attachment_sources
     _attachment_sources = attachment_sources
     definitions = [
-        ("AgriPreview", "Preview an agri structed record without writing. Extract supplied facts, show can_save/save_mode and at most two optional questions. Missing dates or amounts do not block saving. Use event_id with intent=supplement/correct for changes; start_new=true only for a separate record. Stop after returning the preview; outer conversation handles confirmation.", {
-            "data": {"type": "object"}, "context": {"type": "object"}, "plot_id": {"type": "string"}, "season_id": {"type": "string"},
-            "record_id": {"type": "string", "description": "Existing record to read as context or promote from unassigned storage."},
-            "start_new": {"type": "boolean"}, "field_meta": {"type": "object"},
-            "attachment_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
-            "raw_inputs": {"type": "array", "items": {"type": "string"}}}, ["data"], _prepare),
-        ("AgriCommit", "Save the latest AgriPreview after explicit user approval. Only the outer conversation may invoke this, not a Skill sub-run. Optional questions may remain unanswered; unassigned facts are saved separately. Every call requires fresh approval.", {
-            "preview_id": {"type": "string"}, "acknowledge_warnings": {"type": "boolean"},
-            "allow_duplicate": {"type": "boolean"}}, ["preview_id"], _commit),
+        ("AgriPreview", "Preview an agri structed record without writing to SQLite. Extract supplied facts, return can_save/save_mode, warnings, calculated values and at most two optional questions. Missing dates or amounts do not block saving. Use event_id with intent=supplement/correct for changes; start_new=true only for a separate record.",
+         _PAYLOAD_PROPERTIES, ["data"], _prepare),
+        ("AgriCommit", "Save validated agri facts to SQLite from an existing preview_id obtained from AgriPreview. Enforce warning/duplicate/optimistic-lock checks unless acknowledged. You MUST call AgriPreview first to obtain preview_id.",
+         {"preview_id": {"type": "string", "description": "The preview_id obtained from AgriPreview."},
+          "acknowledge_warnings": {"type": "boolean", "description": "Set to true to acknowledge warnings after user confirmation."},
+          "allow_duplicate": {"type": "boolean", "description": "Set to true if user confirms duplicate entry."}},
+         ["preview_id"], _commit),
         ("AgriRead", "Read the authenticated user's context, records, unassigned records, pending preview or verified attachment sources. Ownership is provided by the server, never by tool arguments. For a large single record, request fields (e.g. record.extensions, field_meta) to avoid output truncation; the result maps requested paths to values.", {
             "action": {"type": "string", "enum": ["context", "records", "record", "unassigned", "pending", "sources"]},
             "record_id": {"type": "string"}, "plot_id": {"type": "string"}, "season_id": {"type": "string"},
@@ -221,5 +249,5 @@ def register(*, attachment_sources=None):
         register_tool(ToolDef(name=name, schema={"name": name, "description": description,
             "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False}},
             func=_tool(function), read_only=name != "AgriCommit", concurrent_safe=False,
-            profiles=frozenset({"agri", "full"}), cacheable=False, invalidates_cache=name == "AgriCommit",
-            requires_confirmation=name == "AgriCommit", confirmation_description=_description if name == "AgriCommit" else None))
+            profiles=frozenset({"full"}), cacheable=False, invalidates_cache=name == "AgriCommit",
+            requires_confirmation=False, confirmation_description=None))

@@ -4,11 +4,13 @@
 
 扩展原生 `AskUserQuestion`，不增加领域算法工具或第二套任务调度。正常应用通过当前配置的真实模型供应商 API 推理，由模型按需调用工具；缺少凭据、接口不可达或服务调用失败时报告错误，不返回模拟结果。
 
-使用 `python -m jjkingcode.web` 启动，在网页连接设置中选择实际供应商、模型及相应凭据。地图和语音使用各自的真实服务配置与授权，不借用聊天密钥，也不在未启用时自动发起调用。**当前交互源码及协议已更新，正式 dist 尚未更新；部署必须使用匹配的前后端。**
+使用 `python -m jjkingcode.web` 启动，在网页连接设置中选择实际供应商、模型及相应凭据。地图和语音使用各自的真实服务配置与授权，不借用聊天密钥，也不在未启用时自动发起调用。部署前运行协议检查和生产构建，保持前后端版本匹配。构建会把协议指纹写入 `dist/build-info.json`；首页与 `/chat` 对照当前后端协议，缺少或不匹配时返回503并提示重新构建，不静默提供旧页面。
 
 - 是否提问由模型根据当前事实与 Skill 规范决定；信息齐全时直接执行，普通回复不自动创建表单。提问不等于授权执行或确认业务记录。
 - 保留 `question/options/allow_freetext`；可使用 version=1 的 `form`，或当前 run 内相对路径 `form_file`（UTF-8 JSON，直接为 form 或 `{ "form": ... }`）。不接受宿主绝对路径、链接、任意 URL 或可执行 HTML/JS。
-- 通用字段为 text、textarea、number、date、select、radio、checkbox；服务端验证类型、必填、枚举、数值/长度范围和声明式日期跨度。布尔值必须为真实 boolean，不能用字符串 `"false"`。声明最多32字段/200选项/64KiB，回复最多32KiB。
+- 通用字段为 text、textarea、number、date、select、radio、checkbox、multiselect；服务端验证类型、必填、枚举、数值/长度范围和声明式日期跨度。布尔值必须为真实 boolean，不能用字符串 `"false"`。声明最多32字段/200选项/64KiB，回复最多32KiB。
+- `multiselect` 使用 `options[{label,value}]`，回复为稳定 value 的字符串数组，保留选择顺序；`min_selected`／`max_selected` 声明选择数量，`required` 将有效下限提高到至少1。前端反馈数量边界，服务端验证候选值、重复值与数量，校验通过后才接受关联运行。
+- `form.submit_label` 可定制提交文案，省略时保留“提交参数并继续”。参数编辑、单选决策和多选共用现有交互；确认意向可用只读 `description` 加 `radio` 表达，后续执行沿用平台权限策略。
 - 创建交互后工具立即返回真实 interaction_id 收据，运行时结束本轮。后续未执行工具有明确结果，不能继续产生副作用；没有常驻等待输入的执行线程。
 - `GET /api/interactions/{id}` 仅所属用户可读；`POST /api/interactions/{id}/responses` 接受 action=submit/cancel、version=1、原 schema_sha256、request_key 与 values。身份、来源 run/Skill 与执行权限由服务端绑定，不能由模型或浏览器自报。
 - 合法提交与回复快照、新原生 WebRun、用户消息公私投影原子接受。相同编号/输入重放相同回执，冲突409；取消不调用模型。响应丢失时先查询 status、response_request_key 和 response_run_id，再决定是否以原编号核实重试。
@@ -32,6 +34,50 @@
 }
 ```
 
+多选声明示例：
+
+```json
+{
+  "question": "请选择本次处理的演示样例。",
+  "form": {
+    "version": 1,
+    "title": "演示选择",
+    "submit_label": "确认所选样例",
+    "fields": [
+      {"name": "samples", "label": "样例", "type": "multiselect", "required": true,
+       "min_selected": 1, "max_selected": 2,
+       "options": [{"label": "样例 A", "value": "sample_a"},
+                   {"label": "样例 B", "value": "sample_b"},
+                   {"label": "样例 C", "value": "sample_c"}]}
+    ]
+  }
+}
+```
+
+例如选择 B、A，提交的 `values` 为 `{"samples":["sample_b","sample_a"]}`；显示文案与实际值分别承担阅读和执行参数职责。
+
+## 成果发布与分组
+
+原生 `PublishArtifact` 保留单文件 `{file_path,title?}`，也可一次提交1至20项 `items`。每项代表任务工作区内已经写好的文件，模型选择业务标题、分组、顺序和展示动作：
+
+```json
+{
+  "title": "分析成果",
+  "items": [
+    {"file_path": "map.viz", "title": "结果地图", "group": "可视化", "actions": ["preview"]},
+    {"file_path": "selection.csv", "title": "选择结果", "group": "数据", "actions": ["preview", "download"]},
+    {"file_path": "summary.md", "title": "分析说明", "group": "报告", "actions": ["download"]}
+  ]
+}
+```
+
+- 所有条目先校验声明，再逐项复用当前运行的安全发布流程。文件内容、类型、依赖与摘要由平台核验和登记，身份及任务由服务端提供。
+- 批量返回 version=1、status=published/partial/error，以及 `artifacts[{index,id,actions}]`、`errors[{index,code}]`。`index` 是原 `items` 中从0开始的序号；成功项使用真实工件ID，失败项可独立修正后重试。任务停止后，剩余条目标记 `not_executed`，已登记工件保留。
+- 工具原始入参已保存标题、组名与顺序，回执只传递发布事实，适配现有模型上下文和网页工具结果长度上限。聊天历史与快照依靠同一组入参／回执恢复成果卡。
+- 分组标题只承担内容组织；预览／下载动作属于成功发布的文件。平台按实际预览能力约束动作，当前格式仅提供下载时，界面展示原文件下载和说明。
+- 地图、栅格、图表、MD、CSV和标签状态复用当前工作台；原文件下载继续经过所属用户校验。HTML沿用安全静态报告策略，交互脚本报告属于独立后续能力。
+- 文件发布负责交付成果，业务记录保存继续由对应插件及平台权限策略承接。
+
 ## 模型网关与运行预算
 
 - Requesty 使用固定 `https://router.requesty.ai/v1`，部署凭据为 `REQUESTY_API_KEY`；Runcrate 使用固定 `https://api.runcrate.ai/v1`，部署凭据为 `RUNCRATE_API_KEY`。也可在既有网页模型设置中添加、更新或清除自己的密钥；GET 只返回配置状态。清除网页凭据不吊销供应商 Key，不删除管理员配置的环境密钥，也不撤回已经发出的请求。
@@ -43,13 +89,13 @@
 - 断流、取消、崩溃或缺失 usage 时保留待核实预留，不算免费，不自动重播已经开始的响应。认证、余额、模型不存在及无效参数不会盲目重试；429／传输故障和可恢复5xx有界重试。预算停止显示为失败任务，调整后可通过现有原输入重试开始新任务；无法读取／保存账本时停止新请求，不以零用量继续。
 - 工具结果使用内部执行状态区分失败、拒绝与成功，公开字符串接口兼容；读取内容里的 `Error` 或 JSON `status:error` 不会变成执行控制信号。
 
-新增预算／网关负载已完成统一协议导出、一致性检查、TypeScript 类型检查及匹配的生产候选构建。正式 dist 尚未替换；部署须使用匹配的前后端，候选构建和开发回归不能代替用户自有配置下的真实网关推理验收。
+预算／网关负载由统一协议导出和构建前一致性检查管理；部署时使用匹配的生产构建。开发回归与本地构建不能代替用户自有配置下的真实网关推理验收。
 
 ## 生产入口与构建
 
 新实现位于 `web/asgi.py`、`web/protocol.py`、`web/asgi_bridge.py` 和 `web/frontend/`。React 19／TypeScript／Vite、Tailwind／官方 shadcn 组件、Zustand 与弹性三栏负责呈现；业务仍复用原生 ChatSession、Workspace、工具审批及 SQLAlchemy／SQLite，不是第二套 Agent 调度器。
 
-正常应用通过 `python -m jjkingcode.web` 直接启动同一 Uvicorn／FastAPI；旧 CLI `--web` 与交互式 `/web` 已随 CLI 退役，不再作为启动说明。旧 socket HTTP／WS 实现及 Prototype 页面不保留为第二套服务器。缺少构建产物时返回503，不静默回退旧 HTML。以下命令从仓库根目录执行：
+正常应用通过 `python -m jjkingcode.web` 直接启动单个 Uvicorn／FastAPI 进程托管前端。缺少构建产物时返回503。以下命令从仓库根目录执行：
 
 ```bash
 # 构建机需要项目 Python 和 Node；生产运行不需要 Node 常驻。
@@ -67,7 +113,9 @@ npm --prefix jjkingcode/web/frontend run build
 .venv/bin/uvicorn jjkingcode.web.asgi:app --host 127.0.0.1 --port 8080 --workers 1 --ws-max-size 262144
 ```
 
-Vite 输出到 `web/dist/`，其中包含本地 JS/CSS、构建元数据与 ECharts／Leaflet 许可证。部署时必须一起分发这个目录；不要在生产服务启动时运行 npm/npx。构建前会校验 Python 所有的协议生成产物是否最新。前端不加载项目 `.env`，也没有客户端模型密钥环境变量。
+Vite 输出到 `web/dist/`，其中包含本地 JS/CSS、构建元数据与 ECharts／Leaflet 许可证。部署时必须一起分发这个目录；不要在生产服务启动时运行 npm/npx。构建前会校验 Python 所有的协议生成产物是否最新，此目录只存当前最新生成契约。前端不加载项目 `.env`，也没有客户端模型密钥环境变量。
+
+地图由统一入口按需加载 Leaflet／高德实现，图表只注册当前契约支持的 ECharts 类型及交互，Vite 分离框架、UI、Markdown、校验和可视化依赖。录音处的上传store动态导入用于打断媒体／上传循环依赖，不承诺独立拆包；不能为消除警告改成未经核验的同步循环。协议指纹防止契约错配，不代表真实云服务或任意前端源码变更已经验收。
 
 Python 发行包只收集明确列出的 `jjkingcode` 代码、提示词、模板和运行资源，不自动发现研究目录或打包 `node_modules`。先完成上述前端构建，再在构建机执行：
 
@@ -75,7 +123,7 @@ Python 发行包只收集明确列出的 `jjkingcode` 代码、提示词、模�
 .venv/bin/python -m pip wheel --no-index --no-deps --no-build-isolation --wheel-dir dist .
 ```
 
-打包钩子只检查已有工作台产物的完整性和固定库版本；缺少 HTML、bundle、manifest 或许可证时明确失败，不在 Python 打包／安装过程中下载依赖或暗中调用 npm。wheel 包含构建好的工作台，sdist 另外包含前端源码及 lockfile，生产服务不启动 Vite 或 Node。农事 Skill 仍按下文明确安装，不因构建框架 wheel 而修改任何已安装 Skill。
+打包钩子检查已有工作台产物的完整性、固定库版本及协议指纹；有前端源码时同时核对生成契约指纹。缺少 HTML、bundle、manifest、许可证或有效指纹时明确失败，不在 Python 打包／安装过程中下载依赖或暗中调用 npm。wheel 包含构建好的工作台，sdist 另外包含前端源码及 lockfile，生产服务不启动 Vite 或 Node。农事 Skill 仍按下文明确安装，不因构建框架 wheel 而修改任何已安装 Skill。
 
 ### 生产页面的恢复与授权入口
 
@@ -85,7 +133,7 @@ Python 发行包只收集明确列出的 `jjkingcode` 代码、提示词、模�
 
 ### 候选构建、发行与回滚
 
-最终交付采用同一候选前端，不先清空正在部署的 `web/dist`。已有本地依赖时，可用 Vite 的 positional root 和绝对 `--outDir` 构建到新临时目录；仍须先运行协议 `--check`、typecheck 与完整前端测试。12个浏览器场景均支持 `--dist /absolute/candidate`，其中 `terminal` 只检查退役接口和聊天 `/help`，不提供独立交互终端。
+最终交付采用同一候选前端，不先清空正在部署的 `web/dist`。已有本地依赖时，可用 Vite 的 positional root 和绝对 `--outDir` 构建到新临时目录；仍须先运行协议 `--check`、typecheck 与完整前端测试。12个浏览器场景均支持 `--dist /absolute/candidate`，其中 `terminal` 检查聊天 `/help`，不提供独立交互终端。
 
 独立发行验收命令（从仓库根执行，输出目录必须不存在）：
 
@@ -95,13 +143,13 @@ Python 发行包只收集明确列出的 `jjkingcode` 代码、提示词、模�
   --output /absolute/new-release-check
 ```
 
-该命令只复制明确的运行源、资源和前端源码到临时快照，使用已安装的 setuptools PEP517 backend 生成 wheel/sdist；检查归档路径、禁止项、wheel RECORD、前端与运行资源哈希，再安全解包 sdist 离线重建 wheel。两份 wheel 分别安装到新 `--target` 目录，从空 cwd 启动真实 Uvicorn，检查模块来源、HTTP静态资源、注册登录、会话配置、原生 `/help` 和退役接口。日志与 `result.json` 保存在输出目录；它不替代平台回归或真实云验收，也不修改共享 Python 环境。
+该命令只复制明确的运行源、资源和前端源码到临时快照，使用已安装的 setuptools PEP517 backend 生成 wheel/sdist；检查归档路径、禁止项、wheel RECORD、前端与运行资源哈希，再安全解包 sdist 离线重建 wheel。两份 wheel 分别安装到新 `--target` 目录，从空 cwd 启动真实 Uvicorn，检查模块来源、HTTP静态资源、注册登录、会话配置及原生 `/help`。日志与 `result.json` 保存在输出目录；它不替代平台回归或真实云验收，也不修改共享 Python 环境。
 
 **依赖边界**：发行名和版本沿用根 `pyproject.toml` 的 `agri-sturctred-note==0.1.0`；根默认依赖包含研究库，未因平台打包删除。上述离线验收使用当前 Python 已安装的第三方依赖，不下载、不证明全新机器依赖解析成功。`--no-deps` 安装仅适用于已单独准备并核验运行依赖的环境；新部署需要管理员提前准备根依赖与所需 `agent-web`／GIS／raster／media 可选组，不应在生产启动时自动安装。
 
 正式交付记录位于 `dist/releases/<UTC-release-id>/`：实际 wheel、sdist、`SHA256SUMS`、源码/构建清单与分层验收结果。只有候选、平台专项、浏览器和发行烟测通过后才提升正式 `jjkingcode/web/dist`，旧目录完整备份到 `dist/backups/<同一release-id>/web-dist`；失败不提升。完整 `pytest tests/` 的研究收集失败必须单列，不能把平台专项通过写成完整测试通过。
 
-升级前由部署者备份真实数据库、附件、输入、工件和配置，本地发行任务不读取或操作这些数据，不自动重启真实服务。回滚应在维护窗口停止旧服务后，由部署者恢复匹配的 Python 包、dist和数据备份；不能只替换静态页面来回滚数据库布局。当前单进程要求、可信课题组部署边界、Bubblewrap非任务聚合额度及真实模型/ASR/地图未验收限制继续有效。
+升级前由部署者备份真实数据库、附件、输入、工件和配置，本地发行任务不读取或操作这些数据，不自动重启真实服务。服务更新应在维护窗口停止后，由部署者恢复匹配的 Python 包、dist 和数据备份。当前单进程要求、可信课题组部署边界、Bubblewrap非任务聚合额度及真实模型/ASR/地图未验收限制继续有效。
 
 - 聊天 WebSocket：`/ws`；实时语音：`/ws/speech`。两者认证上下文、首包及协议分别校验，不混用。
 - 同源 Cookie JWT + 写请求 CSRF；WS 还校验 Origin、首包 CSRF、session/run/request 身份。用户身份和 cwd 仍由服务端绑定。
@@ -322,7 +370,7 @@ RGB须三个不同波段；singleband范围有限且递增，palette允许viridi
 - 可将当前绘制保留为图层，或明确选择图层要素；图层显示不等于引用选择。引用范围必须为当前完成绘制、明确勾选要素或仅视口之一，不能默认发送整层/全部文件。
 - “从地图发送到对话”先固定私有`packet.json`及`aoi.geojson`，加入待发送卡片，不覆盖文字/Skill、不发起Agent。点击聊天发送后才进入模型上下文；云模型可能读取选中的几何/属性，不应包含无权共享的信息。
 - 快照最多64KiB/50要素/4000顶点，超限拒绝，不静默简化。两输入及索引同事务登记，来源逐项验证owner/SHA，`request_key`幂等；未知结果保留原请求体供核实，不改用新画布重试。
-- HTTP/WS prompt可带`map_context:{packet_id,sha256}`，与附件/资料/原始文字使用同一请求指纹/outbox。带地图使用v3 run请求；无地图保留既有v1/v2原样。“重新执行”读取原packet/AOI，不读取随后编辑的地图，不恢复旧密钥或审批。
+- HTTP/WS prompt可带`map_context:{packet_id,sha256}`，与附件/资料/原始文字使用同一请求指纹/outbox。“重新执行”读取原 packet/AOI，不读取随后编辑的地图。
 - 仅对应引用修订被接受后清卡片；取消引用不删除画布或服务器文件。原生Read/Bash/PublishArtifact仍经原权限机制，不新增面积/NDVI业务工具。
 - 公共聊天历史/工具事件对托管输入路径的Read/Grep/Glob作静态投影，不自动公开私有AOI正文；私有模型历史保留真实内容。这不是通用DLP，也不是OS隔离：Agent或可信Bash仍可能主动打印/转述数据。
 
@@ -375,7 +423,7 @@ RGB须三个不同波段；singleband范围有限且递增，palette允许viridi
 - 原链路的任务附件副本可从 `skill_inputs/attachments/{run_id}/` 逻辑视图查看，底层仍是对应任务的 `inputs/`，不搬动旧文件。可变工作文件需先发布成不可变工件，才可作为新的版本输入引用。
 - 弹窗支持只读UTF-8前缀预览（256 KiB，截断会明示）和下载，不执行HTML／脚本。可以将资料／工件复制到同一会话中已结束、可编辑的任务，再用原工作区编辑／审批／运行；复制不执行、不覆盖同名目标，也不覆盖浏览器未保存草稿。复制仍受任务工作区文件大小限制，较大资料可用版本引用读取。
 - `messages.jsonl` 是现有数据库的授权公开历史导出，不是另一套持续双写历史；不带私有 `model_content` 字段。引用详情只进入私有模型上下文与run请求，用户气泡仍显示原文及短文件名。
-- 普通prompt增加可选 `file_refs: [{kind:"data"|"artifact",id,sha256}]`，HTTP／WS、请求指纹、原输入重试保持一致。带文件引用使用v2 run请求；没有新引用时仍生成原样v1，旧历史／重试不因多了空字段而冲突。只有对应修订被服务端接受，才清除引用；失败或结果未知时保留。
+- 普通 prompt 增加可选 `file_refs: [{kind:"data"|"artifact",id,sha256}]`，HTTP／WS、请求指纹与原输入重试保持一致。只有对应修订被服务端接受后才清除引用；失败或结果未知时保留。
 
 文件浏览API仍逐次校验登录、CSRF、owner/session和相对命名空间，不接受任意主机路径：
 
@@ -441,7 +489,7 @@ RGB须三个不同波段；singleband范围有限且递增，palette允许viridi
 - 仅此农事 Skill 使用农事 SQLite；没有给其他 Skill 添加统一存储约定。领域模型、校验、事件合并和正式保存位于 `agri_structed/`，旧 `jjkingcode/agri/` 已移除。
 - 数据结构和必填/选填说明见 `agri_structed/references/schema.md`。生育期、费用、整地和种植细节保持可选，不按空字段逐项逼问。`config.json` 已取消，辅助能力默认可用；联网或上传数据仍需相应授权。
 - 正式档案默认仍是 `~/.jjkingcode/agri/agri.sqlite3`，附件位于相邻的 `attachments/`。部署者可通过 `JJKINGCODE_AGRI_DIR` 指定数据目录；删除旧代码包不等于删除这个用户数据目录。
-- 历史 SQLite 记录和附件保留可读，不破坏性删除旧 `drafts` 表；新流程不再创建旧草稿状态机。
+- 农事实体记录由 SQLite 存储，附件保存在对应 `attachments` 目录。
 - 天气档案仍可使用其原有 JSON 格式。CLI 输入／预览 JSON、记录导出 JSON、研究评测报告 JSON 都不是另一套正式调查存储。
 
 ## 原生 Skill 安装与配置
@@ -502,7 +550,7 @@ Web 身份来自服务端登录会话，不接受模型或请求正文自报的 
 - `POST /api/uploads/{id}/finalize`：空JSON对象；`DELETE /api/uploads/{id}`：取消并核实是否已完成。
 - `GET /api/data-assets`、`/{id}`、`/{id}/download`：本人资料元数据及校验后下载；此下载端点不支持Range，不冒充COG局部读取。
 
-数据库沿用web.db增量表。私有分块、资料和旧媒体分开，旧数据不迁移、不删库。HTTP中间件仍聚合每个有界请求；分块不表示任意大小的端到端流式HTTP，也不放宽12 MiB请求上限。
+数据库沿用 web.db。私有分块与资料分开存储。HTTP 中间件聚合每个有界请求，单次请求上限为 12 MiB。
 
 ## 实时语音输入
 
@@ -601,6 +649,3 @@ PDF/XLSX 的“本地提取文字”不需要云端同意；图片的“云端�
 
 报告中的 `actual.json` 是已确认 SQLite 记录的评测快照。文件工具禁止写出案例临时目录；Bash 仅切换临时工作目录，**不是安全沙箱**，运行真实研究测评仍须使用受控环境。完整研究测评会调用付费模型；离线回归和 `--help` 不会调用。
 
-## 维护与上游同步
-
-独立仓库 `slim-core` 与本农业应用的代码、功能差异及选择性迁入记录见 [上游同步说明](../UPSTREAM_SYNC.md)。同步不覆盖农事路由、中文界面、Qwen 独立密钥、校对保护或本地文件处理流程。

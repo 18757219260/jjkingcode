@@ -276,6 +276,8 @@ export const useMediaStore = create<State>((set, get) => ({
         const type = recorder.mimeType.split(';')[0] || 'audio/webm';
         const suffix = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
         const file = new File(active.chunks, `recording-${Date.now()}.${suffix}`, { type });
+        // Runtime deferral breaks the media/upload store cycle; this is not a
+        // code-splitting boundary (the upload queue is also used by chat input).
         void import('./useUploadStore').then(({ useUploadStore }) => {
           if (identity === useChatStore.getState().identityVersion) useUploadStore.getState().enqueue([file], sid, 'media');
         }).catch(() => {

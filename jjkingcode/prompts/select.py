@@ -157,7 +157,7 @@ def load_fragment(name: str) -> str:
     """Return the raw Markdown body of a conditional fragment.
 
     Fragments are short reusable blocks appended to the system prompt
-    under runtime conditions (e.g. tmux present, plan mode active).
+    under runtime conditions (e.g. plan mode active).
 
     Raises:
         FileNotFoundError: if the fragment does not exist — this is a

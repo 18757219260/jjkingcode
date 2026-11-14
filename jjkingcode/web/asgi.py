@@ -4,11 +4,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import errno
-import logging
 import os
 import secrets
 import socket
-import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -22,32 +20,16 @@ from jjkingcode.common.bootstrap import bootstrap
 from jjkingcode.common.config import load_config
 from jjkingcode.common.media import MediaError
 from jjkingcode.web import api, db
+from jjkingcode.web.api import shutdown_runtime
 from jjkingcode.web.routers import auth, chat, interactions, maps, platform, previews, session_files, sessions, speech, uploads
 from jjkingcode.web.uploads import reap_uploads
 from jjkingcode.web.security import SecurityMiddleware
 from jjkingcode.web.gis_service import GisService
 from jjkingcode.web.raster_service import RasterService
+from jjkingcode.web.frontend_assets import read_build_metadata
 
-logger = logging.getLogger("jjkingcode.web.asgi")
 WEB_DIR = Path(__file__).resolve().parent
 DEFAULT_PORT = 8080
-
-
-def shutdown_runtime():
-    with api._chat_lock:
-        chats = list(api._chat_sessions.values())
-    for session in chats:
-        session.request_stop()
-    deadline = time.monotonic() + 15
-    for session in chats:
-        thread = getattr(session, "_agent_thread", None)
-        if thread and thread.is_alive():
-            thread.join(timeout=max(0, deadline - time.monotonic()))
-        if session.is_idle():
-            session.cleanup()
-        else:
-            # Startup recovery will mark it interrupted, not replay its effects.
-            logger.warning("runtime stop not confirmed", extra={"session_id": session.session_id})
 
 
 @asynccontextmanager
@@ -144,6 +126,8 @@ def create_app(*, base_config: dict | None = None, no_auth: bool = False,
     for router in (auth.router, sessions.router, session_files.router, chat.router, interactions.router, maps.router, speech.router, uploads.router, previews.router, platform.router):
         app.include_router(router)
 
+    from jjkingcode.web.export_protocol import contract_fingerprint
+    expected_protocol = contract_fingerprint()
     dist = Path(dist_dir) if dist_dir is not None else WEB_DIR / "dist"
     app.state.dist_dir = dist
     if (WEB_DIR / "static").is_dir():
@@ -175,6 +159,11 @@ def create_app(*, base_config: dict | None = None, no_auth: bool = False,
         index = dist / "index.html"
         if not index.is_file():
             return JSONResponse({"error": "工作台尚未构建，请先构建 React 前端。"}, status_code=503)
+        if read_build_metadata(dist, expected_protocol) is None:
+            return JSONResponse({
+                'error': '工作台构建与当前后端协议不匹配，请运行 npm --prefix jjkingcode/web/frontend run build 后部署匹配产物。',
+                'code': 'frontend_build_stale',
+            }, status_code=503)
         return FileResponse(index, headers={"Cache-Control": "no-cache"})
 
     return app

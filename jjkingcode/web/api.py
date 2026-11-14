@@ -20,6 +20,15 @@ from pathlib import Path
 from typing import Optional
 
 from jjkingcode.common.media import MediaError
+from jjkingcode.web.config_policy import (
+    API_KEY_CONFIG_MAP as _API_KEY_CONFIG_MAP,
+    BUDGET_CONFIG_KEYS as _BUDGET_CONFIG_KEYS,
+    CONFIG_KEY_TO_PROVIDER as _CONFIG_KEY_TO_PROVIDER,
+    SAFE_CONFIG_KEYS as _SAFE_CONFIG_KEYS,
+    SECRET_KEYS as _SECRET_KEYS,
+    WRITABLE_CONFIG_KEYS as _WRITABLE_CONFIG_KEYS,
+    safe_session_config,
+)
 
 # ── Event envelope ─────────────────────────────────────────────────────────
 
@@ -51,53 +60,6 @@ def _web_handle_slash(line: str, state, config, *, session=None):
 # ── Chat Session ───────────────────────────────────────────────────────────
 
 _IDLE_TIMEOUT = 1800  # 30 min before session is considered stale
-
-_BUDGET_CONFIG_KEYS = frozenset({
-    'session_token_budget', 'session_cost_budget', 'max_model_requests_per_run',
-    'model_pricing', 'model_limits',
-})
-
-_SAFE_CONFIG_KEYS = _BUDGET_CONFIG_KEYS | frozenset({
-    "model", "permission_mode", "max_tokens", "verbose", "thinking",
-    "thinking_budget", "max_tool_output", "max_agent_depth",
-    "shell_policy", "log_level", "tool_profile", "optional_features", "input_suggest",
-    "ollama_base_url", "always_allow",
-})
-
-_WRITABLE_CONFIG_KEYS = _BUDGET_CONFIG_KEYS | frozenset({
-    "model", "permission_mode", "verbose", "thinking",
-    "thinking_budget", "max_tokens", "tool_profile", "optional_features", "input_suggest",
-    # API keys — never exposed; web-entered DashScope credentials stay session-only.
-    "anthropic_api_key", "openai_api_key", "gemini_api_key",
-    "kimi_api_key", "qwen_api_key", "zhipu_api_key", "dashscope_api_key",
-    "deepseek_api_key", "minimax_api_key", "custom_api_key", "requesty_api_key", "runcrate_api_key",
-    "custom_base_url", "ollama_base_url",
-})
-
-# Keys that contain secrets — never expose in GET responses
-_SECRET_KEYS = frozenset({
-    "anthropic_api_key", "openai_api_key", "gemini_api_key",
-    "kimi_api_key", "qwen_api_key", "zhipu_api_key", "dashscope_api_key",
-    "deepseek_api_key", "minimax_api_key", "custom_api_key", "requesty_api_key", "runcrate_api_key",
-})
-
-_API_KEY_CONFIG_MAP = {
-    "anthropic": "anthropic_api_key",
-    "openai": "openai_api_key",
-    "gemini": "gemini_api_key",
-    "kimi": "kimi_api_key",
-    "qwen": "qwen_api_key",
-    "dashscope": "dashscope_api_key",
-    "zhipu": "zhipu_api_key",
-    "deepseek": "deepseek_api_key",
-    "minimax": "minimax_api_key",
-    "custom": "custom_api_key",
-    "requesty": "requesty_api_key",
-    "runcrate": "runcrate_api_key",
-}
-
-_CONFIG_KEY_TO_PROVIDER = {v: k for k, v in _API_KEY_CONFIG_MAP.items()}
-
 
 def initialize_web_tools() -> None:
     from jjkingcode.tools.artifacts import register_artifact_tools
@@ -291,6 +253,12 @@ class ChatSession:
             except ValueError:
                 pass
 
+    def event_checkpoint(self) -> tuple[int, int | None]:
+        """Return the event head and an idle completion cursor for transports."""
+        with self._sub_lock:
+            head = self._event_cursor
+            return head, head if self.is_idle() else None
+
     @_serialized_view
     def _broadcast(self, event: ChatEvent):
         if event.type == "text_chunk":
@@ -382,58 +350,6 @@ class ChatSession:
                 "tool_call_id": call_id}))
 
     # ── Prompt submission ──────────────────────────────────────────────
-
-    def handle_slash_sync(self, line: str) -> list[dict]:
-        """Handle a slash command synchronously. Returns list of event dicts
-        to send back in the HTTP response.
-
-        Synchronous events are returned via HTTP only — re-broadcasting them
-        to WS subscribers would duplicate every reply in the chat UI, since
-        the same client also iterates the HTTP `events` payload. Background
-        threads spawned by the handler still broadcast normally, because
-        `_broadcast` is restored before they emit anything.
-        """
-        events: list[dict] = []
-        orig_broadcast = self._broadcast
-        from jjkingcode.core import runtime
-        session_ctx = runtime.get_session_ctx(self.session_id)
-        session_ctx.last_interaction_time = time.time()
-
-        def capture_broadcast(event: ChatEvent):
-            events.append({"type": event.type, "data": event.data})
-
-        self._broadcast = capture_broadcast  # type: ignore
-        try:
-            self._handle_slash(line)
-        finally:
-            self._broadcast = orig_broadcast  # type: ignore
-        return events
-
-    def handle_slash_stream(self, line: str, event_callback):
-        """Handle a slash command, calling event_callback(dict) for each event.
-        Blocks until the command (including long-running ones) completes.
-        Used by the SSE streaming endpoint.
-
-        Events are delivered via the SSE callback only — re-broadcasting them
-        to WS subscribers would duplicate every reply in the chat UI, since
-        the same client also calls _handleEvent on the SSE stream.
-        """
-        done_event = threading.Event()
-        orig_broadcast = self._broadcast
-
-        def stream_broadcast(event: ChatEvent):
-            event_callback({"type": event.type, "data": event.data})
-            if event.type == "status" and event.data.get("state") == "idle":
-                done_event.set()
-
-        self._broadcast = stream_broadcast  # type: ignore
-        try:
-            self._handle_slash(line)
-            # For long-running commands, wait until the bg thread finishes
-            if self._busy.is_set():
-                done_event.wait(timeout=600)  # 10 min max
-        finally:
-            self._broadcast = orig_broadcast  # type: ignore
 
     def submit_prompt(self, prompt: str, attachment_ids: list[str] | None = None,
                       skill_name: str | None = None, request_key: str | None = None, *,
@@ -890,11 +806,12 @@ class ChatSession:
                       request_key=metadata.get("request_key") if metadata else None)
         return result
 
-    def request_stop(self, run_id: str | None = None) -> bool:
-        """Cancel only the current run; pending approval becomes a denial."""
+    def request_stop(self, run_id: str | None = None, *, match_run_id: bool = False) -> bool:
+        """Cancel the current run; optionally match an ID, including explicit null."""
         with self._turn_lock:
             active = getattr(self, "_active_run", None)
-            if not self._busy.is_set() or run_id is not None and (not active or active["id"] != run_id):
+            current_id = active['id'] if active else None
+            if not self._busy.is_set() or ((match_run_id or run_id is not None) and current_id != run_id):
                 return False
             self._cancel_event.set()
             from jjkingcode.core import runtime
@@ -949,14 +866,17 @@ class ChatSession:
                                     "run_id": run["id"] if run else None, "session_id": self.session_id}
         self._broadcast(ChatEvent("permission_request", dict(self._pending_permission)))
         try:
-            if self._cancel_event.is_set():
-                event.granted = False
-            elif evt.wait(timeout=300):
-                event.granted = not self._cancel_event.is_set() and ctx.web_input_value.strip().lower() in ("y", "yes", "true", "1")
+            responded = not self._cancel_event.is_set() and evt.wait(timeout=300)
+            cancelled = self._cancel_event.is_set()
+            event.granted = bool(responded and not cancelled
+                                 and ctx.web_input_value.strip().lower() in ("y", "yes", "true", "1"))
+            if cancelled:
+                event.denial_reason = "cancelled"
+            elif not responded:
+                event.denial_reason = "timeout"
+                self._broadcast(ChatEvent("error", {"message": "权限确认已超时（5 分钟）"}))
             else:
-                event.granted = False
-                if not self._cancel_event.is_set():
-                    self._broadcast(ChatEvent("error", {"message": "权限确认已超时（5 分钟）"}))
+                event.denial_reason = "" if event.granted else "rejected"
         finally:
             self._pending_permission = None
             ctx.web_input_event = None
@@ -1032,8 +952,9 @@ class ChatSession:
                     "Relative file paths use this run's private working directory. "
                     "Installed Skill assets may be read from their absolute asset paths. "
                     "Write completed outputs into this workspace. If PublishArtifact is in your "
-                    "allowed tools, call it with a relative file_path to make each result available "
-                    "for preview/download. Report a published artifact_id only after status=published. "
+                    "allowed tools, use a relative file_path for one output or items for a batch "
+                    "to make completed outputs available for preview/download. Batch receipt indices "
+                    "refer to the declared items; report successful artifact ids and explain failed items. "
                     "An artifact is not confirmation of a Skill's business records. "
                     "This is trusted local execution, not an OS sandbox."
                 )
@@ -1210,16 +1131,25 @@ class ChatSession:
 
     # ── Permission approval ────────────────────────────────────────────
 
-    def approve_permission(self, granted: bool, request_id: str | None = None) -> bool:
-        """Respond once to the matching request; stale cards cannot approve a new call."""
+    def approve_permission(self, granted: bool, request_id: str | None = None, *,
+                           run_id: str | None = None, match_run_id: bool = False) -> bool:
+        """Atomically accept one request; transports need not inspect locks or state."""
         from jjkingcode.core import runtime
-        ctx = runtime.get_session_ctx(self.session_id)
-        evt = ctx.web_input_event
-        if evt and not evt.is_set() and isinstance(request_id, str) and request_id == ctx.web_input_id:
-            ctx.web_input_value = "y" if granted is True else "n"
-            evt.set()
-            return True
-        return False
+        with self._turn_lock:
+            if match_run_id:
+                pending = getattr(self, '_pending_permission', None)
+                active = getattr(self, '_active_run', None)
+                current_id = active['id'] if active else None
+                if (not pending or pending.get('run_id') != run_id or current_id != run_id
+                        or pending.get('request_id') != request_id):
+                    return False
+            ctx = runtime.get_session_ctx(self.session_id)
+            evt = ctx.web_input_event
+            if evt and not evt.is_set() and isinstance(request_id, str) and request_id == ctx.web_input_id:
+                ctx.web_input_value = "y" if granted is True else "n"
+                evt.set()
+                return True
+            return False
 
     # ── Introspection ──────────────────────────────────────────────────
 
@@ -1329,8 +1259,7 @@ class ChatSession:
             return BudgetView(available=False, error=exc.reason).model_dump(mode='json')
 
     def get_safe_config(self) -> dict:
-        result = {k: self.config.get(k) for k in _SAFE_CONFIG_KEYS
-                  if k in self.config}
+        result = safe_session_config(self.config)
         # Show which providers have API keys configured (without revealing them)
         disk_cfg = {}
         try:
@@ -1417,7 +1346,7 @@ class ChatSession:
             try:
                 from jjkingcode.web import db as _db
                 _db.repo.save_settings(self.user_id, self.session_id,
-                    {k: v for k, v in candidate.items() if k in _SAFE_CONFIG_KEYS}, secret_updates)
+                    safe_session_config(candidate), secret_updates)
             except Exception:
                 raise ValueError('设置未能保存；本次变更未应用，请重试。') from None
             self.config = candidate
@@ -1456,6 +1385,25 @@ class ChatSession:
 
 _chat_sessions: dict[str, ChatSession] = {}
 _chat_lock = threading.Lock()
+
+
+def shutdown_runtime(timeout: float = 15.0) -> None:
+    """Stop loaded conversations without exposing registry locks to the host."""
+    from jjkingcode.web.logging_setup import get_logger
+    with _chat_lock:
+        chats = list(_chat_sessions.values())
+    for session in chats:
+        session.request_stop()
+    deadline = time.monotonic() + timeout
+    for session in chats:
+        thread = getattr(session, '_agent_thread', None)
+        if thread and thread.is_alive():
+            thread.join(timeout=max(0, deadline - time.monotonic()))
+        if session.is_idle():
+            session.cleanup()
+        else:
+            # Recovery marks interrupted runs; it must never replay effects.
+            get_logger('api').warning('runtime stop not confirmed', extra={'session_id': session.session_id})
 
 
 def create_chat_session(base_config: dict, user_id: int) -> ChatSession:

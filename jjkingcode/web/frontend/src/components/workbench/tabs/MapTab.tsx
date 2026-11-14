@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Feature, Geometry } from 'geojson';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useMapStore, EMPTY_MAP_DRAFT } from '@/store/useMapStore';
@@ -14,11 +14,10 @@ import { MapLayersPanel } from '../MapLayersPanel';
 import { LocateFixed } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Button } from '@/components/ui/button';
-import type { MapLocation } from '@/types/map';
+import type { MapLocation, RemovedMapFeature } from '@/types/map';
 import type { GisProviderInfo } from '@/generated/protocol';
-import type { MapViewerActionHandle } from '@/components/viewers/MapViewer';
+import { MapViewer, type MapViewerActionHandle } from '@/components/viewers/MapViewer';
 
-const MapViewer = lazy(() => import('@/components/viewers/MapViewer').then((module) => ({ default: module.MapViewer })));
 function polygon(geometry: Geometry | null): boolean {
   return !!geometry && (geometry.type === 'Polygon' || geometry.type === 'MultiPolygon'
     || geometry.type === 'GeometryCollection' && geometry.geometries.some(polygon));
@@ -36,7 +35,7 @@ function MapSession({ sid }: { sid: string }) {
   const [layersOpen, setLayersOpen] = useState(false);
   const [history, setHistory] = useState<Array<
     | { type: 'draw'; key: string }
-    | { type: 'delete'; item: { layerId: string; layerLabel: string; feature: Feature; index: number } }
+    | { type: 'delete'; item: RemovedMapFeature }
   >>([]);
   const alive = useRef(true);
   const mapActionRef = useRef<MapViewerActionHandle | null>(null);

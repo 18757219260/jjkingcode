@@ -33,10 +33,16 @@ class InputOption(InteractionModel):
     value: str = Field(min_length=1, max_length=200)
 
 
+def _optional_extensions(schema):
+    if 'required' in schema:
+        schema['required'] = [key for key in schema['required'] if key not in {'min_selected', 'max_selected', 'submit_label'}]
+
+
 class InputField(InteractionModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
     name: Name
     label: str = Field(min_length=1, max_length=200)
-    type: Literal['text', 'textarea', 'number', 'date', 'select', 'radio', 'checkbox']
+    type: Literal['text', 'textarea', 'number', 'date', 'select', 'radio', 'checkbox', 'multiselect']
     required: bool = False
     default: JsonValue = None
     options: list[InputOption] = Field(default_factory=list, max_length=200)
@@ -46,14 +52,25 @@ class InputField(InteractionModel):
     integer: bool = False
     min_length: int | None = Field(default=None, ge=0, le=8192)
     max_length: int | None = Field(default=None, ge=1, le=8192)
+    min_selected: int | None = Field(default=None, ge=0, le=200)
+    max_selected: int | None = Field(default=None, ge=0, le=200)
 
     @model_validator(mode='after')
     def consistent(self):
-        if self.type in {'select', 'radio'}:
+        if self.type in {'select', 'radio', 'multiselect'}:
             if not self.options or len({option.value for option in self.options}) != len(self.options):
                 raise ValueError('选择字段须有不重复的选项值')
         elif self.options or self.allow_custom:
             raise ValueError('只有选择字段可定义选项或自由文本')
+        if self.type == 'multiselect':
+            if self.allow_custom:
+                raise ValueError('多选字段须使用声明的选项')
+            minimum = max(self.min_selected or 0, int(self.required))
+            maximum = self.max_selected if self.max_selected is not None else len(self.options)
+            if minimum > maximum or maximum > len(self.options):
+                raise ValueError('选择数量范围须有序且在候选数量内')
+        elif self.min_selected is not None or self.max_selected is not None:
+            raise ValueError('选择数量约束仅用于multiselect')
         if self.type != 'number' and (self.minimum is not None or self.maximum is not None or self.integer):
             raise ValueError('数值约束只能用于number')
         if any(value is not None and not math.isfinite(value) for value in (self.minimum, self.maximum)):
@@ -77,15 +94,19 @@ class DateRangeRule(InteractionModel):
 
 
 class InteractionForm(InteractionModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
     version: Literal[1] = 1
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(default='', max_length=2000)
+    submit_label: str | None = Field(default=None, min_length=1, max_length=80)
     schema_id: str | None = Field(default=None, max_length=160, pattern=r'^[A-Za-z0-9_.-]+$')
     fields: list[InputField] = Field(min_length=1, max_length=32)
     rules: list[DateRangeRule] = Field(default_factory=list, max_length=32)
 
     @model_validator(mode='after')
     def consistent(self):
+        if self.submit_label is not None and not self.submit_label.strip():
+            raise ValueError('提交文案须包含可见文字')
         fields = {item.name: item for item in self.fields}
         if len(fields) != len(self.fields):
             raise ValueError('字段名不得重复')
@@ -170,7 +191,19 @@ def validate_field(field: InputField, value):
     def invalid(reason):
         raise ValueError(f'{field.label}：{reason}')
 
-    if field.type == 'checkbox':
+    if field.type == 'multiselect':
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            invalid('须为选项值数组')
+        if len(set(value)) != len(value):
+            invalid('请选择互不重复的选项')
+        choices = {option.value for option in field.options}
+        if any(item not in choices for item in value):
+            invalid('请选择声明的候选项')
+        minimum = max(field.min_selected or 0, int(field.required))
+        maximum = field.max_selected if field.max_selected is not None else len(field.options)
+        if not minimum <= len(value) <= maximum:
+            invalid(f'请选择{minimum}至{maximum}项')
+    elif field.type == 'checkbox':
         if type(value) is not bool:
             invalid('须为布尔值')
     elif field.type == 'number':
@@ -212,6 +245,8 @@ def validate_values(form: InteractionForm, values: dict) -> dict:
             result[field.name] = validate_field(field, values[field.name])
         elif field.default is not None:
             result[field.name] = field.default
+        elif field.type == 'multiselect':
+            result[field.name] = validate_field(field, [])
         elif field.required:
             raise ValueError(f'{field.label}：必填项未提供')
     for rule in form.rules:

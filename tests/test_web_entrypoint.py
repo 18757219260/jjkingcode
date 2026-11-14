@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 import socket
 
@@ -10,6 +11,7 @@ import pytest
 import uvicorn
 
 from jjkingcode.web import asgi, server
+from jjkingcode.web.export_protocol import contract_fingerprint
 
 
 def test_public_web_entry_is_only_an_asgi_adapter(monkeypatch):
@@ -68,6 +70,9 @@ def test_retired_pages_and_assets_are_404_not_spa_fallback(tmp_path):
     dist.mkdir()
     (dist / 'assets').mkdir(exist_ok=True)
     (dist / 'index.html').write_text('<div id="root"></div><script type="module" src="/assets/fixture.js"></script>')
+    (dist / 'build-info.json').write_text(json.dumps({
+        'schema_version': 1, 'frontend': 'react', 'protocol_sha256': contract_fingerprint(),
+    }), encoding='utf-8')
     client = TestClient(asgi.create_app(base_config={}, dist_dir=dist))
     try:
         for path in ('/', '/chat', '/index.html'):

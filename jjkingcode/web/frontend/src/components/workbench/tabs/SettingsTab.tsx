@@ -807,9 +807,7 @@ function SettingsForm({ sid }: { sid: string }) {
               <label className="grid gap-1.5 text-xs font-medium text-foreground">
                 工具配置档案
                 <Select
-                  value={
-                    config.tool_profile === 'agri' ? 'agriculture' : config.tool_profile
-                  }
+                  value={config.tool_profile}
                   onValueChange={(value) => {
                     void update('tool_profile', value);
                   }}

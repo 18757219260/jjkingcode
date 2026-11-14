@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import * as echarts from 'echarts';
+import { echarts } from './chartEngine';
 import type { ChartSpec } from '@/types/workbench';
 import { useChatStore } from '@/store/useChatStore';
 import { chartOption, palettes } from './chartOptions';

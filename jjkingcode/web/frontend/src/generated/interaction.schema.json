@@ -79,6 +79,20 @@
           "default": null,
           "title": "Max Length"
         },
+        "max_selected": {
+          "anyOf": [
+            {
+              "maximum": 200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Selected"
+        },
         "maximum": {
           "anyOf": [
             {
@@ -107,6 +121,20 @@
           ],
           "default": null,
           "title": "Min Length"
+        },
+        "min_selected": {
+          "anyOf": [
+            {
+              "maximum": 200,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Selected"
         },
         "minimum": {
           "anyOf": [
@@ -149,7 +177,8 @@
             "date",
             "select",
             "radio",
-            "checkbox"
+            "checkbox",
+            "multiselect"
           ],
           "title": "Type",
           "type": "string"
@@ -234,6 +263,20 @@
           ],
           "default": null,
           "title": "Schema Id"
+        },
+        "submit_label": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Submit Label"
         },
         "title": {
           "maxLength": 200,

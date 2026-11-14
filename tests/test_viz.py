@@ -27,6 +27,72 @@ def spec(layer=None):
     return {"kind": "viz.gis.map", "version": 1, "payload": {"layers": [layer or vector()]}}
 
 
+@pytest.mark.parametrize("payload", [
+    None, "invalid", [], 7, True,
+    {"layers": None}, {"layers": "invalid"}, {"layers": 7}, {"layers": {"id": "points"}},
+])
+def test_malformed_viz_containers_return_declared_error(payload):
+    raw = json.dumps({"kind": "viz.gis.map", "version": 1, "payload": payload}).encode()
+    with pytest.raises(MediaError) as error:
+        parse_viz(raw)
+    assert error.value.code == "invalid_viz"
+
+
+def test_viz_compatibility_fields_publish_canonical_preview_and_keep_original_bytes(file_app):
+    client, _, _, uid, _, _ = file_app
+    store, run, _ = ended_run(file_app)
+    root = Path(run["workspace"])
+    (root / "points.geojson").write_text(json.dumps(POINT), encoding="utf-8")
+    document = spec({**vector(), "label": "演示点位"})
+    document["title"] = "本地演示地图"
+    document["payload"]["basemap"] = None
+    raw = json.dumps(document, ensure_ascii=False).encode()
+    (root / "compatible.viz").write_bytes(raw)
+    artifact = store.publish_file(uid, run["id"], "compatible.viz", hashlib.sha256(raw).hexdigest())
+    response = client.get(f'/api/artifacts/{artifact["id"]}/preview')
+    assert response.status_code == 200, response.text
+    canonical = response.json()["data"]
+    assert "title" not in canonical
+    assert canonical["payload"]["title"] == "本地演示地图"
+    assert canonical["payload"]["basemap"] == {"provider": "none"}
+    layer = canonical["payload"]["layers"][0]
+    assert layer["title"] == "演示点位" and "label" not in layer
+    assert client.get(f'/api/artifacts/{artifact["id"]}/download').content == raw
+
+
+@pytest.mark.parametrize("scope,alias,title", [
+    ("root", "alias", "canonical"),
+    ("layer", "alias", "canonical"),
+    ("root", None, "canonical"),
+    ("layer", {"invalid": True}, "canonical"),
+    ("root", True, "canonical"),
+    ("layer", "x" * 201, "canonical"),
+    ("root", "alias", None),
+    ("layer", "alias", 0),
+])
+def test_viz_aliases_do_not_hide_conflicting_or_malformed_titles(scope, alias, title):
+    document = spec()
+    layer = document["payload"]["layers"][0]
+    source, target, name = (document, document["payload"], "title") if scope == "root" else (layer, layer, "label")
+    source[name] = alias
+    target["title"] = title
+    with pytest.raises(MediaError) as error:
+        parse_viz(json.dumps(document).encode())
+    assert error.value.code == "invalid_viz"
+
+
+@pytest.mark.parametrize("alias,title,expected", [
+    ("same", "same", "same"), ("alias", "", "alias"), ("", "canonical", "canonical"),
+])
+def test_viz_aliases_allow_matching_or_empty_display_names(alias, title, expected):
+    document = spec({**vector(), "label": alias, "title": title})
+    document["title"] = alias
+    document["payload"]["title"] = title
+    parsed = parse_viz(json.dumps(document).encode())
+    assert parsed["payload"]["title"] == expected
+    assert parsed["payload"]["layers"][0]["title"] == expected
+
+
 def bundle(fixture, *, layout="session"):
     client, _, _, uid, sid, _ = fixture
     store, run, _ = ended_run(fixture, layout=layout)

@@ -45,8 +45,12 @@ def dispatch(method: str, path: str, query: str, body: dict, uid: int, base_conf
         return platform_routes.route(method, path, query, body, uid,
             get_session_config=owned_config, base_config=base_config,
             cancel_run=cancel_owned_run, run_action=owned_run_action)
-    handler = attachment_routes.route if path.startswith("/api/attachments") else agri_routes.route
-    return handler(method, path, query, body, uid, get_session_config=owned_config)
+    if path == "/api/attachments" or path.startswith("/api/attachments/"):
+        return attachment_routes.route(method, path, query, body, uid, get_session_config=owned_config)
+    if path == "/api/agri" or path.startswith("/api/agri/"):
+        return agri_routes.route(method, path, query, body, uid, get_session_config=owned_config)
+    from jjkingcode.web.responses import error as _error
+    return _error(404, "接口不存在")
 
 
 async def endpoint(request: Request, uid: int = Depends(require_user)):

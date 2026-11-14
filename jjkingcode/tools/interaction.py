@@ -76,11 +76,11 @@ def _sleeptimer(seconds: int, config: dict) -> str:
     config = config or {}
     allow_timer = config.get(
         "allow_background_timers",
-        not _is_in_web_turn(config) and config.get("tool_profile") not in ("agriculture", "agri"),
+        not _is_in_web_turn(config),
     )
     if not allow_timer or _is_in_web_turn(config):
         return (
-            "Error: SleepTimer is disabled in Web sessions or by the active tool profile to "
+            "Error: SleepTimer is disabled in Web sessions or by configuration to "
             "prevent unprompted background event pollution."
         )
     from jjkingcode.core import runtime

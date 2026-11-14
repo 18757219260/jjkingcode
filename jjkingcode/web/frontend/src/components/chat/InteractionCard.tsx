@@ -10,7 +10,7 @@ type Props = {
   interaction: InteractionView;
   reply?: InteractionReply;
   busy: boolean;
-  onChange: (name: string, value: string | boolean) => void;
+  onChange: (name: string, value: InputDraft[string]) => void;
   onRespond: (action: 'submit' | 'cancel', values?: InteractionResponse['values']) => Promise<void>;
   onCheck: () => Promise<void>;
 };
@@ -19,6 +19,7 @@ const labels = { submitted: '参数已提交', cancelled: '已取消填写', exp
 
 function fieldValue(field: NonNullable<InteractionView['form']>['fields'][number], draft: InputDraft) {
   if (Object.hasOwn(draft, field.name)) return draft[field.name];
+  if (field.type === 'multiselect') return Array.isArray(field.default) && field.default.every((value) => typeof value === 'string') ? field.default : [];
   if (typeof field.default === 'string' || typeof field.default === 'number' || typeof field.default === 'boolean') return field.default;
   return field.type === 'checkbox' ? false : '';
 }
@@ -27,6 +28,16 @@ function typedValues(form: NonNullable<InteractionView['form']>, draft: InputDra
   const values: InteractionResponse['values'] = {};
   for (const field of form.fields) {
     const raw = fieldValue(field, draft);
+    if (field.type === 'multiselect') {
+      const minimum = Math.max(field.min_selected ?? 0, field.required ? 1 : 0);
+      const maximum = field.max_selected ?? field.options.length;
+      if (!Array.isArray(raw) || raw.some((value) => typeof value !== 'string' || !field.options.some((option) => option.value === value))
+          || new Set(raw).size !== raw.length || raw.length < minimum || raw.length > maximum) {
+        throw new Error(`${field.label}：请选择${minimum}至${maximum}个候选项。`);
+      }
+      values[field.name] = [...raw];
+      continue;
+    }
     if (field.type === 'checkbox') { values[field.name] = raw === true; continue; }
     const text = String(raw);
     if (!text && !field.required) continue;
@@ -93,6 +104,21 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
           const value = fieldValue(field, draft);
           const text = String(value);
           const common = { id, 'aria-label': field.label, required: field.required };
+          if (field.type === 'multiselect') {
+            const selected = Array.isArray(value) ? value : [];
+            const minimum = Math.max(field.min_selected ?? 0, field.required ? 1 : 0);
+            const maximum = field.max_selected ?? field.options.length;
+            return <fieldset key={field.name} className="min-w-0 space-y-2" aria-label={field.label}>
+              <legend className="text-sm">{field.label}{field.required && <span aria-hidden="true"> *</span>}</legend>
+              {field.options.map((option, index) => <label key={option.value} htmlFor={`${id}-${index}`} className="flex min-w-0 items-start gap-2 text-sm">
+                <input id={`${id}-${index}`} type="checkbox" className="mt-1 shrink-0" checked={selected.includes(option.value)}
+                  disabled={!selected.includes(option.value) && selected.length >= maximum}
+                  onChange={(event) => onChange(field.name, event.target.checked ? [...selected, option.value] : selected.filter((item) => item !== option.value))} />
+                <span className="min-w-0 break-all">{option.label}</span>
+              </label>)}
+              <p className="text-xs text-muted-foreground" role="status">已选择 {selected.length} 项，范围 {minimum}–{maximum} 项。</p>
+            </fieldset>;
+          }
           if (field.type === 'checkbox') return <label key={field.name} className="flex items-center gap-2 text-sm" htmlFor={id}>
             <input id={id} type="checkbox" checked={value === true} onChange={(event) => onChange(field.name, event.target.checked)} />{field.label}
           </label>;
@@ -113,7 +139,7 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
         })}
       </fieldset>
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" disabled={disabled}>{reply?.delivery === 'submitting' ? '正在提交…' : '提交参数并继续'}</Button>
+        <Button type="submit" disabled={disabled}>{reply?.delivery === 'submitting' ? '正在提交…' : form.submit_label ?? '提交参数并继续'}</Button>
         <Button type="button" variant="outline" disabled={disabled} onClick={() => { void work(() => onRespond('cancel')); }}>取消填写</Button>
       </div>
       {unknown && <div className="space-y-2 text-sm"><p>接收状态未知，填写内容已保留；请先核实，不要使用新编号重复提交。</p><div className="flex flex-wrap gap-2">

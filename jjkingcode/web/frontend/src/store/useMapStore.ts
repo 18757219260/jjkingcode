@@ -1,7 +1,7 @@
 import { create } from 'zustand';
-import type { Feature, FeatureCollection, Geometry } from 'geojson';
+import type { FeatureCollection, Geometry } from 'geojson';
 import type { GisProviderInfo, MapPacketRequest } from '@/generated/protocol';
-import type { MapDraft, MapLayer, MapLocation, MapRasterLayer, MapSelection } from '@/types/map';
+import type { MapDraft, MapLayer, MapLocation, MapRasterLayer, MapSelection, RemovedMapFeature } from '@/types/map';
 import type { MapPreviewState } from '@/types/preview';
 import { apiRequest } from '@/lib/api';
 import { featureKey, geometryVertices, mapSnapshot, parseMapInfo, validateMapCreate } from '@/lib/maps';
@@ -16,6 +16,36 @@ export const EMPTY_MAP_DRAFT = blank();
 const controllers = new Map<string, AbortController>();
 const sent = new Map<string, { sid: string; identity: number; selection: MapSelection }>();
 let revision = 0;
+
+// Feature keys contain array indices. Keep every selection projection in sync
+// whenever an edit changes those indices; otherwise a quote can send a different feature.
+function remapSelection(draft: MapDraft, remap: (key: string) => string | null): Pick<MapDraft, 'selected' | 'view'> {
+  return {
+    selected: draft.selected.flatMap((key) => { const next = remap(key); return next === null ? [] : [next]; }),
+    view: {
+      ...draft.view,
+      selectedKey: draft.view.selectedKey ? remap(draft.view.selectedKey) : draft.view.selectedKey,
+      selectedIndex: null,
+    },
+  };
+}
+
+function belongsToLayer(key: string, layerId: string): boolean {
+  const separator = key.lastIndexOf(':');
+  return separator >= 0 && key.slice(0, separator) === layerId;
+}
+
+function reindexSelection(draft: MapDraft, layerId: string, index: number, delta: -1 | 1) {
+  const prefix = `${layerId}:`;
+  return remapSelection(draft, (key) => {
+    if (!belongsToLayer(key, layerId)) return key;
+    const suffix = key.slice(prefix.length), previous = Number(suffix);
+    if (!Number.isSafeInteger(previous) || previous < 0 || String(previous) !== suffix) return null;
+    if (delta === -1 && previous === index) return null;
+    return featureKey(layerId, previous >= index ? previous + delta : previous);
+  });
+}
+
 interface State {
   sessions: Record<string, MapDraft>;
   error: string | null;
@@ -34,8 +64,8 @@ interface State {
   setRasterOpacity: (sid: string, id: string, opacity: number) => void;
   setDrawingVisible: (sid: string, visible: boolean) => void;
   addDrawing: (sid: string, customGeometry?: Geometry, approximate?: boolean) => boolean;
-  removeFeature: (sid: string, key: string) => { layerId: string; layerLabel: string; feature: Feature; index: number } | null;
-  restoreFeature: (sid: string, item: { layerId: string; layerLabel: string; feature: Feature; index: number }) => boolean;
+  removeFeature: (sid: string, key: string) => RemovedMapFeature | null;
+  restoreFeature: (sid: string, item: RemovedMapFeature) => boolean;
   selectFeature: (sid: string, key: string, selected: boolean) => void;
   selectOnlyFeature: (sid: string, key: string | null) => void;
   setLayerVisible: (sid: string, id: string, visible: boolean) => void;
@@ -119,7 +149,8 @@ export const useMapStore = create<State>((set, get) => {
       const colonIndex = key.lastIndexOf(':');
       if (colonIndex === -1) return null;
       const layerId = key.slice(0, colonIndex);
-      const featureIndex = parseInt(key.slice(colonIndex + 1), 10);
+      const suffix = key.slice(colonIndex + 1), featureIndex = Number(suffix);
+      if (!Number.isSafeInteger(featureIndex) || featureIndex < 0 || String(featureIndex) !== suffix) return null;
       const layerIndex = draft.layers.findIndex((l) => l.id === layerId);
       if (layerIndex === -1) return null;
 
@@ -137,35 +168,39 @@ export const useMapStore = create<State>((set, get) => {
         );
       }
 
-      const newSelected = draft.selected.filter((k) => k !== key);
       patch(sid, {
         layers: newLayers,
-        selected: newSelected,
-        ...(draft.view.selectedKey === key ? { view: { ...draft.view, selectedKey: null, selectedIndex: null } } : {}),
+        ...reindexSelection(draft, layerId, featureIndex, -1),
       });
-      return { layerId, layerLabel: targetLayer.label, feature: structuredClone(feature), index: featureIndex };
+      const { data: _data, ...layerMetadata } = targetLayer;
+      return { layerId, layerLabel: targetLayer.label, feature: structuredClone(feature), index: featureIndex,
+        layerMetadata: structuredClone(layerMetadata) };
     },
     restoreFeature(sid, item) {
       const draft = get().sessions[sid]; if (!draft) return false;
+      if (!Number.isSafeInteger(item.index) || item.index < 0) return false;
       const existingLayerIndex = draft.layers.findIndex((l) => l.id === item.layerId);
+      const selection = existingLayerIndex >= 0
+        ? reindexSelection(draft, item.layerId, item.index, 1)
+        : remapSelection(draft, (key) => belongsToLayer(key, item.layerId) ? null : key);
       let newLayers: MapLayer[];
       let restoredKey: string;
 
       if (existingLayerIndex >= 0) {
         const layer = draft.layers[existingLayerIndex];
+        if (item.index > layer.data.features.length) return false;
         const newFeatures = [...layer.data.features];
-        newFeatures.splice(item.index, 0, item.feature);
+        newFeatures.splice(item.index, 0, structuredClone(item.feature));
         newLayers = draft.layers.map((l, idx) =>
           idx === existingLayerIndex ? { ...l, data: { ...l.data, features: newFeatures } } : l
         );
         restoredKey = featureKey(item.layerId, item.index);
       } else {
         const restoredLayer: MapLayer = {
+          ...(item.layerMetadata ? structuredClone(item.layerMetadata) : { sourceRefs: [], visible: true }),
           id: item.layerId,
           label: item.layerLabel,
-          data: { type: 'FeatureCollection', features: [item.feature] },
-          sourceRefs: [],
-          visible: true,
+          data: { type: 'FeatureCollection', features: [structuredClone(item.feature)] },
         };
         newLayers = [...draft.layers, restoredLayer];
         restoredKey = featureKey(item.layerId, 0);
@@ -173,7 +208,8 @@ export const useMapStore = create<State>((set, get) => {
 
       patch(sid, {
         layers: newLayers,
-        selected: [...new Set([...draft.selected, restoredKey])],
+        ...selection,
+        selected: [...new Set([...selection.selected, restoredKey])],
         selection: 'features',
       });
       return true;
@@ -198,10 +234,9 @@ export const useMapStore = create<State>((set, get) => {
     },
     removeLayer(sid, id) {
       const draft = get().sessions[sid]; if (!draft) return;
-      const prefix = `${id}:`;
       patch(sid, {
         layers: draft.layers.filter((l) => l.id !== id),
-        selected: draft.selected.filter((k) => !k.startsWith(prefix)),
+        ...remapSelection(draft, (key) => belongsToLayer(key, id) ? null : key),
       });
     },
     addRasterLayer(sid, layer) {

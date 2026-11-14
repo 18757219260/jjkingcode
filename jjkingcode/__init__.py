@@ -51,7 +51,6 @@ _MODULE_MAP = {
     "permissions": "jjkingcode.tools.permissions",
     "error_classifier": "jjkingcode.tools.error_classifier",
     "command_output": "jjkingcode.tools.command_output",
-    "tmux_tools": "jjkingcode.tools.tmux",
 }
 
 _FULL_REDIRECTS = {f"jjkingcode.{k}": v for k, v in _MODULE_MAP.items()}

@@ -72,7 +72,7 @@ export type HistoryResetEvent = { "version": "1.0.0"; "ts": number; "session_id"
 
 export type InlineVector = { "type": "inline"; "data": Record<string, JsonValue> };
 
-export type InputField = { "name": string; "label": string; "type": "text" | "textarea" | "number" | "date" | "select" | "radio" | "checkbox"; "required": boolean; "default": JsonValue; "options": Array<InputOption>; "allow_custom": boolean; "minimum": (number | number | null); "maximum": (number | number | null); "integer": boolean; "min_length": (number | null); "max_length": (number | null) };
+export type InputField = { "name": string; "label": string; "type": "text" | "textarea" | "number" | "date" | "select" | "radio" | "checkbox" | "multiselect"; "required": boolean; "default": JsonValue; "options": Array<InputOption>; "allow_custom": boolean; "minimum": (number | number | null); "maximum": (number | number | null); "integer": boolean; "min_length": (number | null); "max_length": (number | null); "min_selected"?: (number | null); "max_selected"?: (number | null) };
 
 export type InputOption = { "label": string; "value": string };
 
@@ -80,7 +80,7 @@ export type InputRequestData = { "prompt": string; "command": string; "placehold
 
 export type InputRequestEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "input_request"; "data": InputRequestData };
 
-export type InteractionForm = { "version": 1; "title": string; "description": string; "schema_id": (string | null); "fields": Array<InputField>; "rules": Array<DateRangeRule> };
+export type InteractionForm = { "version": 1; "title": string; "description": string; "submit_label"?: (string | null); "schema_id": (string | null); "fields": Array<InputField>; "rules": Array<DateRangeRule> };
 
 export type InteractionView = { "interaction_id": string; "session_id": string; "origin_run_id": string; "status": "pending" | "submitted" | "cancelled" | "expired" | "superseded"; "question": string; "title": string; "version": 1; "schema_sha256": string; "source_sha256": (string | null); "skill_name": (string | null); "created_at": number; "expires_at": number; "form": (InteractionForm | null); "values": (Record<string, JsonValue> | null); "response_run_id": (string | null); "response_request_key": (string | null) };
 
@@ -151,6 +151,12 @@ export type ProcessExitEvent = { "version": "1.0.0"; "ts": number; "session_id":
 export type PromptAcceptedData = { "accepted": boolean; "session_id": string; "request_key": string; "run_id": (string | null); "busy": boolean; "active_run_id": (string | null); "run_status": ("queued" | "running" | "waiting_approval" | "stopping" | "completed" | "failed" | "cancelled" | "interrupted" | null); "run_sequence": number };
 
 export type PromptAcceptedEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "prompt_accepted"; "data": PromptAcceptedData };
+
+export type PublicationFailure = { "index": number; "code": string };
+
+export type PublicationItem = { "file_path": string; "title"?: string; "group"?: string; "actions"?: (Array<"preview" | "download"> | null) };
+
+export type PublicationReceipt = { "index": number; "id": string; "actions": Array<"preview" | "download"> };
 
 export type RasterBandInfo = { "index": number; "dtype": string; "color_interpretation": string; "unit": (string | null); "scale": number; "offset": number; "nodata": (number | null); "nodata_is_nan": boolean };
 
@@ -291,6 +297,10 @@ export type FileImportRequest = { "reference": FileReference; "path": string };
 export type PreviewResponse = (ChartPreview | GeoJsonPreview | TablePreview | TextPreview | ContentPreview | DocumentPreview | WorkbookPreview | RasterPreview | VizPreview);
 
 export type PublishedArtifact = { "id": string; "run_id": string; "session_id": string; "skill_name": (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz"; "size_bytes": number; "sha256": string; "metadata": Record<string, JsonValue>; "created_at": number };
+
+export type ArtifactPublication = { "version": 1; "status": "published" | "partial" | "error"; "artifacts": Array<PublicationReceipt>; "errors": Array<PublicationFailure> };
+
+export type PublicationRequest = { "file_path"?: (string | null); "title"?: string; "items"?: (Array<PublicationItem> | null) };
 
 export type VizDocument = (ChartViz | MapViz | VectorViz | RasterViz);
 

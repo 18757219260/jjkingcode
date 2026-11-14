@@ -1,4 +1,4 @@
-import type { FeatureCollection } from 'geojson';
+import type { Feature, FeatureCollection } from 'geojson';
 import type { FileReference, GisProviderInfo, MapPacketInfo, MapPacketRequest, MapSnapshot, VectorImportResult } from '@/generated/protocol';
 import type { MapPreviewState } from './preview';
 
@@ -6,6 +6,10 @@ export interface MapFocusRequest { revision: number; center: [number, number]; z
 export interface MapLayer {
   id: string; label: string; data: FeatureCollection; sourceRefs: FileReference[]; visible: boolean; coordinateApproximate?: boolean;
   importInfo?: Pick<VectorImportResult, 'format' | 'source_crs' | 'crs_source' | 'transformed' | 'topology_checked' | 'warnings'>;
+}
+export interface RemovedMapFeature {
+  layerId: string; layerLabel: string; feature: Feature; index: number;
+  layerMetadata?: Omit<MapLayer, 'data'>;
 }
 export interface MapRasterLayer {
   id: string;

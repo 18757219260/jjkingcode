@@ -33,7 +33,7 @@ def built(tmp_path):
         (dist / 'licenses' / name).write_text('offline license fixture')
     for name in ('main', 'echarts', 'leaflet'):
         (dist / f'assets/{name}.js').write_text('// offline generated fixture, never executed')
-    metadata = {'schema_version': 1, 'frontend': 'react', 'libraries': {
+    metadata = {'schema_version': 1, 'frontend': 'react', 'protocol_sha256': 'a' * 64, 'libraries': {
         'echarts': {'version': '5.6.0', 'files': ['assets/echarts.js']},
         'leaflet': {'version': '1.9.4', 'files': ['assets/leaflet.js']},
     }}
@@ -51,7 +51,7 @@ def test_distribution_accepts_complete_prebuilt_workbench(tmp_path, build_guard)
     build_guard()
 
 
-@pytest.mark.parametrize('defect', ['license', 'bundle', 'index-reference', 'wrong-version', 'outside-dist'])
+@pytest.mark.parametrize('defect', ['license', 'bundle', 'index-reference', 'wrong-version', 'outside-dist', 'missing-protocol', 'stale-protocol'])
 def test_distribution_refuses_incomplete_or_unsafe_prebuilt_workbench(tmp_path, build_guard, defect):
     dist, metadata = built(tmp_path)
     if defect == 'license':
@@ -62,6 +62,12 @@ def test_distribution_refuses_incomplete_or_unsafe_prebuilt_workbench(tmp_path, 
         (dist / 'assets/main.js').unlink()
     elif defect == 'wrong-version':
         metadata['libraries']['leaflet']['version'] = '99.0.0'
+    elif defect == 'missing-protocol':
+        metadata.pop('protocol_sha256')
+    elif defect == 'stale-protocol':
+        generated = tmp_path / 'jjkingcode/web/frontend/src/generated'
+        generated.mkdir(parents=True)
+        (generated / 'protocol.ts').write_text('// a changed contract\n', encoding='utf-8')
     elif defect == 'outside-dist':
         (dist.parent / 'private.js').write_text('private fixture outside dist')
         metadata['libraries']['echarts']['files'] = ['../private.js']

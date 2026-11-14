@@ -3,12 +3,88 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, model_serializer
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, field_validator, model_serializer, model_validator
 
 from .protocol import Identifier, PublicModel
 from .viz_protocol import Digest, VizChartData, VizDocument
 
 ArtifactKind = Literal["chart", "geojson", "table", "text", "json", "html", "image", "download", "document", "workbook", "raster", "viz"]
+PublicationAction = Literal["preview", "download"]
+
+
+def _publication_path(value: str) -> str:
+    from pathlib import PureWindowsPath
+    from jjkingcode.common.media import MediaError
+    from .run_requests import relative_path
+    if PureWindowsPath(value).drive:
+        raise ValueError('请使用当前任务内的相对文件路径')
+    try:
+        return relative_path(value)
+    except MediaError as exc:
+        raise ValueError(exc.message) from exc
+
+
+class PublicationItem(PublicModel):
+    file_path: str = Field(min_length=1, max_length=1024)
+    title: str = Field(default='', max_length=200)
+    group: str = Field(default='', max_length=120)
+    actions: list[PublicationAction] | None = Field(default=None, min_length=1, max_length=2)
+
+    @field_validator('file_path')
+    @classmethod
+    def local_path(cls, value):
+        return _publication_path(value)
+
+    @model_validator(mode='after')
+    def unique_actions(self):
+        if self.actions is not None and len(set(self.actions)) != len(self.actions):
+            raise ValueError('请使用互不重复的展示动作')
+        return self
+
+
+class PublicationRequest(PublicModel):
+    file_path: str | None = Field(default=None, min_length=1, max_length=1024)
+    title: str = Field(default='', max_length=200)
+    items: list[PublicationItem] | None = Field(default=None, min_length=1, max_length=20)
+
+    @field_validator('file_path')
+    @classmethod
+    def local_path(cls, value):
+        return _publication_path(value) if value is not None else None
+
+    @model_validator(mode='after')
+    def one_mode(self):
+        if (self.file_path is None) == (self.items is None):
+            raise ValueError('请提供单个file_path或批量items中的一种')
+        return self
+
+
+class PublicationReceipt(PublicModel):
+    index: int = Field(ge=0, le=19)
+    id: Identifier
+    actions: list[PublicationAction] = Field(min_length=1, max_length=2)
+
+
+class PublicationFailure(PublicModel):
+    index: int = Field(ge=0, le=19)
+    code: str = Field(min_length=1, max_length=64, pattern=r'^[a-z][a-z0-9_]*$')
+
+
+class ArtifactPublication(PublicModel):
+    version: Literal[1] = 1
+    status: Literal['published', 'partial', 'error']
+    artifacts: list[PublicationReceipt] = Field(default_factory=list, max_length=20)
+    errors: list[PublicationFailure] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode='after')
+    def consistent(self):
+        indices = [item.index for item in [*self.artifacts, *self.errors]]
+        if not indices or len(indices) > 20 or len(set(indices)) != len(indices):
+            raise ValueError('每个发布条目须有唯一的结果')
+        status = 'partial' if self.artifacts and self.errors else 'published' if self.artifacts else 'error'
+        if self.status != status:
+            raise ValueError('发布状态须与逐项结果一致')
+        return self
 
 
 class ArtifactRecord(PublicModel):

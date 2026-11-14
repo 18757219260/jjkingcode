@@ -81,7 +81,7 @@ def serve(port: int, home: Path, *, dist_dir: Path | None = None) -> None:
 
     def fixture_config(*args, **kwargs):
         result = original_config(*args, **kwargs)
-        result.update(model="openai/gpt-4o-mini", tool_profile="agri", permission_mode="accept-all",
+        result.update(model="openai/gpt-4o-mini", tool_profile="full", permission_mode="accept-all",
                       context_window=65536, max_tokens=4096, log_level="off")
         return result
 

@@ -85,9 +85,7 @@ def post_prompt(body: PromptReq, request: Request, uid: int = Depends(require_us
         try:
             if not chat.submit_prompt(body.prompt, request_key=body.request_key):
                 raise HTTPException(409, "agent is busy")
-            with chat._sub_lock:
-                response_cursor = chat._event_cursor
-                completed_cursor = response_cursor if chat.is_idle() else None
+            response_cursor, completed_cursor = chat.event_checkpoint()
             if "text/event-stream" in request.headers.get("accept", ""):
                 streaming = True
                 return StreamingResponse(slash_events(bridge, snapshot, completed_cursor),
@@ -115,23 +113,15 @@ def post_prompt(body: PromptReq, request: Request, uid: int = Depends(require_us
 @router.post("/api/stop")
 def post_stop(body: StopReq, request: Request, uid: int = Depends(require_user)):
     session = owned_chat(body.session_id, uid, request)
-    with session._turn_lock:
-        active = getattr(session, "_active_run", None)
-        actual = active["id"] if active else None
-        if "run_id" in body.model_fields_set and body.run_id != actual:
-            return {"stopping": False}
-        return {"stopping": session.request_stop(run_id=body.run_id)}
+    return {'stopping': session.request_stop(run_id=body.run_id, match_run_id='run_id' in body.model_fields_set)}
 
 
 @router.post("/api/approve")
 def post_approve(body: ApproveReq, request: Request, uid: int = Depends(require_user)):
     chat = owned_chat(body.session_id, uid, request)
-    with chat._turn_lock:
-        pending = getattr(chat, "_pending_permission", None)
-        if "run_id" in body.model_fields_set and (not pending or pending.get("run_id") != body.run_id):
-            raise HTTPException(409, "approval request expired or changed")
-        if not chat.approve_permission(body.granted, body.request_id):
-            raise HTTPException(409, "approval request expired or changed")
+    if not chat.approve_permission(body.granted, body.request_id,
+            run_id=body.run_id, match_run_id='run_id' in body.model_fields_set):
+        raise HTTPException(409, "approval request expired or changed")
     return {"ok": True}
 
 

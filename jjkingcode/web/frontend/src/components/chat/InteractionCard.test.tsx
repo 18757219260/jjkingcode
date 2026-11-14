@@ -51,6 +51,42 @@ it('renders an optional card in the real chat and submits typed values without a
   await waitFor(() => expect(screen.queryByRole('button', { name: '提交参数并继续' })).toBeNull());
 });
 
+it('submits a bounded multiselect as stable values in selection order', async () => {
+  const submissions: Record<string, unknown>[] = [];
+  const multi = { ...interaction, form: { ...interaction.form, submit_label: '确认所选样例', fields: [
+    { ...interaction.form.fields[0], name: 'samples', label: '演示样例', type: 'multiselect' as const,
+      default: ['sample_b'], min_selected: 1, max_selected: 2,
+      options: [{ label: '样例 A', value: 'sample_a' }, { label: '样例 B', value: 'sample_b' }, { label: '样例 C', value: 'sample_c' }] },
+  ] } };
+  useChatStore.setState({ sessions: { s: Object.assign(emptySession(), { ready: true, userInteractions: [multi] }) } });
+  vi.mocked(fetch).mockImplementation(async (url, options) => {
+    const path = new URL(String(url)).pathname;
+    if (path === '/api/interactions/input-1/responses') {
+      const body = JSON.parse(String(options?.body));
+      submissions.push(body);
+      return new Response(JSON.stringify({ interaction_id: 'input-1', session_id: 's', status: 'submitted', response_run_id: 'reply-1', request_key: body.request_key }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (path === '/api/interactions/input-1') return new Response(JSON.stringify({ ...multi, status: 'submitted', form: null, response_run_id: 'reply-1', response_request_key: submissions[0]?.request_key }), { headers: { 'Content-Type': 'application/json' } });
+    throw new Error(`Unexpected request: ${path}`);
+  });
+  render(<MessageList />);
+  expect((screen.getByLabelText('样例 B') as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(screen.getByLabelText('样例 B'));
+  fireEvent.click(screen.getByRole('button', { name: '确认所选样例' }));
+  await screen.findByText('演示样例：请选择1至2个候选项。');
+  expect(submissions).toHaveLength(0);
+  fireEvent.click(screen.getByLabelText('样例 B'));
+  fireEvent.click(screen.getByLabelText('样例 A'));
+  expect((screen.getByLabelText('样例 C') as HTMLInputElement).disabled).toBe(true);
+  fireEvent.click(screen.getByLabelText('样例 A'));
+  expect((screen.getByLabelText('样例 C') as HTMLInputElement).disabled).toBe(false);
+  fireEvent.click(screen.getByLabelText('样例 A'));
+  fireEvent.click(screen.getByRole('button', { name: '确认所选样例' }));
+  await screen.findByText('参数已提交');
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0]).toMatchObject({ values: { samples: ['sample_b', 'sample_a'] } });
+});
+
 it('keeps an unknown submission frozen and checks status before retrying its original key', async () => {
   const submissions: Record<string, unknown>[] = [];
   const requests: string[] = [];

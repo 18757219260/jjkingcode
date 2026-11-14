@@ -5,11 +5,12 @@ Run with the project's Python: -m jjkingcode.web.export_protocol [--check].
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
 
-from .artifact_protocol import ARTIFACT_RECORD, PREVIEW_RESPONSE
+from .artifact_protocol import ARTIFACT_RECORD, PREVIEW_RESPONSE, ArtifactPublication, PublicationRequest
 from .viz_protocol import VIZ_DOCUMENT
 from .file_protocol import FILE_BROWSER_RESPONSE, FILE_IMPORT_REQUEST
 from .protocol import CLIENT_MESSAGE, SERVER_EVENT, GatewayCatalogue, GatewayRefreshRequest
@@ -81,6 +82,8 @@ def render_contracts() -> dict[str, str]:
     file_import = standard_schema(FILE_IMPORT_REQUEST.json_schema(mode="validation"))
     preview_server = standard_schema(PREVIEW_RESPONSE.json_schema(mode="serialization"))
     artifact_server = standard_schema(ARTIFACT_RECORD.json_schema(mode="serialization"))
+    publication = standard_schema(ArtifactPublication.model_json_schema(mode="serialization"))
+    publication_request = standard_schema(PublicationRequest.model_json_schema(mode="validation"))
     viz = standard_schema(VIZ_DOCUMENT.json_schema(mode="validation"))
     map_create = standard_schema(MAP_PACKET_CREATE.json_schema(mode="validation"))
     map_server = standard_schema(MAP_PACKET_RESPONSE.json_schema(mode="serialization"))
@@ -97,7 +100,8 @@ def render_contracts() -> dict[str, str]:
     interaction_response = standard_schema(InteractionResponse.model_json_schema(mode="validation"))
     gateway_catalogue = standard_schema(GatewayCatalogue.model_json_schema(mode='serialization'))
     gateway_refresh = standard_schema(GatewayRefreshRequest.model_json_schema(mode='validation'))
-    definitions = {**gateway_catalogue.get('$defs', {}), **gateway_refresh.get('$defs', {}),
+    definitions = {**publication.get('$defs', {}), **publication_request.get('$defs', {}),
+                   **gateway_catalogue.get('$defs', {}), **gateway_refresh.get('$defs', {}),
                    **server.get("$defs", {}), **client.get("$defs", {}),
                    **speech_server.get("$defs", {}), **speech_client.get("$defs", {}),
                    **upload_server.get("$defs", {}), **upload_client.get("$defs", {}),
@@ -124,6 +128,8 @@ def render_contracts() -> dict[str, str]:
         "export type FileImportRequest = " + typescript(file_import) + ";",
         "export type PreviewResponse = " + typescript(preview_server) + ";",
         "export type PublishedArtifact = " + typescript(artifact_server) + ";",
+        "export type ArtifactPublication = " + typescript(publication) + ";",
+        "export type PublicationRequest = " + typescript(publication_request) + ";",
         "export type VizDocument = " + typescript(viz) + ";",
         "export type MapPacketRequest = " + typescript(map_create) + ";",
         "export type MapPacketResponse = " + typescript(map_server) + ";",
@@ -141,6 +147,8 @@ def render_contracts() -> dict[str, str]:
         "export type InteractionResponse = " + typescript(interaction_response) + ";",
     ])
     return {
+        'artifact-publication.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **publication}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
+        'artifact-publication-request.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **publication_request}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
         'gateway-catalogue.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **gateway_catalogue}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
         'gateway-refresh.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **gateway_refresh}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
         "interaction.schema.json": json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", **interaction_view},
@@ -193,6 +201,27 @@ def render_contracts() -> dict[str, str]:
     }
 
 
+def contract_fingerprint() -> str:
+    """Hash the canonical generated contract, also embedded by the Vite build."""
+    digest = hashlib.sha256()
+    for name, content in sorted(render_contracts().items()):
+        digest.update(name.encode('utf-8'))
+        digest.update(b'\0')
+        digest.update(content.encode('utf-8'))
+        digest.update(b'\0')
+    return digest.hexdigest()
+
+
+def check_contracts(directory: Path, files: dict[str, str] | None = None) -> list[str]:
+    """Check both expected content and retired JSON/TS files in the owned directory."""
+    expected = render_contracts() if files is None else files
+    mismatches = {name for name, content in expected.items()
+                  if not (directory / name).is_file()
+                  or (directory / name).read_text(encoding='utf-8') != content}
+    actual = {path.name for path in directory.iterdir() if path.suffix in {'.json', '.ts'}} if directory.is_dir() else set()
+    return sorted(mismatches | (actual - expected.keys()))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
@@ -200,8 +229,7 @@ def main():
     args = parser.parse_args()
     files = render_contracts()
     if args.check:
-        mismatches = [name for name, content in files.items()
-                      if not (args.out / name).is_file() or (args.out / name).read_text(encoding="utf-8") != content]
+        mismatches = check_contracts(args.out, files)
         if mismatches:
             raise SystemExit("Generated protocol is stale: " + ", ".join(mismatches))
     else:

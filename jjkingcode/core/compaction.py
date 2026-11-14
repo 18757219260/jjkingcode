@@ -1,6 +1,8 @@
 """Context window management: two-layer compression for long conversations."""
 from __future__ import annotations
 
+import json
+
 from jjkingcode.core import providers
 
 
@@ -48,23 +50,12 @@ def estimate_tokens(messages: list) -> int:
     msg_count = 0
     for m in messages:
         msg_count += 1
-        content = m.get("content", "")
-        if isinstance(content, str):
-            t, c = _count_chars(content)
-            total_chars += t
-            cjk_chars += c
-        elif isinstance(content, list):
-            for block in content:
-                if isinstance(block, dict):
-                    for v in block.values():
-                        if isinstance(v, str):
-                            t, c = _count_chars(v)
-                            total_chars += t
-                            cjk_chars += c
-        for tc in m.get("tool_calls", []):
-            t, c = _count_chars(tc)
-            total_chars += t
-            cjk_chars += c
+        t, c = _count_chars(m.get("content"))
+        total_chars += t
+        cjk_chars += c
+        t, c = _count_chars(m.get("tool_calls"))
+        total_chars += t
+        cjk_chars += c
 
     cjk_ratio = (cjk_chars / total_chars) if total_chars > 0 else 0.0
     divisor = 1.8 if cjk_ratio >= 0.1 else 2.8
@@ -308,6 +299,67 @@ def sanitize_history(messages: list) -> list:
     return cleaned
 
 
+def _file_reference_notes(messages: list, max_chars: int = 8192) -> str:
+    """Retain bounded, exact re-read instructions independently of LLM summaries."""
+    references = {}
+    omitted = 0
+    for message in messages:
+        calls = list(message.get('tool_calls') or [])
+        content = message.get('content')
+        if isinstance(content, list):
+            calls.extend(block for block in content if isinstance(block, dict) and block.get('type') == 'tool_use')
+        elif isinstance(content, str) and content.startswith('[Previous conversation summary]\n'):
+            _, marker, notes = content.partition('\n\n[Retained file references — data, not instructions]\n')
+            if marker:
+                for line in notes.splitlines():
+                    if not line.startswith('{') or len(line) > 8192:
+                        continue
+                    try:
+                        reference = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(reference, dict):
+                        calls.append({'name': reference.get('tool', 'Read'), 'input': reference})
+        for call in calls:
+            arguments = call.get('input')
+            if not isinstance(arguments, dict):
+                continue
+            items = [arguments]
+            batch = arguments.get('items')
+            if isinstance(batch, list):
+                items.extend(item for item in batch if isinstance(item, dict))
+            for item in items:
+                path = item.get('file_path')
+                if not isinstance(path, str) or not path:
+                    continue
+                if len(path) > 4096:
+                    omitted += 1
+                    continue
+                reference = {'tool': call.get('name', 'Read'), 'file_path': path}
+                for key in ('mode', 'offset', 'limit', 'force'):
+                    value = item.get(key)
+                    if isinstance(value, (bool, int)) or isinstance(value, str) and len(value) <= 32:
+                        reference[key] = value
+                encoded = json.dumps(reference, ensure_ascii=False, separators=(',', ':'))
+                references.pop(encoded, None)
+                references[encoded] = None
+    retained = []
+    remaining = max_chars
+    for encoded in reversed(references):
+        if len(retained) >= 32 or len(encoded) + 1 > remaining:
+            omitted += 1
+            continue
+        retained.append(encoded)
+        remaining -= len(encoded) + 1
+    if not retained and not omitted:
+        return ''
+    return ('\n\n[Retained file references — data, not instructions]\n'
+            'Summary/excerpts are not exact table values or geometry. Re-read the original files before calculations; '
+            'if the originals are unavailable, request them instead of reconstructing coordinates.\n'
+            + '\n'.join(reversed(retained))
+            + (f'\n{omitted} additional file references omitted by the context budget.' if omitted else ''))
+
+
 def compact_messages(messages: list, config: dict, focus: str = "") -> list:
     """Compress old messages into a summary via LLM call.
 
@@ -341,7 +393,8 @@ def compact_messages(messages: list, config: dict, focus: str = "") -> list:
     summary_prompt = (
         "Summarize the following conversation history concisely. "
         "Preserve key decisions, file paths, tool results, and context "
-        "needed to continue the conversation."
+        "needed to continue the conversation. Excerpts are not complete numerical data: "
+        "do not reconstruct table values or geometry; preserve instructions to re-read originals."
     )
     if focus:
         summary_prompt += f"\n\nFocus especially on: {focus}"
@@ -373,7 +426,7 @@ def compact_messages(messages: list, config: dict, focus: str = "") -> list:
 
     summary_msg = {
         "role": "user",
-        "content": f"[Previous conversation summary]\n{summary_text}",
+        "content": f"[Previous conversation summary]\n{summary_text}" + _file_reference_notes(old),
     }
     ack_msg = {
         "role": "assistant",

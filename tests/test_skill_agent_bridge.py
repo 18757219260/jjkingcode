@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agri_structed.field_state import event_path
+from agri_structed.validation import event_path
 from jjkingcode.core import agent
 from jjkingcode.core import runtime
 from jjkingcode.tools import registry as tool_registry
@@ -29,7 +29,7 @@ def bridge(tmp_path, monkeypatch):
     monkeypatch.setattr(tool_registry, "_registry", dict(tool_registry._registry))
     assert agri_routes.register_skill_tools()
     config = {"model": "openai/gpt-4o-mini", "context_window": 32768, "max_tokens": 1024,
-              "log_level": "off", "permission_mode": "accept-all", "tool_profile": "agri",
+              "log_level": "off", "permission_mode": "accept-all", "tool_profile": "full",
               "_command_surface": "web", "_authenticated_user_id": 7, "_session_id": tmp_path.name}
     backend = agri_routes.get_backend()
     yield SimpleNamespace(config=config, backend=backend, root=root, home=home, path=tmp_path)
@@ -43,23 +43,23 @@ def prepare(bridge):
     return json.loads(tool_registry.get_tool("AgriPreview").func(params, bridge.config))
 
 
-def test_invalid_fact_preview_uses_real_confirmation_before_saving(bridge):
+def test_invalid_fact_preview_uses_external_host_permission_under_auto_mode(bridge):
     params = {"data": {"events": [{"category": "cost", "event_id": "cost.1", "cost_category": "机收", "amount": "-5元"}]},
               "context": {"plot_name": "东田", "crop_type": "rice", "season_label": "2026晚稻"}}
     preview = json.loads(tool_registry.get_tool("AgriPreview").func(params, bridge.config))
     assert preview["status"] == "preview" and preview["warnings"]
     commit = {"preview_id": preview["preview_id"], "acknowledge_warnings": True}
-    denied = list(agent.run_tool_call("AgriCommit", commit, bridge.config))
+    auto_config = {**bridge.config, "permission_mode": "auto"}
+    denied = list(agent.run_tool_call("AgriCommit", commit, auto_config))
     requests = [event for event in denied if isinstance(event, agent.PermissionRequest)]
     assert len(requests) == 1
-    assert "-5元" in requests[0].description and preview["preview_id"] in requests[0].description
+    assert "AgriCommit" in requests[0].description and preview["preview_id"] in requests[0].description
     assert not bridge.backend.storage.SQLiteStore().db_path.exists()
 
     requests = []
-    for event in agent.run_tool_call("AgriCommit", commit, bridge.config):
+    for event in agent.run_tool_call("AgriCommit", commit, auto_config):
         if isinstance(event, agent.PermissionRequest):
             requests.append(event)
-            assert preview["markdown"] in event.description
             event.granted = True
     assert len(requests) == 1
     result = json.loads(tool_registry.get_tool("AgriRead").func({"action": "records"}, bridge.config))
@@ -118,22 +118,31 @@ def test_native_discovery_uses_installed_links_not_workspace_roots(bridge):
 
 
 def test_profile_prompt_and_actual_surface_both_enable_skills(bridge):
-    active = tool_registry.get_active_tool_names("agri")
-    prompt_surface = tool_registry.get_profile_tool_names("agri")
+    disabled = {"SleepTimer", "NotebookEdit", "GetDiagnostics"}
+    active = tool_registry.get_active_tool_names("full", disabled)
+    prompt_surface = tool_registry.get_profile_tool_names("full", disabled)
     assert {"Skill", "SkillList", "AgriPreview", "AgriCommit", "AgriRead"} <= active & prompt_surface
-    assert not {"SleepTimer", "NotebookEdit", "GetDiagnostics"} & active
+    assert not disabled & active
 
 
-def test_direct_registry_call_cannot_bypass_confirmation_or_spoof_owner(bridge):
+def test_direct_registry_call_rejects_spoofed_owner_ambiguous_inputs_and_unacked_warnings(bridge):
     preview = prepare(bridge)
     assert preview["status"] == "preview"
     function = tool_registry.get_tool("AgriCommit").func
-    result = json.loads(function({"preview_id": preview["preview_id"]}, bridge.config))
-    assert result["code"] == "confirmation_required"
-    params = {"preview_id": preview["preview_id"], "user_id": 8}
-    result = json.loads(function(params, {**bridge.config, "_tool_confirmation": {"name": "AgriCommit", "input": params}}))
-    assert result["code"] == "invalid_payload"
+    assert json.loads(function({"preview_id": preview["preview_id"], "user_id": 8}, bridge.config))["code"] == "invalid_payload"
+    assert json.loads(function({"preview_id": preview["preview_id"], "data": {}}, bridge.config))["code"] == "invalid_payload"
+    assert json.loads(function({}, bridge.config))["code"] == "invalid_payload"
+    bad = {"data": {"events": [{"category": "cost", "event_id": "cost.1", "cost_category": "机收", "amount": "-5元"}]},
+           "context": {"plot_name": "东田", "crop_type": "rice", "season_label": "2026"}}
+    assert json.loads(function(bad, bridge.config))["code"] == "warnings_unacknowledged"
     assert not bridge.backend.storage.SQLiteStore().db_path.exists()
+    saved = json.loads(function({**bad, "acknowledge_warnings": True}, bridge.config))
+    assert saved["status"] == "saved"
+    assert json.loads(tool_registry.get_tool("AgriRead").func({"action": "pending"}, bridge.config))["preview"]["id"] == preview["preview_id"]
+    same_season = json.loads(function({"data": {"events": [{"category": "observation", "observation": "补齐同季记录"}]},
+                                       "context": {"plot_name": "东田", "season_label": "2025"}}, bridge.config))
+    assert same_season["status"] == "saved"
+    assert json.loads(tool_registry.get_tool("AgriRead").func({"action": "pending"}, bridge.config))["preview"] is None
 
 
 def test_unified_web_callback_passes_season_and_field_metadata(bridge):
@@ -157,8 +166,7 @@ def test_superseded_preview_and_other_session_are_rejected(bridge):
     for preview, config, code in ((first, bridge.config, "preview_changed"),
                                   (second, {**bridge.config, "_session_id": "different"}, "preview_not_found"),
                                   (second, {**bridge.config, "_authenticated_user_id": 8}, "preview_not_found")):
-        params = {"preview_id": preview["preview_id"]}
-        result = json.loads(function(params, {**config, "_tool_confirmation": {"name": "AgriCommit", "input": params}}))
+        result = json.loads(function({"preview_id": preview["preview_id"]}, config))
         assert result["code"] == code
     assert bridge.backend.storage.SQLiteStore().list_records("7") == []
 
@@ -168,7 +176,7 @@ def turn(text="", tools=None):
 
 
 @pytest.mark.parametrize("granted", [False, True])
-def test_normal_agent_invokes_real_skill_then_requires_exact_commit_approval(bridge, monkeypatch, granted):
+def test_normal_agent_invokes_real_skill_then_uses_host_permission_for_commit(bridge, monkeypatch, granted):
     state = agent.AgentState()
     seen, pending = [], {}
     facts = {"record": {"season_info": {"crop_type": "rice"}, "basic_info": {"plot_name": "东田", "area_mu": 2}},
@@ -181,7 +189,7 @@ def test_normal_agent_invokes_real_skill_then_requires_exact_commit_approval(bri
         child = str(messages[0].get("content", "")).startswith("[Skill:")
         last = messages[-1]
         if child:
-            assert "AgriPreview" in names and "AgriCommit" not in names
+            assert {"AgriPreview", "AgriCommit", "AgriRead"} <= names
             if last["role"] == "user":
                 yield turn(tools=[{"id": "preview", "name": "AgriPreview", "input": {
                     "data": facts,
@@ -200,17 +208,18 @@ def test_normal_agent_invokes_real_skill_then_requires_exact_commit_approval(bri
         else:
             yield turn("请核对预览，确认后保存。" if "Skill" in str(last) else "已处理确认请求。")
     monkeypatch.setattr(agent, "stream", stream)
-    first_events = list(agent.run("东田追肥，帮我记下", state, bridge.config, "test system"))
+    auto_config = {**bridge.config, "permission_mode": "auto"}
+    first_events = list(agent.run("东田追肥，帮我记下", state, auto_config, "test system"))
     assert pending.get("id")
     assert not any(isinstance(event, agent.PermissionRequest) for event in first_events)
     assert bridge.backend.storage.SQLiteStore().list_records("7") == []
     requests = []
-    for event in agent.run("确认保存，事实已核对", state, bridge.config, "test system"):
+    for event in agent.run("确认保存，事实已核对", state, auto_config, "test system"):
         if isinstance(event, agent.PermissionRequest):
             requests.append(event)
-            assert "东田" in event.description and pending["id"] in event.description
+            assert "AgriCommit" in event.description and pending["id"] in event.description
             event.granted = granted
-    assert len(requests) == 1  # accept-all still cannot auto-save a farming record.
+    assert len(requests) == 1
     records = bridge.backend.storage.SQLiteStore().list_records("7")
     assert len(records) == int(granted)
     if granted:
@@ -230,10 +239,11 @@ def test_web_nested_skill_permission_reuses_bound_approval_without_losing_events
     (directory / "SKILL.md").write_text("---\nname: permission-fixture\ndescription: test\nallowed-tools: [FixtureWrite]\n---\nExecute FixtureWrite once.", encoding="utf-8")
     calls = []
     tool_registry.register_tool(tool_registry.ToolDef(name="FixtureWrite", schema={"name": "FixtureWrite", "input_schema": {"type": "object", "properties": {}}},
-        func=lambda params, config: calls.append(params) or "completed", read_only=False, concurrent_safe=False, profiles=frozenset({"agri"})))
+        func=lambda params, config: calls.append(params) or "completed", read_only=False, concurrent_safe=False, profiles=frozenset({"full"})))
     session = ChatSession.__new__(ChatSession)
     session.session_id = bridge.config["_session_id"]
     session.config = bridge.config
+    session._turn_lock = threading.RLock()
     session._transport_lock = threading.RLock()
     session._cancel_event = threading.Event()
     events = []
@@ -276,8 +286,7 @@ def test_repreview_preserves_attachment_provenance_and_consumes_pending_snapshot
     assert any(source.get("attachment_id") == attachment["id"] for source in pending["sources"])
     assert pending["raw_inputs"] == ["东田灌水，用量待补充", "用量10毫米"]
     command = {"preview_id": second["preview_id"]}
-    result = json.loads(tool_registry.get_tool("AgriCommit").func(command,
-        {**bridge.config, "_tool_confirmation": {"name": "AgriCommit", "input": command}}))
+    result = json.loads(tool_registry.get_tool("AgriCommit").func(command, bridge.config))
     assert result["status"] == "saved"
     saved = json.loads(tool_registry.get_tool("AgriRead").func(
         {"action": "record", "record_id": result["record_id"]}, bridge.config))

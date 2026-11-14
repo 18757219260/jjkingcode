@@ -1,26 +1,14 @@
 from __future__ import annotations
 
-import atexit
 import base64
 import json
-import os
 from pathlib import Path
 import secrets
-import shutil
-import tempfile
 import threading
 from types import SimpleNamespace
 
 import pytest
 
-
-_TEST_HOME = Path(tempfile.mkdtemp(prefix="agri-web-tests-"))
-os.environ["HOME"] = str(_TEST_HOME)
-os.environ["USERPROFILE"] = str(_TEST_HOME)
-os.environ["JJKINGCODE_WEB_DB"] = str(_TEST_HOME / "web.db")
-os.environ["JJKINGCODE_WEB_SECRET"] = secrets.token_urlsafe(40)
-os.environ["JJKINGCODE_AGRI_DIR"] = str(_TEST_HOME / "agri")
-atexit.register(shutil.rmtree, _TEST_HOME, ignore_errors=True)
 
 from jjkingcode.web import agri_routes, api, auth, db
 from jjkingcode.tools import registry as tool_registry
@@ -44,6 +32,9 @@ def web(tmp_path, monkeypatch):
     for name in ("agri_structed",):
         (directory / name).symlink_to(root / name, target_is_directory=True)
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("JJKINGCODE_WEB_SECRET", secrets.token_urlsafe(40))
+    monkeypatch.setattr(auth, "_JWT_SECRET", None)
     monkeypatch.setenv("JJKINGCODE_AGRI_DIR", str(tmp_path / "agri"))
     monkeypatch.setenv("JJKINGCODE_WEB_DB", str(tmp_path / "web.db"))
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
@@ -55,7 +46,7 @@ def web(tmp_path, monkeypatch):
     owner = db.repo.create_user("owner", "fixture-password-hash")
     visitor = db.repo.create_user("visitor", "fixture-password-hash")
     sid = "session-" + tmp_path.name
-    config = {"model": "openai/gpt-4o-mini", "tool_profile": "agri", "log_level": "off"}
+    config = {"model": "openai/gpt-4o-mini", "tool_profile": "full", "log_level": "off"}
     session = api.ChatSession(config, owner["id"], session_id=sid)
     visitor_session = api.ChatSession(config, visitor["id"], session_id=sid + "-visitor")
     api._chat_sessions[sid] = session

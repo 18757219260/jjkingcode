@@ -4,7 +4,7 @@ This directory holds the raw Markdown used to build every system prompt
 JjKingCode sends to an LLM.  [`prompts/select.py`](select.py) loads
 and assembles these files; the higher-level assembly logic (env block,
 memory injection, conditional fragments) lives in
-[`context.py`](../context.py).
+[`common/context.py`](../common/context.py).
 
 ## Design: single base + small overlays
 
@@ -33,7 +33,6 @@ prompts/
 │   ├── openai-reasoning.md # don't narrate CoT (o1 / o3 / o4 / gpt-5-codex)
 │   └── qwen.md            # explicit "call the tool, don't ask the user" stance (Qwen function-calling guide)
 └── fragments/
-    ├── tmux.md            # appended when tmux is available
     └── plan.md            # appended when permission_mode == "plan"
 ```
 

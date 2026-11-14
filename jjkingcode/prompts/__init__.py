@@ -7,7 +7,7 @@ Design: single shared base + small family overlays.
   documented, authoritative quirk (Anthropic XML tags, Gemini 3 agentic
   framing, OpenAI reasoning models' no-narration rule).
 * ``prompts/fragments/<name>.md`` — conditionally appended at runtime
-  (tmux available, plan mode active).
+  (plan mode active).
 
 See ``prompts/README.md`` for the overlay-admission policy (must cite a
 vendor source) and line-count caps (150 for base, 20 per overlay).

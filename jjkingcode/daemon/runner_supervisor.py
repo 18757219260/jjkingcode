@@ -346,7 +346,7 @@ def start(
     log_dir = _LOG_DIR / name
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    cmd = [python, "-u", "-m", "jjkingcode.agent_runner", "--pipe", "--name", name]
+    cmd = [python, "-u", "-m", "jjkingcode.core.agent_runner", "--pipe", "--name", name]
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.PIPE,

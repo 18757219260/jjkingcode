@@ -1,8 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import * as echarts from 'echarts';
+import { echarts } from './chartEngine';
+import { SVGRenderer } from 'echarts/renderers';
 import type { ChartSpec } from '@/types/workbench';
 import { chartOption, palettes } from './chartOptions';
 import type { ChartPreferences } from './chartOptions';
+
+echarts.use(SVGRenderer);
 
 const spec: ChartSpec = { type: 'chart', chart_type: 'line', title: '离线验收样例，非实测',
   x: [1, 2, 3, 4, 5, 6], x_label: '阶段', y_label: '同一单位', series: [
@@ -22,6 +25,17 @@ function realChart() {
 }
 
 describe('real ECharts option parity', () => {
+  it.each(['line', 'bar', 'scatter'] as const)('registers the supported %s chart in the production engine', (chart_type) => {
+    const chart = realChart();
+    try {
+      chart.setOption(chartOption({ ...spec, chart_type }, preferences));
+      const option = chart.getOption() as { series: Array<{ type: string; data: unknown[] }>; dataZoom: Array<{ type: string }> };
+      expect(option.series.map((series) => series.type)).toEqual([chart_type, chart_type]);
+      expect(option.series[0].data).toHaveLength(spec.x.length);
+      expect(option.dataZoom[0].type).toBe('inside');
+      expect(chart.renderToSVGString()).toContain('<svg');
+    } finally { chart.dispose(); }
+  });
   it('normalizes exactly one y-axis and every sample value in the pinned real engine', () => {
     expect(echarts.version).toBe('5.6.0');
     const chart = realChart();

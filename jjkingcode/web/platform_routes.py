@@ -33,8 +33,6 @@ def _active_tools(config: dict) -> set[str]:
 
 def skill_catalog(config: dict) -> dict:
     profile = normalize_tool_profile(config.get("tool_profile"))
-    if profile == "agri":
-        profile = "agriculture"
     active = _active_tools(config)
     items = []
     for skill in loader.load_skills():

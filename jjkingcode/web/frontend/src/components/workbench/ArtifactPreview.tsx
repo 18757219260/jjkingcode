@@ -19,7 +19,6 @@ import { SafeHtmlFrame } from '@/components/viewers/SafeHtmlFrame';
 import { MarkdownContent } from '@/components/chat/MarkdownContent';
 
 const ChartViewer = lazy(() => import('@/components/viewers/ChartViewer').then((module) => ({ default: module.ChartViewer })));
-const MapViewer = lazy(() => import('@/components/viewers/MapViewer').then((module) => ({ default: module.MapViewer })));
 const VizViewer = lazy(() => import('@/components/viewers/VizViewer').then((module) => ({ default: module.VizViewer })));
 
 export function ArtifactPreview({ target, epoch }: { target: PreviewTab; epoch: number }) {

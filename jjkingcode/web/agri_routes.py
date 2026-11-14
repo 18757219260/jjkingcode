@@ -45,10 +45,17 @@ def _installed_skill(name: str):
 
 
 def get_backend():
-    module = _installed_skill("agri-structed")
-    for child in ("schema", "validation", "storage", "agent_tools"):
-        importlib.import_module(module.__name__ + "." + child)
-    return module
+    """获取农事领域核心模块：优先标准直接导入，回退到技能加载器路径。"""
+    try:
+        import agri_structed
+        for child in ("schema", "validation", "storage", "agent_tools"):
+            importlib.import_module("agri_structed." + child)
+        return agri_structed
+    except ImportError:
+        module = _installed_skill("agri-structed")
+        for child in ("schema", "validation", "storage", "agent_tools"):
+            importlib.import_module(module.__name__ + "." + child)
+        return module
 
 
 def register_skill_tools() -> bool:
