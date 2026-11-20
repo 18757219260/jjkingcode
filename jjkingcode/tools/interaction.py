@@ -73,7 +73,17 @@ def ask_input_interactive(prompt: str, config: dict, menu_text: str | None = Non
 
 
 def _sleeptimer(seconds: int, config: dict) -> str:
+    import math
     config = config or {}
+    if isinstance(seconds, bool):
+        return f"Error: invalid seconds value '{seconds}'; must be a positive number."
+    try:
+        sec = float(seconds)
+    except (TypeError, ValueError):
+        return f"Error: invalid seconds value '{seconds}'; must be a positive number."
+    if not math.isfinite(sec) or sec <= 0 or sec > 86400:
+        return f"Error: seconds must be between 1 and 86400 (got {seconds})."
+
     allow_timer = config.get(
         "allow_background_timers",
         not _is_in_web_turn(config),
@@ -90,7 +100,7 @@ def _sleeptimer(seconds: int, config: dict) -> str:
 
     def worker():
         import time
-        time.sleep(seconds)
+        time.sleep(sec)
         callback(
             "(System Automated Event): The timer has finished. "
             "Please wake up, perform any pending monitoring checks "

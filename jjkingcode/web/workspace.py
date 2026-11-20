@@ -1,6 +1,6 @@
 """Owned workspaces and immutable outputs for native Web Agent runs.
 
-These directories organize trusted research execution; they are not an OS sandbox.
+These directories organize trusted agent workspace execution; they are not an OS sandbox.
 Skill business data and daemon jobs are deliberately not managed here.
 """
 from __future__ import annotations

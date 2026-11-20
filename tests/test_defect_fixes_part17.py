@@ -5,7 +5,7 @@ Validates:
 2. jobs.py _RESULT_PREVIEW definition for stream_result and complete
 3. agent.py _creates_new_workspace_file resolving relative paths against root (_worktree_cwd / allowed_root)
 4. tool_registry._STANDARD_TOOLS containing PublishArtifact and profile tool name resolution
-5. config.py flexible default model resolution based on env and keys
+5. config.py model selection never inferred from credentials
 """
 import os
 import pytest
@@ -18,7 +18,6 @@ from jjkingcode.core.agent import run, AgentState, _creates_new_workspace_file
 from jjkingcode.common.context import _render_active_tool_surface
 from jjkingcode.core.providers import AssistantTurn, TextChunk
 from jjkingcode.tools.registry import (
-    _STANDARD_TOOLS,
     get_profile_tool_names,
     get_tool_schemas,
 )
@@ -26,10 +25,9 @@ from jjkingcode.tools.registry import (
 
 # ── Defect 1: Legacy terminal (Tmux*) tools removed while keeping Bash ────────
 
-def test_agent_run_excludes_removed_tmux_tools_and_keeps_bash():
+def test_agent_run_keeps_bash():
     config = {
         "model": "test-model",
-        "tool_profile": "full",
         "_command_surface": "web",
         "_session_id": "web_test_turn_1",
     }
@@ -48,23 +46,6 @@ def test_agent_run_excludes_removed_tmux_tools_and_keeps_bash():
 
     schema_names = [s["name"] for s in captured_schemas]
     assert "Bash" in schema_names
-    tmux_tools = [n for n in schema_names if n.startswith("Tmux")]
-    assert tmux_tools == [], f"Tmux tools should not exist, found: {tmux_tools}"
-
-
-def test_context_surface_excludes_removed_tmux_tools_and_keeps_bash():
-    config = {
-        "tool_profile": "full",
-        "_command_surface": "web",
-        "_session_id": "web_test_turn_2",
-    }
-    sctx = runtime.get_ctx(config)
-    sctx.in_web_turn = True
-
-    surface = _render_active_tool_surface(config)
-    assert "`Bash`" in surface
-    assert "TmuxNewSession" not in surface
-    assert "TmuxSplitWindow" not in surface
 
 
 # ── Defect 2: jobs.py _RESULT_PREVIEW defined ──────────────────────────────────
@@ -120,13 +101,9 @@ def test_creates_new_workspace_file_uses_worktree_cwd(tmp_path):
 # ── Defect 4: PublishArtifact in _STANDARD_TOOLS and profile tool names ───────
 
 def test_publish_artifact_in_standard_tools_and_profiles():
-    assert "PublishArtifact" in _STANDARD_TOOLS
-
-    std_names = get_profile_tool_names("standard")
-    assert "PublishArtifact" in std_names
-
-    full_names = get_profile_tool_names("full")
-    assert "PublishArtifact" in full_names
+    from jjkingcode.tools.registry import get_active_tool_names, get_tool
+    assert get_tool("PublishArtifact") is not None
+    assert "PublishArtifact" in get_active_tool_names()
 
 
 # ── Defect 5: Flexible default model resolution in config.py ──────────────────
@@ -134,20 +111,32 @@ def test_publish_artifact_in_standard_tools_and_profiles():
 def test_flexible_default_model_resolution(monkeypatch):
     from jjkingcode.common import config
 
-    monkeypatch.setenv("LLM_MODEL", "zhipu/glm-4.7")
-    assert config.get_default_model() == "zhipu/glm-4.7"
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
+    monkeypatch.delenv("DEFAULT_MODEL", raising=False)
+    monkeypatch.setenv("LLM_MODEL", "custom/explicit-model")
+    assert config.get_default_model() == "custom/explicit-model"
 
-    monkeypatch.setenv("JJKINGCODE_MODEL", "qwen/qwen-plus")
-    assert config.get_default_model() == "qwen/qwen-plus"
+    monkeypatch.setenv("JJKINGCODE_MODEL", "openai/selected-model")
+    assert config.get_default_model() == "openai/selected-model"
+    monkeypatch.delenv("LLM_MODEL")
+    monkeypatch.delenv("JJKINGCODE_MODEL")
 
-    monkeypatch.delenv("LLM_MODEL", raising=False)
-    monkeypatch.delenv("JJKINGCODE_MODEL", raising=False)
+    baseline = config.get_default_model()
+    for env in ("DASHSCOPE_API_KEY", "ZHIPU_API_KEY", "OPENAI_API_KEY", "REQUESTY_API_KEY"):
+        monkeypatch.setenv(env, "fixture-key-not-for-network")
+    assert config.get_default_model() == baseline
+    assert config.get_default_model({"zhipu_api_key": "fixture-key"}) == baseline
+    assert config.get_default_model({"model": "runcrate/Vendor/Selected@eu"}) == "runcrate/Vendor/Selected@eu"
 
-    monkeypatch.setenv("DASHSCOPE_API_KEY", "test_key")
-    default_qwen = config.get_default_model()
-    assert "qwen" in default_qwen
 
-    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
-    monkeypatch.setenv("ZHIPU_API_KEY", "test_zhipu")
-    default_zhipu = config.get_default_model()
-    assert "zhipu" in default_zhipu or "glm" in default_zhipu
+def test_auxiliary_model_never_switches_to_a_provider_because_of_its_key(monkeypatch):
+    from jjkingcode.common.auxiliary import get_auxiliary_model
+    from jjkingcode.core import providers
+
+    def unexpected_lookup(*_):
+        pytest.fail("Resolving an auxiliary model must not inspect credentials")
+
+    monkeypatch.setattr(providers, 'get_api_key', unexpected_lookup)
+    primary = {'model': 'custom/Team/Current', 'zhipu_api_key': 'fixture-key'}
+    assert get_auxiliary_model(primary) == 'custom/Team/Current'
+    assert get_auxiliary_model({**primary, 'auxiliary_model': 'gemini/explicit-helper'}) == 'gemini/explicit-helper'

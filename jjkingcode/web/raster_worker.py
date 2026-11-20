@@ -109,6 +109,51 @@ def _palette(values, name):
     return channels
 
 
+def _fixed_tile(dataset, rendering, grid):
+    """Map tile centers to source pixels, then read the same raw masks as Read."""
+    import numpy as np
+    from rasterio.windows import Window
+    from rasterio.warp import transform
+    from jjkingcode.common.raster_display import calibrate, continuous_rgb, display_inputs, read_raw_band, rgba_with_mask
+    from jjkingcode.web.viz_protocol import FixedRasterDisplay
+
+    style = FixedRasterDisplay.model_validate(rendering).model_dump(exclude_none=True)
+    bands = style["bands"]
+    if max(bands) > dataset.count:
+        raise ValueError("display band exceeds file band count")
+    rows, cols = np.indices((256, 256), dtype=np.float64)
+    x, y = grid * (cols.ravel() + 0.5, rows.ravel() + 0.5)
+    if dataset.crs.to_epsg() != 3857:
+        x, y = transform("EPSG:3857", dataset.crs, x.tolist(), y.tolist())
+    px, py = ~dataset.transform * (np.asarray(x), np.asarray(y))
+    indexes = np.flatnonzero(np.isfinite(px) & np.isfinite(py) & (px >= 0) & (py >= 0)
+                             & (px < dataset.width) & (py < dataset.height))
+    columns, lines = px[indexes].astype(int), py[indexes].astype(int)
+    chunks = ((dataset.width + 127) // 128) * (lines // 128) + columns // 128
+    order = np.argsort(chunks, kind="stable")
+    boundaries = np.flatnonzero(np.diff(chunks[order])) + 1
+    starts = np.split(order, boundaries) if indexes.size else []
+    if len(starts) > 512:
+        raise RasterFailure("当前瓦片跨越过多源像元窗口；请放大地图或预先导出预览影像", "raster_tile_budget", 422)
+    windows = []
+    for group in starts:
+        gx, gy = columns[group], lines[group]
+        left, top = int(gx.min()), int(gy.min())
+        window = Window(left, top, int(gx.max()) - left + 1, int(gy.max()) - top + 1)
+        windows.append((indexes[group], gx - left, gy - top, window))
+
+    def sample(index, *, ignore_alpha=False):
+        target = np.full(256 * 256, np.nan, dtype=np.float64)
+        for positions, gx, gy, window in windows:
+            raw = read_raw_band(dataset, index, window=window, ignore_alpha=ignore_alpha)
+            target[positions] = raw[gy, gx]
+        return target.reshape((256, 256))
+
+    raw, valid, alpha, _, _ = display_inputs(dataset, bands, sample, mask=style.get("mask"))
+    data, _ = calibrate(dataset, bands, raw, valid, calibration=style["calibration"])
+    return _png(rgba_with_mask(continuous_rgb(data, style["range"], style["gamma"]), alpha, valid))
+
+
 def _tile(path: Path, rasterio, request):
     import numpy as np
     from rasterio.enums import Resampling
@@ -118,7 +163,7 @@ def _tile(path: Path, rasterio, request):
     if type(z) is not int or type(x) is not int or type(y) is not int or not 0 <= z <= 22 or not 0 <= x < 2 ** z or not 0 <= y < 2 ** z:
         raise RasterFailure("瓦片坐标超出XYZ范围", "invalid_raster_tile", 400)
     rendering = request["rendering"]
-    if not isinstance(rendering, dict) or rendering.get("mode") not in {"singleband", "rgb"}:
+    if not isinstance(rendering, dict) or rendering.get("mode") not in {"singleband", "rgb", "fixed"}:
         raise RasterFailure("栅格渲染参数无效", "invalid_raster_render", 400)
     with rasterio.open(path, "r", sharing=False) as dataset:
         _validate_dataset(dataset)
@@ -129,6 +174,12 @@ def _tile(path: Path, rasterio, request):
         west, east = -world + x * span, -world + (x + 1) * span
         north, south = world - y * span, world - (y + 1) * span
         target_transform = from_bounds(west, south, east, north, 256, 256)
+        if rendering["mode"] == "fixed":
+            try:
+                return _fixed_tile(dataset, rendering, target_transform)
+            except ValueError as exc:
+                raise RasterFailure("固定显示方案无效或不适用于此栅格", "invalid_raster_render", 422) from exc
+
         def band_values(number):
             if type(number) is not int or not 1 <= number <= dataset.count:
                 raise RasterFailure("栅格波段编号无效", "invalid_raster_render", 400)

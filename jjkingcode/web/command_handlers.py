@@ -37,8 +37,7 @@ def command_context(_args: str, ctx: CommandContext):
     system = (estimate(pick_base_prompt(provider, model))
               + estimate(context._render_env_block(ctx.config))
               + estimate(context._render_commands_block(ctx.config)))
-    tools = estimate(json.dumps(get_tool_schemas(ctx.config.get("tool_profile", "standard"),
-                                                ctx.config.get("disabled_tools") or ())))
+    tools = estimate(json.dumps(get_tool_schemas(disabled_tools=ctx.config.get("disabled_tools") or ())))
     skills = estimate("\n".join(f"{skill.name}: {skill.description} {' '.join(skill.triggers or [])}"
                                 for skill in load_skills()))
     categories = [("System prompt", system), ("System tools", tools),

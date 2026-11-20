@@ -9,7 +9,7 @@ import pytest
 
 from jjkingcode.core import runtime
 from jjkingcode.tools import interaction
-from jjkingcode.tools import files
+from jjkingcode.tools import file
 from jjkingcode.tools import web
 from jjkingcode.tools import browser
 
@@ -66,7 +66,7 @@ def test_files_maybe_redirect_respects_config_context_window(monkeypatch):
     # Provide text > 8000 chars to reach get_context_limit
     sample_text = "田块农事记录内容。" * 1000
 
-    files._maybe_redirect_to_summarize(sample_text, "records.txt", cfg)
+    file._maybe_redirect_to_summarize(sample_text, "records.txt", cfg)
 
     assert len(captured_config) == 1, "get_context_limit must be called"
     assert captured_config[0] is cfg, "config must be forwarded to get_context_limit"
@@ -81,14 +81,14 @@ def test_summarize_large_file_respects_config_context_window(tmp_path, monkeypat
         return 16000
 
     monkeypatch.setattr("jjkingcode.core.compaction.get_context_limit", mock_get_context_limit)
-    monkeypatch.setattr(files, "_plan_chunks", lambda content, model_ctx: ["chunk1"])
-    monkeypatch.setattr(files, "_summarize_chunk_via_llm", lambda *a, **k: "chunk summary")
+    monkeypatch.setattr(file, "_plan_chunks", lambda content, model_ctx: ["chunk1"])
+    monkeypatch.setattr(file, "_summarize_chunk_via_llm", lambda *a, **k: "chunk summary")
 
     test_file = tmp_path / "large_note.txt"
     test_file.write_text("大量农事记录数据" * 500, encoding="utf-8")
 
     cfg = {"model": "custom/agri-llm", "context_window": 16000}
-    files._summarize_large_file({"file_path": str(test_file)}, cfg)
+    file._summarize_large_file({"file_path": str(test_file)}, cfg)
 
     assert len(captured_config) == 1, "get_context_limit must be called"
     assert captured_config[0] is cfg, "config must be forwarded to get_context_limit"

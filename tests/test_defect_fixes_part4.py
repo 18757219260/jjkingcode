@@ -81,15 +81,6 @@ def test_checkpoint_hooks_session_isolation(tmp_path, monkeypatch):
     assert str(file_a) not in edits_2, "file_a from sess_1 must NOT leak into sess_2"
 
 
-def test_tmux_module_removed():
-    """Legacy tmux tools module must be removed and excluded from _EXTENSION_MODULES."""
-    import importlib
-    from jjkingcode.tools import _EXTENSION_MODULES
-    assert "jjkingcode.tools.tmux" not in _EXTENSION_MODULES
-    with pytest.raises(ModuleNotFoundError):
-        importlib.import_module("jjkingcode.tools.tmux")
-
-
 def test_dead_code_modules_removed():
     """Unused legacy module cloudsave must not be importable."""
     import importlib

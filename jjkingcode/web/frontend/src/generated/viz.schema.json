@@ -77,6 +77,70 @@
       "title": "ChartViz",
       "type": "object"
     },
+    "FixedRasterDisplay": {
+      "additionalProperties": false,
+      "description": "Resolved display recipe, reusable across tiles and the Read thumbnail.",
+      "properties": {
+        "bands": {
+          "items": {
+            "maximum": 64,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "title": "Bands",
+          "type": "array"
+        },
+        "calibration": {
+          "default": "metadata",
+          "enum": [
+            "metadata",
+            "none"
+          ],
+          "title": "Calibration",
+          "type": "string"
+        },
+        "gamma": {
+          "default": 1.0,
+          "exclusiveMinimum": 0,
+          "title": "Gamma",
+          "type": "number"
+        },
+        "mask": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RawQualityMask"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "mode": {
+          "const": "fixed",
+          "title": "Mode",
+          "type": "string"
+        },
+        "range": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "title": "Range",
+          "type": "array"
+        }
+      },
+      "required": [
+        "mode",
+        "bands",
+        "range"
+      ],
+      "title": "FixedRasterDisplay",
+      "type": "object"
+    },
     "FrozenVizFile": {
       "additionalProperties": false,
       "properties": {
@@ -353,6 +417,9 @@
             },
             {
               "$ref": "#/$defs/RgbBands"
+            },
+            {
+              "$ref": "#/$defs/FixedRasterDisplay"
             }
           ],
           "title": "Rendering"
@@ -420,6 +487,32 @@
         "payload"
       ],
       "title": "RasterViz",
+      "type": "object"
+    },
+    "RawQualityMask": {
+      "additionalProperties": false,
+      "properties": {
+        "band": {
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Band",
+          "type": "integer"
+        },
+        "valid_values": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 256,
+          "minItems": 1,
+          "title": "Valid Values",
+          "type": "array"
+        }
+      },
+      "required": [
+        "band",
+        "valid_values"
+      ],
+      "title": "RawQualityMask",
       "type": "object"
     },
     "RgbBands": {

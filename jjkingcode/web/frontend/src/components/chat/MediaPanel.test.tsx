@@ -19,6 +19,10 @@ function response(info: AttachmentInfo): Response {
   return { ok: true, status: 200, json: async () => ({ attachment: info }),
     headers: new Headers({ 'Content-Type': 'application/json' }) } as Response;
 }
+const recording = { selected: 'dashscope', backends: [{ id: 'dashscope', label: '阿里云测试服务', cloud: true, ready: true }] };
+function recordingOptions() {
+  return { ok: true, status: 200, json: async () => ({ recording }), headers: new Headers({ 'Content-Type': 'application/json' }) } as Response;
+}
 beforeEach(() => {
   useChatStore.getState().bindUser(null); useChatStore.getState().bindUser(1);
   useChatStore.setState({ activeSessionId: 's', sessions: { s: emptySession() } });
@@ -41,25 +45,28 @@ describe('media consent UI parity', () => {
   for (const kind of ['audio', 'image'] as const) {
     it(`requires explicit ${kind} cloud consent and cancellation makes no request`, async () => {
       const info = seed(kind);
-      vi.mocked(fetch).mockResolvedValue(response({ ...info, text: 'recognized text',
-        status: kind === 'audio' ? 'transcribed_unreviewed' : 'vision_unreviewed', metadata: { review_required: true } }));
+      const target = 'openai/vision-fixture @ https://example.invalid/v1';
+      const seenPosts = () => vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'POST');
+      vi.mocked(fetch).mockImplementation(async (_url, options) => options?.method === 'POST'
+        ? response({ ...info, text: 'recognized text', status: kind === 'audio' ? 'transcribed_unreviewed' : 'vision_unreviewed', metadata: { review_required: true } })
+        : kind === 'audio' ? recordingOptions() : { ok: true, status: 200, json: async () => ({ target }), headers: new Headers({ 'Content-Type': 'application/json' }) } as Response);
       render(<MediaPanel />);
-      const button = screen.getByRole('button', { name: kind === 'audio' ? '云端语音转写' : '云端图片识别' });
+      const button = screen.getByRole('button', { name: kind === 'audio' ? '录音转写' : '备用模型识图' });
       fireEvent.click(button);
-      expect(screen.getByRole('alertdialog').textContent).toContain(kind === 'audio' ? '阿里云' : '智谱');
+      expect((await screen.findByRole('alertdialog')).textContent).toContain(kind === 'audio' ? '阿里云' : target);
       fireEvent.click(screen.getByRole('button', { name: '取消' }));
-      expect(fetch).not.toHaveBeenCalled();
+      expect(seenPosts()).toHaveLength(0);
       expect(button.hasAttribute('disabled')).toBe(false);
       fireEvent.click(button);
-      fireEvent.click(screen.getByRole('button', { name: '同意并识别' }));
+      fireEvent.click(await screen.findByRole('button', { name: '同意并识别' }));
       await waitFor(() => expect(screen.getByLabelText(`${info.filename}校对文本`)).toHaveProperty('value', 'recognized text'));
-      expect(fetch).toHaveBeenCalledTimes(1);
-      expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body)).cloud_consent).toBe(true);
+      expect(seenPosts()).toHaveLength(1);
+      expect(JSON.parse(String(seenPosts()[0][1]?.body))).toEqual({ cloud_consent: true, ...(kind === 'image' ? { vision_target: target } : { backend: 'dashscope' }) });
       expect(useMediaStore.getState().sessions.s.selected).toEqual({});
       expect(screen.getByRole('button', { name: '引用到聊天' }).hasAttribute('disabled')).toBe(true);
       fireEvent.click(screen.getByRole('button', { name: '撤销本次识别填入' }));
       expect(screen.getByLabelText(`${info.filename}校对文本`)).toHaveProperty('value', '');
-      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(seenPosts()).toHaveLength(1);
       expect(useMediaStore.getState().sessions.s.attachments[0].text).toBe('recognized text');
     });
   }
@@ -75,13 +82,34 @@ describe('media consent UI parity', () => {
   });
   it('retains a manual editor, error, and enabled retry button on cloud failure', async () => {
     seed('audio');
-    vi.mocked(fetch).mockRejectedValue(new Error('云端不可用'));
+    vi.mocked(fetch).mockResolvedValueOnce(recordingOptions()).mockRejectedValue(new Error('云端不可用'));
     render(<MediaPanel />);
-    fireEvent.click(screen.getByRole('button', { name: '云端语音转写' }));
-    fireEvent.click(screen.getByRole('button', { name: '同意并识别' }));
+    fireEvent.click(screen.getByRole('button', { name: '录音转写' }));
+    fireEvent.click(await screen.findByRole('button', { name: '同意并识别' }));
     await screen.findByText('云端不可用');
     expect(screen.getByLabelText('fixture.wav校对文本')).toHaveProperty('value', '');
-    expect(screen.getByRole('button', { name: '云端语音转写' }).hasAttribute('disabled')).toBe(false);
+    expect(screen.getByRole('button', { name: '录音转写' }).hasAttribute('disabled')).toBe(false);
     expect(useMediaStore.getState().sessions.s.attachments).toHaveLength(1);
+  });
+  it('offers local Whisper fallback when active live speech engine does not support files', async () => {
+    const info = seed('audio');
+    vi.mocked(fetch).mockImplementation(async (_url, options) => {
+      if (options?.method === 'POST') {
+        return response({ ...info, text: '本地转写结果', status: 'transcribed_unreviewed', metadata: { review_required: true } });
+      }
+      return {
+        ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
+        json: async () => ({
+          selected: 'gemini_live',
+          backends: [{ id: 'gemini_live', label: 'Google Gemini Live', cloud: true, ready: true, supports_file: false }],
+          recording: { selected: null, backends: [] },
+        }),
+      } as Response;
+    });
+    render(<MediaPanel />);
+    fireEvent.click(screen.getByRole('button', { name: '录音转写' }));
+    const fallback = await screen.findByRole('button', { name: '用本地 Whisper 转写' });
+    fireEvent.click(fallback);
+    await waitFor(() => expect(screen.getByLabelText('fixture.wav校对文本')).toHaveProperty('value', '本地转写结果'));
   });
 });

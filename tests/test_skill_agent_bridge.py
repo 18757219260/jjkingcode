@@ -27,6 +27,7 @@ def bridge(tmp_path, monkeypatch):
     monkeypatch.setenv("JJKINGCODE_AGRI_DIR", str(tmp_path / "records"))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(tool_registry, "_registry", dict(tool_registry._registry))
+    skill_tools._register()
     assert agri_routes.register_skill_tools()
     config = {"model": "openai/gpt-4o-mini", "context_window": 32768, "max_tokens": 1024,
               "log_level": "off", "permission_mode": "accept-all", "tool_profile": "full",
@@ -232,20 +233,30 @@ def test_normal_agent_invokes_real_skill_then_uses_host_permission_for_commit(br
     assert "Skill" in seen[0]
 
 
-def test_web_nested_skill_permission_reuses_bound_approval_without_losing_events(bridge, monkeypatch):
+def test_web_nested_skill_permission_reuses_bound_approval_without_losing_events(bridge, monkeypatch, request):
     from jjkingcode.web.api import ChatSession
+    from jjkingcode.web import db
+    monkeypatch.setenv("JJKINGCODE_WEB_DB", str(bridge.path / "web.db"))
+    monkeypatch.setattr(db, "_engine", None)
+    monkeypatch.setattr(db, "_SessionLocal", None)
+    db.init_db(bridge.path / "web.db")
+    with db.session_scope() as store:
+        store.add(db.User(id=7, username="owner", password_hash="test-only"))
     directory = bridge.home / ".jjkingcode/skills/permission-fixture"
     directory.mkdir()
     (directory / "SKILL.md").write_text("---\nname: permission-fixture\ndescription: test\nallowed-tools: [FixtureWrite]\n---\nExecute FixtureWrite once.", encoding="utf-8")
     calls = []
     tool_registry.register_tool(tool_registry.ToolDef(name="FixtureWrite", schema={"name": "FixtureWrite", "input_schema": {"type": "object", "properties": {}}},
-        func=lambda params, config: calls.append(params) or "completed", read_only=False, concurrent_safe=False, profiles=frozenset({"full"})))
-    session = ChatSession.__new__(ChatSession)
-    session.session_id = bridge.config["_session_id"]
-    session.config = bridge.config
-    session._turn_lock = threading.RLock()
-    session._transport_lock = threading.RLock()
-    session._cancel_event = threading.Event()
+        func=lambda params, config: calls.append(params) or "completed", read_only=False, concurrent_safe=False))
+    session = ChatSession(bridge.config, user_id=7, session_id=bridge.config["_session_id"])
+    session._active_run = session._workspace.begin(7, session.session_id, "nested skill approval", kind="agent")
+    session._workspace.configure(session.config, session._active_run)
+    session._busy.set()
+    def cleanup():
+        session._busy.clear()
+        runtime.get_ctx(session.config).on_nested_event = None
+        db._engine.dispose()
+    request.addfinalizer(cleanup)
     events = []
     def broadcast(event):
         events.append(event)
@@ -261,7 +272,7 @@ def test_web_nested_skill_permission_reuses_bound_approval_without_losing_events
         else:
             yield turn("完成")
     monkeypatch.setattr(agent, "stream", stream)
-    result = skill_tools._skill_tool({"name": "permission-fixture"}, {**bridge.config, "permission_mode": "auto"})
+    result = skill_tools._skill_tool({"name": "permission-fixture"}, {**session.config, "permission_mode": "auto"})
     assert result == "完成" and calls == [{}]
     assert [event.type for event in events] == ["permission_request", "permission_response", "tool_start", "tool_end"]
 

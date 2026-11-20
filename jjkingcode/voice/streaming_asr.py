@@ -19,7 +19,7 @@ MAX_SEGMENTS = 1024
 MAX_TEXT_CHARS = 32768
 
 ERROR_MESSAGES = {
-    "not_configured": "请先在连接设置配置 Qwen 语音识别密钥。",
+    "not_configured": "请先选择实时语音后端并完成该连接配置。",
     "not_supported": "服务端未安装实时语音识别依赖，请使用已支持的录音附件流程。",
     "quota_exceeded": "实时语音连接已达上限，请停止其他录入后再试。",
     "invalid_audio": "音频格式或输入速率不符合 16kHz 单声道 PCM16 要求，已停止识别。",

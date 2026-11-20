@@ -60,6 +60,7 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 1050000,
         "max_completion_tokens": 128000,
         "models": [
+            "gpt-6.2-astra", "gpt-6.2-sol",
             "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna",
             "o3", "o3-mini", "o1", "o1-mini", "o4-mini",
             "gpt-4.5-preview", "gpt-4o", "gpt-4o-mini", "gpt-4-turbo",
@@ -84,7 +85,8 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://api.moonshot.cn/v1",
         "context_limit": 1048576,
         "models": [
-            "kimi-k3.1-pro", "kimi-k3", "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5",
+            "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3",
+            "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5",
             "kimi-latest", "moonshot-v1-auto",
             "moonshot-v1-128k", "moonshot-v1-32k", "moonshot-v1-8k",
         ],
@@ -95,7 +97,9 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "context_limit": 1000000,
         "models": [
-            "qwen4-max-preview", "qwen-plus", "qwen3.8-flash", "qwen-flash",
+            "qwen4-max", "qwen3.8-max", "qwen3.8-flash",
+            "qwen3.5-plus", "qwen3.5-flash", "qwen3-vl-plus",
+            "qwen4-max-preview", "qwen-plus", "qwen-flash",
             "qwen-turbo", "qwen-max", "qwen-long",
             "qwen2.5-72b-instruct", "qwen2.5-32b-instruct", "qwen2.5-14b-instruct",
             "qwen2.5-coder-32b-instruct", "qwen2.5-coder-7b-instruct",
@@ -106,12 +110,10 @@ PROVIDERS: dict[str, dict] = {
         "type":       "openai",
         "api_key_env": "ZHIPU_API_KEY",
         "base_url":   "https://open.bigmodel.cn/api/paas/v4/",
-        "context_limit": 1048576,
+        "context_limit": 32768,  # Unlisted models use the same conservative fallback as an unknown gateway.
         "models": [
-            "glm-4.7-flash", "glm-4.7", "glm-5.3", "glm-5.2", "glm-5.1", "glm-5", "glm-5-turbo",
-            "glm-4.7-flashx", "glm-z1-preview", "glm-z1-flash",
-            "glm-4-long", "glm-4-plus", "glm-4", "glm-4-flash", "glm-4-air",
-            "glm-4v-plus", "glm-4v-flash", "codegeex-4",
+            "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx",
+            "glm-5v-turbo", "glm-4.6v", "glm-4.6v-flash",
         ],
     },
     "deepseek": {
@@ -139,19 +141,23 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 1048576,
         "max_completion_tokens": 16384,
         "models": [
-            "deepseek/deepseek-flash",
+            "deepseek/deepseek-v4.1-flash",
             "deepseek/deepseek-v4-pro",
             "deepseek/deepseek-v4-flash",
             "deepseek/deepseek-chat",
-            "anthropic/claude-3-7-sonnet",
-            "anthropic/claude-sonnet-4-6",
+            "anthropic/claude-sonnet-4.6",
+            "anthropic/claude-opus-4.6",
             "openai/gpt-6-astra",
+            "openai/gpt-6.1-sol",
             "openai/gpt-4o",
+            "google/gemini-4-hydrogen",
             "google/gemini-2.5-pro",
+            "google/gemini-2.5-flash",
             "google/gemini-3.8-flash",
             "qwen/qwen4-max",
+            "qwen/qwen3.8-flash",
             "meta-llama/llama-3.3-70b-instruct",
-            "mistralai/mistral-large-latest",
+            "mistralai/mistral-large-4-0",
         ],
     },
     "requesty": {
@@ -169,10 +175,11 @@ PROVIDERS: dict[str, dict] = {
     "minimax": {
         "type":       "openai",
         "api_key_env": "MINIMAX_API_KEY",
-        "base_url":   "https://api.minimaxi.chat/v1",
+        "base_url":   "https://api.minimax.cn/v1",
         "context_limit": 4194304,
         "models": [
-            "MiniMax-Text-01", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-VL-01",
+            "MiniMax-M3.1-Flash", "MiniMax-M3",
+            "MiniMax-Text-01", "MiniMax-VL-01",
             "abab6.5s-chat", "abab6.5-chat",
             "abab5.5s-chat", "abab5.5-chat",
         ],
@@ -184,6 +191,7 @@ PROVIDERS: dict[str, dict] = {
         "api_key":    "ollama",
         "context_limit": 128000,
         "models": [
+            "gemma4:e4b", "qwen3-vl", "llama3.2-vision",
             "llama3.3", "llama3.2", "phi4", "mistral", "mixtral",
             "qwen2.5-coder", "deepseek-r1", "gemma3",
         ],
@@ -311,11 +319,6 @@ COSTS = {
     "deepseek-v4-flash":        (0.27,  1.1),
     "deepseek-v4-pro":          (0.55,  2.19),
     "glm-5.3":                  (1.0,   1.0),
-    "glm-4.7":                  (0.7,   0.7),
-    "glm-4-plus":               (0.7,   0.7),
-    "glm-4.7-flash":            (0.0,   0.0),
-    "glm-4.7-flashx":           (0.0,   0.0),
-    "glm-4-flash":              (0.0,   0.0),
     "MiniMax-Text-01":          (0.7,   2.1),
     "MiniMax-M3.1-Flash":       (0.1,   0.1),
     "abab6.5s-chat":            (0.1,   0.1),
@@ -511,8 +514,6 @@ _MODEL_OUTPUT_LIMITS: dict[str, int] = {
     # Qwen & Zhipu & Kimi & MiniMax
     "qwen4-max-preview":   131072,
     "glm-5.3":             131072,
-    "glm-4.7-flash":       131072,
-    "glm-4.7":             131072,
     "kimi-k3.1-pro":       131072,
     "MiniMax-Text-01":     245760,
 }
@@ -575,15 +576,9 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "codellama":                   16384,
     # Llava (vision)
     "llava":                       4096,
-    # Zhipu GLM
+    # Current GLM entries only; unlisted routes can declare model_limits.
     "glm-5.3":                     1048576,
     "glm-5":                       1048576,
-    "glm-4.7-flash":               200000,
-    "glm-4.7-flashx":              200000,
-    "glm-4.7":                     200000,
-    "glm-4-long":                  1048576,
-    "glm-4-plus":                  128000,
-    "glm-4":                       128000,
     # Kimi
     "kimi-k3.1-pro":               1048576,
     "kimi-k3":                     1048576,
@@ -1132,7 +1127,24 @@ def messages_to_anthropic(messages: list) -> list:
         role = m["role"]
 
         if role == "user":
-            result.append({"role": "user", "content": m["content"]})
+            images = m.get("images")
+            if images:
+                blocks = [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": img_b64,
+                        },
+                    }
+                    for img_b64 in images
+                ]
+                if m.get("content"):
+                    blocks.append({"type": "text", "text": m["content"]})
+                result.append({"role": "user", "content": blocks})
+            else:
+                result.append({"role": "user", "content": m["content"]})
             i += 1
 
         elif role == "assistant":
@@ -2219,6 +2231,18 @@ def stream_litellm(
     yield AssistantTurn(text, tool_calls, max(0, in_tok - cache_read_tok), out_tok, cache_read_tok)
 
 
+def provider_endpoint(provider: str, config: dict) -> str:
+    """Effective transport route, shared with capability lookup."""
+    default = PROVIDERS.get(provider, {}).get("base_url", "")
+    if provider == "custom":
+        return config.get("custom_base_url") or os.environ.get("CUSTOM_BASE_URL", "")
+    if provider == "anthropic":
+        return config.get("anthropic_endpoint") or "https://api.anthropic.com"
+    if provider == "ollama":
+        return os.environ.get("OLLAMA_BASE_URL") or config.get("ollama_base_url") or default
+    return default
+
+
 def stream(
     model: str,
     system: str,
@@ -2260,13 +2284,7 @@ def stream(
     session_id    = config.get("_session_id", "default")
     if provider_name in ('requesty', 'runcrate') and not api_key:
         raise ProviderConfigurationError('请先配置所选网关的 API Key')
-    endpoint = prov.get('base_url') or ''
-    if provider_name == 'custom':
-        endpoint = config.get('custom_base_url') or os.environ.get('CUSTOM_BASE_URL', '')
-    elif provider_name == 'anthropic':
-        endpoint = config.get('anthropic_endpoint') or 'https://api.anthropic.com'
-    elif provider_name == 'ollama':
-        endpoint = os.environ.get('OLLAMA_BASE_URL') or config.get('ollama_base_url') or endpoint
+    endpoint = provider_endpoint(provider_name, config)
     if provider_name == 'custom' and not endpoint:
         raise ProviderConfigurationError('custom provider requires a base_url')
 
@@ -2290,27 +2308,10 @@ def stream(
         # exactly the form litellm.completion expects.
         inner = stream_litellm(api_key, model_name, system, messages, tool_schemas, config)
     elif prov["type"] == "ollama":
-        import os as _os
-        base_url = (
-            _os.environ.get("OLLAMA_BASE_URL")
-            or config.get("ollama_base_url")
-            or prov.get("base_url", "http://localhost:11434")
-        )
-        inner = stream_ollama(base_url, model_name, system, messages, tool_schemas, config)
+        inner = stream_ollama(endpoint, model_name, system, messages, tool_schemas, config)
     else:
-        import os as _os
-        if provider_name == "custom":
-            base_url = (config.get("custom_base_url")
-                        or _os.environ.get("CUSTOM_BASE_URL", ""))
-            if not base_url:
-                raise ValueError(
-                    "custom provider requires a base_url. "
-                    "Set CUSTOM_BASE_URL env var or run: /config custom_base_url=http://..."
-                )
-        else:
-            base_url = prov.get("base_url", "https://api.openai.com/v1")
         inner = stream_openai_compat(
-            api_key, base_url, model_name, system, messages, tool_schemas, config
+            api_key, endpoint or "https://api.openai.com/v1", model_name, system, messages, tool_schemas, config
         )
 
     # ── Yield with failure tracking ────────────────────────────────────────

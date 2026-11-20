@@ -54,6 +54,15 @@ tests
 !/tests/
 /tests/*
 !/tests/test_permission_denial_reasons.py
+!/tests/test_ui16_review.py
+!/tests/test_ui16_completion.py
+!/tests/test_trace_unit.py
+!/tests/test_trajectory_and_approval.py
+!/tests/test_run_output_readback.py
+!/tests/test_image_routing.py
+!/tests/test_speech_backends.py
+!/tests/test_agri_auxiliary_tools.py
+!/tests/test_speech_adapters_and_hotwords.py
 # ==========================================
 # 6. 本地实验与个人研究笔记（按需保留）
 # ==========================================
@@ -63,3 +72,6 @@ plot/
 uv.lock
 *.lock
 课题.md
+rea_antigravity
+geo_data/
+MULTIMODAL_AND_SPEECH_API_REFERENCE.md

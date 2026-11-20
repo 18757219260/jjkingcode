@@ -1,25 +1,34 @@
 """Shared Web session configuration policy, independent of runtime and transport."""
 from __future__ import annotations
 
+SPEECH_CONFIG_KEYS = frozenset({
+    'speech_backend', 'speech_keyterm_packs', 'speech_custom_keyterms',
+    'speech_send_custom_keyterms_to_cloud', 'speech_reuse_llm_keys',
+    'speech_cloud_consent_target',
+    'speech_recording_backend', 'speech_live_backend',
+})
+
 BUDGET_CONFIG_KEYS = frozenset({
     'session_token_budget', 'session_cost_budget', 'max_model_requests_per_run',
     'model_pricing', 'model_limits',
 })
-SAFE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | frozenset({
+SAFE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SPEECH_CONFIG_KEYS | frozenset({
     'model', 'permission_mode', 'max_tokens', 'verbose', 'thinking',
     'thinking_budget', 'max_tool_output', 'max_agent_depth',
-    'shell_policy', 'log_level', 'tool_profile', 'optional_features', 'input_suggest',
-    'ollama_base_url', 'always_allow',
+    'shell_policy', 'log_level', 'optional_features', 'input_suggest',
+    'ollama_base_url', 'always_allow', 'image_vision_model', 'custom_image_input',
+    'custom_vision_declaration',
 })
 SECRET_KEYS = frozenset({
     'anthropic_api_key', 'openai_api_key', 'gemini_api_key',
     'kimi_api_key', 'qwen_api_key', 'zhipu_api_key', 'dashscope_api_key',
     'deepseek_api_key', 'minimax_api_key', 'custom_api_key', 'requesty_api_key', 'runcrate_api_key',
 })
-WRITABLE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SECRET_KEYS | frozenset({
+WRITABLE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SPEECH_CONFIG_KEYS | SECRET_KEYS | frozenset({
     'model', 'permission_mode', 'verbose', 'thinking',
-    'thinking_budget', 'max_tokens', 'tool_profile', 'optional_features', 'input_suggest',
-    'custom_base_url', 'ollama_base_url',
+    'thinking_budget', 'max_tokens', 'optional_features', 'input_suggest',
+    'custom_base_url', 'ollama_base_url', 'image_vision_model', 'custom_image_input',
+    'custom_vision_declaration',
 })
 API_KEY_CONFIG_MAP = {
     'anthropic': 'anthropic_api_key',

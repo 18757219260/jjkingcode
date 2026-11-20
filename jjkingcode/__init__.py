@@ -17,7 +17,7 @@ def _read_version() -> str:
         pass
     try:
         from importlib.metadata import version
-        return version("agri-sturctred-note")
+        return version("agri-structured-note")
     except Exception:
         return "0.0.0"
 

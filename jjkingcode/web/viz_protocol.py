@@ -130,10 +130,33 @@ class RgbBands(PublicModel):
         return value
 
 
+class RawQualityMask(PublicModel):
+    band: Annotated[int, Field(strict=True, ge=1, le=64)]
+    valid_values: list[Finite] = Field(min_length=1, max_length=256)
+
+
+class FixedRasterDisplay(PublicModel):
+    """Resolved display recipe, reusable across tiles and the Read thumbnail."""
+    mode: Literal["fixed"]
+    bands: list[Annotated[int, Field(strict=True, ge=1, le=64)]] = Field(min_length=1, max_length=3)
+    range: list[Finite] = Field(min_length=2, max_length=2)
+    gamma: Annotated[Finite, Field(gt=0)] = 1.0
+    calibration: Literal["metadata", "none"] = "metadata"
+    mask: RawQualityMask | None = None
+
+    @model_validator(mode="after")
+    def valid_display(self):
+        if len(self.bands) not in (1, 3) or len(set(self.bands)) != len(self.bands):
+            raise ValueError("fixed display needs one gray band or three distinct RGB bands")
+        if self.range[0] >= self.range[1]:
+            raise ValueError("range must be finite and strictly increasing")
+        return self
+
+
 class RasterLayer(LayerBase):
     type: Literal["raster"]
     source: FileSource
-    rendering: Annotated[SingleBand | RgbBands, Field(discriminator="mode")]
+    rendering: Annotated[SingleBand | RgbBands | FixedRasterDisplay, Field(discriminator="mode")]
 
 
 class XyzLayer(LayerBase):

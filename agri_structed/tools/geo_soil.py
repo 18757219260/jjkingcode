@@ -3,12 +3,19 @@
 用法: python tools/geo_soil.py --lon 118.78 --lat 32.05 | --name 盐城大丰
 """
 import argparse
+from contextlib import contextmanager
 import datetime as dt
 import json
 import os
 import re
 import sys
+import threading
 import time
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 if __package__:
     from ._common import atomic_json, finite_number, http_json, reference_data, validate_coordinates as _validate_coordinates
@@ -22,6 +29,7 @@ GEO_URL = "https://geocoding-api.open-meteo.com/v1/search"
 CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cache_geo_soil.json")
 LOCAL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "districts_local.json")
 CACHE_TTL = 30 * 86400
+_CACHE_THREAD_LOCK = threading.RLock()
 
 
 def http_get(url, params, timeout=20):
@@ -232,18 +240,57 @@ def geocode(name):
     return None
 
 
-def manage_cache(key, data=None):
-    """读取或原子更新可丢弃的土壤属性缓存。"""
-    cache = {}
+@contextmanager
+def _cache_lock(exclusive: bool = False):
+    """Serialize cache reads/writes across threads and processes (POSIX flock)."""
+    lock_path = f"{CACHE_PATH}.lock"
+    with _CACHE_THREAD_LOCK:
+        if fcntl is None:
+            yield
+            return
+        if not exclusive and not os.path.exists(CACHE_PATH) and not os.path.exists(lock_path):
+            yield
+            return
+        parent = os.path.dirname(os.path.abspath(CACHE_PATH))
+        if exclusive:
+            os.makedirs(parent, exist_ok=True)
+            stream = open(lock_path, "a+b")
+        else:
+            try:
+                stream = open(lock_path, "a+b")
+            except OSError:
+                try:
+                    stream = open(lock_path, "rb")
+                except OSError:
+                    yield
+                    return
+        try:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        finally:
+            stream.close()
+
+
+def _read_cache():
     if os.path.exists(CACHE_PATH):
         try:
             with open(CACHE_PATH, encoding="utf-8") as stream:
                 loaded = json.load(stream)
             if isinstance(loaded, dict):
-                cache = loaded
+                return loaded
         except (OSError, ValueError):
-            cache = {}
+            return {}
+    return {}
+
+
+def manage_cache(key, data=None):
+    """读取或原子更新可丢弃的土壤属性缓存。"""
     if data is None:
+        with _cache_lock(exclusive=False):
+            cache = _read_cache()
         item = cache.get(key)
         if not isinstance(item, dict):
             return None
@@ -264,8 +311,10 @@ def manage_cache(key, data=None):
         except (TypeError, ValueError):
             return None
 
-    cache[key] = {"ts": time.time(), "data": data}
-    atomic_json(CACHE_PATH, cache)
+    with _cache_lock(exclusive=True):
+        cache = _read_cache()
+        cache[key] = {"ts": time.time(), "data": data}
+        atomic_json(CACHE_PATH, cache)
     return data
 
 
@@ -338,8 +387,10 @@ def main():
     args = parser.parse_args()
     try:
         if args.clear_cache:
-            if os.path.exists(CACHE_PATH):
-                os.remove(CACHE_PATH)
+            if os.path.exists(CACHE_PATH) or os.path.exists(f"{CACHE_PATH}.lock"):
+                with _cache_lock(exclusive=True):
+                    if os.path.exists(CACHE_PATH):
+                        os.remove(CACHE_PATH)
             print(json.dumps({"cleared": True}, ensure_ascii=False))
             return
         lon, lat = args.lon, args.lat

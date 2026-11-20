@@ -30,7 +30,7 @@ interface State {
   openEditor: (sid: string, aid: string) => void;
   setDraft: (sid: string, aid: string, text: string) => void;
   save: (sid: string, aid: string) => Promise<void>;
-  process: (sid: string, aid: string, action: 'transcribe' | 'extract', cloudConsent: boolean, before?: TextSnapshot) => Promise<void>;
+  process: (sid: string, aid: string, action: 'transcribe' | 'extract', cloudConsent: boolean, before?: TextSnapshot, visionTarget?: string) => Promise<void>;
   useRecognition: (sid: string, aid: string, before: TextSnapshot) => void;
   undoRecognition: (sid: string, aid: string) => void;
   acknowledgeSelection: (sid: string, aid: string) => void;
@@ -194,7 +194,7 @@ export const useMediaStore = create<State>((set, get) => ({
       if (identity === useChatStore.getState().identityVersion) edit(sid, aid, (value) => ({ ...value, saving: false }));
     }
   },
-  async process(sid, aid, action, cloudConsent, before) {
+  async process(sid, aid, action, cloudConsent, before, visionTarget) {
     const identity = useChatStore.getState().identityVersion;
     const info = media(sid).attachments.find((item) => item.id === aid);
     if (!info) return;
@@ -205,7 +205,8 @@ export const useMediaStore = create<State>((set, get) => ({
     unselect(sid, aid);
     try {
       const result = await apiRequest<{ attachment: AttachmentInfo }>(`/api/attachments/${encodeURIComponent(aid)}/${action}`, {
-        method: 'POST', body: JSON.stringify({ cloud_consent: cloudConsent }),
+        method: 'POST', body: JSON.stringify({ cloud_consent: cloudConsent,
+          ...(visionTarget ? { [action === 'transcribe' ? 'backend' : 'vision_target']: visionTarget } : {}) }),
       });
       if (identity !== useChatStore.getState().identityVersion) return;
       remember(sid, result.attachment);

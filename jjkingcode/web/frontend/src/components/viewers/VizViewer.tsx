@@ -186,6 +186,8 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
       params.set('mode', 'singleband'); params.set('band', String(layer.rendering.band));
       params.set('vmin', String(layer.rendering.range[0])); params.set('vmax', String(layer.rendering.range[1]));
       params.set('palette', layer.rendering.palette);
+    } else if (layer.rendering.mode === 'fixed') {
+      params.set('mode', 'fixed'); params.set('display', JSON.stringify(layer.rendering));
     } else { params.set('mode', 'rgb'); params.set('bands', layer.rendering.bands.join(',')); }
     return [{ id: layer.id, url: `${base}/raster-tiles/{z}/{x}/{y}.png?${params}`, opacity: settings.opacity[layer.id], zIndex: 250 + index * 5 }];
   }), [ordered, settings.visible, settings.opacity, preview.asset.id, basemap?.renderer]);
@@ -247,8 +249,10 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
         <label className="flex flex-wrap items-center gap-2">透明度<input type="range" min="0" max="1" step="0.05" disabled={layer.type === 'xyz' || layer.type === 'wms'} value={settings.opacity[layer.id]} aria-label={`图层不透明度：${layer.id}`}
           onChange={(event) => setSettings((current) => ({ ...current, opacity: { ...current.opacity, [layer.id]: Number(event.target.value) } }))} /><span>{Math.round(settings.opacity[layer.id] * 100)}%</span></label>
         {layer.type === 'raster' && <>
-          <p role="status" className="text-muted-foreground">服务端将GeoTIFF按WGS84视口请求重投影为EPSG:3857瓦片；单波段使用声明范围/色带，RGB整数波段按数据类型范围显示。像元查询读取原值及scale/offset物理值。{layer.rendering.mode === 'rgb'
-            ? `RGB波段：${layer.rendering.bands.join('/')}` : `单波段：${layer.rendering.band}；range=${layer.rendering.range.join('–')}；palette=${layer.rendering.palette}；单位：${layer.rendering.unit || '以文件元数据为准'}`}</p>
+          <p role="status" className="text-muted-foreground">地图瓦片使用 EPSG:3857，像元查询读取源文件原值和 scale/offset 换算值，不应用显示掩膜。{layer.rendering.mode === 'fixed'
+            ? `固定显示 · ${layer.rendering.bands.length === 3 ? 'RGB' : '灰度'}波段：${layer.rendering.bands.join('/')}；范围：${layer.rendering.range.join('–')}；Gamma：${layer.rendering.gamma ?? 1}；${layer.rendering.calibration === 'none' ? '原始值' : '文件 scale/offset'}；${layer.rendering.mask ? `质量掩膜波段：${layer.rendering.mask.band}` : '未指定质量掩膜'}`
+            : layer.rendering.mode === 'rgb'
+              ? `兼容模式：RGB 整数满量程；波段：${layer.rendering.bands.join('/')}` : `单波段：${layer.rendering.band}；range=${layer.rendering.range.join('–')}；palette=${layer.rendering.palette}；单位：${layer.rendering.unit || '以文件元数据为准'}`}</p>
           {basemap?.renderer === 'amap' && <p role="status" className="text-muted-foreground">当前高德SDK适配器不叠加栅格瓦片；切换到Leaflet底图或关闭高德来源后查看。</p>}
           {layer.source.type !== 'file' && <RasterInfoPanel source={{ kind: layer.source.type, assetId: layer.source.asset_id,
             sha256: layer.source.sha256, ...(layer.source.type === 'resource' ? { parentId: preview.asset.id } : {}) }}

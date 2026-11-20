@@ -22,7 +22,7 @@ _HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; 
 
 
 def _active_tools(config: dict) -> set[str]:
-    active = set(get_active_tool_names(config.get("tool_profile"), config.get("disabled_tools")))
+    active = set(get_active_tool_names(disabled_tools=config.get("disabled_tools")))
     inherited = config.get("_allowed_tools")
     if inherited is not None:
         if not isinstance(inherited, (list, tuple, set, frozenset)) or not all(isinstance(name, str) for name in inherited):
@@ -32,7 +32,6 @@ def _active_tools(config: dict) -> set[str]:
 
 
 def skill_catalog(config: dict) -> dict:
-    profile = normalize_tool_profile(config.get("tool_profile"))
     active = _active_tools(config)
     items = []
     for skill in loader.load_skills():
@@ -46,7 +45,7 @@ def skill_catalog(config: dict) -> dict:
             "unavailable_tools": missing,
             "readiness": "declared_tools_only",
         })
-    return {"skills": items, "profile": profile, "profiles": get_tool_profiles(),
+    return {"skills": items, "profile": "full", "profiles": ["full"],
             "automatic_skill_routing": "Skill" in active,
             "message": "按原生安装目录发现全部 Skill；只核对已声明工具，脚本依赖和模型连接仍由实际执行确认。"}
 
@@ -187,7 +186,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                 return RouteResponse(200, "text/html; charset=utf-8", static_report(data),
                     _CONTENT_HEADERS + f"Content-Security-Policy: {_HTML_CSP}\r\n")
             if kind == "image":
-                from jjkingcode.tools.files import normalize_image
+                from jjkingcode.tools.file import normalize_image
                 return RouteResponse(200, "image/png", normalize_image(data), _CONTENT_HEADERS)
             return error(415, "此类型不提供内嵌内容，请使用预览或下载")
         return error(404, "接口不存在")

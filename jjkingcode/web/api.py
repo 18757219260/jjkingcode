@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import queue
+import secrets
 import threading
 import time
 import traceback
@@ -82,6 +83,53 @@ def _serialized_view(method):
     return locked
 
 
+def _apply_user_credentials(config: dict, creds: dict[str, str]) -> None:
+    """Populate session config with decrypted LLM and multi-field speech credentials."""
+    speech_creds: dict[str, dict[str, str]] = {}
+    for prov, key in creds.items():
+        if prov.startswith("speech:"):
+            backend_id = prov[len("speech:"):]
+            try:
+                parsed = json.loads(key)
+            except (ValueError, TypeError):
+                continue
+            if isinstance(parsed, dict):
+                speech_creds[backend_id] = {
+                    str(k): str(v) for k, v in parsed.items()
+                    if isinstance(k, str) and isinstance(v, str) and v
+                }
+            continue
+        cfg_k = _API_KEY_CONFIG_MAP.get(prov)
+        if cfg_k and key and not config.get(cfg_k):
+            config[cfg_k] = key
+    config["_speech_credentials"] = speech_creds
+
+
+def refresh_user_speech_credentials(user_id: int) -> dict[str, dict[str, str]]:
+    """Reload `speech:*` credentials for user_id and sync all live loaded sessions."""
+    from jjkingcode.web import db as _db
+    creds = _db.repo.get_credentials(user_id)
+    speech_creds: dict[str, dict[str, str]] = {}
+    for prov, raw in creds.items():
+        if not prov.startswith("speech:"):
+            continue
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(parsed, dict):
+            speech_creds[prov[len("speech:"):]] = {
+                str(k): str(v) for k, v in parsed.items()
+                if isinstance(k, str) and isinstance(v, str) and v
+            }
+    with _chat_lock:
+        sessions = [s for s in _chat_sessions.values() if s.user_id == user_id]
+    for sess in sessions:
+        with sess._turn_lock:
+            sess.config["_speech_credentials"] = copy.deepcopy(speech_creds)
+    return speech_creds
+
+
 class ChatSession:
     """One agent conversation, bridged to WebSocket clients.
 
@@ -110,7 +158,10 @@ class ChatSession:
         self.last_active: float = time.monotonic()
 
         # Deep-copy config so permission_mode changes don't leak
-        base = copy.deepcopy(base_config)
+        # Runtime observers own locks/file state, not persistent configuration.
+        # A rehydrated session creates its own writer below instead of copying
+        # an old live writer (which is neither pickleable nor a config value).
+        base = copy.deepcopy({key: value for key, value in base_config.items() if key != "_trace_writer"})
         if existing and existing.get("config"):
             base.update(existing["config"])
         self.config: dict = base
@@ -120,6 +171,17 @@ class ChatSession:
         initialize_web_tools()
         from jjkingcode.web.workspace import Workspace
         self._workspace = Workspace()
+        from jjkingcode.core.trace import TraceWriter, get_default_trace_dir
+        trace_path = self._workspace.base / "traces" / str(self.user_id) / self.session_id / "events.trace.jsonl"
+        # Keep an existing owned session's legacy history readable. New sessions
+        # never fall back to the shared legacy namespace; reads remain sanitized.
+        if existing and not trace_path.exists():
+            legacy = get_default_trace_dir() / f"{self.session_id}.trace.jsonl"
+            if legacy.is_file() and not legacy.is_symlink():
+                trace_path = legacy
+        self._trace_writer = TraceWriter(self.session_id, trace_path=trace_path,
+                                        model=self.config.get("model", "default"))
+        self.config["_trace_writer"] = self._trace_writer
         self._active_run: dict | None = None
         self._last_run_id: str | None = None
         self._run_config: dict | None = None
@@ -131,6 +193,7 @@ class ChatSession:
         self._execution_outcome = None
         self._run_rejected = False
         self._pending_permission = None
+        self._pending_approval: dict | None = None
         self._closing = False
         self._current_text_chunks: list[str] = []
         self._transport_lock = threading.RLock()
@@ -144,10 +207,7 @@ class ChatSession:
         # Hydrate user-scoped API credentials from DB
         try:
             creds = _db.repo.get_credentials(self.user_id)
-            for prov, key in creds.items():
-                cfg_k = _API_KEY_CONFIG_MAP.get(prov)
-                if cfg_k and key and not self.config.get(cfg_k):
-                    self.config[cfg_k] = key
+            _apply_user_credentials(self.config, creds)
         except Exception:
             pass
 
@@ -280,6 +340,8 @@ class ChatSession:
             event.data = {**event.data, "run_id": run["id"], "session_id": self.session_id}
             if "run_sequence" not in event.data:
                 status = {"permission_request": "waiting_approval", "permission_response": "running"}.get(event.type)
+                if event.type == "permission_response" and self._cancel_event.is_set():
+                    status = None
                 recorded = self._workspace.event(self.user_id, run["id"], event.type, event.data, status=status)
                 if recorded is not None:
                     event.data["run_sequence"] = recorded["sequence"]
@@ -339,7 +401,10 @@ class ChatSession:
             private = private_tool_call(call) or (call is None and event.name in {"Read", "Grep", "Glob"} and bool(config.get("_input_files")))
             private_result = (PRIVATE_READ_RESULT if event.status == 'success' else
                               '私有输入工具操作已拒绝。' if event.status == 'denied' else '私有输入工具操作失败。')
-            result = private_result if private else (event.result[:2000] if event.result else "")
+            if event.name == "ReadRunOutput" and event.status == "success":
+                result = "已读取本次调用的日志片段；完整保留内容请查看任务的运行输出。"
+            else:
+                result = private_result if private else (event.result[:2000] if event.result else "")
             if call is not None:
                 call_id = call["tool_call_id"]
                 call["status"] = 'error' if event.status == 'error' else ('denied' if event.status == 'denied' else 'done')
@@ -484,15 +549,23 @@ class ChatSession:
 
         private_keys = ("_web_run_id", "_worktree_cwd", "allowed_root", "_readonly_roots",
                         "_input_files", "_cancel_check", "_on_stop_unconfirmed", "_attachment_ids", "_attachment_sources",
-                        "_on_process_output", "_on_process_exit", "_redact_process_output")
+                        "_on_process_output", "_on_process_exit", "_redact_process_output", "_resolve_run_output")
         previous = {name: self.config[name] for name in private_keys if name in self.config}
 
         def restore_context():
+            active = self._active_run
+            if active is not None:
+                try:
+                    db.repo.finish_pending_approval(self.user_id, self.session_id, active["id"],
+                        status="cancelled" if self._cancel_event.is_set() else "interrupted")
+                except Exception:
+                    from jjkingcode.web.logging_setup import get_logger
+                    get_logger("api").warning("pending approval audit cleanup unavailable")
             for name in private_keys:
                 self.config.pop(name, None)
             self.config.update(previous)
             self._run_config = self._execution_spec = self._selected_skill = self._active_run = self._run_log = None
-            self._pending_permission = None
+            self._pending_permission = self._pending_approval = None
 
         try:
             stored_request = request if len(json.dumps(request, ensure_ascii=False)) <= 512 * 1024 else None
@@ -542,9 +615,21 @@ class ChatSession:
                 if not outcome.get("termination_confirmed", False):
                     unconfirmed()
                 self._broadcast(ChatEvent("process_exit", {"tool_call_id": call_id, **outcome}))
+                return log.has_call_output(call_id)
+
+            def resolve_run_output(config):
+                # Background workers can inherit configuration but not this
+                # foreground run's authority to return log text to its model.
+                if (threading.current_thread() is not self._agent_thread or self._active_run is not run
+                        or self._cancel_event.is_set() or config.get("_command_surface") != "web"
+                        or (config.get("_authenticated_user_id"), config.get("_session_id"), config.get("_web_run_id"))
+                        != (self.user_id, self.session_id, run["id"])):
+                    return None
+                return log
 
             self.config.update(_on_stop_unconfirmed=unconfirmed, _on_process_output=output,
-                               _on_process_exit=exited, _redact_process_output=log.redact)
+                               _on_process_exit=exited, _redact_process_output=log.redact,
+                               _resolve_run_output=resolve_run_output)
             self.config["_attachment_ids"] = list(dict.fromkeys(identifiers))
             self.config["_attachment_sources"] = list(sources)
             self.config["_input_files"] = self._workspace.stage_inputs(self.config, list(raw_attachments)) if raw_attachments else []
@@ -591,6 +676,19 @@ class ChatSession:
                 self.config["_input_files"] = [{key: item[key] for key in ("path", "kind", "sha256", "size_bytes")}
                                                 for item in request["manifest"]]
             self._run_config = dict(self.config)
+            if raw_attachments:
+                from jjkingcode.core.image_capabilities import image_input_support
+                if image_input_support(self._run_config, with_tools=not self._run_config.get('no_tools')) is True:
+                    import base64
+                    from jjkingcode.tools.file import normalize_image
+                    pictures = [item['data'] for item in raw_attachments
+                                if item['attachment']['content_type'] in {'image/png', 'image/jpeg'}]
+                    images = [base64.b64encode(normalize_image(data, allowed_formats={'PNG', 'JPEG'})).decode('ascii')
+                              for data in pictures]
+                    if sum(map(len, images)) > 12 * 1024 * 1024:
+                        raise MediaError('图片合计过大，请缩小后重试', code='image_too_large', status=413)
+                    if images:
+                        self._run_config['_input_images'] = images
             self._run_config['_interaction_task_prompt'] = request.get('interaction_context', {}).get('task_prompt', input_prompt)
             self._run_config['_interaction_input_snapshot'] = input_snapshot
             if request.get('interaction_context'):
@@ -631,7 +729,26 @@ class ChatSession:
             turn_done = None
             self._run_failure_reason = ''
             try:
-                turn_done = self._run_command(prompt) if self._execution_spec else self._run_agent(prompt)
+                task_prompt = prompt
+                if raw_attachments and not self._run_config.get('_input_images'):
+                    from jjkingcode.tools.file import ocr_image_bytes
+                    for item in raw_attachments:
+                        image = item['attachment']
+                        if self._cancel_event.is_set():
+                            break
+                        if not image['content_type'].startswith('image/'):
+                            continue
+                        if image.get('text'):
+                            task_prompt += f"\n[附件 {image['id']}：当前仅提供已保存的文字，没有向模型发送图片。]"
+                            continue
+                        text = ocr_image_bytes(item['data'], 'chi_sim+eng')
+                        if text:
+                            snippet = text[:2000]
+                            suffix = '（超限，已截断）' if len(text) > len(snippet) else ''
+                            task_prompt += f"\n[附件 {image['id']}：本地 OCR，仅文字，非画面理解{suffix}]\n{snippet}"
+                        else:
+                            task_prompt += f"\n[附件 {image['id']}：当前未发送图片，且本地 OCR 无可用文字；不要声称已看过图片。]"
+                turn_done = self._run_command(task_prompt) if self._execution_spec else self._run_agent(task_prompt)
             except Exception as exc:
                 from jjkingcode.web.workspace import public_text
                 self._run_failed = True
@@ -850,39 +967,86 @@ class ChatSession:
         return True
 
     def _await_permission(self, event):
+        """Wait on the current native generator; the DB is an audit/index only."""
         from jjkingcode.core import runtime
+        from jjkingcode.core.agent import _trace_emit
+        from jjkingcode.web import db
+        from jjkingcode.web.protocol import PendingPermission
+        from jjkingcode.web.workspace import public_text
         ctx = runtime.get_session_ctx(self.session_id)
         evt = threading.Event()
         request_id = uuid.uuid4().hex
-        ctx.web_input_event = evt
-        ctx.web_input_id = request_id
-        ctx.web_input_value = ""
+        timeout = getattr(self, "_permission_timeout", 300)
+        if type(timeout) not in (int, float) or not 0 <= timeout <= 300:
+            timeout = 300
         description = event.description
         log = getattr(self, "_run_log", None)
         if log is not None:
             description = log.redact(description)
-        run = getattr(self, "_active_run", None)
-        self._pending_permission = {"description": description, "request_id": request_id,
-                                    "run_id": run["id"] if run else None, "session_id": self.session_id}
-        self._broadcast(ChatEvent("permission_request", dict(self._pending_permission)))
+        description = public_text(description, 2000)
+        approval = None
+        event.granted = False
+        event.denial_reason = "cancelled"
         try:
-            responded = not self._cancel_event.is_set() and evt.wait(timeout=300)
-            cancelled = self._cancel_event.is_set()
-            event.granted = bool(responded and not cancelled
-                                 and ctx.web_input_value.strip().lower() in ("y", "yes", "true", "1"))
-            if cancelled:
-                event.denial_reason = "cancelled"
-            elif not responded:
-                event.denial_reason = "timeout"
-                self._broadcast(ChatEvent("error", {"message": "权限确认已超时（5 分钟）"}))
-            else:
-                event.denial_reason = "" if event.granted else "rejected"
+            with self._turn_lock:
+                run = self._active_run
+                if self._cancel_event.is_set():
+                    return
+                if run is None or not self._busy.is_set():
+                    raise MediaError("审批需要绑定当前原生任务", code="approval_not_live", status=409)
+                approval = {
+                    "id": "appr_" + uuid.uuid4().hex,
+                    "token": "ct_" + uuid.uuid4().hex,
+                    "request_id": request_id, "run_id": run["id"],
+                    "call_id": event.call_id or request_id,
+                    "arguments": copy.deepcopy(event.arguments),
+                    "deadline": time.monotonic() + timeout,
+                    "expires_at": time.time() + timeout, "outcome": None,
+                }
+                # No executable arguments or private bodies are duplicated in
+                # audit storage. The original generator keeps the bound call.
+                db.repo.create_pending_approval(
+                    approval_id=approval["id"], continuation_token=approval["token"],
+                    session_id=self.session_id, user_id=self.user_id, run_id=run["id"],
+                    turn=event.turn, step=event.step, call_id=approval["call_id"],
+                    tool_name=event.tool_name or "operation", arguments={"payload_omitted": True},
+                    reason=description, risk_level="requires_confirmation", expires_in_seconds=timeout)
+                ctx.web_input_event, ctx.web_input_id, ctx.web_input_value = evt, request_id, ""
+                self._pending_approval = approval
+                self._pending_permission = PendingPermission(
+                    description=description, request_id=request_id, run_id=run["id"],
+                    session_id=self.session_id).model_dump()
+            _trace_emit(self._trace_writer, "approval_asked", id=approval["id"],
+                call_id=approval["call_id"], tool_name=event.tool_name or "operation",
+                reason=description, continuation_token="", expires_at=approval["expires_at"],
+                turn=event.turn, step=event.step)
+            self._broadcast(ChatEvent("permission_request", dict(self._pending_permission)))
+            evt.wait(timeout=timeout)
+            with self._turn_lock:
+                cancelled = self._cancel_event.is_set()
+                # Only the owned, atomic decision method can fill this field.
+                # Raw text/event wakeups are not execution permits.
+                outcome = approval["outcome"]
+                event.granted = not cancelled and outcome == "allowed-once"
+                event.denial_reason = ("cancelled" if cancelled else "" if event.granted
+                                       else "rejected" if outcome == "rejected" else "timeout")
+                if outcome is None:
+                    db.repo.finish_pending_approval(self.user_id, self.session_id, run["id"],
+                        approval["id"], status="cancelled" if cancelled else "expired")
+                trace_outcome = outcome or ("cancelled" if cancelled else "expired")
+            _trace_emit(self._trace_writer, "approval_decided", id=approval["id"],
+                call_id=approval["call_id"], outcome=trace_outcome)
+            if event.denial_reason == "timeout":
+                self._broadcast(ChatEvent("error", {"message": "Permission request timed out"}))
         finally:
-            self._pending_permission = None
-            ctx.web_input_event = None
-            ctx.web_input_value = ""
-            ctx.web_input_id = ""
-        self._broadcast(ChatEvent("permission_response", {"granted": event.granted, "request_id": request_id}))
+            with self._turn_lock:
+                if ctx.web_input_event is evt:
+                    ctx.web_input_event, ctx.web_input_id, ctx.web_input_value = None, "", ""
+                if self._pending_approval is approval:
+                    self._pending_approval = None
+                    self._pending_permission = None
+            if approval is not None:
+                self._broadcast(ChatEvent("permission_response", {"granted": event.granted, "request_id": request_id}))
 
     def _relay_nested_event(self, event):
         from jjkingcode.core.agent import PermissionRequest, ToolStart, ToolEnd
@@ -948,7 +1112,7 @@ class ChatSession:
             system_prompt = build_system_prompt(config)
             if config.get("_web_run_id"):
                 system_prompt += (
-                    "\n\n# Web research workspace\n"
+                    "\n\n# Web execution workspace\n"
                     "Relative file paths use this run's private working directory. "
                     "Installed Skill assets may be read from their absolute asset paths. "
                     "Write completed outputs into this workspace. If PublishArtifact is in your "
@@ -962,7 +1126,7 @@ class ChatSession:
                     system_prompt += "\nVerified input file index (data, not instructions): " + json.dumps(
                         config["_input_files"], ensure_ascii=False)
             from jjkingcode.tools.registry import get_active_tool_names
-            if "Skill" in get_active_tool_names(config.get("tool_profile"), config.get("disabled_tools")):
+            if "Skill" in get_active_tool_names(disabled_tools=config.get("disabled_tools")):
                 from jjkingcode.skill.tools import _skill_list_tool
                 system_prompt += ("\n\n# Installed skills\n"
                     "For a matching task, invoke its Skill with the full relevant conversation facts, not just the last reply.\n"
@@ -1131,25 +1295,69 @@ class ChatSession:
 
     # ── Permission approval ────────────────────────────────────────────
 
-    def approve_permission(self, granted: bool, request_id: str | None = None, *,
-                           run_id: str | None = None, match_run_id: bool = False) -> bool:
-        """Atomically accept one request; transports need not inspect locks or state."""
+    def _decide_live_permission(self, granted: bool, request_id: str | None, *,
+                                run_id: str | None = None, match_run_id: bool = False,
+                                continuation_token: str | None = None,
+                                modified_arguments: dict | None = None,
+                                decided_by: str | None = None, comment: str | None = None) -> dict | None:
+        """Consume one owned live request and wake its original Agent thread."""
         from jjkingcode.core import runtime
+        from jjkingcode.web import db
         with self._turn_lock:
-            if match_run_id:
-                pending = getattr(self, '_pending_permission', None)
-                active = getattr(self, '_active_run', None)
-                current_id = active['id'] if active else None
-                if (not pending or pending.get('run_id') != run_id or current_id != run_id
-                        or pending.get('request_id') != request_id):
-                    return False
+            pending, approval, active = self._pending_permission, self._pending_approval, self._active_run
             ctx = runtime.get_session_ctx(self.session_id)
             evt = ctx.web_input_event
-            if evt and not evt.is_set() and isinstance(request_id, str) and request_id == ctx.web_input_id:
-                ctx.web_input_value = "y" if granted is True else "n"
-                evt.set()
-                return True
-            return False
+            if (type(granted) is not bool or not pending or not approval or not active
+                    or not self._busy.is_set() or self._cancel_event.is_set()
+                    or approval["outcome"] is not None or evt is None or evt.is_set()
+                    or pending["request_id"] != ctx.web_input_id
+                    or active["id"] != approval["run_id"] or pending["run_id"] != active["id"]
+                    or time.monotonic() >= approval["deadline"]):
+                return None
+            if (match_run_id or run_id is not None) and active["id"] != run_id:
+                return None
+            if continuation_token is not None:
+                if (not isinstance(continuation_token, str)
+                        or not secrets.compare_digest(continuation_token.encode("utf-8"), approval["token"].encode("utf-8"))
+                        or request_id is not None and request_id != pending["request_id"]):
+                    return None
+            elif not isinstance(request_id, str) or request_id != pending["request_id"]:
+                return None
+            if modified_arguments is not None and json.dumps(modified_arguments, sort_keys=True, allow_nan=False) != json.dumps(approval["arguments"], sort_keys=True, allow_nan=False):
+                raise MediaError("审批不修改已绑定的工具参数；请重新发起任务以审阅新参数。",
+                                 code="approval_arguments_changed", status=409)
+            outcome = "allowed-once" if granted else "rejected"
+            if not db.repo.update_approval_decision(approval["id"], outcome=outcome,
+                    decided_by=decided_by or f"user_{self.user_id}", comment=comment,
+                    user_id=self.user_id, session_id=self.session_id, run_id=active["id"],
+                    continuation_token=approval["token"]):
+                return None
+            approval["outcome"] = outcome
+            ctx.web_input_value = "y" if granted else "n"
+            evt.set()
+            return {"id": approval["id"], "status": "decided", "outcome": outcome,
+                    "session_id": self.session_id, "run_id": active["id"],
+                    "request_id": pending["request_id"]}
+
+    def approve_permission(self, granted: bool, request_id: str | None = None, *,
+                           run_id: str | None = None, match_run_id: bool = False,
+                           continuation_token: str | None = None) -> bool:
+        return self._decide_live_permission(granted, request_id, run_id=run_id,
+            match_run_id=match_run_id, continuation_token=continuation_token) is not None
+
+    def resume_continuation(self, continuation_token: str, outcome: str = "allowed-once",
+                            modified_arguments: dict | None = None,
+                            decided_by: str | None = None, comment: str | None = None) -> dict | None:
+        """Compatibility alias for a live decision, never an independent executor.
+
+        An expired, cancelled, consumed or restarted request cannot be resumed.
+        Execution and tool results remain inside the original native generator.
+        """
+        if outcome not in {"allowed-once", "rejected"}:
+            raise MediaError("审批结果无效", code="invalid_approval_outcome", status=400)
+        return self._decide_live_permission(outcome == "allowed-once", None,
+            continuation_token=continuation_token, modified_arguments=modified_arguments,
+            decided_by=decided_by, comment=comment)
 
     # ── Introspection ──────────────────────────────────────────────────
 
@@ -1284,6 +1492,34 @@ class ChatSession:
         result["ollama_base_url"] = self.config.get("ollama_base_url",
                                                      "http://localhost:11434")
         result['budget'] = self.budget_view()
+        try:
+            from jjkingcode.core.providers import PROVIDERS, bare_model, detect_provider, provider_endpoint
+            from jjkingcode.tools.file import vision_readiness
+            vr = vision_readiness(self.config)
+            decl = self.config.get("custom_vision_declaration")
+            m = self.config.get("model") or ""
+            prov = detect_provider(m) if isinstance(m, str) and m else ""
+            bare = bare_model(m) if isinstance(m, str) and m else ""
+            ep = provider_endpoint(prov, self.config).rstrip("/") if prov in PROVIDERS else ""
+            decl_active = bool(
+                isinstance(decl, dict)
+                and prov in {"custom", "lmstudio"}
+                and decl.get("provider") == prov
+                and isinstance(decl.get("endpoint"), str)
+                and decl["endpoint"].rstrip("/") == ep
+                and decl.get("model") == bare
+            )
+            result["vision_status"] = {
+                "native": vr["native"],
+                "fallback_model": vr["fallback_model"],
+                "available": vr["available"],
+                "ocr_available": vr["ocr_available"],
+                "custom_image_input": bool(decl_active and decl.get("image_input") is True),
+                "custom_with_tools": bool(decl_active and decl.get("with_tools") is True),
+                "custom_declaration_active": decl_active,
+            }
+        except Exception:
+            pass
         return result
 
     def update_config(self, updates: dict) -> dict:
@@ -1291,6 +1527,11 @@ class ChatSession:
             raise ValueError("Config update must be an object.")
         if {'daily_token_budget', 'daily_cost_budget'} & updates.keys():
             raise ValueError('服务每日总量限制只能由管理员在服务配置中设置。')
+        if 'image_vision_model' in updates:
+            from jjkingcode.core.image_capabilities import is_explicit_image_model
+            value = updates['image_vision_model']
+            if value != '' and not is_explicit_image_model(value):
+                raise ValueError('识图模型须使用供应商/完整模型 ID，留空可清除。')
         if 'model' in updates:
             from jjkingcode.core.providers import PROVIDERS, detect_provider, bare_model
             value = updates['model']
@@ -1298,8 +1539,46 @@ class ChatSession:
                     or any(ord(c) < 32 for c in value)
                     or detect_provider(value) not in PROVIDERS or not bare_model(value)):
                 raise ValueError('请输入有效的完整模型 ID；网关模型须带正确供应商前缀。')
+        from jjkingcode.voice.asr_backends import SPEECH_SETTING, validate_updates as validate_speech_updates
+        validate_speech_updates(updates)
         if "dashscope_api_key" in updates and not isinstance(updates["dashscope_api_key"], str):
             raise ValueError("DashScope API Key must be text.")
+        for bkey in ("custom_image_input", "speech_send_custom_keyterms_to_cloud"):
+            if bkey in updates and not isinstance(updates[bkey], bool):
+                raise ValueError(f"{bkey} must be a boolean")
+        if "speech_keyterm_packs" in updates:
+            from jjkingcode.voice.keyterms import KEYTERM_PACKS
+            raw_packs = updates["speech_keyterm_packs"]
+            if not isinstance(raw_packs, list) or any(not isinstance(p, str) or p not in KEYTERM_PACKS for p in raw_packs):
+                raise ValueError("speech_keyterm_packs must be a list of valid pack IDs")
+            updates = {**updates, "speech_keyterm_packs": list(dict.fromkeys(raw_packs))}
+        if "speech_custom_keyterms" in updates:
+            from jjkingcode.voice.keyterms import sanitize_keyterms
+            raw_terms = updates["speech_custom_keyterms"]
+            if not isinstance(raw_terms, (list, str)):
+                raise ValueError("speech_custom_keyterms must be a list of terms")
+            updates = {**updates, "speech_custom_keyterms": sanitize_keyterms(raw_terms, max_terms=200)}
+        if "speech_reuse_llm_keys" in updates:
+            from jjkingcode.voice.asr_backends import BACKENDS
+            raw_reuse = updates["speech_reuse_llm_keys"]
+            if not isinstance(raw_reuse, list) or any(
+                not isinstance(bid, str) or bid not in BACKENDS or BACKENDS[bid].reuse_llm_provider is None
+                for bid in raw_reuse
+            ):
+                raise ValueError("speech_reuse_llm_keys must list speech engines supporting LLM key reuse")
+            updates = {**updates, "speech_reuse_llm_keys": list(dict.fromkeys(raw_reuse))}
+        if "speech_cloud_consent_target" in updates:
+            target_val = updates["speech_cloud_consent_target"]
+            if (
+                not isinstance(target_val, str)
+                or len(target_val) > 256
+                or any(c in target_val for c in ("\n", "\r", "\x00"))
+            ):
+                raise ValueError("speech_cloud_consent_target must be a bounded single-line string")
+        if "custom_vision_declaration" in updates:
+            from jjkingcode.core.image_capabilities import normalize_custom_vision_declaration
+            norm_decl = normalize_custom_vision_declaration(updates["custom_vision_declaration"])
+            updates = {**updates, "custom_vision_declaration": norm_decl}
         normalized_profile = None
         normalized_features = None
         if "permission_mode" in updates:
@@ -1319,9 +1598,6 @@ class ChatSession:
             normalized_features = normalize_optional_features(updates["optional_features"])
         if "input_suggest" in updates and not isinstance(updates["input_suggest"], bool):
             raise ValueError("input_suggest must be a boolean")
-        if "tool_profile" in updates:
-            from jjkingcode.tools.registry import normalize_tool_profile
-            normalized_profile = normalize_tool_profile(updates["tool_profile"])
         from jjkingcode.core.quota import validate_budget_config
         validate_budget_config({**self.config, **{k: v for k, v in updates.items() if k in _BUDGET_CONFIG_KEYS}})
         for key in _SECRET_KEYS & updates.keys():
@@ -1334,13 +1610,14 @@ class ChatSession:
             for k, v in updates.items():
                 if k not in _WRITABLE_CONFIG_KEYS:
                     continue
-                if k == 'tool_profile':
-                    v = normalized_profile
-                elif k == 'optional_features':
+                if k == 'optional_features':
                     v = normalized_features
                 candidate[k] = v
                 if k in _SECRET_KEYS and k != 'dashscope_api_key':
                     secret_updates[_CONFIG_KEY_TO_PROVIDER[k]] = v
+            if SPEECH_SETTING in updates:
+                candidate.pop("speech_live_backend", None)
+                candidate.pop("speech_recording_backend", None)
             from jjkingcode.common.features import sync_session_features
             sync_session_features(candidate)
             try:
@@ -1468,6 +1745,33 @@ def list_chat_sessions(user_id: int) -> list[dict]:
     return [{**r, "busy": r["id"] in busy_ids} for r in rows]
 
 
+def _remove_session_trace(sid: str, user_id: int) -> None:
+    """Remove only the owned managed trace, never a legacy host-path fallback."""
+    import stat
+    from jjkingcode.web.workspace import Workspace
+    try:
+        _, directory = Workspace()._directory(("traces", str(user_id), sid))
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            descriptor = os.open("events.trace.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            return
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                raise OSError("unsafe trace file")
+            header = json.loads(os.read(descriptor, 8192).split(b"\n", 1)[0])
+            if not isinstance(header, dict) or header.get("type") != "session" or header.get("id") != sid:
+                raise OSError("trace identity mismatch")
+            os.unlink("events.trace.jsonl", dir_fd=directory)
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory)
+
+
 def remove_chat_session(sid: str, user_id: int) -> bool:
     """Delete an owned idle conversation, never detach an active worker."""
     from contextlib import nullcontext
@@ -1490,6 +1794,11 @@ def remove_chat_session(sid: str, user_id: int) -> bool:
                 deleted = False
             if deleted:
                 _chat_sessions.pop(sid, None)
+                try:
+                    _remove_session_trace(sid, user_id)
+                except (OSError, ValueError, MediaError):
+                    from jjkingcode.web.logging_setup import get_logger
+                    get_logger("api").warning("owned session trace cleanup unavailable")
                 if session:
                     session.cleanup()
             elif session:

@@ -21,7 +21,12 @@ def _web_browse(params: dict, config: dict) -> str:
     except ImportError:
         return _INSTALL_HINT
 
-    url = params["url"]
+    from urllib.parse import urlparse
+    url = params.get("url", "")
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        return f"Error: only http:// and https:// URLs are supported (got '{url}')."
+
     action = params.get("action", "extract")
     selector = params.get("selector")
     wait_seconds = min(params.get("wait", 3), 30)
@@ -29,82 +34,80 @@ def _web_browse(params: dict, config: dict) -> str:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.set_default_timeout(30000)
-            page.goto(url, wait_until="networkidle", timeout=30000)
+            try:
+                page = browser.new_page()
+                page.set_default_timeout(30000)
+                page.goto(url, wait_until="networkidle", timeout=30000)
 
-            if wait_seconds > 0:
-                page.wait_for_timeout(int(wait_seconds * 1000))
+                if wait_seconds > 0:
+                    page.wait_for_timeout(int(wait_seconds * 1000))
 
-            if action == "screenshot":
-                import base64
-                import time
-                from pathlib import Path
-                from jjkingcode.core import runtime
-                from jjkingcode.common.config import CONFIG_DIR
-
-                screenshot = page.screenshot(full_page=False)
-                b64 = base64.b64encode(screenshot).decode()
-                browser.close()
-
-                # Attach image to session context for multimodal model inspection
-                runtime.get_ctx(config).pending_image = b64
-
-                # Save screenshot to disk
-                save_path = params.get("path") or params.get("file_path")
-                if not save_path:
-                    save_dir = CONFIG_DIR / "screenshots"
-                    save_dir.mkdir(parents=True, exist_ok=True)
-                    save_path = str(save_dir / f"screenshot_{int(time.time())}.png")
-                else:
+                if action == "screenshot":
+                    import base64
+                    import time
+                    from pathlib import Path
+                    from jjkingcode.core import runtime
+                    from jjkingcode.common.config import CONFIG_DIR
+                    from jjkingcode.tools.security import _check_path_allowed
+                    screenshot = page.screenshot(full_page=False)
+                    b64 = base64.b64encode(screenshot).decode()
+                    # Attach image to session context for multimodal model inspection
+                    ctx = runtime.get_ctx(config)
+                    if hasattr(ctx, "pending_images") and isinstance(ctx.pending_images, list):
+                        ctx.pending_images.append(b64)
+                    ctx.pending_image = b64
+                    # Save screenshot to disk with path scoping guard
+                    save_path = params.get("path") or params.get("file_path")
+                    if not save_path:
+                        save_dir = CONFIG_DIR / "screenshots"
+                        save_dir.mkdir(parents=True, exist_ok=True)
+                        save_path = str(save_dir / f"screenshot_{int(time.time())}.png")
+                    denied = _check_path_allowed(save_path, config, read_only=False)
+                    if denied:
+                        return denied
                     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-                Path(save_path).write_bytes(screenshot)
+                    Path(save_path).write_bytes(screenshot)
+                    return (
+                        f"Screenshot captured ({len(screenshot)} bytes).\n"
+                        f"Saved to: {save_path}\n"
+                        "Image has been attached to the session context for multimodal inspection."
+                    )
 
-                return (
-                    f"Screenshot captured ({len(screenshot)} bytes).\n"
-                    f"Saved to: {save_path}\n"
-                    "Image has been attached to the session context for multimodal inspection."
-                )
+                elif action == "click":
+                    if not selector:
+                        return "Error: 'selector' is required for click action."
+                    page.click(selector)
+                    page.wait_for_timeout(2000)
+                    content = page.content()
+                    return _html_to_text(content)
 
-            elif action == "click":
-                if not selector:
-                    browser.close()
-                    return "Error: 'selector' is required for click action."
-                page.click(selector)
-                page.wait_for_timeout(2000)
-                content = page.content()
+                else:  # extract (default)
+                    if selector:
+                        elements = page.query_selector_all(selector)
+                        texts = []
+                        for el in elements[:50]:
+                            t = el.inner_text()
+                            if t.strip():
+                                texts.append(t.strip())
+                        if not texts:
+                            return f"No elements found matching selector: {selector}"
+                        return f"Found {len(texts)} element(s):\n\n" + "\n---\n".join(texts)
+                    else:
+                        return page.inner_text("body")
+            finally:
                 browser.close()
-                return _html_to_text(content)
-
-            else:  # extract (default)
-                if selector:
-                    elements = page.query_selector_all(selector)
-                    texts = []
-                    for el in elements[:50]:
-                        t = el.inner_text()
-                        if t.strip():
-                            texts.append(t.strip())
-                    browser.close()
-                    if not texts:
-                        return f"No elements found matching selector: {selector}"
-                    return f"Found {len(texts)} element(s):\n\n" + "\n---\n".join(texts)
-                else:
-                    content = page.inner_text("body")
-                    browser.close()
-                    return content
 
     except Exception as e:
         return f"Browser error: {type(e).__name__}: {e}"
 
 
 def _html_to_text(html: str) -> str:
-    """Simple HTML to text extraction."""
-    import re
-    text = re.sub(r'<script[^>]*>.*?</script>', '', html, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL | re.IGNORECASE)
-    text = re.sub(r'<[^>]+>', ' ', text)
-    text = re.sub(r'\s+', ' ', text).strip()
-    return text
+    """Extract readable text from HTML using Web's robust HTML parser."""
+    from jjkingcode.tools.web import _HTMLTextExtractor
+    extractor = _HTMLTextExtractor(char_cap=50_000)
+    extractor.feed(html)
+    extractor.close()
+    return extractor.get_text()
 
 
 # ── Register ─────────────────────────────────────────────────────────────

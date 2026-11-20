@@ -8,21 +8,43 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional
 
 
 class ToolOutcome(str):
     """Trusted handler metadata; ordinary strings/JSON never set control state."""
-    def __new__(cls, content: str, status: str = 'success', error_code: str | None = None):
+    def __new__(
+        cls,
+        content: str,
+        status: str = 'success',
+        error_code: str | None = None,
+        *,
+        exit_code: int | None = None,
+        duration_ms: float = 0.0,
+        truncated: bool = False,
+        cached: bool = False,
+        meta: dict | None = None,
+    ):
         if status not in ('success', 'error', 'denied', 'not_executed'):
-            raise ValueError('invalid tool outcome status')
+            raise ValueError(f'invalid tool outcome status: {status}')
         obj = super().__new__(cls, content)
-        obj.status, obj.error_code = status, error_code
+        obj.status = status
+        obj.error_code = error_code
+        obj.exit_code = exit_code
+        obj.duration_ms = duration_ms
+        obj.truncated = truncated
+        obj.cached = cached
+        obj.meta = meta or {}
         return obj
 
     @property
     def content(self):
+        return str(self)
+
+    @property
+    def result(self):
         return str(self)
 
 
@@ -36,9 +58,6 @@ class ToolDef:
         func: callable(params: dict, config: dict) -> str
         read_only: True if the tool never mutates state
         concurrent_safe: True if safe to run in parallel with other tools
-        profiles: optional tool-surface profiles this tool belongs to.  ``None``
-            applies the built-in classification for known tools; third-party
-            tools default to ``full`` so they are never exposed accidentally.
         cacheable: True if tool results can be deterministically cached (defaults to False).
             Decoupled from read_only so dynamic simulations, user questions, and DB
             queries do not return stale cached results.
@@ -53,85 +72,34 @@ class ToolDef:
     func: Callable[[Dict[str, Any], Dict[str, Any]], str]
     read_only: bool = False
     concurrent_safe: bool = False
-    profiles: Optional[FrozenSet[str]] = None
     cacheable: bool = False
     invalidates_cache: bool = False
     requires_confirmation: bool = False
     confirmation_description: Optional[Callable[[Dict[str, Any], Dict[str, Any]], str]] = None
     may_request_input: bool = False
+    context_callback: str | None = None
 
 
 # --------------- internal state ---------------
 
 _registry: Dict[str, ToolDef] = {}
 
-# ``standard`` deliberately contains the small, high-frequency coding surface.
-# Other profiles extend it rather than making the model choose among every
-# optional integration on every turn.  Unknown/plugin tools remain opt-in via
-# ``full`` unless their author explicitly sets ``ToolDef.profiles``.
-_PROFILE_NAMES = frozenset({"standard", "research", "orchestration", "full"})
-_STANDARD_TOOLS = frozenset({
-    "Read", "Write", "Edit", "Bash", "Glob", "Grep", "GetDiagnostics",
-    "AskUserQuestion", "NotebookEdit", "PublishArtifact",
-    "MemorySave", "MemoryDelete", "MemorySearch", "MemoryList", "MemoryVerify",
-})
-_RESEARCH_TOOLS = frozenset({
-    "WebFetch", "WebSearch", "WebBrowse", "ReadPDF", "ReadImage",
-    "ReadSpreadsheet", "SummarizeLargeFile",
-})
-_ORCHESTRATION_TOOLS = frozenset({
-    "Agent", "SendMessage", "CheckAgentResult", "ListAgentTasks",
-    "ListAgentTypes", "Skill", "SkillList", "TaskCreate", "TaskUpdate",
-    "TaskGet", "TaskList", "EnterPlanMode", "ExitPlanMode", "SleepTimer",
-})
+_PROFILE_NAMES = frozenset({"full"})
 
 
-def _default_profiles(name: str) -> FrozenSet[str]:
-    """Classify first-party tools without forcing every registration to change."""
-    if name in _STANDARD_TOOLS:
-        return frozenset({"standard"})
-    if name in _RESEARCH_TOOLS:
-        return frozenset({"research"})
-    if name in _ORCHESTRATION_TOOLS:
-        return frozenset({"orchestration"})
-    return frozenset({"full"})
-
-
-def normalize_tool_profile(profile: str | None) -> str:
-    """Return a validated profile name.
-
-    Missing/empty values select ``full``: upgrading must never silently drop a
-    capability a user relied on. Callers that want a smaller, token-cheaper
-    surface opt in explicitly with ``standard``/``research``/``orchestration``.
-    """
-    if profile is None:
-        return "full"
-    if not isinstance(profile, str):
-        raise ValueError("Tool profile must be a string.")
-    normalized = (profile or "full").strip().lower()
-    if normalized not in _PROFILE_NAMES:
-        choices = ", ".join(sorted(_PROFILE_NAMES))
-        raise ValueError(f"Unknown tool profile '{profile}'. Choose one of: {choices}.")
-    return normalized
+def normalize_tool_profile(profile: str | None = None) -> str:
+    """Return canonical profile name; all tools are unconditionally active."""
+    return "full"
 
 
 def get_tool_profiles() -> list[str]:
     """Canonical profile names for clients."""
-    return sorted(_PROFILE_NAMES)
-
-
-def _profile_allows(tool: ToolDef, profile: str) -> bool:
-    if profile == "full":
-        return True
-    labels = tool.profiles or _default_profiles(tool.name)
-    if "standard" in labels:
-        return True
-    return profile in labels
+    return ["full"]
 
 # --------------- result cache (read-only tools only) ---------------
 
 _CACHE_MAX = 64  # max cached entries
-_cache: Dict[str, str] = {}   # hash → result
+_cache: Dict[str, ToolOutcome] = {}   # bounded content with trusted metadata
 _cache_order: list[str] = []  # LRU eviction order
 _cache_lock = threading.RLock()
 _cache_generation = 0
@@ -147,7 +115,7 @@ _CACHE_CONFIG_KEYS = (
     "pdf_extract_max_chars", "pdf_extract_max_pages",
     "pdf_extract_max_file_bytes", "summarize_max_input_bytes",
     "summarize_chunk_max_output_chars", "summarize_reduce_max_input_chars",
-    "max_tool_cache_output", "model", "tool_profile", "disabled_tools",
+    "max_tool_cache_output", "model", "disabled_tools",
     "_active_tool_names",
 )
 
@@ -213,8 +181,6 @@ def _tool_invalidates_cache(tool: ToolDef | None, name: str) -> bool:
 
 def register_tool(tool_def: ToolDef) -> None:
     """Register a tool, overwriting any existing tool with the same name."""
-    if tool_def.profiles is None:
-        tool_def.profiles = _default_profiles(tool_def.name)
     _registry[tool_def.name] = tool_def
 
 
@@ -228,72 +194,62 @@ def get_all_tools() -> List[ToolDef]:
     return list(_registry.values())
 
 
+_DEFAULT_HIDDEN_TOOLS: frozenset[str] = frozenset()
+
+
 def get_tool_schemas(
-    profile: str | None = "full",
+    profile: Any = None,
     disabled_tools: Iterable[str] | None = None,
+    include_hidden: bool = False,
+    *, config: dict | None = None,
 ) -> List[Dict[str, Any]]:
-    """Return schemas visible to the model for one tool-surface profile."""
-    active_profile = normalize_tool_profile(profile)
-    disabled = set(disabled_tools or ())
-    return [
-        tool.schema for tool in _registry.values()
-        if tool.name not in disabled and _profile_allows(tool, active_profile)
-    ]
+    """Return schemas visible to the model (all registered tools except disabled ones)."""
+    if isinstance(profile, (list, tuple, set, frozenset)):
+        disabled = set(profile)
+    else:
+        disabled = set(disabled_tools or ())
+    if not include_hidden:
+        disabled.update(_DEFAULT_HIDDEN_TOOLS)
+    return [tool.schema for tool in _registry.values() if tool.name not in disabled and tool_available(tool, config)]
+
+
+def tool_available(tool: ToolDef, config: dict | None) -> bool:
+    """A context-bound tool requires a runtime callback, not installation alone."""
+    if tool.context_callback is None:
+        return True
+    resolve = (config or {}).get(tool.context_callback)
+    return callable(resolve) and resolve(config) is not None
 
 
 def get_active_tool_names(
-    profile: str | None = "full",
+    profile: Any = None,
     disabled_tools: Iterable[str] | None = None,
 ) -> FrozenSet[str]:
     """Return the executable counterpart to :func:`get_tool_schemas`."""
-    return frozenset(
-        schema["name"] for schema in get_tool_schemas(profile, disabled_tools)
-    )
+    if isinstance(profile, (list, tuple, set, frozenset)):
+        disabled = set(profile)
+    else:
+        disabled = set(disabled_tools or ())
+    return frozenset(name for name in _registry if name not in disabled)
 
 
 def get_profile_tool_names(
-    profile: str | None = "full",
+    profile: Any = None,
     disabled_tools: Iterable[str] | None = None,
 ) -> FrozenSet[str]:
-    """Return the built-in profile surface without importing tool modules.
-
-    Prompt construction can run before the agent imports its tool package.
-    This lightweight view keeps that prompt profile-aware without triggering
-    plugin registration or other unrelated import side effects.  During an
-    agent turn, ``_active_tool_names`` remains the authoritative exact set.
-    """
-    active_profile = normalize_tool_profile(profile)
-    names = set(_STANDARD_TOOLS)
-    if active_profile in {"research", "full"}:
-        names.update(_RESEARCH_TOOLS)
-    if active_profile in {"orchestration", "full"}:
-        names.update(_ORCHESTRATION_TOOLS)
-    if active_profile == "full":
-        names.update(_registry)
-    for tool in _registry.values():
-        if _profile_allows(tool, active_profile):
-            names.add(tool.name)
-    names.difference_update(disabled_tools or ())
-    return frozenset(names)
+    """Return the active tool surface."""
+    return get_active_tool_names(profile, disabled_tools)
 
 
 def _effective_output_cap(config: Dict[str, Any], max_output: int) -> int:
     """Keep an individual tool result below model-context safety limits."""
     try:
-        from jjkingcode.core.compaction import get_context_limit
+        from jjkingcode.core.compaction import get_context_limit, tokens_to_safe_char_budget
         model = config.get("model", "") if config else ""
-        # Pass config so a user-set context_window and the custom endpoint's
-        # own per-model limit apply; without it a custom model falls back to
-        # the provider-wide default, which is unrelated to the model in use.
         declared_ctx = get_context_limit(model, config) or 32768
-        # Reserve 16K for system prompt + tool schemas + framing + headroom.
-        # 0.5× for CJK-safety (1 char ≈ 1 token worst case).
-        safe_ctx = min(declared_ctx, 30000)
-        effective_max = max(2000, int((safe_ctx - 16000) * 0.5))
+        effective_max = tokens_to_safe_char_budget(declared_ctx)
         return min(max_output, effective_max)
     except Exception:
-        # Compaction module unavailable in some test contexts — retain the
-        # static cap rather than failing dispatch.
         return max_output
 
 
@@ -312,11 +268,10 @@ def _truncate_result(
     fpath = (params or {}).get("file_path") if isinstance(params, dict) else None
     if fpath and isinstance(fpath, str):
         active_names = (config or {}).get("_active_tool_names")
-        profile = (config or {}).get("tool_profile")
         summary_available = (
             "SummarizeLargeFile" in active_names
             if active_names is not None
-            else profile in {"research", "full"}
+            else True
         )
         if summary_available:
             short_path = fpath[:160] + ("…" if len(fpath) > 160 else "")
@@ -343,7 +298,7 @@ def _truncate_result(
     return result[:first] + marker + (result[-last:] if last else "")
 
 
-def _cache_put(key: str, value: str, generation: int) -> None:
+def _cache_put(key: str, value: ToolOutcome, generation: int) -> None:
     """Insert a bounded value unless a write invalidated it mid-flight."""
     with _cache_lock:
         if generation != _cache_generation:
@@ -379,12 +334,13 @@ def execute_tool_outcome(
     if tool is None:
         return ToolOutcome(f"Error: tool '{name}' not found.", 'error', 'unknown_tool')
 
+    if not tool_available(tool, config):
+        return ToolOutcome(f"Error: tool '{name}' is unavailable in this execution context.", 'error', 'tool_unavailable')
+
     active_names = (config or {}).get("_active_tool_names")
     if active_names is not None and name not in active_names:
-        profile = (config or {}).get("tool_profile", "standard")
         return ToolOutcome(
-            f"Error: tool '{name}' is not enabled by the {profile!r} tool "
-            "profile for this turn. Select a profile that includes it and retry.", 'error', 'tool_disabled',
+            f"Error: tool '{name}' is disabled for this turn.", 'error', 'tool_disabled',
         )
 
     required = tool.schema.get('input_schema', {}).get('required', [])
@@ -398,6 +354,11 @@ def execute_tool_outcome(
         return ToolOutcome(denied, 'denied', 'path_denied')
 
     output_cap = _effective_output_cap(config or {}, max_output)
+    start_time = time.perf_counter()
+
+    from jjkingcode.core import runtime
+    ctx = runtime.get_ctx(config) if config else None
+    prev_images = list(getattr(ctx, "pending_images", [])) if ctx else []
 
     # Result caching is strictly decoupled from permissions (read_only).
     # Only tools that are both read_only and explicitly cacheable are cached.
@@ -414,9 +375,25 @@ def execute_tool_outcome(
                 _cache_order.append(key)
             generation = _cache_generation
         if cached is not None:
+            cached_images = cached.meta.get("_attached_images") if cached.meta else None
+            if cached_images and ctx and hasattr(ctx, "pending_images"):
+                for img in cached_images:
+                    if img not in ctx.pending_images:
+                        ctx.pending_images.append(img)
+                ctx.pending_image = cached_images[-1]
             # Cache values are already bounded, but cap again because a later
             # call can have a smaller context window than the original one.
-            return ToolOutcome(_truncate_result(cached, params, output_cap, config))
+            dur = (time.perf_counter() - start_time) * 1000
+            return ToolOutcome(
+                _truncate_result(cached, params, output_cap, config),
+                status=cached.status,
+                error_code=cached.error_code,
+                exit_code=cached.exit_code,
+                duration_ms=dur,
+                cached=True,
+                truncated=cached.truncated or len(cached) > output_cap,
+                meta=dict(cached.meta),
+            )
     else:
         # State-mutating tools invalidate cache (files or DB records may have changed)
         if mutates_state:
@@ -428,7 +405,17 @@ def execute_tool_outcome(
         from jjkingcode.core.quota import QuotaExceeded
         if isinstance(e, (QuotaExceeded, InterruptedError)):
             raise
-        return ToolOutcome(f"Error executing {name}: {type(e).__name__}", 'error', 'tool_exception')
+        # Exception text can include credentials, SQL parameters or host paths.
+        # Handler-authored ToolOutcome errors remain available; unexpected
+        # exceptions expose their type only, not an untrusted diagnostic string.
+        err_msg = type(e).__name__
+        dur = (time.perf_counter() - start_time) * 1000
+        return ToolOutcome(
+            f"Error executing {name}: {err_msg}",
+            status='error',
+            error_code='tool_exception',
+            duration_ms=dur,
+        )
     finally:
         # A Read can start after the pre-mutation invalidation but before a
         # slow Write/Bash/DB-write actually completes. Clear again so it cannot
@@ -436,11 +423,25 @@ def execute_tool_outcome(
         if mutates_state:
             clear_tool_cache()
 
+    dur = (time.perf_counter() - start_time) * 1000
     outcome = result if isinstance(result, ToolOutcome) else ToolOutcome(str(result))
-    result = _truncate_result(outcome.content, params, output_cap, config)
+    curr_images = getattr(ctx, "pending_images", []) if ctx else []
+    new_images = curr_images[len(prev_images):]
+    if new_images:
+        outcome.meta["_attached_images"] = list(new_images)
+    raw_content = outcome.content
+    is_truncated = outcome.truncated or len(raw_content) > output_cap
+    call_id = outcome.meta.get("retained_output_call_id")
+    prefix = ""
+    if name == "Bash" and is_truncated and call_id and active_names is not None and "ReadRunOutput" in active_names:
+        prefix = f"[Output shortened. To inspect retained logs: ReadRunOutput(call_id={call_id!r}, cursor=0).]\n"
+        if len(prefix) >= output_cap:
+            prefix = ""
+    result = prefix + _truncate_result(raw_content, params, output_cap - len(prefix), config)
+    exit_code = outcome.exit_code
 
     # Cache only successful results; status survives truncation.
-    if use_cache and outcome.status == 'success':
+    if use_cache and outcome.status == 'success' and not outcome.meta.get('_native_image'):
         try:
             cache_cap = int((config or {}).get(
                 "max_tool_cache_output", _DEFAULT_CACHE_VALUE_MAX
@@ -448,11 +449,23 @@ def execute_tool_outcome(
         except (TypeError, ValueError):
             cache_cap = _DEFAULT_CACHE_VALUE_MAX
         cache_cap = max(1_000, min(output_cap, cache_cap))
-        _cache_put(
-            key, _truncate_result(result, params, cache_cap, config), generation,
-        )
+        _cache_put(key, ToolOutcome(
+            _truncate_result(result, params, cache_cap, config),
+            status=outcome.status, error_code=outcome.error_code,
+            exit_code=outcome.exit_code, truncated=is_truncated or len(result) > cache_cap,
+            meta=dict(outcome.meta),
+        ), generation)
 
-    return ToolOutcome(result, outcome.status, outcome.error_code)
+    return ToolOutcome(
+        result,
+        status=outcome.status,
+        error_code=outcome.error_code,
+        exit_code=exit_code,
+        duration_ms=dur,
+        truncated=is_truncated,
+        cached=outcome.cached,
+        meta={**outcome.meta, **({"run_output_receipt": True} if prefix else {})},
+    )
 
 
 def execute_tool(name: str, params: Dict[str, Any], config: Dict[str, Any], max_output: int = 32000) -> str:

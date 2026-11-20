@@ -21,7 +21,7 @@ from jjkingcode.common.config import load_config
 from jjkingcode.common.media import MediaError
 from jjkingcode.web import api, db
 from jjkingcode.web.api import shutdown_runtime
-from jjkingcode.web.routers import auth, chat, interactions, maps, platform, previews, session_files, sessions, speech, uploads
+from jjkingcode.web.routers import auth, chat, interactions, maps, platform, previews, session_files, sessions, speech, uploads, trajectory
 from jjkingcode.web.uploads import reap_uploads
 from jjkingcode.web.security import SecurityMiddleware
 from jjkingcode.web.gis_service import GisService
@@ -123,7 +123,7 @@ def create_app(*, base_config: dict | None = None, no_auth: bool = False,
             lines.extend([f"# TYPE jjkingcode_{name} counter", f"jjkingcode_{name} {value}"])
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
-    for router in (auth.router, sessions.router, session_files.router, chat.router, interactions.router, maps.router, speech.router, uploads.router, previews.router, platform.router):
+    for router in (auth.router, sessions.router, session_files.router, chat.router, interactions.router, maps.router, speech.router, uploads.router, previews.router, platform.router, trajectory.router):
         app.include_router(router)
 
     from jjkingcode.web.export_protocol import contract_fingerprint

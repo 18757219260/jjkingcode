@@ -1,11 +1,11 @@
 ---
 name: agri-structed
-description: Use when extracting wheat or rice farming records (field logs, oral descriptions), appending/correcting operations, or looking up requested soil and historical-weather references for a plot season.
+description: Use when extracting wheat or rice farming records (field logs, oral descriptions), appending/correcting operations, or looking up requested soil, historical-weather, or variety references for a plot season.
 ---
 
 # 农事事实结构化提取与两阶段记录
 
-本技能处理水稻/小麦标准农事记录提取与入库。详细数据契约见 `references/schema_and_mapping.md`，土壤与历史气象工具见 `references/auxiliary_tools.md`。
+本技能处理水稻/小麦标准农事记录提取与入库。详细数据契约见 `references/schema_and_mapping.md`，土壤、历史气象与品种查询工具见 `references/auxiliary_tools.md`。
 
 ## 执行流程状态机
 
@@ -19,7 +19,7 @@ description: Use when extracting wheat or rice farming records (field logs, oral
 - **红线禁令**：严禁在本步骤直接调用 `AgriCommit`。必须获得 `preview_id` 且经过用户确认。
 
 ### 步骤 3：交互核对与挂起等待（完成准则）
-- 若存在地块或关键品种歧义，调用 `AskUserQuestion(options=[...])` 进行单选消歧。
+- 若存在地块或关键品种歧义，可先用 `tools/variety.py` 核实本地品种档案，再调用 `AskUserQuestion(options=[...])` 进行单选消歧。
 - 当信息满足记录条件时，调用 `AskUserQuestion(question="已为您整理本次农事记录，请核对：", form=..., submit_label="确认并保存")` 下发预填表单。
 - **阶段完成准则**：向用户展示表单后，**立即结束当前工具轮次，等待用户反馈**。
 

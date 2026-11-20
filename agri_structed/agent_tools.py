@@ -249,5 +249,5 @@ def register(*, attachment_sources=None):
         register_tool(ToolDef(name=name, schema={"name": name, "description": description,
             "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False}},
             func=_tool(function), read_only=name != "AgriCommit", concurrent_safe=False,
-            profiles=frozenset({"full"}), cacheable=False, invalidates_cache=name == "AgriCommit",
+            cacheable=False, invalidates_cache=name == "AgriCommit",
             requires_confirmation=False, confirmation_description=None))

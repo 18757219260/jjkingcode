@@ -21,6 +21,18 @@
           "title": "Id",
           "type": "string"
         },
+        "image_input": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Input"
+        },
         "max_output_tokens": {
           "anyOf": [
             {
@@ -38,12 +50,26 @@
           "default": "gateway",
           "title": "Source",
           "type": "string"
+        },
+        "with_tools": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "With Tools"
         }
       },
       "required": [
         "id",
         "context_window",
         "max_output_tokens",
+        "image_input",
+        "with_tools",
         "source"
       ],
       "title": "GatewayModelView",

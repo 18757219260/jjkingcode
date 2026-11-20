@@ -105,7 +105,7 @@ def test_nested_skill_yields_parent_and_preserves_skill_origin(tmp_path, monkeyp
     tool_registry.register_tool(tool_registry.ToolDef(
         name='AfterSkill', schema={'name': 'AfterSkill', 'description': 'test', 'input_schema': {'type': 'object', 'properties': {}}},
         func=lambda params, config: effects.append('executed') or 'executed',
-        concurrent_safe=True, profiles=frozenset({'full'})))
+        concurrent_safe=True))
     ctx = runtime.get_session_ctx(sid)
     ctx.in_web_turn = True
 

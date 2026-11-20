@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -168,3 +169,81 @@ def test_server_static_and_root_routing(tmp_path):
 
     response = request("/nonexistent_file_12345.xyz")
     assert response.startswith(b"HTTP/1.1 404 Not Found")
+
+
+def test_api_credentials_encrypted_at_rest_and_legacy_compatible(tmp_path, monkeypatch):
+    """Verify ApiCredential values are AES-256-GCM encrypted at rest with AAD binding
+    and remain backward-compatible with legacy plaintext rows."""
+    db_file = tmp_path / "test_creds_enc.db"
+    monkeypatch.setenv("JJKINGCODE_WEB_DB", str(db_file))
+    monkeypatch.setenv("JJKINGCODE_WEB_SECRET", "secret-alpha-0123456789")
+    monkeypatch.setattr(auth, "_JWT_SECRET", None)
+    monkeypatch.setattr(db, "_engine", None)
+    monkeypatch.setattr(db, "_SessionLocal", None)
+    db.init_db()
+    try:
+        u1 = db.repo.create_user("enc_user_1", "hash1")
+        u2 = db.repo.create_user("enc_user_2", "hash2")
+        db.repo.upsert_session("sess-enc-1", u1["id"])
+
+        db.repo.set_credential(u1["id"], "openai", "sk-secret-openai-1")
+        db.repo.save_settings(u1["id"], "sess-enc-1", {"model": "qwen"}, {"qwen": "sk-secret-qwen-2"})
+
+        with sqlite3.connect(db_file) as raw_conn:
+            raw_rows = dict(raw_conn.execute(
+                "SELECT provider, api_key FROM api_credentials WHERE user_id=?", (u1["id"],)
+            ).fetchall())
+        assert raw_rows["openai"].startswith("enc:v1:")
+        assert raw_rows["qwen"].startswith("enc:v1:")
+        assert "sk-secret-openai-1" not in raw_rows["openai"]
+        assert "sk-secret-qwen-2" not in raw_rows["qwen"]
+
+        assert db.repo.get_credentials(u1["id"]) == {
+            "openai": "sk-secret-openai-1",
+            "qwen": "sk-secret-qwen-2",
+        }
+
+        # Legacy plaintext row remains readable, while AAD-mismatched rows are skipped cleanly.
+        with sqlite3.connect(db_file) as raw_conn:
+            raw_conn.execute(
+                "INSERT INTO api_credentials(user_id, provider, api_key, created_at) VALUES(?, ?, ?, ?)",
+                (u1["id"], "deepseek", "sk-legacy-plain", time.time()),
+            )
+            raw_conn.execute(
+                "INSERT INTO api_credentials(user_id, provider, api_key, created_at) VALUES(?, ?, ?, ?)",
+                (u2["id"], "openai", raw_rows["openai"], time.time()),
+            )
+            raw_conn.execute(
+                "INSERT INTO api_credentials(user_id, provider, api_key, created_at) VALUES(?, ?, ?, ?)",
+                (u1["id"], "zhipu", raw_rows["openai"], time.time()),
+            )
+            raw_conn.commit()
+
+        assert db.repo.get_credentials(u2["id"]) == {}
+        assert db.repo.get_credentials(u1["id"]) == {
+            "openai": "sk-secret-openai-1",
+            "qwen": "sk-secret-qwen-2",
+            "deepseek": "sk-legacy-plain",
+        }
+
+        # Secret rotation skips undecryptable ciphertexts without crashing or leaking ciphertext.
+        monkeypatch.setenv("JJKINGCODE_WEB_SECRET", "secret-beta-9876543210")
+        monkeypatch.setattr(auth, "_JWT_SECRET", None)
+        assert db.repo.get_credentials(u1["id"]) == {"deepseek": "sk-legacy-plain"}
+    finally:
+        if db._engine is not None:
+            db._engine.dispose()
+
+
+def test_package_version_matches_pyproject():
+    import jjkingcode
+
+    init_path = Path(jjkingcode.__file__).resolve()
+    assert "agri-sturctred-note" not in init_path.read_text(encoding="utf-8")
+    pyproject = init_path.parent.parent / "pyproject.toml"
+    expected = next(
+        line.split("=", 1)[1].strip().strip('"').strip("'")
+        for line in pyproject.read_text(encoding="utf-8").splitlines()
+        if line.startswith("version")
+    )
+    assert jjkingcode.__version__ == jjkingcode._read_version() == expected

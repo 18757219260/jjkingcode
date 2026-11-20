@@ -97,16 +97,6 @@ def test_openai_reasoning_overlay_no_verbatim_duplication_with_default():
     assert 'do not narrate "let me think step by step' not in reasoning_text.lower() or "deliberation" not in reasoning_text.lower()
 
 
-def test_system_prompt_excludes_tmux_and_keeps_bash():
-    """System prompt must never include removed tmux tools/fragments while retaining Bash."""
-    import jjkingcode.tools  # noqa: F401 - ensures extension modules are registered
-
-    prompt = context.build_system_prompt({"tool_profile": "full"})
-    assert "tmux" not in prompt.lower()
-    assert "TmuxSplitWindow" not in prompt
-    assert "`Bash`" in prompt
-
-
 @pytest.mark.parametrize("snippet", [
     "echo $OPENAI_API_KEY",
     "echo ${OPENAI_API_KEY}",

@@ -247,7 +247,7 @@ def describe(filename: str, data: bytes) -> tuple[str, str, dict]:
             return "application/octet-stream", "download", {"reason": "图片超过安全预览限制"}
         if not (data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\xff\xd8\xff")):
             _invalid("图片扩展名与实际内容不符")
-        from jjkingcode.tools.files import normalize_image
+        from jjkingcode.tools.file import normalize_image
         normalize_image(data)
         return ("image/png" if data.startswith(b"\x89PNG") else "image/jpeg"), "image", {}
     if suffix in {".csv", ".tsv"}:

@@ -2,7 +2,7 @@
 
 Implementations live in focused sub-modules:
   tools.security     _check_path_allowed, _is_safe_bash
-  tools.fs           Read / Write / Edit / Glob + diff helpers
+  tools.file         Read / Write / Edit / Glob + diff helpers
   tools.shell        Bash / Grep
   tools.web          WebFetch / WebSearch
   tools.notebook     NotebookEdit
@@ -15,14 +15,24 @@ _register_builtins() which wires all built-ins into the tool registry.
 """
 from __future__ import annotations
 
+from pathlib import Path as _Path
 from typing import Callable, Optional
 
 # ── Re-exports (backward compat) ──────────────────────────────────────────
 
 from jjkingcode.tools.security import _check_path_allowed, _is_safe_bash  # noqa: F401
+from . import file as file  # noqa: F401
+import sys as _sys
 
-from jjkingcode.tools.fs import (  # noqa: F401
-    _read, _write, _edit, _glob,
+files = file
+fs = file
+gis = file
+_sys.modules["jjkingcode.tools.files"] = file
+_sys.modules["jjkingcode.tools.fs"] = file
+_sys.modules["jjkingcode.tools.gis"] = file
+
+from jjkingcode.tools.file import (  # noqa: F401
+    _read, _write, _edit, _glob, _summarize_large_file,
     generate_unified_diff, maybe_truncate_diff,
 )
 
@@ -43,6 +53,8 @@ from jjkingcode.tools.interaction import (  # noqa: F401
 )
 
 from jjkingcode.tools.registry import ToolDef, ToolOutcome, register_tool
+from jjkingcode.tools.raster import RASTER_OPTIONS_SCHEMA
+from jjkingcode.tools.vector import VECTOR_OPTIONS_SCHEMA
 from jjkingcode.tools.registry import execute_tool_outcome as _registry_execute
 
 
@@ -52,16 +64,42 @@ TOOL_SCHEMAS = [
     {
         "name": "Read",
         "description": (
-            "Read a file's contents. Returns content with line numbers "
-            "(format: 'N\\tline'). Use limit/offset to read large files in chunks."
+            "Unified polymorphic file reader. Directly reads source code and plain text "
+            "(with 6-digit line numbers and offset/limit slicing), spreadsheets (.xlsx, .xls, .csv, .tsv), "
+            "PDF documents (.pdf), images with OCR and multimodal vision (.png, .jpg, .webp, .bmp, .gif), "
+            "agricultural remote sensing rasters (.tif, .tiff, .geotiff, .dem), "
+            "and GIS vector datasets (.shp, .gpkg, .geojson)."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "file_path": {"type": "string", "description": "Absolute file path"},
-                "limit":     {"type": "integer", "description": "Max lines to read"},
-                "offset":    {"type": "integer", "description": "Start line (0-indexed)"},
+                "limit":     {"type": "integer", "description": "Max lines or records/rows to read"},
+                "offset":    {"type": "integer", "description": "Start line (0-indexed, forces raw line-numbered slice on .csv/.tsv/.geojson)"},
+                "pages":     {"type": "string", "description": "Page range for PDF files (e.g. '1-5', '3', '1,3,5-8')"},
+                "sheet":     {"type": "string", "description": "Sheet name or 1-based index for Excel files (.xlsx/.xls)"},
+                "mode":      {"type": "string", "description": "Inspection mode: 'auto'/'data'/'summary'/'both' for spreadsheets, 'both'/'ocr'/'visual' for images, or 'raw' for raw text slice"},
+                "language":  {"type": "string", "description": "OCR language for images (default: 'chi_sim+eng')"},
+                "max_rows":  {"type": "integer", "description": "Alias of limit for spreadsheet/table preview rows"},
+                "raster":    RASTER_OPTIONS_SCHEMA,
+                "vector":    VECTOR_OPTIONS_SCHEMA,
                 "force":     {"type": "boolean", "description": "If true, bypass binary guards and summary redirect to read raw text/slice directly."},
+            },
+            "required": ["file_path"],
+        },
+    },
+    {
+        "name": "SummarizeLargeFile",
+        "description": (
+            "Summarize a file that may be too large to fit in your context window. "
+            "Reads the file (PDF / txt / md / code), splits it into adaptive chunks, "
+            "summarizes each chunk in parallel via sub-LLM calls, and merges into one unified summary."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "file_path": {"type": "string", "description": "Absolute path to the file to summarize."},
+                "focus": {"type": "string", "description": "Optional focus area for the summary."},
             },
             "required": ["file_path"],
         },
@@ -199,7 +237,7 @@ TOOL_SCHEMAS = [
                     "description": "replace (default) / insert / delete",
                 },
             },
-            "required": ["notebook_path", "new_source"],
+            "required": ["notebook_path"],
         },
     },
     {
@@ -371,6 +409,7 @@ def _read_with_overflow_check(p: dict, c: dict = None) -> str:
         max_bytes=cfg.get("tool_read_max_bytes", 256 * 1024),
         scan_max_bytes=cfg.get("tool_read_scan_max_bytes", 2 * 1024 * 1024),
         max_output_chars=cfg.get("tool_read_max_output_chars", 50_000),
+        config=cfg,
     )
     if isinstance(result, ToolOutcome) and result.status != 'success':
         return result
@@ -380,7 +419,14 @@ def _read_with_overflow_check(p: dict, c: dict = None) -> str:
     # Skip redirect for already-small results (errors, empty, etc.)
     if not result or len(result) < 8000:
         return result
-    from jjkingcode.tools.files import _maybe_redirect_to_summarize
+    if _Path(p["file_path"]).suffix.lower() == ".geojson" and p.get("offset") is None and p.get("mode") != "raw":
+        return result  # Already bounded vector inspection, never a document summary.
+    if _Path(p["file_path"]).suffix.lower() in {
+        ".xlsx", ".xls", ".tif", ".tiff", ".geotiff", ".dem", ".shp", ".gpkg",
+        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
+    }:
+        return result
+    from jjkingcode.tools.file import _maybe_redirect_to_summarize
     redirect = _maybe_redirect_to_summarize(result, p["file_path"], cfg)
     return redirect if redirect else result
 
@@ -408,11 +454,15 @@ def _bash_with_config(p: dict, c: dict = None) -> str:
             return bool(instance and instance.terminate(proc))
         process_factory, terminate_process = spawn, terminate
     process_outcome = {}
+    captured_call_id = None
+
     def exited(outcome):
+        nonlocal captured_call_id
         process_outcome.update(outcome)
         callback = cfg.get("_on_process_exit")
-        if callable(callback):
-            callback(cfg.get("_tool_call_id", ""), outcome)
+        call_id = cfg.get("_tool_call_id", "")
+        if callable(callback) and callback(call_id, outcome) is True:
+            captured_call_id = call_id
     result = _bash(
         command, p.get("timeout", 30), cfg.get("_worktree_cwd"), cfg.get("shell_policy", "allow"),
         cfg.get("_session_id", "default"), cancel_check=cfg.get("_cancel_check"),
@@ -427,9 +477,27 @@ def _bash_with_config(p: dict, c: dict = None) -> str:
         success = (process_outcome.get('exit_code') == 0
                    and process_outcome.get('termination_confirmed') is True
                    and process_outcome.get('reason') not in ('cancelled', 'timeout'))
-        return ToolOutcome(result, 'success' if success else 'error', None if success else 'process_failed')
+        return ToolOutcome(result, 'success' if success else 'error', None if success else 'process_failed',
+                           exit_code=process_outcome.get('exit_code'),
+                           truncated=process_outcome.get('output_truncated') is True,
+                           meta={**process_outcome, "retained_output_call_id": captured_call_id})
     # Only a trusted pre-launch Bash validation path has no process outcome.
     return ToolOutcome(result, 'error', 'process_not_started')
+
+
+def _read_run_output(params: dict, config: dict) -> ToolOutcome:
+    from jjkingcode.common.media import MediaError
+
+    if set(params) - {"call_id", "cursor"}:
+        return ToolOutcome("ReadRunOutput accepts only call_id and cursor.", 'error', 'invalid_parameters')
+    resolve = config.get("_resolve_run_output")
+    log = resolve(config) if callable(resolve) else None
+    if log is None:
+        return ToolOutcome("No active run output is bound to this tool.", 'error', 'tool_unavailable')
+    try:
+        return ToolOutcome(log.read_for_model(params["call_id"], params.get("cursor", 0)))
+    except MediaError as exc:
+        return ToolOutcome(exc.message, 'error', exc.code)
 
 
 def _guarded_mutation(func, params: dict, config: dict):
@@ -464,6 +532,12 @@ def _register_builtins() -> None:
             read_only=True, concurrent_safe=True, cacheable=True,
         ),
         ToolDef(
+            name="SummarizeLargeFile",
+            schema=_schemas["SummarizeLargeFile"],
+            func=_summarize_large_file,
+            read_only=True, concurrent_safe=True, cacheable=True,
+        ),
+        ToolDef(
             name="Write",
             schema=_schemas["Write"],
             func=lambda p, c: _guarded_mutation(_write, p, c),
@@ -480,6 +554,14 @@ def _register_builtins() -> None:
             schema=_schemas["Bash"],
             func=_bash_with_config,
             read_only=False, concurrent_safe=False,
+        ),
+        ToolDef(
+            name="ReadRunOutput",
+            schema={"name": "ReadRunOutput", "description": "Read one bounded page of retained, redacted Bash output in the current task. Use the call_id from the Bash result and the returned next_cursor to continue when more is true. No rerun or file access.",
+                    "input_schema": {"type": "object", "properties": {
+                        "call_id": {"type": "string"}, "cursor": {"type": "integer", "minimum": 0}},
+                        "required": ["call_id"], "additionalProperties": False}},
+            func=_read_run_output, read_only=True, context_callback="_resolve_run_output",
         ),
         ToolDef(
             name="Glob",
@@ -544,7 +626,7 @@ def _register_builtins() -> None:
             name="NotebookEdit",
             schema=_schemas["NotebookEdit"],
             func=lambda p, c: _legacy_mutation_outcome(_notebook_edit(
-                p["notebook_path"], p["new_source"],
+                p["notebook_path"], p.get("new_source", ""),
                 p.get("cell_id"), p.get("cell_type"),
                 p.get("edit_mode", "replace"),
             )),
@@ -553,7 +635,7 @@ def _register_builtins() -> None:
         ToolDef(
             name="GetDiagnostics",
             schema=_schemas["GetDiagnostics"],
-            func=lambda p, c: _get_diagnostics(p["file_path"], p.get("language")),
+            func=lambda p, c: _get_diagnostics(p["file_path"], p.get("language"), cwd=(c or {}).get("_worktree_cwd")),
             read_only=True, concurrent_safe=True, cacheable=True,
         ),
         ToolDef(
@@ -609,7 +691,7 @@ except Exception:
 
 # Sub-modules within tools/ package (self-registering on import)
 import importlib as _il
-for _sub in ("browser", "files", "artifacts"):
+for _sub in ("browser", "artifacts"):
     try:
         _il.import_module(f"jjkingcode.tools.{_sub}")
     except Exception:

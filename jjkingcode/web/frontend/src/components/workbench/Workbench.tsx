@@ -12,6 +12,7 @@ import { FilesTab } from './tabs/FilesTab';
 import { ArtifactsTab } from './tabs/ArtifactsTab';
 import { AgriTab } from './tabs/AgriTab';
 import { MapTab } from './tabs/MapTab';
+import { TrajectoryView } from '@/components/trajectory/TrajectoryView';
 
 export function Workbench() {
   const { activeTab, setActiveTab, scope, setScope, setIsOpen } = useWorkbenchStore();
@@ -34,8 +35,8 @@ export function Workbench() {
       </div>
     </div>
     <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as WorkbenchTab)} className="flex min-h-0 flex-1 flex-col gap-0">
-      <TabsList className="m-2 grid h-10 w-auto shrink-0 grid-cols-6" aria-label="工作台标签">
-        {([['skills', '技能'], ['runs', '任务'], ['files', '文件'], ['artifacts', '工件'], ['map', '地图'], ['agri', '农事']] as const).map(([id, label]) => <TabsTrigger key={id} value={id}>{label}</TabsTrigger>)}
+      <TabsList className="m-2 grid h-10 w-auto shrink-0 grid-cols-7" aria-label="工作台标签">
+        {([['skills', '技能'], ['runs', '任务'], ['files', '文件'], ['artifacts', '工件'], ['map', '地图'], ['agri', '农事'], ['trajectory', '轨迹']] as const).map(([id, label]) => <TabsTrigger key={id} value={id}>{label}</TabsTrigger>)}
       </TabsList>
       <div className="min-h-0 flex-1 overflow-auto">
         <TabsContent value="skills" className="m-0"><SkillsTab /></TabsContent>
@@ -53,6 +54,7 @@ export function Workbench() {
           </TabsContent>
         )}
         <TabsContent value="agri" className="m-0"><AgriTab /></TabsContent>
+        <TabsContent value="trajectory" className="m-0 h-full"><TrajectoryView /></TabsContent>
       </div>
     </Tabs>
   </aside>;

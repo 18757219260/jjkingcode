@@ -49,6 +49,14 @@ def _publish_artifact(params: dict, config: dict) -> str:
         try:
             request = PublicationRequest.model_validate(params)
         except ValueError as exc:
+            from pydantic import ValidationError
+            if isinstance(exc, ValidationError):
+                for err in exc.errors():
+                    inner = err.get("ctx", {}).get("error")
+                    if isinstance(inner, MediaError):
+                        raise inner
+            if isinstance(getattr(exc, "__cause__", None), MediaError):
+                raise exc.__cause__
             raise MediaError("请提供相对file_path和可选title，或1至20项items；每项包含file_path及可选title/group/actions", code="invalid_publication", status=400) from exc
         if request.items is not None:
             return _publish_batch(request, config)
@@ -92,14 +100,15 @@ def register_artifact_tools() -> None:
                 "[{id:'points',type:'vector',source:{type:'file',file_path:'points.geojson'}}]}}. "
                 "Write dependencies inside this run first; publication freezes them with hashes. "
                 "Use viz.chart for the chart payload above; no executable options or arbitrary URLs. "
-                "PDF page text and XLSX tables are bounded local previews. GeoTIFF/TIFF files can be published as raster assets with Rasterio metadata, Leaflet XYZ rendering, and raw/scale-offset pixel lookup; rasterio is optional, unknown CRS is never guessed, RGB display requires integer bands, and AMap does not overlay raster tiles. "
+                "PDF page text and XLSX tables are bounded local previews. GeoTIFF/TIFF files can be published as raster assets with Rasterio metadata, Leaflet XYZ rendering, and raw/scale-offset pixel lookup; rasterio is optional, unknown CRS is never guessed, and AMap does not overlay raster tiles. "
+                "For a .viz raster layer, copy map_rendering from Read's raster report into rendering to reproduce its resolved gray or RGB display (including float rasters). Use the same self-contained TIFF; legacy rgb still requires integer bands. "
                 "Report successful publication using the returned real artifact ids. "
                 "Publishing is separate from a Skill's business record persistence."
             ),
             "input_schema": schema,
         },
         func=_publish_artifact, read_only=False, concurrent_safe=False,
-        profiles=frozenset({"standard"}), cacheable=False, invalidates_cache=True,
+        cacheable=False, invalidates_cache=True,
     ))
 
 

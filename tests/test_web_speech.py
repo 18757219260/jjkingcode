@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import multiprocessing as mp
 import os
+from dataclasses import replace
 from pathlib import Path
 import queue
 import signal
@@ -17,6 +18,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from test_fastapi_web import web_app, register, new_session
+from jjkingcode.voice.asr_backends import BACKENDS
 from jjkingcode.web import api
 from jjkingcode.web.routers import speech
 from jjkingcode.web.speech_protocol import SpeechStart, SPEECH_EVENT
@@ -27,7 +29,7 @@ from jjkingcode.voice.streaming_asr import (
 
 def start_message(client, sid, **changes):
     return {"type": "start", "session_id": sid, "request_key": "offline-speech-12345",
-            "csrf_token": client.cookies["ccsrf"], "cloud_consent": True, **changes}
+            "csrf_token": client.cookies["ccsrf"], "backend": "dashscope", "cloud_consent": True, **changes}
 
 
 class OfflineWorker:
@@ -67,10 +69,13 @@ class OfflineWorker:
 def speech_app(web_app, monkeypatch):
     client, app, root = web_app
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
-    monkeypatch.setattr(speech, "_has_sdk", lambda: True)
+    monkeypatch.setitem(BACKENDS, 'dashscope', replace(BACKENDS['dashscope'],
+        probe=lambda config: {"configured": bool(config.get('dashscope_api_key')), "sdk": True,
+                              "available": bool(config.get('dashscope_api_key'))}))
     user, headers = register(client)
     sid = new_session(client, headers)
-    api.get_chat_session(sid, user["id"]).config["dashscope_api_key"] = "offline-speech-secret"
+    api.get_chat_session(sid, user["id"]).config.update(dashscope_api_key="offline-speech-secret",
+                                                         speech_live_backend="dashscope")
     workers = []
 
     def factory():
@@ -86,7 +91,7 @@ def speech_app(web_app, monkeypatch):
 def test_speech_requires_explicit_boolean_consent(consent):
     with pytest.raises(ValidationError):
         SpeechStart.model_validate({"type": "start", "session_id": "sid", "request_key": "offline-key",
-                                    "csrf_token": "offline-csrf-token", "cloud_consent": consent})
+                                    "csrf_token": "offline-csrf-token", "backend": "dashscope", "cloud_consent": consent})
 
 
 @pytest.mark.parametrize("changes", [{"sample_rate": 48000}, {"channels": 2},
@@ -94,7 +99,7 @@ def test_speech_requires_explicit_boolean_consent(consent):
 def test_speech_rejects_wrong_audio_and_client_identity(changes):
     with pytest.raises(ValidationError):
         SpeechStart.model_validate({"type": "start", "session_id": "sid", "request_key": "offline-key",
-                                    "csrf_token": "offline-csrf-token", "cloud_consent": True, **changes})
+                                    "csrf_token": "offline-csrf-token", "backend": "dashscope", "cloud_consent": True, **changes})
 
 
 def test_speech_capabilities_never_return_key_or_claim_cloud_verified(speech_app):
@@ -145,6 +150,26 @@ def test_speech_consent_and_csrf_fail_before_worker(speech_app, changes):
         connection.send_json(start_message(client, sid, **changes))
         error = connection.receive_json()
         assert error["type"] == "error" and error["code"] == "invalid_message"
+    assert workers == []
+
+
+def test_speech_declines_stale_backend_before_worker(speech_app):
+    client, _, sid, workers, _ = speech_app
+    with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
+        connection.send_json(start_message(client, sid, backend="whisper_local"))
+        assert connection.receive_json()["code"] == "not_configured"
+    assert workers == []
+
+
+def test_speech_key_does_not_enable_unselected_backend(speech_app):
+    client, _, sid, workers, _ = speech_app
+    for chat in api._chat_sessions.values():
+        chat.config.pop("speech_live_backend", None)
+        chat.config.pop("speech_backend", None)
+    assert client.get(f"/api/speech/capabilities?session_id={sid}").json()['live']['selected'] == 'whisper_local'
+    with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
+        connection.send_json(start_message(client, sid))
+        assert connection.receive_json()["code"] == "not_configured"
     assert workers == []
 
 
@@ -330,3 +355,73 @@ def test_speech_worker_exits_when_its_web_parent_crashes(tmp_path):
             os.kill(info["pid"], signal.SIGKILL)
         if not parent.is_alive():
             parent.close()
+
+
+def test_local_whisper_live_starts_without_cloud_consent(speech_app, monkeypatch):
+    client, app, sid, _, _ = speech_app
+    for chat in api._chat_sessions.values():
+        chat.config.pop("speech_live_backend", None)
+        chat.config.pop("speech_backend", None)
+
+    monkeypatch.setitem(
+        BACKENDS,
+        "whisper_local",
+        replace(
+            BACKENDS["whisper_local"],
+            probe=lambda _: {"sdk": True, "configured": True, "available": True},
+        ),
+    )
+
+    local_workers = []
+
+    class LocalWorker:
+        def __init__(self):
+            self.events = queue.Queue()
+            self.frames = []
+            self.closed = False
+            self.keyterms = None
+
+        def start(self, creds, *, keyterms=None, config=None):
+            assert creds == {}
+            self.keyterms = list(keyterms or [])
+            self.events.put({"type": "ready"})
+
+        def send_audio(self, frame):
+            self.frames.append(frame)
+            self.events.put({"type": "result", "segment_id": 0, "text": "本地水稻识别。", "final": True})
+
+        def finish(self):
+            self.events.put({"type": "end"})
+
+        def poll(self):
+            try:
+                return self.events.get_nowait()
+            except queue.Empty:
+                return None
+
+        def is_alive(self):
+            return not self.closed
+
+        def close(self):
+            self.closed = True
+
+    def factory():
+        worker = LocalWorker()
+        local_workers.append(worker)
+        return worker
+
+    app.state.speech_runtime.factory = factory
+    with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
+        connection.send_json(start_message(client, sid, backend="whisper_local", cloud_consent=False))
+        ready = connection.receive_json()
+        assert ready["type"] == "ready"
+        connection.send_bytes(b"\x01\x00" * 160)
+        res = connection.receive_json()
+        assert res["type"] == "result" and res["text"] == "本地水稻识别。"
+        connection.send_json({"type": "stop", "speech_id": ready["speech_id"]})
+        end = connection.receive_json()
+        assert end["type"] == "end"
+
+    assert len(local_workers) == 1
+    assert local_workers[0].frames == [b"\x01\x00" * 160]
+    assert local_workers[0].closed is True

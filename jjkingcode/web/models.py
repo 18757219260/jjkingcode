@@ -41,6 +41,7 @@ class User(Base):
     created_at: Mapped[float] = mapped_column(Float, default=time.time,
                                               nullable=False)
 
+    pending_approvals: Mapped[list["PendingApproval"]] = relationship(cascade="all, delete-orphan")
     sessions: Mapped[list["ChatSessionRow"]] = relationship(
         back_populates="user", cascade="all, delete-orphan"
     )
@@ -107,6 +108,7 @@ class ChatSessionRow(Base):
     )
     map_packets: Mapped[list["MapPacket"]] = relationship(cascade="all, delete-orphan")
     user_interactions: Mapped[list["UserInteraction"]] = relationship(cascade="all, delete-orphan")
+    pending_approvals: Mapped[list["PendingApproval"]] = relationship(cascade="all, delete-orphan")
 
 
 class Message(Base):
@@ -234,11 +236,11 @@ class ArtifactResource(Base):
 
 
 class ApiCredential(Base):
-    """Per-user provider API key. Stored opaquely (not encrypted at rest yet).
+    """Per-user provider API key encrypted at rest via AES-256-GCM.
 
-    Treat the SQLite file as sensitive — restrict file mode to 0600 in db.py.
-    A future iteration should add AES-GCM encryption with a key derived from
-    a user-supplied passphrase.
+    Encryption uses an HKDF-SHA256 key derived from `web_secret` and binds
+    `(user_id, provider)` as AAD (`enc:v1:` prefix); legacy plaintext rows are
+    read transparently. Still restrict web.db file mode to 0600 in db.py.
     """
     __tablename__ = "api_credentials"
     __table_args__ = (
@@ -249,7 +251,7 @@ class ApiCredential(Base):
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"),
                                           nullable=False)
     provider: Mapped[str] = mapped_column(String(40), nullable=False)
-    api_key: Mapped[str] = mapped_column(String(500), nullable=False)
+    api_key: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[float] = mapped_column(Float, default=time.time,
                                               nullable=False)
 
@@ -324,3 +326,38 @@ class DataAsset(Base):
     scope: Mapped[str] = mapped_column(String(16), default="upload")
     metadata_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
+
+
+class PendingApproval(Base):
+    """Approval audit/index row; only a live native request can authorize execution."""
+    __tablename__ = "web_pending_approvals"
+    __table_args__ = (
+        UniqueConstraint("continuation_token", name="uq_pending_approval_token"),
+        Index("ix_pending_approvals_user_session", "user_id", "session_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    continuation_token: Mapped[str] = mapped_column(String(64), nullable=False)
+    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    turn: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    step: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    call_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    tool_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    arguments_json: Mapped[str] = mapped_column(Text, nullable=False)
+    modified_arguments_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    risk_level: Mapped[str] = mapped_column(String(32), default="high")
+    policy: Mapped[str] = mapped_column(String(32), default="ask")
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    outcome: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    decided_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    comment: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    created_at: Mapped[float] = mapped_column(Float, default=time.time)
+    expires_at: Mapped[float] = mapped_column(Float, nullable=False)
+    decided_at: Mapped[float | None] = mapped_column(Float, nullable=True)

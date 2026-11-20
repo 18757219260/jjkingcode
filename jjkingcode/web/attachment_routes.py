@@ -57,6 +57,15 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
             return RouteResponse(200, result["attachment"]["content_type"], result["data"], "X-Content-Type-Options: nosniff\r\n")
         if tail[1:] == ["metadata"] and method == "GET":
             return _json_response(store.metadata(str(uid), aid))
+        if tail[1:] == ["image-options"] and method == "GET":
+            from jjkingcode.tools.file import vision_readiness
+
+            attachment = store.metadata(str(uid), aid)["attachment"]
+            config = get_session_config(uid, attachment["session_id"])
+            if config is None or not attachment["content_type"].startswith("image/"):
+                return _error(404, "图片不存在")
+            options = vision_readiness(config)
+            return _json_response({"target": options["target"] if options["available"] else None})
         if len(tail) == 2 and method == "POST":
             attachment = store.metadata(str(uid), aid)["attachment"]
             config = get_session_config(uid, attachment["session_id"])
@@ -64,10 +73,16 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                 return _error(404, "附件所属对话不存在")
             action = tail[1]
             if action in {"transcribe", "extract"}:
-                if set(body) - {"cloud_consent"} or not isinstance(body.get("cloud_consent", False), bool):
-                    return _error(400, "处理请求只接受明确的 cloud_consent 布尔值")
+                allowed = {"cloud_consent", "vision_target"} if action == "extract" else {"cloud_consent", "backend"}
+                target = body.get("vision_target")
+                backend = body.get("backend")
+                if (set(body) - allowed or type(body.get("cloud_consent", False)) is not bool
+                        or target is not None and (not isinstance(target, str) or len(target) > 2048)
+                        or backend is not None and (not isinstance(backend, str) or len(backend) > 160)):
+                    return _error(400, "处理参数无效")
+                options = {"vision_target": target} if action == "extract" else {"backend_id": backend}
                 process = store.transcribe if action == "transcribe" else store.extract
-                result = process(str(uid), aid, config, cloud_consent=body.get("cloud_consent", False))
+                result = process(str(uid), aid, config, cloud_consent=body.get("cloud_consent", False), **options)
             elif action == "transcript":
                 if set(body) != {"text"}:
                     return _error(400, "请仅提供校对文本 text")

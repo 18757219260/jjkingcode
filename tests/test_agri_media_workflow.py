@@ -11,7 +11,7 @@ import pytest
 from jjkingcode.common.media import MediaError
 from jjkingcode.web.attachments import AttachmentStore
 from jjkingcode.voice import qwen_asr
-from jjkingcode.tools import documents, files
+from jjkingcode.tools import documents, file
 
 
 @pytest.fixture(autouse=True)
@@ -19,7 +19,7 @@ def forbid_cloud(monkeypatch):
     def reject(*args, **kwargs):
         pytest.fail("Local documents must never invoke a cloud processor")
     monkeypatch.setattr(qwen_asr, "transcribe", reject)
-    monkeypatch.setattr(files, "understand_image", reject)
+    monkeypatch.setattr(file, "understand_image", reject)
     monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
     monkeypatch.delenv("ZHIPU_API_KEY", raising=False)
 
@@ -111,16 +111,17 @@ def test_document_worker_limits_threads_without_inheriting_cloud_credentials(mon
         assert environments[0][name] == "1"
 
 
-def test_image_still_requires_zhipu_consent_not_dashscope(tmp_path):
+def test_image_ocr_is_local_and_asr_key_does_not_enable_backup_vision(tmp_path, monkeypatch):
+    from jjkingcode.tools import file
+
     store = AttachmentStore(tmp_path / "agri.sqlite3")
     saved = store.save("u", "s", "leaf.png", "image/png", b"local-image")["attachment"]
-    with pytest.raises(MediaError) as failure:
-        store.extract("u", saved["id"], {"dashscope_api_key": "asr-only"})
-    assert failure.value.code == "cloud_consent_required"
-    assert "智谱" in failure.value.message
+    monkeypatch.setattr(file, 'ocr_image_bytes', lambda *_: '本地 OCR 文字')
+    result = store.extract("u", saved["id"], {"dashscope_api_key": "asr-only"})
+    assert result['attachment']['metadata']['processor'] == 'ocr_local'
     with pytest.raises(MediaError) as failure:
         store.extract("u", saved["id"], {"dashscope_api_key": "asr-only"}, cloud_consent=True)
-    assert failure.value.code == "cloud_not_configured"
+    assert failure.value.code == "vision_not_ready"
 
 
 def test_same_attachment_concurrent_processing_and_manual_review_are_protected(tmp_path, monkeypatch):
@@ -135,13 +136,14 @@ def test_same_attachment_concurrent_processing_and_manual_review_are_protected(t
         return {"text": "迟到的识别文字", "status": "transcribed_unreviewed", "complete": True,
                 "processor": "cloud_asr", "model": "qwen-audio-3.1-asr-flash-streaming", "segments": []}
     monkeypatch.setattr(qwen_asr, "transcribe", recognize)
-    config = {"dashscope_api_key": "mock-key"}
+    config = {"dashscope_api_key": "mock-key", "speech_recording_backend": "dashscope"}
+    monkeypatch.setattr(qwen_asr, "readiness", lambda _: {"configured": True, "sdk": True, "available": True})
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending = pool.submit(store.transcribe, "u", saved["id"], config, cloud_consent=True)
+        pending = pool.submit(store.transcribe, "u", saved["id"], config, cloud_consent=True, backend_id="dashscope")
         try:
             assert started.wait(timeout=5)
             with pytest.raises(MediaError) as failure:
-                store.transcribe("u", saved["id"], config, cloud_consent=True)
+                store.transcribe("u", saved["id"], config, cloud_consent=True, backend_id="dashscope")
             assert failure.value.code == "attachment_busy"
             store.set_transcript("u", saved["id"], "农户已经校对的文字")
         finally:

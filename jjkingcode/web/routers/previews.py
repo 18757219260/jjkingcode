@@ -20,7 +20,8 @@ Page = Annotated[int, Query(ge=1, le=50)]
 Sheet = Annotated[str, Query(min_length=1, max_length=100)]
 TileZoom = Annotated[int, Path(ge=0, le=22)]
 TileAxis = Annotated[int, Path(ge=0, le=4194303)]
-TileMode = Annotated[Literal["singleband", "rgb"], Query()]
+TileMode = Annotated[Literal["singleband", "rgb", "fixed"], Query()]
+TileDisplay = Annotated[str | None, Query(max_length=7500)]
 TileBand = Annotated[int | None, Query(ge=1, le=64)]
 TileValue = Annotated[float | None, Query()]
 TilePalette = Annotated[str | None, Query(max_length=16)]
@@ -61,31 +62,31 @@ def _tile_response(data: bytes):
     return Response(data, media_type="image/png", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
-def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands):
+def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display):
     return request.app.state.raster.tile(uid, kind, asset_id, parent_id, sha256, z, x, y,
-        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands)
+        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display)
 
 
 @router.get("/api/artifacts/{aid}/raster-tiles/{z}/{x}/{y}.png")
 def artifact_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
                          mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
-                         palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user)):
-    return _tile_response(_tile(request, uid, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands))
+                         palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user), display: TileDisplay = None):
+    return _tile_response(_tile(request, uid, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display))
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-tiles/{z}/{x}/{y}.png")
 def resource_raster_tile(aid: AssetId, resource_id: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version,
                          request: Request, mode: TileMode, band: TileBand = None, vmin: TileValue = None,
                          vmax: TileValue = None, palette: TilePalette = None, bands: TileBands = None,
-                         uid: int = Depends(require_user)):
-    return _tile_response(_tile(request, uid, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands))
+                         uid: int = Depends(require_user), display: TileDisplay = None):
+    return _tile_response(_tile(request, uid, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display))
 
 
 @router.get("/api/data-assets/{aid}/raster-tiles/{z}/{x}/{y}.png")
 def data_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
                      mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
-                     palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user)):
-    return _tile_response(_tile(request, uid, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands))
+                     palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user), display: TileDisplay = None):
+    return _tile_response(_tile(request, uid, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display))
 
 
 @router.get("/api/artifacts/{aid}/raster-point", response_model=RasterPointInfo)
@@ -141,7 +142,7 @@ def data_content(aid: AssetId, sha256: Version, uid: int = Depends(require_user)
     _, kind, _ = describe(metadata.filename, data)
     headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
     if kind == "image":
-        from jjkingcode.tools.files import normalize_image
+        from jjkingcode.tools.file import normalize_image
         return Response(normalize_image(data), media_type="image/png", headers=headers)
     if kind == "html" and len(data) <= PREVIEW_BYTES:
         return Response(static_report(data), media_type="text/html", headers={**headers, "Content-Security-Policy": _HTML_CSP})

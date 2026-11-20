@@ -53,6 +53,49 @@ def cached_limits(owner, provider, api_key, model):
     return {}
 
 
+def cached_image_capability(owner, provider, api_key, model) -> tuple[bool | None, bool | None] | None:
+    """Pure in-memory cache lookup for gateway model vision/tool capabilities."""
+    if provider not in GATEWAYS or owner is None or not api_key:
+        return None
+    key = _key(owner, provider, api_key)
+    with _lock:
+        record = _cache.get(key)
+        if not record or record[0] <= time.monotonic() or record[1] is None:
+            return None
+        for entry in record[1]['models']:
+            if entry['id'] == model:
+                return entry.get('image_input'), entry.get('with_tools')
+    return None
+
+
+def _parse_gateway_capabilities(provider: str, item: dict) -> tuple[bool | None, bool | None]:
+    image_input: bool | None = None
+    tools: bool | None = None
+    if provider == 'requesty':
+        v = item.get('supports_vision')
+        if not isinstance(v, bool):
+            v = item.get('supports_vision_inline')
+        if isinstance(v, bool):
+            image_input = v
+        t = item.get('supports_tool_calling')
+        if isinstance(t, bool):
+            tools = t
+    elif provider == 'runcrate':
+        mods = item.get('input_modalities')
+        if isinstance(mods, list):
+            image_input = 'image' in mods
+        feats = item.get('supported_features')
+        if isinstance(feats, list):
+            tools = 'tools' in feats
+    if image_input is False or tools is False:
+        with_tools: bool | None = False
+    elif image_input is True and tools is True:
+        with_tools = True
+    else:
+        with_tools = None
+    return image_input, with_tools
+
+
 def _fetch(provider, api_key):
     from jjkingcode.core.providers import PROVIDERS
     target = urlsplit(PROVIDERS[provider]['base_url'])
@@ -110,8 +153,10 @@ def _fetch(provider, api_key):
                     if type(value) is int and 1 <= value <= 10**7:
                         return value
                 return None
+            image_input, with_tools = _parse_gateway_capabilities(provider, item)
             models.append({'id': ident, 'context_window': limit('context_window', 'context_length'),
-                           'max_output_tokens': limit('max_output_tokens', 'max_completion_tokens'), 'source': 'gateway'})
+                           'max_output_tokens': limit('max_output_tokens', 'max_completion_tokens'),
+                           'image_input': image_input, 'with_tools': with_tools, 'source': 'gateway'})
         return {'provider': provider, 'models': models, 'source': 'gateway',
                 'fetched_at': time.time(), 'inference_verified': False}
     except MediaError:

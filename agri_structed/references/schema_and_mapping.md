@@ -21,7 +21,7 @@ AgriRecord
 ├─ economics_info【选】: cost_records[]{EventCommon + category, amount(M), related_event_id}, sales_records[]{EventCommon + quantity(M), unit_price(M), reported_revenue(M)}
 ├─ extensions【选】: soil_info(texture, soil_test_available, organic_matter_g_per_kg, available_n_mg_per_kg, available_p_mg_per_kg, available_k_mg_per_kg, ph, bulk_density_g_per_cm3, data_source), gis_ref, weather_ref
 ├─ notes[]【选】: 无法归类的有效事实
-└─ metadata【自】: record_id, created_at, updated_at, version, assignment_state, field_meta, sources[]
+└─ metadata【自】: record_id, schema_version, user_id, created_at, updated_at, version, assignment_state, completeness, field_meta, sources[]
 ```
 
 - **`EventCommon`**：`event_id`【自】、`date`（`YYYY-MM-DD`）、`date_raw`（时间原述）、`end_date`、`growth_stage`、`notes`、`source_ids[]`【自】。

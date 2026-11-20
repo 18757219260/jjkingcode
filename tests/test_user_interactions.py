@@ -302,7 +302,7 @@ def test_cancelled_source_invalidates_input_and_busy_submit_does_not_consume(web
 
     tool_registry.register_tool(tool_registry.ToolDef(name='QuestionThenHold', schema={
         'name': 'QuestionThenHold', 'description': 'test fixture', 'input_schema': {'type': 'object', 'properties': {}}},
-        func=hold, concurrent_safe=False, may_request_input=True, profiles=frozenset({'full'})))
+        func=hold, concurrent_safe=False, may_request_input=True))
 
     def stream(**kwargs):
         yield agent.AssistantTurn(text='', tool_calls=[{'id': 'hold-question', 'name': 'QuestionThenHold', 'input': {}}],
@@ -402,7 +402,7 @@ def test_parallel_background_tool_cannot_create_foreground_interaction(web_app, 
     tool_registry.register_tool(tool_registry.ToolDef(name='WorkerQuestion', schema={
         'name': 'WorkerQuestion', 'description': 'test fixture', 'input_schema': {'type': 'object', 'properties': {}}},
         func=lambda params, config: execute_tool('AskUserQuestion', {'question': '后台不得发起前台输入'},
-            permission_mode='accept-all', config=config), concurrent_safe=True, profiles=frozenset({'full'})))
+            permission_mode='accept-all', config=config), concurrent_safe=True))
 
     def stream(**kwargs):
         calls.append(kwargs)

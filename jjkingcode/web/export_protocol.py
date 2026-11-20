@@ -23,6 +23,7 @@ from .speech_protocol import SPEECH_CLIENT_MESSAGE, SPEECH_EVENT
 from .upload_protocol import UPLOAD_CREATE, UPLOAD_RESPONSE
 from .raster_protocol import RasterInfo, RasterPointInfo
 from .interaction_protocol import InteractionResponse, InteractionView
+from .trajectory_protocol import TrajectorySnapshot
 
 
 def symbol(reference: str) -> str:
@@ -100,7 +101,8 @@ def render_contracts() -> dict[str, str]:
     interaction_response = standard_schema(InteractionResponse.model_json_schema(mode="validation"))
     gateway_catalogue = standard_schema(GatewayCatalogue.model_json_schema(mode='serialization'))
     gateway_refresh = standard_schema(GatewayRefreshRequest.model_json_schema(mode='validation'))
-    definitions = {**publication.get('$defs', {}), **publication_request.get('$defs', {}),
+    trajectory = standard_schema(TrajectorySnapshot.model_json_schema(mode='serialization'))
+    definitions = {**trajectory.get('$defs', {}), **publication.get('$defs', {}), **publication_request.get('$defs', {}),
                    **gateway_catalogue.get('$defs', {}), **gateway_refresh.get('$defs', {}),
                    **server.get("$defs", {}), **client.get("$defs", {}),
                    **speech_server.get("$defs", {}), **speech_client.get("$defs", {}),
@@ -145,8 +147,10 @@ def render_contracts() -> dict[str, str]:
         "export type GatewayCatalogue = " + typescript(gateway_catalogue) + ";",
         "export type GatewayRefreshRequest = " + typescript(gateway_refresh) + ";",
         "export type InteractionResponse = " + typescript(interaction_response) + ";",
+        "export type TrajectorySnapshot = " + typescript(trajectory) + ";",
     ])
     return {
+        'trajectory.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **trajectory}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
         'artifact-publication.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **publication}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
         'artifact-publication-request.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **publication_request}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',
         'gateway-catalogue.schema.json': json.dumps({'$schema': 'https://json-schema.org/draft/2020-12/schema', **gateway_catalogue}, ensure_ascii=False, indent=2, sort_keys=True) + '\n',

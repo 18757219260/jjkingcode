@@ -212,6 +212,8 @@ class GatewayModelView(PublicModel):
     id: str = Field(min_length=1, max_length=256)
     context_window: int | None = None
     max_output_tokens: int | None = None
+    image_input: bool | None = None
+    with_tools: bool | None = None
     source: Literal['gateway'] = 'gateway'
 
 

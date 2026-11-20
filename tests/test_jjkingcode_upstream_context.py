@@ -93,10 +93,16 @@ def test_custom_context_does_not_strip_a_real_custom_prefix(endpoint):
     assert get_context_limit(config["model"], config) == 8192
 
 
-@pytest.mark.parametrize("model", ["glm-4.7-flash", "zhipu/glm-4.7", "zhipu"])
-def test_existing_zhipu_model_aliases_and_context_are_preserved(model):
-    assert providers.detect_provider(model) == "zhipu"
-    assert get_context_limit(model) == 200000
+def test_glm_connection_has_no_legacy_model_presets():
+    zhipu_models = providers.PROVIDERS['zhipu']['models']
+    assert 'glm-5.3' in zhipu_models
+    assert {'glm-5.3-flash', 'glm-4.6v'} <= set(zhipu_models)
+    assert not ({'glm-4.7', 'glm-4.7-flash', 'glm-4-plus', 'glm-4-air', 'glm-4v-plus', 'codegeex-4'} & set(zhipu_models))
+    assert providers.detect_provider('zhipu/glm-5.3') == 'zhipu'
+    assert get_context_limit('zhipu/glm-5.3') == 1048576
+    # Explicit IDs need not be in the catalogue, but have no fabricated limits.
+    assert providers.bare_model('zhipu/New/Unlisted') == 'New/Unlisted'
+    assert get_context_limit('zhipu/New/Unlisted') == 32768
 
 
 def test_existing_deployer_key_fallback_and_precedence_are_preserved(tmp_path, monkeypatch):

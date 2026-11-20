@@ -14,7 +14,8 @@ class SpeechStart(PublicModel):
     session_id: Identifier
     request_key: RequestKey
     csrf_token: str = Field(min_length=16, max_length=256)
-    cloud_consent: Literal[True]
+    backend: Identifier
+    cloud_consent: bool = False
     sample_rate: Literal[16000] = 16000
     channels: Literal[1] = 1
     format: Literal["pcm_s16le"] = "pcm_s16le"
@@ -22,7 +23,9 @@ class SpeechStart(PublicModel):
     @model_validator(mode="before")
     @classmethod
     def explicit_consent(cls, value):
-        if not isinstance(value, dict) or value.get("cloud_consent") is not True:
+        if not isinstance(value, dict) or type(value.get("cloud_consent")) is not bool:
+            raise ValueError("explicit boolean cloud consent is required")
+        if value.get("backend") != "whisper_local" and value.get("cloud_consent") is not True:
             raise ValueError("explicit boolean cloud consent is required")
         if any(key in value and type(value[key]) is not int for key in ("version", "sample_rate", "channels")):
             raise ValueError("audio format fields must be integers")

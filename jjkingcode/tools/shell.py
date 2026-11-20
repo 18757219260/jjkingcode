@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import codecs
+import functools
 import queue
 import re
 import subprocess
@@ -208,77 +209,32 @@ def _bash(command: str, timeout: int = 30, cwd: str = None,
         )
     streaming = callable(on_output) or callable(on_exit)
     kwargs = dict(shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd or os.getcwd())
-    if not streaming:
-        kwargs.update(text=True, encoding="utf-8", errors="replace")
     if sys.platform != "win32":
         kwargs["start_new_session"] = True
     proc = None
     try:
         if callable(process_factory):
-            options = {key: kwargs[key] for key in ("stdout", "stderr", "cwd", "text", "encoding", "errors") if key in kwargs}
+            options = {key: kwargs[key] for key in ("stdout", "stderr", "cwd") if key in kwargs}
             proc = process_factory(command, **options)
         else:
             proc = subprocess.Popen(command, **kwargs)
-        if streaming:
-            stdout, stderr, outcome = _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop, terminate_process)
-            if callable(on_exit):
-                on_exit(outcome)
-            output = _process_output(stdout, stderr)
-            if callable(redact_output):
-                output = redact_output(output)
-            if outcome["output_truncated"]:
-                output = "[Output truncated by the streaming limit.]\n" + output
-            if not outcome["termination_confirmed"]:
-                return "Error: process termination could not be confirmed.\n" + output
-            if outcome["reason"] == "cancelled":
-                return "Error: command cancelled; process stopped.\n" + output
-            if outcome["reason"] == "timeout":
-                return f"Error: timed out after {timeout}s (process exited after termination request)\n" + output
-            if outcome["exit_code"] != 0:
-                return f"Error: command exited with code {outcome['exit_code']}.\n" + output
-            return output or "(no output)"
-        try:
-            if not callable(cancel_check):
-                stdout, stderr = proc.communicate(timeout=timeout)
-            else:
-                deadline = time.monotonic() + timeout
-                while True:
-                    if cancel_check():
-                        stop_result = _request_process_stop(proc, terminate_process)
-                        try:
-                            stdout, stderr = proc.communicate(timeout=3)
-                            partial = _process_output(stdout, stderr)
-                            if stop_result is False:
-                                if callable(on_unconfirmed_stop):
-                                    on_unconfirmed_stop()
-                                return "Error: cancellation requested; process termination could not be confirmed." + (f"\n{partial}" if partial else "")
-                            return "Error: command cancelled; process stopped." + (f"\n{partial}" if partial else "")
-                        except subprocess.TimeoutExpired:
-                            if callable(on_unconfirmed_stop):
-                                on_unconfirmed_stop()
-                            return "Error: cancellation requested; process termination could not be confirmed."
-                    remaining = deadline - time.monotonic()
-                    try:
-                        stdout, stderr = proc.communicate(timeout=max(0.01, min(0.2, remaining)))
-                        break
-                    except subprocess.TimeoutExpired:
-                        if time.monotonic() >= deadline:
-                            raise
-        except subprocess.TimeoutExpired as exc:
-            stop_result = _request_process_stop(proc, terminate_process)
-            try:
-                proc.wait(timeout=3)
-                status = "process exited after termination request" if stop_result is not False else "termination could not be confirmed"
-                if stop_result is False and callable(on_unconfirmed_stop):
-                    on_unconfirmed_stop()
-            except subprocess.TimeoutExpired:
-                status = "termination could not be confirmed"
-                if callable(on_unconfirmed_stop):
-                    on_unconfirmed_stop()
-            partial = _process_output(exc.output, exc.stderr)
-            message = f"Error: timed out after {timeout}s ({status})"
-            return message + (f"\n{partial}" if partial else "")
-        return _process_output(stdout, stderr) or "(no output)"
+        stdout, stderr, outcome = _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop, terminate_process)
+        if callable(on_exit):
+            on_exit(outcome)
+        output = _process_output(stdout, stderr)
+        if callable(redact_output):
+            output = redact_output(output)
+        if outcome["output_truncated"]:
+            output = "[Output truncated by the streaming limit.]\n" + output
+        if not outcome["termination_confirmed"]:
+            return "Error: process termination could not be confirmed.\n" + output
+        if outcome["reason"] == "cancelled":
+            return "Error: command cancelled; process stopped.\n" + output
+        if outcome["reason"] == "timeout":
+            return f"Error: timed out after {timeout}s (process exited after termination request)\n" + output
+        if streaming and outcome["exit_code"] != 0:
+            return f"Error: command exited with code {outcome['exit_code']}.\n" + output
+        return output or "(no output)"
     except Exception as e:
         if proc is not None and getattr(proc, "poll", lambda: 0)() is None:
             try:
@@ -297,7 +253,8 @@ def _bash(command: str, timeout: int = 30, cwd: str = None,
 
 # ── Grep ──────────────────────────────────────────────────────────────────
 
-def _has_rg() -> bool:
+@functools.lru_cache(maxsize=4)
+def _has_rg(path_env: str | None = None) -> bool:
     try:
         subprocess.run(["rg", "--version"], capture_output=True, check=True, encoding='utf-8', errors='replace')
         return True
@@ -314,10 +271,7 @@ def _grep(
     context: int = 0,
     cwd: str = None,
 ) -> str:
-    use_rg = _has_rg()
-    # grep needs its own flags: it rejects ripgrep's --no-heading outright, and
-    # without -r it won't descend into a directory. -E keeps the regex dialect
-    # close to ripgrep's; -I skips binary files as ripgrep does.
+    use_rg = _has_rg(os.environ.get("PATH", ""))
     cmd = ["rg", "--no-heading"] if use_rg else ["grep", "-r", "-E", "-I"]
     if case_insensitive:
         cmd.append("-i")
@@ -331,6 +285,13 @@ def _grep(
             cmd += ["-C", str(context)]
     if glob:
         cmd += (["--glob", glob] if use_rg else ["--include", glob])
+    if use_rg:
+        cmd += ["--glob", "!.env", "--glob", "!.env.*"]
+    else:
+        cmd += [
+            "--exclude=.env", "--exclude=.env.*",
+            "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=.venv",
+        ]
     cmd += ["-e", pattern]
     cmd.append(path or cwd or str(Path.cwd()))
     try:

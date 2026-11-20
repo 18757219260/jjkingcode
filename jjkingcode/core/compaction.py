@@ -112,6 +112,21 @@ def get_context_limit(model: str, config: dict | None = None) -> int:
     )
 
 
+def tokens_to_safe_char_budget(
+    context_tokens: int,
+    reserve_tokens: int = 16000,
+    cjk_safety: float = 0.5,
+    floor_chars: int = 2000,
+) -> int:
+    """Convert a model context token limit into a safe character budget for single tool output.
+
+    Accounts for CJK multi-byte token densities and system prompt overhead.
+    """
+    safe_ctx = min(context_tokens, 30000)
+    effective_max = max(floor_chars, int((safe_ctx - reserve_tokens) * cjk_safety))
+    return effective_max
+
+
 # ── Layer 1: Snip old tool results ────────────────────────────────────────
 
 def _truncate_tool_content(content: str, max_chars: int) -> str:
@@ -400,7 +415,7 @@ def compact_messages(messages: list, config: dict, focus: str = "") -> list:
         summary_prompt += f"\n\nFocus especially on: {focus}"
     summary_prompt += "\n\n" + old_text
 
-    # Call auxiliary (fast/cheap) model for summary instead of the primary model.
+    # Use the selected model unless a separate text helper was explicitly configured.
     # If it fails (model unreachable, quota, etc.) fall back to returning the
     # original messages — the next layer (snip, dynamic cap) can still try.
     try:

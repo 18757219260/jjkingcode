@@ -1,0 +1,1489 @@
+"""file.py — Unified file system, document, spreadsheet, image, and geospatial tool engine.
+
+Progressive disclosure with lazy imports for heavy dependencies (rasterio, shapefile, pymupdf, PIL, openpyxl).
+"""
+from __future__ import annotations
+
+import base64
+import codecs
+import csv
+import difflib
+import io
+import json
+import os
+import time
+import uuid
+import warnings
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+
+from jjkingcode.core import runtime
+from jjkingcode.tools.documents import extract_document  # noqa: F401
+from jjkingcode.tools.registry import ToolOutcome
+
+# ── Budgets & Constants ───────────────────────────────────────────────────
+
+_LINE_SCAN_BYTES = 8 * 1024
+_DEFAULT_READ_MAX_BYTES = 256 * 1024
+_DEFAULT_READ_SCAN_MAX_BYTES = 2 * 1024 * 1024
+_DEFAULT_READ_MAX_OUTPUT_CHARS = 50_000
+
+_DEFAULT_PDF_MAX_FILE_BYTES = 32 * 1024 * 1024
+_DEFAULT_SUMMARIZE_MAX_INPUT_BYTES = 16 * 1024 * 1024
+_DEFAULT_SUMMARIZE_CHUNK_OUTPUT_CHARS = 8_000
+_DEFAULT_SUMMARIZE_REDUCE_INPUT_CHARS = 200_000
+
+_TOKENS_PER_CHAR = 1 / 2.8   # matches compaction.estimate_tokens
+_SUMMARIZE_RESERVED_TOKENS = 8500   # system + template + output cap + safety
+_SUMMARIZE_MIN_CHUNK_TOKENS = 2000
+
+# First layer: formats handled directly by dedicated internal readers
+_RASTER_EXTS = frozenset({".tif", ".tiff", ".geotiff", ".dem"})
+_VECTOR_EXTS = frozenset({".shp", ".gpkg", ".geojson"})
+_SPREADSHEET_EXTS = frozenset({".xlsx", ".xls", ".csv", ".tsv"})
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+
+# Second layer: formats blocked with actionable error guiding to Bash
+_PURE_BINARY_EXTS = {
+    # Shapefile ancillary indices & attributes
+    ".shx", ".dbf",
+    # Multidimensional scientific grids
+    ".nc", ".hdf", ".h5", ".parquet", ".feather", ".npy", ".npz",
+    # Databases
+    ".db", ".sqlite", ".sqlite3",
+    # Archives
+    ".zip", ".tar", ".gz", ".tgz", ".7z", ".bz2", ".rar", ".xz",
+    # Legacy office binaries & documents
+    ".docx", ".doc", ".pptx", ".ppt",
+    # Audio / video & icons
+    ".ico", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".mp4", ".mov", ".avi", ".mkv",
+    # Bytecode, compiled binaries & serialization risks
+    ".pyc", ".pyo", ".class", ".wasm", ".pkl", ".so", ".dll", ".dylib", ".exe", ".bin",
+}
+
+_BINARY_OR_GIS_EXTS = _PURE_BINARY_EXTS
+
+_TEXT_CHARS = bytearray({7, 8, 9, 10, 12, 13, 27} | set(range(0x20, 0x100)) - {0x7f})
+
+
+# ── File System & Diff Helpers ────────────────────────────────────────────
+
+def _read_preserving_newlines(p: Path) -> str:
+    """Read a text file without newline translation."""
+    with p.open(encoding="utf-8", errors="replace", newline="") as f:
+        return f.read()
+
+
+def generate_unified_diff(old: str, new: str, filename: str, context_lines: int = 3) -> str:
+    old_lines = old.splitlines(keepends=True)
+    new_lines = new.splitlines(keepends=True)
+    diff = difflib.unified_diff(
+        old_lines, new_lines,
+        fromfile=f"a/{filename}", tofile=f"b/{filename}",
+        n=context_lines,
+    )
+    return "".join(diff)
+
+
+def maybe_truncate_diff(diff_text: str, max_lines: int = 80) -> str:
+    lines = diff_text.splitlines()
+    if len(lines) <= max_lines:
+        return diff_text
+    shown = lines[:max_lines]
+    remaining = len(lines) - max_lines
+    return "\n".join(shown) + f"\n\n[... {remaining} more lines ...]"
+
+
+# ── Actionable Error Feedback & Binary Probe ──────────────────────────────
+
+def _actionable_binary_error(p: Path, /, **_) -> ToolOutcome:
+    """Generate explicit actionable error guiding model to Bash in ReAct loop."""
+    ext = p.suffix.lower()
+    if ext in (".db", ".sqlite", ".sqlite3"):
+        hint = f"Use `Bash` with `sqlite3 \"{p}\" \".tables\"` or `sqlite3 \"{p}\" \".schema\"` to inspect tables."
+    elif ext in (".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar"):
+        hint = f"Use `Bash` with `unzip -l \"{p}\"` or `tar -tvf \"{p}\"` to list archive contents."
+    elif ext in (".parquet", ".feather", ".npy", ".npz"):
+        hint = f"Use `Bash` to run a one-line Python script (pandas/pyarrow/numpy) to inspect schema and shapes."
+    elif ext in (".nc", ".hdf", ".h5"):
+        hint = f"Use `Bash` with `ncdump -h \"{p}\"` or Python (`xarray`/`h5py`/`netCDF4`) to inspect dimensions and variables."
+    elif ext in (".shx", ".dbf"):
+        shp_candidate = p.with_suffix(".shp")
+        hint = f"Pass the main `{shp_candidate.name}` file to `Read(file_path='{shp_candidate}')` instead of `{p.name}`."
+    else:
+        hint = "Use `Bash` (e.g., `file`, `stat`, or a dedicated CLI/Python script) if you need to inspect metadata."
+
+    return ToolOutcome(
+        f"Error: '{ext or p.name}' is a binary file. Do not use Read directly. "
+        f"{hint} (Pass force=True only if you intentionally need raw decoded bytes).",
+        "error",
+        "binary_file",
+    )
+
+
+def _is_binary_bytes(chunk: bytes) -> bool:
+    """1KB dynamic probe: checks null bytes, control character density, and bad UTF-8 ratio."""
+    if not chunk:
+        return False
+    if b"\x00" in chunk:
+        return True
+    non_text = len(chunk.translate(None, _TEXT_CHARS))
+    decoded = codecs.getincrementaldecoder("utf-8")("replace").decode(chunk, final=False)
+    bad_utf8 = decoded.count("\ufffd")
+    return ((non_text + bad_utf8 * 2) / len(chunk)) > 0.30
+
+
+def _is_binary_file(path: Path, sample_size: int = 1024) -> bool:
+    """Detect binary data by checking the first sample_size bytes."""
+    try:
+        with Path(path).open("rb") as f:
+            return _is_binary_bytes(f.read(sample_size))
+    except Exception:
+        return False
+
+
+# ── Bounded Line-Numbered Text Slicer ─────────────────────────────────────
+
+def _read_logical_line(handle, capture_bytes: int | None, scan_remaining: int):
+    """Read one newline-preserving binary line with strict byte budgets."""
+    chunks: list[bytes] = []
+    captured = 0
+    scanned = 0
+
+    while True:
+        remaining = scan_remaining - scanned
+        if remaining <= 0:
+            return b"".join(chunks), False, False, scanned, False, True
+
+        request_bytes = min(_LINE_SCAN_BYTES, remaining)
+        if capture_bytes is not None:
+            capture_remaining = capture_bytes - captured
+            if capture_remaining <= 0:
+                return b"".join(chunks), False, False, scanned, True, False
+            request_bytes = min(request_bytes, capture_remaining)
+        piece = handle.read(request_bytes)
+        if not piece:
+            return b"".join(chunks), bool(chunks), True, scanned, False, False
+
+        cr_index = piece.find(b"\r")
+        lf_index = piece.find(b"\n")
+        if cr_index >= 0 and lf_index >= 0:
+            newline_index = cr_index if cr_index < lf_index else lf_index
+        elif cr_index >= 0:
+            newline_index = cr_index
+        else:
+            newline_index = lf_index
+        take = len(piece) if newline_index < 0 else newline_index + 1
+        is_cr = newline_index >= 0 and piece[newline_index:newline_index + 1] == b"\r"
+        if is_cr and take < len(piece) and piece[take:take + 1] == b"\n":
+            take += 1
+
+        tail = piece[take:]
+        if tail:
+            handle.seek(-len(tail), 1)
+        selected = piece[:take]
+        if capture_bytes is not None:
+            chunks.append(selected)
+            captured += len(selected)
+        scanned += len(selected)
+
+        if newline_index >= 0:
+            if is_cr and take == len(piece) and piece[take - 1:take] == b"\r":
+                can_probe = (
+                    scanned < scan_remaining
+                    and (capture_bytes is None or captured < capture_bytes)
+                )
+                if can_probe:
+                    next_byte = handle.read(1)
+                    if next_byte == b"\n":
+                        if capture_bytes is not None:
+                            chunks.append(next_byte)
+                        scanned += 1
+                        captured += 1
+                    elif next_byte:
+                        handle.seek(-1, 1)
+                else:
+                    return (
+                        b"".join(chunks), False, False, scanned,
+                        capture_bytes is not None and captured >= capture_bytes,
+                        scanned >= scan_remaining,
+                    )
+            return b"".join(chunks), True, False, scanned, False, False
+
+        if capture_bytes is not None and captured >= capture_bytes:
+            return b"".join(chunks), False, False, scanned, True, False
+        if scanned >= scan_remaining:
+            return b"".join(chunks), False, False, scanned, False, True
+
+
+def _with_stop_marker(rendered: list[str], marker: str, output_limit: int) -> str:
+    """Add a stop marker without letting it exceed the configured output cap."""
+    marker = marker[:output_limit]
+    if not rendered:
+        return marker
+    visible = "".join(rendered)
+    return visible[:max(0, output_limit - len(marker))] + marker
+
+
+def _read_text_slice(
+    p: Path, /,
+    limit: int | None = None,
+    offset: int | None = None,
+    max_bytes: int = _DEFAULT_READ_MAX_BYTES,
+    scan_max_bytes: int = _DEFAULT_READ_SCAN_MAX_BYTES,
+    max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS,
+    force: bool = False,
+    **_,
+) -> str | ToolOutcome:
+    """Execute 1KB probe and stream line-numbered text slice in a single file handle."""
+    try:
+        start = max(0, int(offset or 0))
+        line_limit = int(limit) if limit else None
+        byte_limit = max(1, int(max_bytes or _DEFAULT_READ_MAX_BYTES))
+        scan_limit = max(1, int(scan_max_bytes or _DEFAULT_READ_SCAN_MAX_BYTES))
+        output_limit = max(1, int(max_output_chars or _DEFAULT_READ_MAX_OUTPUT_CHARS))
+        rendered: list[str] = []
+        rendered_lines = 0
+        source_bytes = 0
+        scanned_bytes = 0
+        rendered_chars = 0
+        line_no = 0
+        source_budget_hit = False
+        scan_budget_hit = False
+        output_budget_hit = False
+
+        file_size = p.stat().st_size
+        with p.open("rb") as handle:
+            if not force and file_size > 0:
+                if _is_binary_bytes(handle.read(1024)):
+                    return _actionable_binary_error(p)
+                handle.seek(0)
+
+            while True:
+                if line_limit is not None and rendered_lines >= line_limit:
+                    break
+                if source_bytes >= byte_limit:
+                    source_budget_hit = handle.tell() < file_size
+                    break
+                if scanned_bytes >= scan_limit:
+                    scan_budget_hit = True
+                    break
+
+                if line_no < start:
+                    _, ended, eof, consumed, _, scan_hit = _read_logical_line(
+                        handle, None, scan_limit - scanned_bytes,
+                    )
+                    scanned_bytes += consumed
+                    if not ended:
+                        if scan_hit:
+                            scan_budget_hit = True
+                        if eof or scan_budget_hit:
+                            break
+                    else:
+                        line_no += 1
+                    if eof:
+                        break
+                    continue
+
+                prefix = f"{line_no + 1:6}\t"
+                output_room = output_limit - rendered_chars
+                if output_room <= len(prefix):
+                    output_budget_hit = True
+                    break
+
+                source_remaining = byte_limit - source_bytes
+                raw, ended, eof, consumed, capture_hit, scan_hit = _read_logical_line(
+                    handle, max(1, source_remaining), scan_limit - scanned_bytes,
+                )
+                scanned_bytes += consumed
+                if not raw and eof:
+                    break
+
+                text = raw.decode(
+                    "utf-8", errors="ignore" if capture_hit or scan_hit else "replace",
+                )
+                formatted = prefix + text
+                formatted_len = len(formatted)
+
+                if rendered_chars + formatted_len > output_limit:
+                    available = output_limit - rendered_chars
+                    if available > len(prefix):
+                        rendered.append(formatted[:available])
+                        rendered_chars += available
+                    output_budget_hit = True
+                    break
+
+                line_no += 1
+                source_bytes += len(raw)
+                rendered.append(formatted)
+                rendered_chars += formatted_len
+                rendered_lines += 1
+
+                if capture_hit:
+                    source_budget_hit = handle.tell() < file_size
+                    break
+                if scan_hit:
+                    scan_budget_hit = True
+                    break
+                if not ended:
+                    if not eof:
+                        scan_budget_hit = True
+                    break
+
+        if scan_budget_hit:
+            marker = (
+                f"[... Read stopped after scanning {scan_limit:,} bytes; "
+                "use a smaller offset or a narrower file ...]\n"
+            )
+            return _with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit)
+        elif source_budget_hit:
+            marker = (
+                f"[... Read stopped after {byte_limit:,} source bytes; use "
+                "offset and limit to request another line range ...]\n"
+            )
+            return _with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit)
+        elif output_budget_hit:
+            marker = (
+                f"[... Read output capped at {output_limit:,} characters to "
+                "keep memory and model context bounded ...]\n"
+            )
+            return _with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit)
+        if not rendered:
+            return "(empty file)"
+        return "".join(rendered)
+    except Exception as e:
+        return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
+
+
+# ── Agricultural GIS & Remote Sensing (Lazy Imports) ──────────────────────
+
+def inspect_geotiff(
+    path: Path | str,
+    max_pixels: int = 1_000_000,
+    config: dict | None = None,
+    raster: dict | None = None,
+) -> str:
+    """Inspect a raster using an explicit display recipe; only attach completed PNGs."""
+    from jjkingcode.tools.raster import inspect_raster
+
+    result = inspect_raster(path, options=raster, max_pixels=max_pixels)
+    if result.error:
+        return ToolOutcome(result.report, "error", result.error)
+    if result.png is not None and config is not None:
+        try:
+            b64 = base64.b64encode(result.png).decode("ascii")
+            ctx = runtime.get_ctx(config)
+            ctx.pending_images.append(b64)
+            ctx.pending_image = b64
+        except Exception as exc:
+            return ToolOutcome(
+                f"{result.report}\nPreview attachment failed: {type(exc).__name__}: {exc}",
+                "error", "raster_attachment_error",
+            )
+        return result.report + (
+            "\n[Multimodal Vision Context: Raster preview attached with the recipe above. "
+            "Do not infer physical meaning from display colors alone.]"
+        )
+    return result.report
+
+
+def inspect_shapefile(
+    path: Path | str, limit: int = 10, *, vector: dict | None = None,
+    config: dict | None = None, max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS,
+) -> str:
+    """Inspect GIS vector datasets (SHP, GeoPackage, GeoJSON)."""
+    from jjkingcode.tools.vector import inspect_vector
+    from jjkingcode.tools.security import _check_path_allowed
+
+    checker = (lambda p: _check_path_allowed(str(p), config)) if config is not None else None
+    result = inspect_vector(path, options=vector, limit=limit,
+                            max_output_chars=max_output_chars, check_path=checker)
+    if result.error:
+        status = "denied" if result.error == "path_denied" else "error"
+        return ToolOutcome(result.report, status, result.error)
+    return result.report
+
+
+def _inspect_gpkg(path: Path, limit: int) -> str:
+    return inspect_shapefile(path, limit=limit)
+
+
+def _inspect_geojson(path: Path, limit: int) -> str:
+    return inspect_shapefile(path, limit=limit)
+
+
+# ── Spreadsheet & Table Processing (O(scan_limit) bounded) ────────────────
+
+def _format_table(
+    rows: list[list],
+    title: str,
+    total_hint: str = "",
+    max_col_width: int = 200,
+    max_output_chars: int = 50_000,
+) -> str:
+    """Format rows as a readable text table with bounded character length."""
+    if not rows:
+        return "(empty)"
+
+    n_cols = max(len(r) for r in rows)
+    widths = [0] * n_cols
+    for row in rows[:50]:
+        for j, cell in enumerate(row):
+            if j < n_cols:
+                widths[j] = min(max(widths[j], len(str(cell))), max_col_width)
+
+    lines = [f"{title} ({total_hint})\n"]
+    chars_accumulated = len(lines[0])
+
+    for i, row in enumerate(rows):
+        cells = []
+        for j in range(n_cols):
+            val = row[j] if j < len(row) else ""
+            cells.append(str(val)[:max_col_width].ljust(widths[j]))
+        row_str = " | ".join(cells)
+        if chars_accumulated + len(row_str) + 1 > max_output_chars:
+            lines.append(
+                f"\n[... Output truncated at row {i} ({chars_accumulated:,} chars) to protect context window. "
+                "Use mode='summary' for column statistics, or specify a narrower slice ...]"
+            )
+            break
+        lines.append(row_str)
+        chars_accumulated += len(row_str) + 1
+        if i == 0:
+            sep = "-+-".join("-" * max(w, 1) for w in widths)
+            lines.append(sep)
+            chars_accumulated += len(sep) + 1
+
+    return "\n".join(lines)
+
+
+def _compute_table_stats(rows: list[list], title: str, total_rows: int | None = None) -> str:
+    """Compute column-level summary statistics for tabular data."""
+    if not rows:
+        return f"{title}: (empty table)"
+
+    headers = [str(c).strip() or f"col_{j+1}" for j, c in enumerate(rows[0])]
+    data_rows = rows[1:]
+    n_data_rows = len(data_rows)
+    actual_total = total_rows if total_rows is not None else n_data_rows
+
+    calc_hint = (
+        f"statistics calculated over all {n_data_rows:,} rows"
+        if actual_total <= n_data_rows
+        else f"statistics calculated over first {n_data_rows:,} of {actual_total:,} rows"
+    )
+    lines = [
+        f"Spreadsheet Summary: {title}",
+        f"Total rows: {actual_total:,} | Columns: {len(headers)} ({calc_hint})\n",
+        "Column Statistics:",
+    ]
+
+    for j, col_name in enumerate(headers):
+        vals = [r[j] if j < len(r) else "" for r in data_rows]
+        non_empty = [
+            v for v in vals
+            if v is not None and str(v).strip() != "" and str(v).lower() not in ("nan", "null", "none", "na", "#n/a")
+        ]
+        missing_count = n_data_rows - len(non_empty)
+
+        is_date_col = any(k in col_name.lower() for k in ("date", "time", "day", "year", "month")) and len(non_empty) > 0
+        if is_date_col:
+            first_v = str(non_empty[0]).strip()
+            last_v = str(non_empty[-1]).strip()
+            lines.append(
+                f"- `{col_name}` (temporal/date): span: {first_v} -> {last_v}, "
+                f"non-null: {len(non_empty):,}, missing: {missing_count:,}"
+            )
+            continue
+
+        num_vals = []
+        for v in non_empty:
+            try:
+                num_vals.append(float(v))
+            except ValueError:
+                pass
+
+        if len(num_vals) >= len(non_empty) * 0.7 and len(num_vals) > 0:
+            vmin = min(num_vals)
+            vmax = max(num_vals)
+            vmean = sum(num_vals) / len(num_vals)
+            lines.append(
+                f"- `{col_name}` (numeric): min: {vmin:.4g}, max: {vmax:.4g}, "
+                f"mean: {vmean:.4g}, non-null: {len(non_empty):,}, missing: {missing_count:,}"
+            )
+        else:
+            unique_count = len(set(non_empty))
+            sample_top = list(dict.fromkeys(non_empty))[:3]
+            sample_str = ", ".join(f"'{s}'" for s in sample_top)
+            lines.append(
+                f"- `{col_name}` (text/cat): {unique_count:,} unique, "
+                f"samples: [{sample_str}], non-null: {len(non_empty):,}, missing: {missing_count:,}"
+            )
+
+    return "\n".join(lines)
+
+
+def _read_csv_file(
+    path: Path,
+    max_rows: int,
+    delimiter: str = ",",
+    mode: str = "auto",
+    max_col_width: int = 200,
+    max_output_chars: int = 50_000,
+) -> str:
+    """Read a CSV/TSV file with O(scan_limit) bounded scanning."""
+    rows = []
+    has_more = False
+    scan_limit = 20001 if mode in ("summary", "stats", "both", "auto") else max_rows + 1
+    with open(path, encoding="utf-8", errors="replace", newline="") as f:
+        reader = csv.reader(f, delimiter=delimiter)
+        for i, row in enumerate(reader):
+            if i >= scan_limit:
+                has_more = True
+                break
+            rows.append(row)
+
+    if not rows:
+        return f"Empty file: {path.name}"
+    total_count = max(0, len(rows) - 1)
+
+    if mode in ("summary", "stats"):
+        return _compute_table_stats(rows, path.name, total_rows=total_count)
+
+    data_rows = rows[:max_rows + 1]
+    shown = max(0, len(data_rows) - 1)
+    if has_more:
+        total_hint = f"showing {shown} of {max(total_count, shown)}+ rows"
+    elif total_count > shown:
+        total_hint = f"showing {shown} of {total_count} rows"
+    else:
+        total_hint = f"showing {shown} rows"
+    table_str = _format_table(data_rows, path.name, total_hint=total_hint, max_col_width=max_col_width, max_output_chars=max_output_chars)
+
+    if mode == "both":
+        summary_str = _compute_table_stats(rows, path.name, total_rows=total_count)
+        return f"{summary_str}\n\n{table_str}"
+
+    if mode == "auto":
+        if total_count <= 300 and not has_more:
+            return table_str
+        summary_str = _compute_table_stats(rows, path.name, total_rows=total_count)
+        head_preview = rows[:min(26, len(rows))]
+        preview_hint = (
+            f"first 25 of {total_count}+ rows; specify max_rows={total_count} or mode='data' for full dump"
+            if has_more
+            else f"first 25 of {total_count} rows; specify max_rows={total_count} or mode='data' for full dump"
+        )
+        preview_table = _format_table(
+            head_preview,
+            f"{path.name} Preview",
+            total_hint=preview_hint,
+            max_col_width=max_col_width,
+            max_output_chars=max_output_chars,
+        )
+        return f"{summary_str}\n\n{preview_table}"
+
+    return table_str
+
+
+def _read_xlsx_file(
+    path: Path,
+    sheet: str | None,
+    max_rows: int,
+    mode: str = "auto",
+    max_col_width: int = 200,
+    max_output_chars: int = 50_000,
+) -> str:
+    """Read an Excel file with O(scan_limit) bounded scanning."""
+    try:
+        import openpyxl
+    except ImportError:
+        return (
+            "Excel reading requires openpyxl. Install with:\n"
+            "  pip install openpyxl\n"
+            "Or: pip install jjkingcode[files]"
+        )
+
+    wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
+    sheet_names = wb.sheetnames
+
+    if sheet and sheet in sheet_names:
+        ws = wb[sheet]
+    elif sheet and sheet.isdigit():
+        idx = int(sheet) - 1
+        if 0 <= idx < len(sheet_names):
+            ws = wb[sheet_names[idx]]
+        else:
+            wb.close()
+            return f"Sheet index {sheet} out of range. Available: {', '.join(sheet_names)}"
+    else:
+        ws = wb.active
+
+    rows = []
+    has_more = False
+    scan_limit = 20001 if mode in ("summary", "stats", "both", "auto") else max_rows + 1
+    for i, row in enumerate(ws.iter_rows(values_only=True)):
+        if i >= scan_limit:
+            has_more = True
+            break
+        rows.append([str(c) if c is not None else "" for c in row])
+
+    wb.close()
+
+    if not rows:
+        return f"Empty sheet: {ws.title}"
+    total_count = max(0, len(rows) - 1)
+
+    header = f"Excel: {path.name}, sheet: {ws.title}"
+    if len(sheet_names) > 1:
+        header += f" (sheets: {', '.join(sheet_names)})"
+
+    if mode in ("summary", "stats"):
+        return _compute_table_stats(rows, header, total_rows=total_count)
+
+    data_rows = rows[:max_rows + 1]
+    shown = max(0, len(data_rows) - 1)
+    if has_more:
+        total_hint = f"showing {shown} of {max(total_count, shown)}+ rows"
+    elif total_count > shown:
+        total_hint = f"showing {shown} of {total_count} rows"
+    else:
+        total_hint = f"showing {shown} rows"
+    table_str = _format_table(data_rows, header, total_hint=total_hint, max_col_width=max_col_width, max_output_chars=max_output_chars)
+
+    if mode == "both":
+        summary_str = _compute_table_stats(rows, header, total_rows=total_count)
+        return f"{summary_str}\n\n{table_str}"
+
+    if mode == "auto":
+        if total_count <= 300 and not has_more:
+            return table_str
+        summary_str = _compute_table_stats(rows, header, total_rows=total_count)
+        head_preview = rows[:min(26, len(rows))]
+        preview_hint = (
+            f"first 25 of {total_count}+ rows; specify max_rows={total_count} or mode='data' for full dump"
+            if has_more
+            else f"first 25 of {total_count} rows; specify max_rows={total_count} or mode='data' for full dump"
+        )
+        preview_table = _format_table(
+            head_preview,
+            f"{header} Preview",
+            total_hint=preview_hint,
+            max_col_width=max_col_width,
+            max_output_chars=max_output_chars,
+        )
+        return f"{summary_str}\n\n{preview_table}"
+
+    return table_str
+
+
+def _read_excel(params: dict, config: dict) -> str:
+    """Read data from an Excel (.xlsx/.xls) or CSV/TSV file."""
+    file_path = params.get("file_path", "")
+    if not file_path:
+        return "Error: missing required parameter 'file_path'"
+    p = Path(file_path)
+    if not p.exists():
+        return f"Error: file not found: {file_path}"
+
+    ext = p.suffix.lower()
+    sheet = params.get("sheet")
+    raw_max_rows = params.get("max_rows") if params.get("max_rows") is not None else params.get("limit")
+    max_rows = max(1, min(int(raw_max_rows), 10000)) if raw_max_rows is not None else 100
+
+    mode = params.get("mode", "auto")
+    max_col_width = int(params.get("max_col_width", 200))
+    max_output_chars = int((config or {}).get("tool_read_max_output_chars", _DEFAULT_READ_MAX_OUTPUT_CHARS))
+
+    try:
+        if ext in (".csv", ".tsv"):
+            delimiter = "\t" if ext == ".tsv" else ","
+            return _read_csv_file(
+                p,
+                max_rows=max_rows,
+                delimiter=delimiter,
+                mode=mode,
+                max_col_width=max_col_width,
+                max_output_chars=max_output_chars,
+            )
+        elif ext in (".xlsx", ".xls"):
+            return _read_xlsx_file(
+                p,
+                sheet=sheet,
+                max_rows=max_rows,
+                mode=mode,
+                max_col_width=max_col_width,
+                max_output_chars=max_output_chars,
+            )
+        else:
+            return f"Error: unsupported file format '{ext}' (expected .xlsx, .xls, .csv, .tsv)"
+    except Exception as e:
+        return f"Error reading {ext} file: {type(e).__name__}: {e}"
+
+
+# ── Multimodal Images & OCR (Lazy Imports & Clean Fallback) ────────────────
+
+def vision_readiness(config: dict | None = None) -> dict:
+    import importlib.util
+    from jjkingcode.core.image_capabilities import image_input_support, is_explicit_image_model
+
+    config = config or {}
+    model = config.get("image_vision_model")
+    configured = is_explicit_image_model(model)
+    supported = image_input_support({**config, "model": model}) if configured else None
+    pillow = importlib.util.find_spec("PIL") is not None
+    ocr = pillow and importlib.util.find_spec("pytesseract") is not None
+    from jjkingcode.core.providers import detect_provider, provider_endpoint
+
+    target = f"{model} @ {provider_endpoint(detect_provider(model), config).rstrip('/')}" if supported is True else None
+    return {"configured": configured, "sdk": pillow, "available": supported is True and pillow,
+            "fallback_model": model if configured else None, "target": target, "ocr_available": ocr,
+            "native": image_input_support(config, with_tools=not config.get("no_tools")),
+            "connection": "unverified"}
+
+
+def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> bytes:
+    from PIL import Image
+    from jjkingcode.common.media import MediaError
+    if not data or len(data) > 8 * 1024 * 1024:
+        raise MediaError("图片为空或超过8MB", code="image_too_large", status=413)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as image:
+                if (allowed_formats and image.format not in allowed_formats) or image.width * image.height > 20_000_000:
+                    raise MediaError("图片格式不支持或超过2000万像素", code="invalid_image")
+                image.load()
+                normalized = image.convert("RGB")
+                normalized.info.clear()
+                normalized.thumbnail((4096, 4096))
+                output = io.BytesIO()
+                normalized.save(output, format="PNG")
+        result = output.getvalue()
+        if len(result) > 8 * 1024 * 1024:
+            raise MediaError("转换后的图片超过8MB，请缩小图片", code="image_too_large", status=413)
+        return result
+    except MediaError:
+        raise
+    except Exception as exc:
+        raise MediaError("图片损坏、格式不符或像素超限", code="invalid_image") from exc
+
+
+def understand_image(data: bytes, config: dict) -> dict:
+    from jjkingcode.common.media import MediaError
+    from jjkingcode.core import providers, quota
+
+    model = config.get("image_vision_model")
+    if not vision_readiness(config)["available"]:
+        raise MediaError("备用识图模型未配置或图片输入能力未确认", code="vision_not_ready", status=409)
+    png = normalize_image(data, allowed_formats={"PNG", "JPEG"})
+    instruction = ("提取图片可直接看见的文字、数字、单位和画面信息。模糊处标记不清楚；"
+                   "不推断日期、地点、品种或确定诊断。只返回待人工校对的描述。")
+    messages = [{"role": "user", "content": instruction, "images": [base64.b64encode(png).decode("ascii")]}]
+    scoped = {**config, "model": model, "no_tools": True, "max_tokens": min(config.get("max_tokens") or 2048, 2048),
+              "_budget_run_id": config.get("_budget_run_id") or uuid.uuid4().hex}
+    final = None
+    try:
+        for event in providers.stream(model=model, system="描述原图，避免推测。", messages=messages,
+                                      tool_schemas=[], config=scoped):
+            if isinstance(event, providers.AssistantTurn):
+                final = event
+    except quota.QuotaExceeded as exc:
+        raise MediaError(exc.reason, code="budget_exceeded", status=409) from None
+    except Exception as exc:
+        raise MediaError("备用识图失败，原图已保留，不会自动切换或重试", code="cloud_unavailable", status=503) from exc
+    if final is None or final.tool_calls or not final.text.strip() or len(final.text) > 32 * 1024:
+        raise MediaError("备用模型没有返回有效图片描述", code="invalid_cloud_output", status=502)
+    text = final.text.strip()
+    return {"text": text, "segments": [{"raw": text}], "processor": "cloud_vision", "model": model,
+            "complete": False, "status": "vision_unreviewed"}
+
+
+def ocr_image_bytes(image_bytes: bytes, lang: str = "eng") -> str:
+    """Best-effort local OCR, never a cloud fallback or visual description."""
+    try:
+        import pytesseract
+        from PIL import Image
+
+        png = normalize_image(image_bytes)
+        with Image.open(io.BytesIO(png)) as image:
+            return pytesseract.image_to_string(image, lang=lang, timeout=15).strip()
+    except Exception:
+        return ""
+
+
+def _read_image(params: dict, config: dict) -> str:
+    """Extract text from an image; route raster containers through semantic inspection."""
+    file_path = params.get("file_path", "")
+    if not file_path:
+        return "Error: missing required parameter 'file_path'"
+    p = Path(file_path)
+    if not p.exists():
+        return f"Error: file not found: {file_path}"
+    if p.suffix.lower() in _RASTER_EXTS:
+        return inspect_geotiff(p, config=config, raster=params.get("raster"))
+
+    from jjkingcode.common.media import MediaError
+    from jjkingcode.core.image_capabilities import image_input_support
+
+    try:
+        with p.open("rb") as source:
+            png = normalize_image(source.read(8 * 1024 * 1024 + 1))
+    except MediaError as exc:
+        return ToolOutcome(exc.message, "error", exc.code)
+    except (ImportError, OSError):
+        return ToolOutcome("无法打开图片或未安装本地解码依赖。", "error", "image_not_ready")
+
+    mode = params.get("mode", "both")
+    if mode != "ocr" and image_input_support(config, with_tools=True) is True:
+        return ToolOutcome(f"已载入 {p.name}，图片将在本轮交给当前模型。",
+                           meta={"_native_image": base64.b64encode(png).decode("ascii")})
+    if mode == "visual":
+        return ToolOutcome("当前模型的图像与工具联合输入能力未确认。请切换模型；不会改用其他云服务。",
+                           "error", "image_input_unavailable")
+    text = ocr_image_bytes(png, params.get("language") or "chi_sim+eng")
+    if not text:
+        return ToolOutcome("本地 OCR 未取得文字（也可能缺少 OCR 或语言包）。原图未发送到其他服务。",
+                           "error", "ocr_not_ready")
+    return ToolOutcome(f"本地 OCR（仅文字，不含画面理解；请校对）— {p.name}:\n\n{text}")
+
+
+
+# ── PDF Processing (Lazy Imports) ─────────────────────────────────────────
+
+def _extract_page_prefix(page, fitz_module=None, char_cap: int = 50_000) -> tuple[str, bool]:
+    """Extract page text in natural reading order with character budget guard."""
+    if char_cap <= 0:
+        return "", True
+
+    try:
+        text = page.get_text("text") or ""
+    except Exception:
+        return "", False
+
+    if len(text) > char_cap:
+        return text[:char_cap], True
+    return text, False
+
+
+def _parse_page_range_capped(
+    spec: str,
+    total: int,
+    max_pages: int | None = None,
+) -> tuple[list[int], bool]:
+    pages = []
+    seen = set()
+
+    def _add(page: int) -> bool:
+        if not 0 <= page < total:
+            return False
+        if page in seen:
+            return False
+        if max_pages is not None and len(pages) >= max_pages:
+            return True
+        seen.add(page)
+        pages.append(page)
+        return False
+
+    for part in spec.split(","):
+        part = part.strip()
+        if "-" in part:
+            a, b = part.split("-", 1)
+            start = max(int(a) - 1, 0)
+            end = min(int(b), total)
+            for page in range(start, end):
+                if _add(page):
+                    return sorted(pages), True
+        elif part.isdigit():
+            if _add(int(part) - 1):
+                return sorted(pages), True
+    return sorted(pages), False
+
+
+def _parse_page_range(spec: str, total: int, max_pages: int | None = None) -> list[int]:
+    return _parse_page_range_capped(spec, total, max_pages)[0]
+
+
+def _read_pdf(params: dict, config: dict) -> str:
+    """Read text content from a PDF file."""
+    try:
+        import fitz  # pymupdf
+    except ImportError:
+        return (
+            "PDF reading requires pymupdf. Install with:\n"
+            "  pip install pymupdf\n"
+            "Or: pip install jjkingcode[files]"
+        )
+
+    file_path = params["file_path"]
+    pages = params.get("pages")
+    p = Path(file_path)
+
+    if not p.exists():
+        return f"Error: file not found: {file_path}"
+    if not p.suffix.lower() == ".pdf":
+        return f"Error: not a PDF file: {file_path}"
+
+    try:
+        try:
+            char_cap = int(config.get("pdf_extract_max_chars", 50_000))
+        except (TypeError, ValueError):
+            char_cap = 50_000
+        try:
+            page_cap = int(config.get("pdf_extract_max_pages", 50))
+        except (TypeError, ValueError):
+            page_cap = 50
+        try:
+            file_byte_cap = int(config.get(
+                "pdf_extract_max_file_bytes", _DEFAULT_PDF_MAX_FILE_BYTES,
+            ))
+        except (TypeError, ValueError):
+            file_byte_cap = _DEFAULT_PDF_MAX_FILE_BYTES
+        char_cap = max(1_000, char_cap)
+        page_cap = max(1, page_cap)
+        file_byte_cap = max(1_024, file_byte_cap)
+        if p.stat().st_size > file_byte_cap:
+            return (
+                f"Error: PDF is larger than the {file_byte_cap:,}-byte extraction "
+                "limit; use a narrower source file or raise pdf_extract_max_file_bytes."
+            )
+
+        doc = fitz.open(str(p))
+        try:
+            total = len(doc)
+            if pages:
+                page_list, page_range_truncated = _parse_page_range_capped(
+                    pages, total, max_pages=page_cap,
+                )
+            else:
+                page_list = list(range(min(total, page_cap)))
+                page_range_truncated = total > page_cap
+
+            text_parts = []
+            extracted_chars = 0
+            source_truncated = page_range_truncated
+            for i in page_list:
+                if extracted_chars >= char_cap:
+                    source_truncated = True
+                    break
+                if not (0 <= i < total):
+                    continue
+                page = doc[i]
+                remaining = char_cap - extracted_chars
+                text, page_truncated = _extract_page_prefix(page, fitz, remaining)
+                source_truncated = source_truncated or page_truncated
+                clean_text = text.strip()
+                if not clean_text:
+                    continue
+                if len(clean_text) > remaining:
+                    clean_text = clean_text[:remaining]
+                    source_truncated = True
+                text_parts.append(f"--- Page {i+1} ---\n{clean_text}")
+                extracted_chars += len(clean_text)
+                if extracted_chars >= char_cap or page_truncated:
+                    source_truncated = True
+                    break
+        finally:
+            doc.close()
+
+        if not text_parts:
+            message = f"PDF has {total} pages but no extractable text (may be scanned/image-only)."
+            if source_truncated:
+                message += (
+                    f" Extraction also stopped at {char_cap:,} characters or "
+                    f"{page_cap} pages; use a narrower `pages` range."
+                )
+            return message
+
+        header = f"PDF: {p.name} ({total} pages, showing {len(text_parts)})\n\n"
+        content = "\n\n".join(text_parts)
+        full_text = header + content
+
+        redirect = None if config.get("_skip_summary_redirect") else _maybe_redirect_to_summarize(
+            full_text, str(p), config,
+        )
+        if redirect:
+            return redirect
+
+        if source_truncated:
+            content += (
+                f"\n\n[... ReadPDF stopped at {char_cap:,} extracted characters "
+                f"or {page_cap} pages; use a narrower `pages` range or "
+                "SummarizeLargeFile for complete coverage ...]"
+            )
+
+        return header + content
+
+    except Exception as e:
+        return f"Error reading PDF: {type(e).__name__}: {e}"
+
+
+# ── Large File Summarization (Map-Reduce) ──────────────────────────────────
+
+def _estimate_text_tokens(text: str) -> int:
+    return len(text) if _is_cjk_heavy(text) else int(len(text) * _TOKENS_PER_CHAR)
+
+
+def _is_cjk_heavy(text: str, sample_chars: int = 2000) -> bool:
+    if not text:
+        return False
+    sample = text[:sample_chars]
+    cjk = sum(
+        1 for ch in sample
+        if "一" <= ch <= "鿿"
+        or "㐀" <= ch <= "䶿"
+        or "぀" <= ch <= "ゟ"
+        or "゠" <= ch <= "ヿ"
+        or "가" <= ch <= "힯"
+    )
+    return cjk / max(len(sample), 1) > 0.20
+
+
+def _maybe_redirect_to_summarize(text: str, file_path: str, config: dict) -> str | None:
+    """Redirect to Read with mode='summary' or SummarizeLargeFile if text would risk context overflow."""
+    if not text:
+        return None
+    from jjkingcode.core.compaction import get_context_limit
+
+    model = config.get("model", "")
+    declared_ctx = get_context_limit(model, config) or 32768
+    safe_ctx = min(declared_ctx, 30000)
+
+    if _is_cjk_heavy(text):
+        estimated_tokens = len(text)
+    else:
+        estimated_tokens = _estimate_text_tokens(text)
+
+    safe_tool_result_tokens = int((safe_ctx - 6000) * 0.7)
+    if estimated_tokens <= safe_tool_result_tokens:
+        return None
+
+    p = Path(file_path)
+    ext = p.suffix.lower()
+    _DATA_EXTS = {".csv", ".tsv", ".json", ".geojson", ".xml", ".yaml", ".yml", ".sql"}
+    if ext in _DATA_EXTS:
+        return (
+            f"[ReadTooLarge: Structured data file `{p.name}` is too large to return directly as raw text "
+            f"(estimated {estimated_tokens:,} tokens vs context limit {declared_ctx:,}). "
+            f"DO NOT summarize via document/paper Map-Reduce.\n\n"
+            f"USE INSTEAD: Call `Read(file_path='{file_path}', mode='summary')` to inspect "
+            f"column statistics and data types, or specify `max_rows` for a sliced preview, or run a dedicated Python "
+            f"analysis script via `Bash` (using pandas/json) to process the dataset.]"
+        )
+
+    if ext in _BINARY_OR_GIS_EXTS:
+        return (
+            f"Error: '{ext}' is a binary or geospatial file. Do not use Read or SummarizeLargeFile; "
+            f"use dedicated GIS/crop model tools or Read(file_path=..., mode='summary') instead."
+        )
+
+    active_names = config.get("_active_tool_names")
+    summary_enabled = ("SummarizeLargeFile" in active_names) if active_names is not None else True
+
+    preview_chars = min(1500, len(text) // 8)
+    preview = text[:preview_chars].rstrip()
+    if not summary_enabled:
+        return (
+            f"[ReadTooLarge: file `{file_path}` is too large to return "
+            f"directly — estimated {estimated_tokens:,} tokens vs model "
+            f"context {declared_ctx:,} (safe tool-result ceiling "
+            f"{safe_tool_result_tokens:,}).\n\n"
+            "USE INSTEAD: Call `Read` again with a narrower `offset` and "
+            "`limit`. A document-summary tool is not enabled for this tool "
+            "profile.\n\n"
+            f"PREVIEW (first {preview_chars} chars, for context only):\n\n"
+            f"```\n{preview}\n```]"
+        )
+    return (
+        f"[ReadTooLarge: file `{file_path}` is too large to return "
+        f"directly — estimated {estimated_tokens:,} tokens vs model "
+        f"context {declared_ctx:,} (safe tool-result ceiling "
+        f"{safe_tool_result_tokens:,}).\n\n"
+        f"USE INSTEAD: Call **SummarizeLargeFile** with "
+        f"`file_path='{file_path}'` (and optional `focus=...`). It will "
+        f"chunk the file, summarize each chunk via parallel sub-LLM "
+        f"calls, then merge into a single summary that fits in your "
+        f"context — no further action needed.\n\n"
+        f"PREVIEW (first {preview_chars} chars, for context only — do "
+        f"NOT use this as the file's content):\n\n```\n{preview}\n```]"
+    )
+
+
+def _read_file_for_summary(file_path: str, config: dict) -> str:
+    p = Path(file_path)
+    if not p.exists():
+        return f"Error: file not found: {file_path}"
+    if p.is_dir():
+        return f"Error: {file_path} is a directory, not a file"
+    suffix = p.suffix.lower()
+    if suffix == ".pdf":
+        internal = {**config, "_skip_summary_redirect": True}
+        content = _read_pdf({"file_path": str(p)}, internal)
+        marker_index = content.find("\n\n[... ReadPDF stopped")
+        if marker_index != -1:
+            content = content[:marker_index]
+        return content
+
+    try:
+        try:
+            byte_cap = int(config.get(
+                "summarize_max_input_bytes", _DEFAULT_SUMMARIZE_MAX_INPUT_BYTES,
+            ))
+        except (TypeError, ValueError):
+            byte_cap = _DEFAULT_SUMMARIZE_MAX_INPUT_BYTES
+        byte_cap = max(1_024, byte_cap)
+        if p.stat().st_size > byte_cap:
+            return (
+                f"Error: file exceeds the {byte_cap:,}-byte summary input limit; "
+                "use a smaller file or raise summarize_max_input_bytes."
+            )
+        with p.open("rb") as handle:
+            raw = handle.read(byte_cap)
+        return raw.decode("utf-8", errors="replace")
+    except Exception as e:
+        return f"Error reading {file_path}: {type(e).__name__}: {e}"
+
+
+def _summarize_chunk_via_llm(
+    text: str,
+    focus: str,
+    config: dict,
+    mode: str = "single",
+    chunk_idx: int = 0,
+    total_chunks: int = 0,
+) -> str:
+    from jjkingcode.core.providers import stream, TextChunk
+
+    focus_clause = f" Focus on: {focus}." if focus else ""
+
+    if mode == "single":
+        sys_msg = (
+            "You are summarizing a document for a user. Be concrete, "
+            "specific, comprehensive. Preserve all named entities, numbers, "
+            "and citations."
+        )
+        user_msg = (
+            f"Summarize this document.{focus_clause}\n\n"
+            f"Cover: main objectives/topics, methodology/structure, significant numbers/data, "
+            f"key findings, and important conclusions. Use Markdown headings.\n\n"
+            f"{text}"
+        )
+    elif mode == "map":
+        sys_msg = (
+            f"You are summarizing chunk {chunk_idx} of {total_chunks} of a "
+            f"long document. Each chunk is a contiguous slice; you may not "
+            f"see the whole document. Capture EVERY concrete fact, claim, "
+            f"number, named entity, and method described in your chunk. A "
+            f"later 'reduce' step will merge your summary with the others, "
+            f"so prioritize specifics over polish."
+        )
+        user_msg = (
+            f"Summarize chunk {chunk_idx}/{total_chunks}.{focus_clause}\n\n"
+            f"Be exhaustive on specifics — names, numbers, results, citations, "
+            f"section headings if present. Output as Markdown bullets.\n\n"
+            f"{text}"
+        )
+    else:
+        sys_msg = (
+            "You are merging summaries of consecutive chunks of a single "
+            "document into ONE unified summary. The chunks were processed "
+            "independently; reconcile any tension; deduplicate; preserve "
+            "all specifics (numbers, names, citations)."
+        )
+        user_msg = (
+            f"Below are summaries of consecutive sections of a single "
+            f"document.{focus_clause}\n\nMerge them into ONE coherent "
+            f"summary covering: main objectives/topics, methodology/structure, "
+            f"significant numbers/data, key findings, and important conclusions. Use "
+            f"Markdown headings.\n\n{text}"
+        )
+
+    out: list[str] = []
+    try:
+        output_cap = int(config.get(
+            "summarize_chunk_max_output_chars", _DEFAULT_SUMMARIZE_CHUNK_OUTPUT_CHARS,
+        ))
+    except (TypeError, ValueError):
+        output_cap = _DEFAULT_SUMMARIZE_CHUNK_OUTPUT_CHARS
+    output_cap = max(500, output_cap)
+    output_chars = 0
+    internal = {**config, "no_tools": True}
+    try:
+        for ev in stream(config["model"], sys_msg, [{"role": "user", "content": user_msg}], [], internal):
+            if isinstance(ev, TextChunk):
+                remaining = output_cap - output_chars
+                if remaining <= 0:
+                    break
+                out.append(ev.text[:remaining])
+                output_chars += min(len(ev.text), remaining)
+                if len(ev.text) > remaining:
+                    break
+    except Exception as e:
+        from jjkingcode.core.quota import QuotaExceeded
+        if isinstance(e, (QuotaExceeded, InterruptedError)):
+            raise
+        return f"[chunk-summarize error: {type(e).__name__}]"
+    return "".join(out).strip() or "[chunk-summarize: empty response]"
+
+
+def _is_failed_chunk(summary_text: str | None) -> bool:
+    return summary_text is None or summary_text.startswith("[chunk-summarize")
+
+
+def _plan_chunks(content: str, model_ctx: int) -> list[str]:
+    cjk_heavy = _is_cjk_heavy(content)
+    n_tokens = _estimate_text_tokens(content)
+    chunk_token_budget = max(_SUMMARIZE_MIN_CHUNK_TOKENS, model_ctx - _SUMMARIZE_RESERVED_TOKENS)
+    if n_tokens <= chunk_token_budget:
+        return [content]
+    chars_per_token = 1.0 if cjk_heavy else _TOKENS_PER_CHAR
+    n_chunks = (n_tokens // chunk_token_budget) + 1
+    overlap_chars = 200
+    base_size = (len(content) + (n_chunks - 1) * overlap_chars) // n_chunks
+    chunks: list[str] = []
+    pos = 0
+    while pos < len(content):
+        end = min(pos + base_size + overlap_chars, len(content))
+        chunks.append(content[pos:end])
+        if end >= len(content):
+            break
+        pos = end - overlap_chars
+    return chunks
+
+
+def _summarize_large_file(params: dict, config: dict) -> str:
+    from concurrent.futures import ThreadPoolExecutor
+    from jjkingcode.core.compaction import get_context_limit
+
+    file_path = params.get("file_path", "")
+    if not file_path:
+        return "Error: missing required parameter 'file_path'"
+    focus = params.get("focus", "") or ""
+
+    content = _read_file_for_summary(file_path, config)
+    if content.startswith("Error"):
+        return content
+
+    model = config.get("model", "")
+    model_ctx = get_context_limit(model, config) or 32768
+    chunks = _plan_chunks(content, model_ctx)
+    n_chunks = len(chunks)
+
+    p = Path(file_path)
+    n_chars = len(content)
+    n_tokens_est = _estimate_text_tokens(content)
+
+    if n_chunks == 1:
+        summary = _summarize_chunk_via_llm(chunks[0], focus, config, mode="single")
+        if _is_failed_chunk(summary):
+            return f"Error: summarizing `{p.name}` failed — {summary} (model/provider issue). Retry, or summarize a narrower range."
+        return f"Summary of `{p.name}` (single-shot, ~{n_tokens_est:,} tokens in {n_chars:,} chars; model context {model_ctx:,}):\n\n{summary}"
+
+    max_workers = min(n_chunks, 8)
+    chunk_summaries: list[str | None] = [None] * n_chunks
+
+    def _do_chunk(i_text):
+        i, text = i_text
+        return i, _summarize_chunk_via_llm(text, focus, config, mode="map", chunk_idx=i + 1, total_chunks=n_chunks)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        for i, summary_text in ex.map(_do_chunk, enumerate(chunks)):
+            chunk_summaries[i] = summary_text
+
+    try:
+        reduce_cap = int(config.get("summarize_reduce_max_input_chars", _DEFAULT_SUMMARIZE_REDUCE_INPUT_CHARS))
+    except (TypeError, ValueError):
+        reduce_cap = _DEFAULT_SUMMARIZE_REDUCE_INPUT_CHARS
+    reduce_cap = max(2_000, reduce_cap)
+    merged_parts: list[str] = []
+    merged_chars = 0
+    included_chunks = 0
+    failed_chunks = 0
+    last_chunk_clipped = False
+    for i, summary_text in enumerate(chunk_summaries):
+        if _is_failed_chunk(summary_text):
+            failed_chunks += 1
+            continue
+        if merged_chars >= reduce_cap:
+            break
+        part = f"=== Chunk {i + 1}/{n_chunks} ===\n{summary_text}\n\n"
+        remaining = reduce_cap - merged_chars
+        merged_parts.append(part[:remaining])
+        merged_chars += min(len(part), remaining)
+        included_chunks += 1
+        if len(part) > remaining:
+            last_chunk_clipped = True
+            break
+
+    if included_chunks == 0:
+        return f"Error: summarizing `{p.name}` failed — all {n_chunks} chunk summaries errored (model/provider issue). Retry, or summarize a narrower range."
+
+    merged_input = "".join(merged_parts)
+    final = _summarize_chunk_via_llm(merged_input, focus, config, mode="reduce")
+    if _is_failed_chunk(final):
+        return f"Error: summarizing `{p.name}` failed at the reduce stage — {final}. Summarize a narrower range, or raise summarize_reduce_max_input_chars."
+
+    cap_dropped = n_chunks - included_chunks - failed_chunks
+    if included_chunks < n_chunks or last_chunk_clipped:
+        reasons = []
+        if failed_chunks:
+            reasons.append(f"{failed_chunks} failed to summarize")
+        if cap_dropped:
+            reasons.append(f"{cap_dropped} dropped at the {reduce_cap:,}-char reduce cap")
+        if last_chunk_clipped:
+            reasons.append("the last included summary was clipped")
+        coverage = f"{included_chunks}/{n_chunks} chunks merged"
+        detail = "; ".join(reasons) if reasons else "coverage incomplete"
+        hint = "raise summarize_reduce_max_input_chars or summarize a narrower range for full coverage" if (cap_dropped or last_chunk_clipped) else "retry, or summarize a narrower range"
+        coverage_notice = f"\n\n[... incomplete coverage: {detail}; this summary may omit parts of the file — {hint} ...]"
+    else:
+        coverage = f"{n_chunks} chunks"
+        coverage_notice = ""
+
+    return f"Summary of `{p.name}` (multi-agent map-reduce: {coverage}, ~{n_tokens_est:,} tokens in {n_chars:,} chars; model context {model_ctx:,}; {max_workers} parallel workers):\n\n{final}{coverage_notice}"
+
+
+# ── Read router table ───────────────────────────────────────────────────
+
+def _route_raster(p: Path, /, *, config: dict, raster=None, **_):
+    return inspect_geotiff(p, config=config, raster=raster)
+
+
+def _route_vector(p: Path, /, *, config: dict, vector=None, limit=None, max_rows=None,
+                  max_output_chars=_DEFAULT_READ_MAX_OUTPUT_CHARS, **_):
+    row_limit = limit if limit is not None else max_rows if max_rows is not None else 10
+    return inspect_shapefile(p, limit=row_limit, vector=vector, config=config,
+                             max_output_chars=max_output_chars)
+
+
+def _route_spreadsheet(p: Path, /, *, config: dict, sheet=None, limit=None, max_rows=None,
+                       max_col_width=200, mode=None, **_):
+    return _read_excel({"file_path": str(p), "sheet": sheet, "limit": limit, "max_rows": max_rows,
+                        "max_col_width": max_col_width, "mode": mode or "auto"}, config)
+
+
+def _route_image(p: Path, /, *, config: dict, mode=None, language=None, **_):
+    img_mode = mode if mode in ("both", "ocr", "visual") else "both"
+    return _read_image({"file_path": str(p), "mode": img_mode, "language": language}, config)
+
+
+def _route_pdf(p: Path, /, *, config: dict, pages=None, **_):
+    return _read_pdf({"file_path": str(p), "pages": pages}, config)
+
+
+_READ_ROUTERS = {
+    **dict.fromkeys(_PURE_BINARY_EXTS, _actionable_binary_error),
+    **dict.fromkeys(_RASTER_EXTS, _route_raster),
+    **dict.fromkeys(_VECTOR_EXTS, _route_vector),
+    **dict.fromkeys(_SPREADSHEET_EXTS, _route_spreadsheet),
+    **dict.fromkeys(_IMAGE_EXTS, _route_image),
+    ".pdf": _route_pdf,
+}
+_TEXT_OVERRIDE_EXTS = {".csv", ".tsv", ".geojson"}
+
+
+def _read(file_path: str, **kwargs) -> str | ToolOutcome:
+    """Validate shared read options, then delegate to the format reader."""
+    p = Path(file_path)
+    if not p.exists():
+        return ToolOutcome(f"Error: file not found: {file_path}", "error", "file_not_found")
+    if p.is_dir():
+        return ToolOutcome(f"Error: {file_path} is a directory", "error", "not_a_file")
+
+    ext = p.suffix.lower()
+    force = kwargs.get("force", False)
+    raw = kwargs.get("mode") == "raw" or kwargs.get("offset") is not None
+    if kwargs.get("raster") is not None and (ext not in _RASTER_EXTS or force):
+        return ToolOutcome("Error: raster options require a raster file and force=False", "error", "invalid_raster_options")
+    if kwargs.get("vector") is not None and (ext not in _VECTOR_EXTS or force or raw):
+        return ToolOutcome("Error: vector options require a supported vector file without force/raw/offset", "error", "invalid_vector_options")
+
+    config = kwargs.get("config")
+    kwargs["config"] = config if isinstance(config, dict) else {}
+    router = _read_text_slice if force or (raw and ext in _TEXT_OVERRIDE_EXTS) else _READ_ROUTERS.get(ext, _read_text_slice)
+    return router(p, **kwargs)
+
+
+# ── Write / Edit / Glob ───────────────────────────────────────────────────
+
+def _write(file_path: str, content: str) -> str:
+    p = Path(file_path)
+    try:
+        is_new = not p.exists()
+        old_content = "" if is_new else _read_preserving_newlines(p)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8", newline="")
+        if is_new:
+            lc = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
+            return f"Created {file_path} ({lc} lines)"
+        diff = generate_unified_diff(old_content, content, p.name)
+        if not diff:
+            return f"No changes in {file_path}"
+        return f"File updated — {file_path}:\n\n{maybe_truncate_diff(diff)}"
+    except Exception as e:
+        return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
+
+
+def _edit(file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+    p = Path(file_path)
+    if not p.exists():
+        return ToolOutcome(f"Error: file not found: {file_path}", "error", "file_not_found")
+    if not old_string:
+        return ToolOutcome("Error: old_string cannot be empty.", "error", "edit_invalid_args")
+    try:
+        content = _read_preserving_newlines(p)
+
+        has_crlf = "\r\n" in content
+        is_pure_crlf = has_crlf and (content.count("\r\n") == content.count("\n"))
+
+        content_norm = content.replace("\r\n", "\n") if has_crlf else content
+        old_norm = old_string.replace("\r\n", "\n") if "\r\n" in old_string else old_string
+        new_norm = new_string.replace("\r\n", "\n") if "\r\n" in new_string else new_string
+
+        count = content_norm.count(old_norm)
+        if count == 0:
+            return ToolOutcome(
+                "Error: old_string not found in file. Please ensure EXACT match, "
+                "including all exact leading spaces/indentation and trailing newlines.",
+                "error",
+                "edit_not_found",
+            )
+        if count > 1 and not replace_all:
+            return ToolOutcome(
+                f"Error: old_string appears {count} times. "
+                "Provide more context to make it unique, or use replace_all=true.",
+                "error",
+                "edit_ambiguous",
+            )
+
+        if replace_all:
+            new_content_norm = content_norm.replace(old_norm, new_norm)
+        else:
+            new_content_norm = content_norm.replace(old_norm, new_norm, 1)
+
+        if is_pure_crlf:
+            final_content = new_content_norm.replace("\n", "\r\n")
+            old_content_final = content
+        else:
+            final_content = new_content_norm
+            old_content_final = content_norm
+
+        p.write_text(final_content, encoding="utf-8", newline="")
+        diff = generate_unified_diff(old_content_final, final_content, p.name)
+        return f"Changes applied to {p.name}:\n\n{maybe_truncate_diff(diff)}"
+    except Exception as e:
+        return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
+
+
+def _glob(pattern: str, path: str = None, cwd: str = None) -> str:
+    base = Path(path) if path else (Path(cwd) if cwd else Path.cwd())
+    try:
+        matches = sorted(base.glob(pattern))
+        if not matches:
+            return "No files matched"
+        return "\n".join(str(m) for m in matches[:500])
+    except Exception as e:
+        return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
+
+
+

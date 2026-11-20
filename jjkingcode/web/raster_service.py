@@ -14,6 +14,7 @@ from . import db
 from .gis_runtime import gis_dependencies, run_raster_worker
 from .raster_cache import RasterCache
 from .raster_protocol import RasterInfo, RasterPointInfo
+from .viz_protocol import FixedRasterDisplay
 from .uploads import UploadService
 from .workspace import Workspace
 
@@ -99,7 +100,18 @@ class RasterService:
     def data(self, uid: int, asset_id: str, sha256: str) -> dict:
         return self._info(uid, "data", asset_id, None, sha256)
 
-    def _rendering(self, mode, *, band, vmin, vmax, palette, bands):
+    @staticmethod
+    def _rendering(mode, *, band, vmin, vmax, palette, bands, display=None):
+        if mode == "fixed":
+            if any(value is not None for value in (band, vmin, vmax, palette, bands)) or not isinstance(display, str) or len(display) > 7500:
+                raise MediaError("固定显示须只提供 display 方案", code="invalid_raster_render", status=400)
+            try:
+                style = FixedRasterDisplay.model_validate_json(display)
+            except (ValidationError, ValueError) as exc:
+                raise MediaError("固定显示方案无效", code="invalid_raster_render", status=400) from exc
+            return style.model_dump(mode="json", exclude_none=True)
+        if display is not None:
+            raise MediaError("display 仅用于固定显示模式", code="invalid_raster_render", status=400)
         if mode == "singleband":
             effective_band = 1 if band is None else band
             effective_palette = "viridis" if palette is None else palette
@@ -122,10 +134,10 @@ class RasterService:
             return {"mode": mode, "bands": values}
         raise MediaError("栅格渲染模式无效", code="invalid_raster_render", status=400)
 
-    def tile(self, uid, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None):
+    def tile(self, uid, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None):
         if type(z) is not int or type(x) is not int or type(y) is not int or not 0 <= z <= 22 or not 0 <= x < 2 ** z or not 0 <= y < 2 ** z:
             raise MediaError("瓦片坐标超出XYZ范围", code="invalid_raster_tile", status=400)
-        rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands)
+        rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display)
         metadata = self._metadata(uid, kind, asset_id, parent_id)
         self._version(metadata, sha256)
         self._is_raster(kind, metadata)

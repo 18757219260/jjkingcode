@@ -1,0 +1,394 @@
+{
+  "$defs": {
+    "TrajectoryApprovals": {
+      "additionalProperties": false,
+      "properties": {
+        "approved": {
+          "minimum": 0,
+          "title": "Approved",
+          "type": "integer"
+        },
+        "pending": {
+          "minimum": 0,
+          "title": "Pending",
+          "type": "integer"
+        },
+        "rejected": {
+          "minimum": 0,
+          "title": "Rejected",
+          "type": "integer"
+        },
+        "total": {
+          "minimum": 0,
+          "title": "Total",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "pending",
+        "approved",
+        "rejected"
+      ],
+      "title": "TrajectoryApprovals",
+      "type": "object"
+    },
+    "TrajectoryDetails": {
+      "additionalProperties": false,
+      "properties": {
+        "exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Exit Code"
+        }
+      },
+      "title": "TrajectoryDetails",
+      "type": "object"
+    },
+    "TrajectoryMetrics": {
+      "additionalProperties": false,
+      "properties": {
+        "decode_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Decode Ms",
+          "type": "number"
+        },
+        "input_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "output_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Output Tokens",
+          "type": "integer"
+        },
+        "reasoning_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Reasoning Tokens",
+          "type": "integer"
+        },
+        "ttft_ms": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Ttft Ms",
+          "type": "number"
+        }
+      },
+      "title": "TrajectoryMetrics",
+      "type": "object"
+    },
+    "TrajectoryRecord": {
+      "additionalProperties": false,
+      "properties": {
+        "approval_status": {
+          "anyOf": [
+            {
+              "enum": [
+                "pending",
+                "granted",
+                "denied",
+                "expired"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Approval Status"
+        },
+        "details": {
+          "$ref": "#/$defs/TrajectoryDetails"
+        },
+        "duration_ms": {
+          "minimum": 0,
+          "title": "Duration Ms",
+          "type": "number"
+        },
+        "index": {
+          "minimum": 1,
+          "title": "Index",
+          "type": "integer"
+        },
+        "is_error": {
+          "default": false,
+          "title": "Is Error",
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "system",
+            "user",
+            "context",
+            "message",
+            "tool",
+            "approval",
+            "compaction"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "lane": {
+          "enum": [
+            0,
+            1,
+            2
+          ],
+          "title": "Lane",
+          "type": "integer"
+        },
+        "metrics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TrajectoryMetrics"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "record_id": {
+          "maxLength": 200,
+          "title": "Record Id",
+          "type": "string"
+        },
+        "started_at": {
+          "minimum": 0,
+          "title": "Started At",
+          "type": "number"
+        },
+        "step": {
+          "minimum": 0,
+          "title": "Step",
+          "type": "integer"
+        },
+        "summary": {
+          "maxLength": 256,
+          "title": "Summary",
+          "type": "string"
+        },
+        "title": {
+          "maxLength": 256,
+          "title": "Title",
+          "type": "string"
+        },
+        "turn": {
+          "minimum": 0,
+          "title": "Turn",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "record_id",
+        "index",
+        "lane",
+        "kind",
+        "turn",
+        "step",
+        "title",
+        "summary",
+        "started_at",
+        "duration_ms",
+        "details"
+      ],
+      "title": "TrajectoryRecord",
+      "type": "object"
+    },
+    "TrajectoryStats": {
+      "additionalProperties": false,
+      "properties": {
+        "approvals": {
+          "$ref": "#/$defs/TrajectoryApprovals"
+        },
+        "tokens": {
+          "$ref": "#/$defs/TrajectoryTokens"
+        },
+        "total_duration_ms": {
+          "minimum": 0,
+          "title": "Total Duration Ms",
+          "type": "number"
+        },
+        "total_steps": {
+          "minimum": 0,
+          "title": "Total Steps",
+          "type": "integer"
+        },
+        "total_tool_calls": {
+          "minimum": 0,
+          "title": "Total Tool Calls",
+          "type": "integer"
+        },
+        "total_turns": {
+          "minimum": 0,
+          "title": "Total Turns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_duration_ms",
+        "total_turns",
+        "total_steps",
+        "total_tool_calls",
+        "tokens",
+        "approvals"
+      ],
+      "title": "TrajectoryStats",
+      "type": "object"
+    },
+    "TrajectoryTokens": {
+      "additionalProperties": false,
+      "properties": {
+        "cache_read": {
+          "minimum": 0,
+          "title": "Cache Read",
+          "type": "integer"
+        },
+        "input": {
+          "minimum": 0,
+          "title": "Input",
+          "type": "integer"
+        },
+        "output": {
+          "minimum": 0,
+          "title": "Output",
+          "type": "integer"
+        },
+        "reasoning": {
+          "minimum": 0,
+          "title": "Reasoning",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "reasoning",
+        "cache_read"
+      ],
+      "title": "TrajectoryTokens",
+      "type": "object"
+    },
+    "TrajectoryTurn": {
+      "additionalProperties": false,
+      "properties": {
+        "completed_at": {
+          "minimum": 0,
+          "title": "Completed At",
+          "type": "number"
+        },
+        "records": {
+          "items": {
+            "$ref": "#/$defs/TrajectoryRecord"
+          },
+          "maxItems": 5000,
+          "title": "Records",
+          "type": "array"
+        },
+        "started_at": {
+          "minimum": 0,
+          "title": "Started At",
+          "type": "number"
+        },
+        "turn": {
+          "minimum": 0,
+          "title": "Turn",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "turn",
+        "started_at",
+        "completed_at",
+        "records"
+      ],
+      "title": "TrajectoryTurn",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "created_at": {
+      "minimum": 0,
+      "title": "Created At",
+      "type": "number"
+    },
+    "metadata_only": {
+      "const": true,
+      "default": true,
+      "title": "Metadata Only",
+      "type": "boolean"
+    },
+    "recording_error": {
+      "anyOf": [
+        {
+          "enum": [
+            "trace_limit_reached",
+            "trace_unavailable",
+            "invalid_trace_identity"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Recording Error"
+    },
+    "session_id": {
+      "maxLength": 160,
+      "title": "Session Id",
+      "type": "string"
+    },
+    "stats": {
+      "$ref": "#/$defs/TrajectoryStats"
+    },
+    "status": {
+      "enum": [
+        "empty",
+        "active",
+        "completed",
+        "cancelled",
+        "failed",
+        "awaiting_input",
+        "quota_paused",
+        "interrupted",
+        "unknown"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "turns": {
+      "items": {
+        "$ref": "#/$defs/TrajectoryTurn"
+      },
+      "maxItems": 5000,
+      "title": "Turns",
+      "type": "array"
+    }
+  },
+  "required": [
+    "session_id",
+    "created_at",
+    "status",
+    "stats",
+    "turns"
+  ],
+  "title": "TrajectorySnapshot",
+  "type": "object"
+}

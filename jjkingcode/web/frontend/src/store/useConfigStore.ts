@@ -3,8 +3,36 @@ import type { BudgetView, GatewayCatalogue, JsonValue } from '@/generated/protoc
 import { apiRequest } from '@/lib/api';
 import { useChatStore } from './useChatStore';
 
+export interface CustomVisionDeclaration {
+  provider: 'custom' | 'lmstudio';
+  endpoint: string;
+  model: string;
+  image_input: boolean;
+  with_tools: boolean;
+}
+
+export interface VisionStatus {
+  native: boolean | null;
+  fallback_model: string | null;
+  available: boolean;
+  ocr_available: boolean;
+  custom_image_input: boolean;
+  custom_with_tools?: boolean;
+  custom_declaration_active?: boolean;
+}
+
 export interface SafeConfig {
-  model?: string; permission_mode?: string; max_tokens?: number;
+  model?: string; image_vision_model?: string; custom_image_input?: boolean;
+  custom_base_url?: string; ollama_base_url?: string;
+  custom_vision_declaration?: CustomVisionDeclaration | null;
+  vision_status?: VisionStatus;
+  speech_backend?: string;
+  speech_reuse_llm_keys?: string[];
+  speech_cloud_consent_target?: string;
+  speech_keyterm_packs?: string[];
+  speech_custom_keyterms?: string[];
+  speech_send_custom_keyterms_to_cloud?: boolean;
+  permission_mode?: string; max_tokens?: number;
   thinking?: boolean; verbose?: boolean; thinking_budget?: number;
   tool_profile?: string; optional_features?: JsonValue; input_suggest?: boolean;
   session_token_budget?: number | null; session_cost_budget?: number | null;

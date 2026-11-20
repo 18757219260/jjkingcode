@@ -74,6 +74,39 @@ _READ_ONLY_SUBCOMMANDS = {
     "conda":   frozenset({"list", "info", "env"}),
 }
 
+def _guard_git_branch(args: list[str]) -> bool:
+    mutating_exact = {
+        "-d", "-D", "-m", "-M", "-c", "-C",
+        "--delete", "--move", "--copy", "--edit-description",
+        "--set-upstream-to", "--unset-upstream", "-u", "-f", "--force",
+    }
+    mutating_prefixes = ("-d", "-D", "-m", "-M", "-c", "-C", "--set-upstream-to=")
+    filter_value_flags = {
+        "--contains", "--no-contains", "--merged", "--no-merged",
+        "--points-at", "--format", "--sort",
+    }
+    has_list_flag = False
+    positional: list[str] = []
+    skip_next = False
+    for a in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in mutating_exact or any(a.startswith(p) for p in mutating_prefixes):
+            return False
+        if a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in "dDmMcCuf"):
+            return False
+        if a in ("-l", "--list"):
+            has_list_flag = True
+            continue
+        if a.startswith("-"):
+            if a in filter_value_flags:
+                skip_next = True
+            continue
+        positional.append(a)
+    return not positional or has_list_flag
+
+
 # Subcommands that are read-only only with the right flag.
 _SUBCOMMAND_FLAG_GUARDS = {
     ("git", "config"):    lambda args: any(a in ("--get", "--get-all", "--list", "-l",
@@ -83,6 +116,17 @@ _SUBCOMMAND_FLAG_GUARDS = {
     ("git", "submodule"): lambda args: bool(args) and args[0] in ("status", "summary"),
     ("git", "bisect"):    lambda args: bool(args) and args[0] in ("log", "view"),
     ("git", "notes"):     lambda args: bool(args) and args[0] in ("list", "show"),
+    ("git", "branch"):    _guard_git_branch,
+    ("git", "tag"):       lambda args: (
+        not any(a in {"-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u", "-f", "--force"}
+                or any(a.startswith(m) for m in ("-d", "-a", "-s", "-u", "-f"))
+                for a in args)
+        and (not [a for a in args if not a.startswith("-")] or any(a in ("-l", "--list", "-v", "--verify") for a in args))
+    ),
+    ("git", "remote"):    lambda args: (
+        not [a for a in args if not a.startswith("-")]
+        or [a for a in args if not a.startswith("-")][0] in ("show", "get-url")
+    ),
     ("docker", "image"):  lambda args: bool(args) and args[0] in ("ls", "list",
                                                                   "inspect", "history"),
     ("conda", "env"):     lambda args: bool(args) and args[0] == "list",
@@ -97,8 +141,18 @@ def _guard_find(args: list[str]) -> bool:
 
 
 def _guard_no_flags(banned: set[str]):
-    return lambda args: not any(a in banned or a.split("=", 1)[0] in banned
-                                for a in args)
+    short_chars = {b[1] for b in banned if b.startswith("-") and not b.startswith("--") and len(b) == 2}
+
+    def guard(args: list[str]) -> bool:
+        for a in args:
+            if a in banned or a.split("=", 1)[0] in banned:
+                return False
+            if short_chars and a.startswith("-") and not a.startswith("--"):
+                if any(ch in short_chars for ch in a[1:]):
+                    return False
+        return True
+
+    return guard
 
 
 _COMMAND_FLAG_GUARDS = {
@@ -349,8 +403,7 @@ def scoped_file_params(name: str, params: dict, config: dict) -> tuple[dict, str
     fields = {
         "Read": ("file_path", True), "Write": ("file_path", False),
         "Edit": ("file_path", False), "NotebookEdit": ("notebook_path", False),
-        "ReadPDF": ("file_path", True), "ReadImage": ("file_path", True),
-        "ReadSpreadsheet": ("file_path", True), "SummarizeLargeFile": ("file_path", True),
+        "SummarizeLargeFile": ("file_path", True),
         "Glob": ("path", True), "Grep": ("path", True),
         "GetDiagnostics": ("file_path", True),
     }

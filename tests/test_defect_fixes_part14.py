@@ -26,7 +26,7 @@ from jjkingcode.tools.registry import execute_tool, get_tool
 from jjkingcode.tools.security import scoped_file_params, _is_secret_path, _check_path_allowed
 from jjkingcode.tools import _read_with_overflow_check
 from jjkingcode.tools.artifacts import _publish_artifact
-from jjkingcode.tools.files import _read_image
+from jjkingcode.tools.file import _read_image
 from jjkingcode.core import runtime
 
 
@@ -147,13 +147,15 @@ def test_read_image_handles_geotiff_without_crashing(tmp_path, monkeypatch):
     def failing_normalize(data, **kwargs):
         raise MediaError("图片格式不支持或超过2000万像素", code="invalid_image")
 
-    monkeypatch.setattr("jjkingcode.tools.files.normalize_image", failing_normalize)
+    monkeypatch.setattr("jjkingcode.tools.file.normalize_image", failing_normalize)
 
     cfg = {"_session_id": "test_geotiff_sess"}
     # Call ReadImage in visual mode
     res = _read_image({"file_path": str(test_tiff), "mode": "visual"}, cfg)
-    assert not res.startswith("Error reading image file:"), f"Expected graceful handling, got {res}"
-    assert "Image loaded: corrupted.tif" in res
+    # Corrupt rasters report failure rather than claiming an image was loaded.
+    assert res.status == "error"
+    assert "Error inspecting GeoTIFF corrupted.tif" in res
+    assert "Image loaded" not in res
 
     ctx = runtime.get_session_ctx("test_geotiff_sess")
     assert ctx.pending_image is None
@@ -173,20 +175,20 @@ def test_read_image_rescales_16bit_geotiff_raster_for_vision(tmp_path, monkeypat
     tiff_path = tmp_path / "drone_ndvi_field.tif"
     img.save(tiff_path, format="TIFF")
 
-    # Force normalize_image to raise MediaError to trigger the flexible fallback
-    from jjkingcode.common.media import MediaError
+    # Raster containers must bypass ordinary-image normalization entirely.
     def failing_normalize(data, **kwargs):
-        raise MediaError("图片格式不支持", code="invalid_image")
+        raise AssertionError("TIFF must use the raster inspector")
 
-    monkeypatch.setattr("jjkingcode.tools.files.normalize_image", failing_normalize)
+    monkeypatch.setattr("jjkingcode.tools.file.normalize_image", failing_normalize)
 
     cfg = {"_session_id": "test_ndvi_sess"}
     res = _read_image({"file_path": str(tiff_path), "mode": "visual"}, cfg)
 
-    # Must succeed without error
-    assert not res.startswith("Error reading image file:")
-    assert "Image loaded: drone_ndvi_field.tif" in res
+    assert "GeoTIFF Raster: drone_ndvi_field.tif" in res
+    assert '"view": "gray"' in res
+    assert "Unknown band semantics" in res
+    assert "Agricultural Index Distribution" not in res
 
-    # The flexible fallback must have rescaled and mounted the image to pending_image
+    # The common raster module mounts a valid preview without guessing NDVI.
     ctx = runtime.get_session_ctx("test_ndvi_sess")
-    assert ctx.pending_image is not None, "pending_image should be mounted by flexible raster rescaling"
+    assert ctx.pending_image is not None, "raster preview should be attached"

@@ -6,7 +6,10 @@ imports `db.repo`, never SQLAlchemy directly.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
+import math
 import os
 import threading
 import time
@@ -15,7 +18,18 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 try:
-    from sqlalchemy import create_engine, desc, select, func, delete, text
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+except ImportError as exc:  # pragma: no cover
+    raise ImportError(
+        "cryptography is required for the web UI. "
+        "Install it with: pip install 'jjkingcode[agent-web]'"
+    ) from exc
+
+try:
+    from sqlalchemy import create_engine, desc, select, func, delete, text, update
     from sqlalchemy.orm import Session, sessionmaker
 except ImportError as exc:  # pragma: no cover
     raise ImportError(
@@ -23,8 +37,11 @@ except ImportError as exc:  # pragma: no cover
         "Install it with: pip install 'jjkingcode[web]'"
     ) from exc
 
+from jjkingcode.common import logging_utils
+
 from jjkingcode.web.models import (
     ApiCredential, Artifact, ArtifactResource, Base, ChatSessionRow, Folder, Message, RunEvent, User, WebRun,
+    PendingApproval,
 )
 from jjkingcode.web.upload_repository import UploadRepository
 from jjkingcode.web.map_repository import MapRepository
@@ -100,6 +117,11 @@ def init_db(db_path: Optional[Path] = None) -> None:
                 conn.exec_driver_sql("ALTER TABLE web_upload_intents ADD COLUMN sha256 TEXT")
             if "chunk_hashes_json" not in upload_columns:
                 conn.exec_driver_sql("ALTER TABLE web_upload_intents ADD COLUMN chunk_hashes_json TEXT NOT NULL DEFAULT '[]'")
+            # PendingApproval is created by Base.metadata.create_all above.
+            # Native generator continuations cannot survive a server restart.
+            conn.exec_driver_sql(
+                "UPDATE web_pending_approvals SET status='interrupted' WHERE status='pending'"
+            )
             conn.exec_driver_sql(
                 "UPDATE web_runs SET status='interrupted', termination_confirmed=0, finished_at=?, updated_at=?"
                 " WHERE status IN ('queued','running','waiting_approval','stopping')",
@@ -467,8 +489,57 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
 
     # ── API credentials ────────────────────────────────────────────────
 
+    _CRED_ENC_PREFIX = "enc:v1:"
+    _CRED_HKDF_SALT = b"jjkingcode-web-v1"
+    _CRED_HKDF_INFO = b"api-credentials-aes256gcm"
+
+    @staticmethod
+    def _credential_key() -> bytes:
+        from jjkingcode.web import auth
+        secret = auth._secret().encode("utf-8")
+        return HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=repo._CRED_HKDF_SALT,
+            info=repo._CRED_HKDF_INFO,
+        ).derive(secret)
+
+    @staticmethod
+    def _credential_aad(user_id: int, provider: str) -> bytes:
+        return f"{user_id}:{provider}".encode("utf-8")
+
+    @staticmethod
+    def _encrypt_api_key(user_id: int, provider: str, plaintext: str) -> str:
+        nonce = os.urandom(12)
+        ct = AESGCM(repo._credential_key()).encrypt(
+            nonce,
+            plaintext.encode("utf-8"),
+            repo._credential_aad(user_id, provider),
+        )
+        return repo._CRED_ENC_PREFIX + base64.urlsafe_b64encode(nonce + ct).decode("ascii")
+
+    @staticmethod
+    def _decrypt_api_key(user_id: int, provider: str, stored: str) -> Optional[str]:
+        if not stored.startswith(repo._CRED_ENC_PREFIX):
+            return stored
+        encoded = stored[len(repo._CRED_ENC_PREFIX):]
+        try:
+            raw = base64.urlsafe_b64decode(encoded.encode("ascii"))
+            if len(raw) < 28:
+                raise ValueError("credential ciphertext truncated")
+            plaintext = AESGCM(repo._credential_key()).decrypt(
+                raw[:12],
+                raw[12:],
+                repo._credential_aad(user_id, provider),
+            )
+            return plaintext.decode("utf-8")
+        except (ValueError, binascii.Error, InvalidTag, UnicodeDecodeError):
+            logging_utils.warn("credential_decrypt_failed", user_id=user_id, provider=provider)
+            return None
+
     @staticmethod
     def set_credential(user_id: int, provider: str, api_key: str) -> None:
+        encrypted = repo._encrypt_api_key(user_id, provider, api_key)
         with session_scope() as db:
             existing = db.scalar(
                 select(ApiCredential)
@@ -476,10 +547,10 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                        ApiCredential.provider == provider)
             )
             if existing:
-                existing.api_key = api_key
+                existing.api_key = encrypted
             else:
                 db.add(ApiCredential(user_id=user_id, provider=provider,
-                                     api_key=api_key))
+                                     api_key=encrypted))
 
     @staticmethod
     def save_settings(user_id: int, session_id: str, config: dict, credentials: dict[str, str]) -> None:
@@ -495,10 +566,12 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 if not api_key:
                     if existing is not None:
                         db.delete(existing)
-                elif existing is not None:
-                    existing.api_key = api_key
                 else:
-                    db.add(ApiCredential(user_id=user_id, provider=provider, api_key=api_key))
+                    encrypted = repo._encrypt_api_key(user_id, provider, api_key)
+                    if existing is not None:
+                        existing.api_key = encrypted
+                    else:
+                        db.add(ApiCredential(user_id=user_id, provider=provider, api_key=encrypted))
 
     @staticmethod
     def get_credentials(user_id: int) -> dict[str, str]:
@@ -506,7 +579,25 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             rows = db.scalars(
                 select(ApiCredential).where(ApiCredential.user_id == user_id)
             ).all()
-            return {r.provider: r.api_key for r in rows}
+            result: dict[str, str] = {}
+            for row in rows:
+                plaintext = repo._decrypt_api_key(user_id, row.provider, row.api_key)
+                if plaintext is not None:
+                    result[row.provider] = plaintext
+            return result
+
+    @staticmethod
+    def delete_credential(user_id: int, provider: str) -> bool:
+        with session_scope() as db:
+            existing = db.scalar(
+                select(ApiCredential)
+                .where(ApiCredential.user_id == user_id,
+                       ApiCredential.provider == provider)
+            )
+            if existing is None:
+                return False
+            db.delete(existing)
+            return True
 
     # ── Platform runs and immutable output artifacts ────────────────────
 
@@ -808,3 +899,180 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 Artifact.id == artifact_id, WebRun.user_id == user_id, ChatSessionRow.user_id == user_id,
             )).first()
             return repo._artifact_dict(row[0], row[1], internal=internal) if row else None
+
+    # ── Pending Approvals (ContinuationToken) ──────────────────────────
+
+    @staticmethod
+    def _approval_dict(row: PendingApproval) -> dict:
+        return {
+            "id": row.id,
+            "continuation_token": row.continuation_token,
+            "session_id": row.session_id,
+            "user_id": row.user_id,
+            "run_id": row.run_id,
+            "turn": row.turn,
+            "step": row.step,
+            "call_id": row.call_id,
+            "tool_name": row.tool_name,
+            "arguments": json.loads(row.arguments_json) if row.arguments_json else {},
+            "modified_arguments": json.loads(row.modified_arguments_json) if row.modified_arguments_json else None,
+            "reason": row.reason,
+            "risk_level": row.risk_level,
+            "policy": row.policy,
+            "status": row.status,
+            "outcome": row.outcome,
+            "decided_by": row.decided_by,
+            "comment": row.comment,
+            "created_at": row.created_at,
+            "expires_at": row.expires_at,
+            "decided_at": row.decided_at,
+        }
+
+    @staticmethod
+    def create_pending_approval(
+        *,
+        approval_id: str,
+        continuation_token: str,
+        session_id: str,
+        user_id: int,
+        run_id: str | None = None,
+        turn: int = 1,
+        step: int = 1,
+        call_id: str,
+        tool_name: str,
+        arguments: dict | str,
+        reason: str,
+        risk_level: str = "high",
+        policy: str = "ask",
+        expires_in_seconds: float = 86400,
+    ) -> dict:
+        parsed_arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+        if not isinstance(parsed_arguments, dict):
+            raise ValueError("Approval arguments must be an object")
+        args_str = json.dumps(parsed_arguments, ensure_ascii=False, allow_nan=False)
+        if len(args_str.encode("utf-8")) > 64 * 1024:
+            raise ValueError("Approval arguments exceed the byte budget")
+        if type(expires_in_seconds) not in (int, float) or not math.isfinite(expires_in_seconds):
+            raise ValueError("Invalid approval expiry")
+        now = time.time()
+        row = PendingApproval(
+            id=approval_id,
+            continuation_token=continuation_token,
+            session_id=session_id,
+            user_id=user_id,
+            run_id=run_id,
+            turn=turn,
+            step=step,
+            call_id=call_id,
+            tool_name=tool_name,
+            arguments_json=args_str,
+            reason=reason,
+            risk_level=risk_level,
+            policy=policy,
+            status="pending",
+            created_at=now,
+            expires_at=now + expires_in_seconds,
+        )
+        with session_scope() as db:
+            owner = db.scalar(select(ChatSessionRow.user_id).where(ChatSessionRow.id == session_id))
+            if owner != user_id:
+                raise ValueError("Approval session is not owned by this user")
+            if run_id is not None:
+                run = db.get(WebRun, run_id)
+                if not run or run.user_id != user_id or run.session_id != session_id or run.status not in {"queued", "running", "waiting_approval"}:
+                    raise ValueError("Approval run is not active in this session")
+            db.add(row)
+            db.flush()
+            return repo._approval_dict(row)
+
+    @staticmethod
+    def get_pending_approval(approval_id: str, user_id: int | None = None) -> dict | None:
+        with session_scope() as db:
+            query = select(PendingApproval).where(PendingApproval.id == approval_id)
+            if user_id is not None:
+                query = query.where(PendingApproval.user_id == user_id)
+            row = db.scalar(query)
+            return repo._approval_dict(row) if row else None
+
+    @staticmethod
+    def get_pending_approval_by_token(continuation_token: str) -> dict | None:
+        with session_scope() as db:
+            row = db.scalar(select(PendingApproval).where(PendingApproval.continuation_token == continuation_token))
+            return repo._approval_dict(row) if row else None
+
+    @staticmethod
+    def update_approval_decision(
+        approval_id: str,
+        *,
+        outcome: str,
+        decided_by: str | None = None,
+        comment: str | None = None,
+        modified_arguments: dict | None = None,
+        decided_at: float | None = None,
+        user_id: int | None = None,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        continuation_token: str | None = None,
+    ) -> bool:
+        if outcome not in {"allowed-once", "rejected"}:
+            raise ValueError("Invalid approval outcome")
+        if comment is not None and (not isinstance(comment, str) or len(comment) > 2000):
+            raise ValueError("Approval comment is too long")
+        values = {"status": "decided", "outcome": outcome, "decided_by": decided_by,
+                  "comment": comment, "decided_at": time.time() if decided_at is None else decided_at}
+        if modified_arguments is not None:
+            if not isinstance(modified_arguments, dict):
+                raise ValueError("Modified approval arguments must be an object")
+            arguments_json = json.dumps(modified_arguments, ensure_ascii=False, allow_nan=False)
+            if len(arguments_json.encode("utf-8")) > 64 * 1024:
+                raise ValueError("Modified approval arguments exceed the byte budget")
+            values["modified_arguments_json"] = arguments_json
+        # One SQL compare-and-set, not SELECT followed by a racy ORM write.
+        # Callers must honor False; a decided DB row is not an execution permit.
+        with session_scope() as db:
+            query = update(PendingApproval).where(
+                PendingApproval.id == approval_id, PendingApproval.status == "pending",
+                PendingApproval.expires_at > time.time(),
+            )
+            if user_id is not None:
+                query = query.where(PendingApproval.user_id == user_id)
+            if session_id is not None:
+                query = query.where(PendingApproval.session_id == session_id)
+            if continuation_token is not None:
+                query = query.where(PendingApproval.continuation_token == continuation_token)
+            if run_id is not None:
+                query = query.where(PendingApproval.run_id == run_id,
+                    PendingApproval.run_id.in_(select(WebRun.id).where(
+                        WebRun.id == run_id, WebRun.user_id == PendingApproval.user_id,
+                        WebRun.session_id == PendingApproval.session_id,
+                        WebRun.status.in_(("queued", "running", "waiting_approval")))))
+            result = db.execute(query.values(**values))
+            return result.rowcount == 1
+
+    @staticmethod
+    def finish_pending_approval(user_id: int, session_id: str, run_id: str,
+                                approval_id: str | None = None, *, status: str) -> bool:
+        """Close audit records when a native waiter expires or leaves its run."""
+        if status not in {"expired", "cancelled", "interrupted"}:
+            raise ValueError("Invalid terminal approval status")
+        with session_scope() as db:
+            query = update(PendingApproval).where(
+                PendingApproval.user_id == user_id, PendingApproval.session_id == session_id,
+                PendingApproval.run_id == run_id, PendingApproval.status == "pending")
+            if approval_id is not None:
+                query = query.where(PendingApproval.id == approval_id)
+            result = db.execute(query.values(status=status, decided_at=time.time()))
+            return result.rowcount > 0
+
+    @staticmethod
+    def list_pending_approvals(user_id: int, *, session_id: str | None = None, status: str = "pending") -> list[dict]:
+        with session_scope() as db:
+            query = select(PendingApproval).where(PendingApproval.user_id == user_id)
+            if session_id is not None:
+                query = query.where(PendingApproval.session_id == session_id)
+            if status:
+                query = query.where(PendingApproval.status == status)
+            if status == "pending":
+                query = query.where(PendingApproval.expires_at > time.time())
+            rows = db.scalars(query.order_by(desc(PendingApproval.created_at)).limit(100)).all()
+            return [repo._approval_dict(r) for r in rows]

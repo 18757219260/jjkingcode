@@ -32,7 +32,7 @@ from typing import Callable
 # structured outputs (Task*, Memory*, etc.) where summarization would
 # destroy machine-readable shape, and excludes already-cheap tools.
 DEFAULT_FANOUT_TOOLS = frozenset({
-    "Read", "ReadPDF", "ReadImage",
+    "Read",
     "Grep", "Glob", "Bash",
     "WebFetch", "WebSearch",
 })
@@ -43,7 +43,7 @@ def estimate_tokens_simple(text: str) -> int:
     if not text:
         return 0
     try:
-        from jjkingcode.tools.files import _estimate_text_tokens
+        from jjkingcode.tools.file import _estimate_text_tokens
         return _estimate_text_tokens(text)
     except Exception:
         cjk_count = sum(1 for ch in text[:2000] if "\u4e00" <= ch <= "\u9fff")
@@ -88,7 +88,7 @@ def chunk_text(text: str,
     # Check if CJK-heavy to calibrate char budget
     cjk_heavy = False
     try:
-        from jjkingcode.tools.files import _is_cjk_heavy
+        from jjkingcode.tools.file import _is_cjk_heavy
         cjk_heavy = _is_cjk_heavy(text)
     except Exception:
         cjk_count = sum(1 for ch in text[:2000] if "\u4e00" <= ch <= "\u9fff")
@@ -287,6 +287,7 @@ def make_llm_caller(config: dict) -> Callable[[str, str], str]:
             tool_schemas=[],
             config=sub_config,
         )
+        # Provider adapters reserve and settle each actual request themselves.
         text = ""
         for ev in event_stream:
             cls = ev.__class__.__name__

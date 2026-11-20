@@ -15,7 +15,7 @@ export function SkillsTab() {
   const config = useConfigStore((state) => state.bySession[chat.activeSessionId ?? '']);
   const query = useOwnedQuery<{ skills: SkillItem[]; message: string }>(
     '/api/skills' + (chat.activeSessionId ? `?session_id=${encodeURIComponent(chat.activeSessionId)}` : ''),
-    { watch: JSON.stringify([config?.tool_profile, config?.optional_features]) });
+    { watch: JSON.stringify([config?.optional_features]) });
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
   const items = query.data?.skills.filter((skill) => `${skill.name} ${skill.description}`.toLowerCase().includes(search.toLowerCase())) ?? [];

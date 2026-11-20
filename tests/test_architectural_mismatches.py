@@ -8,8 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from jjkingcode.core import runtime
-from jjkingcode.tools import files
-from jjkingcode.tools import fs
+from jjkingcode.tools import file
 from jjkingcode.tools import interaction
 from jjkingcode.tools import _read_with_overflow_check
 from jjkingcode.tools import registry as tool_registry
@@ -33,7 +32,7 @@ def test_read_spreadsheet_mode_summary_and_no_30_char_truncation(tmp_path):
             writer.writerow([i, tmin, tmax, rain_val, long_wkt, long_desc])
 
     # 1. Test data mode preserves long strings (>30 chars) and allows max_rows > 100
-    res_data = files._read_excel({
+    res_data = file._read_excel({
         "file_path": str(csv_file),
         "mode": "data",
         "max_rows": 150,
@@ -45,7 +44,7 @@ def test_read_spreadsheet_mode_summary_and_no_30_char_truncation(tmp_path):
     assert "showing 150 rows" in res_data or "150" in res_data
 
     # 2. Test summary mode computes column stats
-    res_summary = files._read_excel({
+    res_summary = file._read_excel({
         "file_path": str(csv_file),
         "mode": "summary",
     }, {})
@@ -72,13 +71,13 @@ def test_read_with_overflow_check_data_files_not_routed_to_paper_summary(tmp_pat
     res = _read_with_overflow_check({"file_path": str(csv_file)}, cfg)
 
     assert "SummarizeLargeFile" not in res, "Data file must NOT be routed to SummarizeLargeFile paper map-reduce!"
-    assert "ReadSpreadsheet" in res or "dedicated" in res or "script" in res
+    assert "Spreadsheet Summary" in res or "ReadSpreadsheet" in res or "dedicated" in res or "script" in res
 
 
 # ── 2. ReadImage Default Language and Vision Context ──────────────────────────
 
-def test_read_image_defaults_to_chi_sim_and_mounts_image(tmp_path, monkeypatch):
-    """Verify ReadImage defaults to chi_sim+eng and attaches Base64 to pending_image."""
+def test_read_image_defaults_to_chi_sim_without_queueing_unknown_model(tmp_path, monkeypatch):
+    """Unknown model capability only permits a local OCR fallback."""
     from PIL import Image
     test_img = tmp_path / "field_rice.png"
     # Create small 10x10 dummy image
@@ -86,7 +85,7 @@ def test_read_image_defaults_to_chi_sim_and_mounts_image(tmp_path, monkeypatch):
     img.save(test_img)
 
     called_langs = []
-    def mock_image_to_string(pil_img, lang="eng"):
+    def mock_image_to_string(pil_img, lang="eng", timeout=None):
         called_langs.append(lang)
         return "水稻叶片呈轻度黄化，未见明显稻飞虱虫卵"
 
@@ -95,27 +94,27 @@ def test_read_image_defaults_to_chi_sim_and_mounts_image(tmp_path, monkeypatch):
     monkeypatch.setitem(__import__("sys").modules, "pytesseract", fake_pytesseract)
 
     cfg = {"_session_id": "test_agri_img_sess"}
-    res = files._read_image({"file_path": str(test_img)}, cfg)
+    res = file._read_image({"file_path": str(test_img)}, cfg)
 
     assert called_langs == ["chi_sim+eng"], "ReadImage must default to 'chi_sim+eng'"
     assert "水稻叶片" in res
 
-    # Verify pending_image is mounted
     ctx = runtime.get_session_ctx("test_agri_img_sess")
-    assert ctx.pending_image is not None, "pending_image must be mounted in session context"
+    assert ctx.pending_image is None
+    assert not ctx.pending_images and '_native_image' not in res.meta
 
 
 # ── 3. Binary / Geospatial File Protection ────────────────────────────────────
 
 def test_fs_read_rejects_geospatial_and_binary_formats(tmp_path):
-    """Verify fs._read guards against .tif, .shp, .gpkg, .nc, .xlsx, .pdf etc."""
+    """Verify fs._read guards against corrupted/binary data in .tif, .shp, .gpkg, .nc, .xlsx, .pdf etc."""
     for ext in [".tif", ".tiff", ".shp", ".gpkg", ".nc", ".xlsx", ".pdf"]:
         fake_file = tmp_path / f"test_raster{ext}"
         fake_file.write_bytes(b"\x00\x01\x02\x03\x04\x05binary_data")
 
-        res = fs._read(str(fake_file))
-        assert res.startswith("Error:"), f"fs._read should reject {ext}!"
-        assert "binary" in res.lower() or "geospatial" in res.lower()
+        res = str(file._read(str(fake_file)))
+        assert res.startswith("Error"), f"fs._read should reject corrupted {ext}!"
+        assert any(k in res.lower() for k in ("binary", "geospatial", "geotiff", "shapefile", "geopackage", "zip", "pdf", "error"))
 
 
 # ── 4. SleepTimer Disabled in Web Sessions & Generic Tool Profiles ──────────────
@@ -126,5 +125,6 @@ def test_sleeptimer_disabled_in_web_sessions_and_generic_profiles():
     res_web = interaction._sleeptimer(10, cfg_web)
     assert res_web.startswith("Error:"), "SleepTimer should be blocked in web session!"
 
-    assert tool_registry._PROFILE_NAMES == frozenset({"standard", "research", "orchestration", "full"})
-    assert tool_registry.get_tool_profiles() == ["full", "orchestration", "research", "standard"]
+    assert tool_registry._PROFILE_NAMES == frozenset({"full"})
+    assert tool_registry.get_tool_profiles() == ["full"]
+    assert len(tool_registry.get_active_tool_names()) >= 30

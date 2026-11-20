@@ -60,9 +60,11 @@ export type FileImportReply = { "path": string; "sha256": string; "size_bytes": 
 
 export type FileReference = { "kind": "data" | "artifact"; "id": string; "sha256": string };
 
+export type FixedRasterDisplay = { "mode": "fixed"; "bands": Array<number>; "range": Array<number>; "gamma": number; "calibration": "metadata" | "none"; "mask": (RawQualityMask | null) };
+
 export type FrozenVizFile = { "type": "resource"; "asset_id": string; "sha256": string };
 
-export type GatewayModelView = { "id": string; "context_window": (number | null); "max_output_tokens": (number | null); "source": "gateway" };
+export type GatewayModelView = { "id": string; "context_window": (number | null); "max_output_tokens": (number | null); "image_input": (boolean | null); "with_tools": (boolean | null); "source": "gateway" };
 
 export type GeoJsonPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "geojson"; "data": Record<string, JsonValue>; "metadata": Record<string, JsonValue> };
 
@@ -162,11 +164,13 @@ export type RasterBandInfo = { "index": number; "dtype": string; "color_interpre
 
 export type RasterBandValue = { "band": number; "raw_value": (number | number | null); "physical_value": (number | null); "unit": (string | null); "is_nodata": boolean };
 
-export type RasterLayer = { "id": string; "title": string; "visible": boolean; "opacity": number; "type": "raster"; "source": (LocalVizFile | ArtifactVizFile | FrozenVizFile); "rendering": (SingleBand | RgbBands) };
+export type RasterLayer = { "id": string; "title": string; "visible": boolean; "opacity": number; "type": "raster"; "source": (LocalVizFile | ArtifactVizFile | FrozenVizFile); "rendering": (SingleBand | RgbBands | FixedRasterDisplay) };
 
 export type RasterPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "raster" };
 
 export type RasterViz = { "kind": "viz.gis.raster"; "version": 1; "payload": RasterLayer };
+
+export type RawQualityMask = { "band": number; "valid_values": Array<number> };
 
 export type RgbBands = { "mode": "rgb"; "bands": Array<number> };
 
@@ -194,7 +198,7 @@ export type SpeechReady = { "type": "ready"; "version": 1; "session_id": string;
 
 export type SpeechResult = { "type": "result"; "session_id": string; "speech_id": string; "segment_id": number; "text": string; "final": boolean };
 
-export type SpeechStart = { "type": "start"; "version"?: 1; "session_id": string; "request_key": string; "csrf_token": string; "cloud_consent": true; "sample_rate"?: 16000; "channels"?: 1; "format"?: "pcm_s16le" };
+export type SpeechStart = { "type": "start"; "version"?: 1; "session_id": string; "request_key": string; "csrf_token": string; "backend": string; "cloud_consent"?: boolean; "sample_rate"?: 16000; "channels"?: 1; "format"?: "pcm_s16le" };
 
 export type SpeechStop = { "type": "stop"; "speech_id": string };
 
@@ -227,6 +231,20 @@ export type ToolStartEvent = { "version": "1.0.0"; "ts": number; "session_id": s
 export type ToolStoppedData = { "name": string; "tool_call_id": string; "result": string };
 
 export type ToolStoppedEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "tool_stopped"; "data": ToolStoppedData };
+
+export type TrajectoryApprovals = { "total": number; "pending": number; "approved": number; "rejected": number };
+
+export type TrajectoryDetails = { "exit_code"?: (number | null) };
+
+export type TrajectoryMetrics = { "ttft_ms"?: number; "decode_ms"?: number; "input_tokens"?: number; "output_tokens"?: number; "reasoning_tokens"?: number };
+
+export type TrajectoryRecord = { "record_id": string; "index": number; "lane": 0 | 1 | 2; "kind": "system" | "user" | "context" | "message" | "tool" | "approval" | "compaction"; "turn": number; "step": number; "title": string; "summary": string; "started_at": number; "duration_ms": number; "is_error"?: boolean; "approval_status"?: ("pending" | "granted" | "denied" | "expired" | null); "metrics"?: (TrajectoryMetrics | null); "details": TrajectoryDetails };
+
+export type TrajectoryStats = { "total_duration_ms": number; "total_turns": number; "total_steps": number; "total_tool_calls": number; "tokens": TrajectoryTokens; "approvals": TrajectoryApprovals };
+
+export type TrajectoryTokens = { "input": number; "output": number; "reasoning": number; "cache_read": number };
+
+export type TrajectoryTurn = { "turn": number; "started_at": number; "completed_at": number; "records": Array<TrajectoryRecord> };
 
 export type TurnDoneData = { "input_tokens": number; "output_tokens": number; "budget"?: (BudgetView | null) };
 
@@ -331,3 +349,5 @@ export type GatewayCatalogue = { "provider": "requesty" | "runcrate"; "models": 
 export type GatewayRefreshRequest = { "session_id": string; "provider": "requesty" | "runcrate" };
 
 export type InteractionResponse = { "action": "submit" | "cancel"; "version": 1; "schema_sha256": string; "request_key": string; "values"?: Record<string, JsonValue> };
+
+export type TrajectorySnapshot = { "session_id": string; "created_at": number; "status": "empty" | "active" | "completed" | "cancelled" | "failed" | "awaiting_input" | "quota_paused" | "interrupted" | "unknown"; "recording_error"?: ("trace_limit_reached" | "trace_unavailable" | "invalid_trace_identity" | null); "metadata_only"?: true; "stats": TrajectoryStats; "turns": Array<TrajectoryTurn> };

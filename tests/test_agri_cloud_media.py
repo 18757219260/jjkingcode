@@ -14,7 +14,7 @@ import pytest
 from jjkingcode.common.media import MediaError
 from jjkingcode.web.attachments import AttachmentStore
 from jjkingcode.voice import qwen_asr, stt
-from jjkingcode.tools import files
+from jjkingcode.tools import file
 
 
 @pytest.fixture(autouse=True)
@@ -124,7 +124,8 @@ def test_asr_key_is_independent_of_vision_key(monkeypatch):
     monkeypatch.setenv("ZHIPU_API_KEY", "env-vision")
     assert qwen_asr.api_key({}) == "env-asr"
     assert qwen_asr.api_key({"dashscope_api_key": "session-asr"}) == "session-asr"
-    assert files.vision_readiness({"zhipu_api_key": "session-vision"})["configured"] is True
+    assert file.vision_readiness({"zhipu_api_key": "session-vision"})["configured"] is False
+    assert file.vision_readiness({"image_vision_model": "zhipu/fixture"})["configured"] is True
     monkeypatch.delenv("DASHSCOPE_API_KEY")
     assert not qwen_asr.api_key({"zhipu_api_key": "vision-only"})
     assert not qwen_asr.api_key({"qwen_api_key": "chat-only"})
@@ -144,9 +145,10 @@ def test_readiness_separates_asr_and_vision(monkeypatch):
     assert asr["available"] is True
     assert asr["configured"] is True
     assert asr["sdk"] is True
-    assert files.vision_readiness({"dashscope_api_key": "asr-key"})["available"] is False
+    assert file.vision_readiness({"dashscope_api_key": "asr-key"})["available"] is False
     assert asr["ffmpeg"] is False
-    assert files.vision_readiness({"zhipu_api_key": "vision-key"})["available"] is True
+    assert file.vision_readiness({"zhipu_api_key": "vision-key"})["available"] is False
+    assert file.vision_readiness({"image_vision_model": "zhipu/unverified-fixture"})["available"] is False
     vision = qwen_asr.readiness({"zhipu_api_key": "vision-key"})
     assert vision["available"] is False
     assert vision["configured"] is False
@@ -232,16 +234,16 @@ def test_concurrent_asr_requests_do_not_share_credentials(audio, sdk):
     assert all(not path.exists() for path in sdk.paths)
 
 
-def test_attachment_requires_cloud_consent_and_review_before_becoming_source(tmp_path, audio, sdk):
+def test_attachment_requires_cloud_consent_and_review_before_becoming_source(tmp_path, audio, sdk, monkeypatch):
     store = AttachmentStore(tmp_path / "agri.sqlite3")
     attachment = store.save("u", "s", "voice.wav", "audio/wav", audio)["attachment"]
-    config = {"dashscope_api_key": "session-key"}
+    config = {"dashscope_api_key": "session-key", "speech_recording_backend": "dashscope"}
+    monkeypatch.setattr(qwen_asr, "readiness", lambda _: {"configured": True, "sdk": True, "available": True})
     with pytest.raises(MediaError) as failure:
-        store.transcribe("u", attachment["id"], config)
+        store.transcribe("u", attachment["id"], config, backend_id="dashscope")
     assert failure.value.code == "cloud_consent_required"
-    assert "阿里" in failure.value.message
     assert sdk.calls == []
-    processed = store.transcribe("u", attachment["id"], config, cloud_consent=True)["attachment"]
+    processed = store.transcribe("u", attachment["id"], config, cloud_consent=True, backend_id="dashscope")["attachment"]
     assert processed["status"] == "transcribed_unreviewed"
     assert processed["metadata"]["review_required"] is True
     assert processed["metadata"]["original_text"] == processed["text"]
@@ -258,9 +260,12 @@ def test_attachment_requires_cloud_consent_and_review_before_becoming_source(tmp
 
 def test_capability_reports_qwen_without_marking_connection_verified(monkeypatch):
     monkeypatch.setattr(qwen_asr.importlib.util, "find_spec", lambda name: object())
-    capabilities = {item["id"]: item for item in AttachmentStore.capabilities({"dashscope_api_key": "asr-key"})}
+    capabilities = {item["id"]: item for item in AttachmentStore.capabilities({"dashscope_api_key": "asr-key", "speech_recording_backend": "dashscope"})}
     assert capabilities["asr"]["configured"] is True
     assert capabilities["asr"]["available"] is True
-    assert "Qwen" in capabilities["asr"]["description"]
+    assert capabilities["asr"]["recording"]["selected"] == "dashscope"
     assert capabilities["asr"]["connection"] == "unverified"
-    assert capabilities["image_ocr"]["available"] is False
+    vision = capabilities['image_ocr']
+    assert vision['fallback_available'] is False
+    assert vision['native'] is None
+    assert vision['available'] is vision['ocr_available']

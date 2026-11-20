@@ -57,53 +57,16 @@ def _load_dotenv_safe(force: bool = False) -> None:
 
 
 def get_default_model(config: dict | None = None) -> str:
-    """Intelligently and flexibly resolve default model.
-
-    Priority:
-    1. Explicit environment variable: JJKINGCODE_MODEL, LLM_MODEL, DEFAULT_MODEL
-    2. Model explicitly passed in config
-    3. Auto-detected from available API keys:
-       - DASHSCOPE_API_KEY / qwen_api_key -> 'qwen/qwen-plus'
-       - ZHIPU_API_KEY / zhipu_api_key -> 'zhipu/glm-4-flash'
-       - DEEPSEEK_API_KEY / deepseek_api_key -> 'deepseek/deepseek-chat'
-       - OPENAI_API_KEY / openai_api_key -> 'gpt-4o-mini'
-       - ANTHROPIC_API_KEY / anthropic_api_key -> 'claude-sonnet-4-6'
-       - GEMINI_API_KEY / gemini_api_key -> 'gemini/gemini-2.0-flash'
-       - MOONSHOT_API_KEY / kimi_api_key -> 'kimi/moonshot-v1-32k'
-    4. Fallback: 'ollama/gemma4:e4b'
-    """
+    """Use an explicitly selected model; a credential never selects a provider."""
     _load_dotenv_safe()
     for env_var in ("JJKINGCODE_MODEL", "LLM_MODEL", "DEFAULT_MODEL"):
         val = os.environ.get(env_var)
         if val and val.strip():
             return val.strip()
 
-    cfg = config or {}
-
-    def _has_key(env_name: str, cfg_name: str) -> bool:
-        v_env = os.environ.get(env_name, "").strip()
-        if v_env:
-            return True
-        v_cfg = cfg.get(cfg_name)
-        if isinstance(v_cfg, str) and v_cfg.strip():
-            return True
-        return bool(v_cfg)
-
-    if _has_key("DASHSCOPE_API_KEY", "qwen_api_key") or _has_key("DASHSCOPE_API_KEY", "DASHSCOPE_API_KEY"):
-        return "qwen/qwen-plus"
-    if _has_key("ZHIPU_API_KEY", "zhipu_api_key") or _has_key("ZHIPU_API_KEY", "ZHIPU_API_KEY"):
-        return "zhipu/glm-4-flash"
-    if _has_key("DEEPSEEK_API_KEY", "deepseek_api_key"):
-        return "deepseek/deepseek-chat"
-    if _has_key("OPENAI_API_KEY", "openai_api_key"):
-        return "gpt-4o-mini"
-    if _has_key("ANTHROPIC_API_KEY", "anthropic_api_key"):
-        return "claude-sonnet-4-6"
-    if _has_key("GEMINI_API_KEY", "gemini_api_key"):
-        return "gemini/gemini-2.0-flash"
-    if _has_key("MOONSHOT_API_KEY", "kimi_api_key"):
-        return "kimi/moonshot-v1-32k"
-
+    selected = (config or {}).get("model")
+    if isinstance(selected, str) and selected.strip():
+        return selected.strip()
     return "ollama/gemma4:e4b"
 
 _load_dotenv_safe()
@@ -168,12 +131,6 @@ DEFAULTS = {
     "thinking_budget":  10000,
     "custom_base_url":  "",       # for "custom" provider
     "max_tool_output":  32000,
-    # Tool schemas are part of every provider request.  Default to the full
-    # surface so no capability (web, sub-agents, MCP, plugins) silently
-    # disappears for users who rely on it; opt into ``standard`` (compact
-    # coding-only), ``research``, or ``orchestration`` to shrink the surface
-    # and save prompt tokens when a session doesn't need everything.
-    "tool_profile":     "full",  # full | standard | research | orchestration
     # Bound input work before a tool result reaches the generic output cap.
     "tool_read_max_bytes":      256 * 1024,
     "tool_read_scan_max_bytes": 2 * 1024 * 1024,
@@ -363,10 +320,6 @@ def load_config() -> dict:
     if "model" not in saved_config:
         cfg["model"] = get_default_model(cfg)
 
-    # A missing profile (including old config files) inherits the ``full``
-    # DEFAULTS value above, so upgrading never removes a capability a user
-    # already relied on. Shrinking the surface is an explicit opt-in via
-    # ``tool_profile=standard`` (or research/orchestration).
     # Backward-compat: legacy single api_key → anthropic_api_key
     if cfg.get("api_key") and not cfg.get("anthropic_api_key"):
         cfg["anthropic_api_key"] = cfg.pop("api_key")

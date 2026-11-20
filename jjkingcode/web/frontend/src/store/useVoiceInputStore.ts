@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import type { SpeechClientMessage } from '@/generated/protocol';
-import { apiRequest, getCsrfToken } from '@/lib/api';
-import { parseSpeechEvent } from '@/lib/speechProtocol';
+import { getCsrfToken } from '@/lib/api';
+import { parseSpeechEvent, readySpeechBackend } from '@/lib/speechProtocol';
 import { openSpeechCapture } from '@/audio/liveCapture';
 import type { SpeechCapture } from '@/audio/liveCapture';
 import type { TextSnapshot } from './useMediaStore';
@@ -16,7 +16,7 @@ interface State {
   replacement: string | null;
   canUndo: boolean;
   restore: TextSnapshot | null;
-  start: (sid: string, before: TextSnapshot) => Promise<void>;
+  start: (sid: string, before: TextSnapshot, confirmedBackend: string) => Promise<void>;
   stop: () => Promise<void>;
   cancel: () => void;
   manualEdit: () => void;
@@ -73,7 +73,7 @@ function send(take: Take, command: SpeechClientMessage) {
 
 export const useVoiceInputStore = create<State>((set, get) => ({
   phase: 'idle', sessionId: null, error: null, transcript: '', replacement: null, canUndo: false, restore: null,
-  async start(sid, before) {
+  async start(sid, before, confirmedBackend) {
     if (active) throw new Error('请先停止当前实时语音。');
     const state = useChatStore.getState();
     if (state.activeSessionId !== sid || state.userId === null) throw new Error('请先选择当前登录会话。');
@@ -84,10 +84,10 @@ export const useVoiceInputStore = create<State>((set, get) => ({
     active = take; last = null;
     set({ phase: 'preparing', sessionId: sid, error: null, transcript: '', replacement: null, canUndo: false, restore: null });
     try {
-      const capability = await apiRequest<{ configured: boolean; sdk_available: boolean }>(`/api/speech/capabilities?session_id=${encodeURIComponent(sid)}`);
+      const backend = await readySpeechBackend(sid, 'live');
       if (!current(take)) return;
-      if (!capability.configured) throw new Error('请先在连接设置配置 Qwen 语音识别密钥。');
-      if (!capability.sdk_available) throw new Error('服务端未安装实时语音依赖，请使用录音附件。');
+      if (backend.id !== confirmedBackend) throw new Error('实时语音后端已变化，请重新确认。');
+      const cloudConsent = backend.cloud;
       const capture = await openSpeechCapture((frame) => {
         if (!current(take) || !take.speechId || !['listening', 'stopping'].includes(get().phase)) return;
         if (take.socket?.readyState !== WebSocket.OPEN || take.socket.bufferedAmount > 64000) {
@@ -106,7 +106,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
         if (!current(take)) { connection.close(); return; }
         try {
           send(take, { type: 'start', version: 1, session_id: sid, request_key: crypto.randomUUID(),
-            csrf_token: getCsrfToken() ?? '', cloud_consent: true, sample_rate: 16000, channels: 1, format: 'pcm_s16le' });
+            csrf_token: getCsrfToken() ?? '', backend: backend.id, cloud_consent: cloudConsent, sample_rate: 16000, channels: 1, format: 'pcm_s16le' });
         } catch (error) { finish(take, error instanceof Error ? error.message : '实时语音连接失败。'); }
       };
       connection.onmessage = (message) => {

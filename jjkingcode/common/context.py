@@ -224,22 +224,15 @@ def _render_plan_fragment(config: dict) -> str:
 
 
 def _render_active_tool_surface(config: dict) -> str:
-    """Describe exactly the profile-filtered tools executable this turn."""
-    from jjkingcode.tools.registry import (
-        get_profile_tool_names,
-        normalize_tool_profile,
-    )
+    """Describe exactly the tools executable this turn."""
+    from jjkingcode.tools.registry import get_profile_tool_names
 
-    try:
-        profile = normalize_tool_profile(config.get("tool_profile"))
-    except ValueError:
-        profile = "full"
     disabled = config.get("disabled_tools") or ()
     if not isinstance(disabled, (list, tuple, set, frozenset)):
         disabled = ()
     names = config.get("_active_tool_names")
     if names is None:
-        names = get_profile_tool_names(profile, disabled)
+        names = get_profile_tool_names(disabled_tools=disabled)
     visible = ", ".join(f"`{name}`" for name in sorted(names)) or "(none)"
     planning_hint = ""
     if {"EnterPlanMode", "ExitPlanMode"} <= set(names):
@@ -252,7 +245,6 @@ def _render_active_tool_surface(config: dict) -> str:
         )
     return (
         "# Active Tool Surface\n"
-        f"- Profile: `{profile}`\n"
         f"- Enabled tools: {visible}\n"
         "- Call only the enabled tools above; a tool mentioned elsewhere is not "
         "available unless it appears in this list.\n"

@@ -24,6 +24,8 @@ def _notebook_edit(
         return "Error: file must be a Jupyter notebook (.ipynb)"
     if not p.exists():
         return f"Error: notebook not found: {notebook_path}"
+    if p.stat().st_size > 16 * 1024 * 1024:
+        return "Error: notebook exceeds 16 MB size limit"
 
     try:
         nb = json.loads(p.read_text(encoding="utf-8"))

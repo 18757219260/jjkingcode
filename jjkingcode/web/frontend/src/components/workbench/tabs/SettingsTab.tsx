@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import {
   Bot,
   Sliders,
@@ -43,6 +43,7 @@ import {
 import { ErrorNotice, Loading } from '@/components/Feedback';
 import { GatewayModels } from './GatewayModels';
 import { BudgetSettings } from './BudgetSettings';
+import { SpeechSettings } from './SpeechSettings';
 
 export const permissionLabels: Record<string, string> = {
   auto: '自动权限判断',
@@ -63,97 +64,29 @@ export const credentials = [
   ['requesty', 'Requesty', 'requesty_api_key'],
   ['runcrate', 'Runcrate', 'runcrate_api_key'],
   ['custom', '自定义模型', 'custom_api_key'],
-  ['zhipu', '智谱图片识别', 'zhipu_api_key'],
+  ['zhipu', '智谱', 'zhipu_api_key'],
   ['dashscope', '阿里云DashScope语音识别', 'dashscope_api_key'],
 ] as const;
 
 export interface ProviderMeta {
   name: string;
   desc: string;
-  models: string[];
   keyName: string;
-  defaultModel: string;
 }
 
+// Display labels and credential fields only. Model IDs come from the shared directory.
 export const providerPresets: Record<string, ProviderMeta> = {
-  deepseek: {
-    name: 'DeepSeek',
-    desc: 'DeepSeek 原生官方推理与对话模型',
-    models: ['deepseek-chat', 'deepseek-reasoner'],
-    keyName: 'deepseek_api_key',
-    defaultModel: 'deepseek-chat',
-  },
-  qwen: {
-    name: 'Qwen 通义千问',
-    desc: '阿里通义千问大模型及开源衍生模型',
-    models: ['qwen/deepseek-v4-flash-0731', 'qwen-max', 'qwen-plus', 'qwen-turbo'],
-    keyName: 'qwen_api_key',
-    defaultModel: 'qwen/deepseek-v4-flash-0731',
-  },
-  anthropic: {
-    name: 'Anthropic (Claude)',
-    desc: 'Claude 3.7 / 3.5 系列前沿大模型',
-    models: ['claude-3-7-sonnet-20250219', 'claude-3-5-haiku-20241022'],
-    keyName: 'anthropic_api_key',
-    defaultModel: 'claude-3-7-sonnet-20250219',
-  },
-  openai: {
-    name: 'OpenAI (GPT)',
-    desc: 'GPT-4o、o1 / o3 旗舰与轻量模型',
-    models: ['gpt-4o', 'gpt-4o-mini', 'o3-mini'],
-    keyName: 'openai_api_key',
-    defaultModel: 'gpt-4o',
-  },
-  gemini: {
-    name: 'Google Gemini',
-    desc: 'Google Gemini 2.0 / 1.5 系列多模态模型',
-    models: ['gemini-2.0-flash', 'gemini-1.5-pro'],
-    keyName: 'gemini_api_key',
-    defaultModel: 'gemini-2.0-flash',
-  },
-  kimi: {
-    name: '月之暗面 Kimi',
-    desc: '月之暗面 Kimi 长上下文对话模型',
-    models: ['moonshot-v1-8k', 'moonshot-v1-32k'],
-    keyName: 'kimi_api_key',
-    defaultModel: 'moonshot-v1-8k',
-  },
-  minimax: {
-    name: 'MiniMax',
-    desc: 'MiniMax 中文语言与多模态模型',
-    models: ['abab6.5s-chat'],
-    keyName: 'minimax_api_key',
-    defaultModel: 'abab6.5s-chat',
-  },
-  requesty: {
-    name: 'Requesty', desc: '固定 HTTPS 网关；模型目录需主动刷新',
-    models: [], keyName: 'requesty_api_key', defaultModel: '',
-  },
-  runcrate: {
-    name: 'Runcrate', desc: '固定 HTTPS 网关；保留完整供应商/模型路径',
-    models: [], keyName: 'runcrate_api_key', defaultModel: '',
-  },
-  custom: {
-    name: '自定义模型',
-    desc: '自定义 OpenAI 兼容接口模型',
-    models: ['custom-llm'],
-    keyName: 'custom_api_key',
-    defaultModel: 'custom-llm',
-  },
-  zhipu: {
-    name: '智谱 GLM',
-    desc: '智谱 GLM 多模态视觉与图片识别服务',
-    models: ['glm-4v', 'glm-4v-plus'],
-    keyName: 'zhipu_api_key',
-    defaultModel: 'glm-4v',
-  },
-  dashscope: {
-    name: '阿里云 DashScope',
-    desc: '阿里云语音识别与实时转写服务',
-    models: ['paraformer-realtime-v2', 'sensevoice-v1'],
-    keyName: 'dashscope_api_key',
-    defaultModel: 'paraformer-realtime-v2',
-  },
+  deepseek: { name: 'DeepSeek', desc: '官方模型接口', keyName: 'deepseek_api_key' },
+  qwen: { name: 'Qwen 通义千问', desc: '官方模型接口', keyName: 'qwen_api_key' },
+  anthropic: { name: 'Anthropic', desc: '官方模型接口', keyName: 'anthropic_api_key' },
+  openai: { name: 'OpenAI', desc: '官方模型接口', keyName: 'openai_api_key' },
+  gemini: { name: 'Google Gemini', desc: '官方模型接口', keyName: 'gemini_api_key' },
+  kimi: { name: '月之暗面 Kimi', desc: '官方模型接口', keyName: 'kimi_api_key' },
+  minimax: { name: 'MiniMax', desc: '官方模型接口', keyName: 'minimax_api_key' },
+  zhipu: { name: '智谱 GLM', desc: '官方模型接口', keyName: 'zhipu_api_key' },
+  requesty: { name: 'Requesty', desc: '模型目录需主动刷新', keyName: 'requesty_api_key' },
+  runcrate: { name: 'Runcrate', desc: '保留完整上游模型路径', keyName: 'runcrate_api_key' },
+  custom: { name: '自定义模型', desc: 'OpenAI 兼容接口', keyName: 'custom_api_key' },
 };
 
 const navItems = [
@@ -200,16 +133,19 @@ function MediaCredentialForm({
 
 function routedModel(provider: string, input: string): string {
   const value = input.trim();
-  if (!value || !['requesty', 'runcrate'].includes(provider)) return value;
-  const other = provider === 'requesty' ? 'runcrate/' : 'requesty/';
-  if (value.startsWith(other) || value === `${provider}/` || value.startsWith(`${provider}/${provider}/`)) {
-    throw new Error('请填写所选网关的完整上游模型 ID，不要重复或混用网关前缀。');
+  if (!value || !provider) return '';
+  const otherGateway = provider === 'requesty' ? 'runcrate/' : provider === 'runcrate' ? 'requesty/' : null;
+  if (value === `${provider}/` || (otherGateway && (value.startsWith(otherGateway) || value.startsWith(`${provider}/${provider}/`)))) {
+    throw new Error('请填写所选供应商的完整模型 ID，不要重复或混用网关前缀。');
   }
   return value.startsWith(`${provider}/`) ? value : `${provider}/${value}`;
 }
 
 function SettingsForm({ sid }: { sid: string }) {
   const config = useConfigStore((state) => state.bySession[sid]);
+  const modelDirectory = useConfigStore((state) => state.models);
+  const gatewayCatalogues = useConfigStore((state) => state.catalogues);
+  const imageModelListId = useId();
   const error = useConfigStore((state) => state.errors[sid]);
   const user = useAuthStore((state) => state.user);
   const uid = useChatStore((state) => state.userId);
@@ -242,10 +178,10 @@ function SettingsForm({ sid }: { sid: string }) {
   });
 
   const [isAdding, setIsAdding] = useState(false);
-  const [addProvider, setAddProvider] = useState('deepseek');
+  const [addProvider, setAddProvider] = useState('');
   const [addCustomName, setAddCustomName] = useState('');
   const [addKey, setAddKey] = useState('');
-  const [addModel, setAddModel] = useState('deepseek-chat');
+  const [addModel, setAddModel] = useState('');
   const [addBaseUrl, setAddBaseUrl] = useState('');
 
   const [editingProvider, setEditingProvider] = useState<string | null>(null);
@@ -290,7 +226,7 @@ function SettingsForm({ sid }: { sid: string }) {
   };
 
   const handleConfirmAdd = async () => {
-    if (!addKey.trim()) return;
+    if (!addProvider || !addKey.trim()) return;
     setSaving(true);
     setLocalError(null);
     try {
@@ -328,8 +264,7 @@ function SettingsForm({ sid }: { sid: string }) {
   const handleStartEdit = (p: string) => {
     setEditingProvider(p);
     setEditKey('');
-    setEditModel(['requesty', 'runcrate'].includes(p) && !model.startsWith(`${p}/`)
-      ? '' : model || providerPresets[p]?.defaultModel || '');
+    setEditModel('');
     setEditBaseUrl(String((config as unknown as Record<string, unknown>)?.custom_base_url ?? ''));
   };
 
@@ -384,7 +319,14 @@ function SettingsForm({ sid }: { sid: string }) {
     );
   }
 
-  const currentAddPreset = providerPresets[addProvider];
+  const modelsFor = (provider: string) => modelDirectory.find((item) => item.provider === provider)?.models ?? [];
+  const addModelChoices = modelsFor(addProvider);
+  const modelIdFor = (provider: string, id: string) => id.startsWith(`${provider}/`) ? id : `${provider}/${id}`;
+  const imageModelCandidates = [...new Set([
+    ...modelDirectory.flatMap(({ provider, models }) => models.map((id) => modelIdFor(provider, id))),
+    ...Object.entries(gatewayCatalogues).filter(([key]) => key.startsWith(`${sid}:`))
+      .flatMap(([, catalogue]) => catalogue.models.map(({ id }) => modelIdFor(catalogue.provider, id))),
+  ])];
 
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden divide-x divide-border">
@@ -474,7 +416,7 @@ function SettingsForm({ sid }: { sid: string }) {
               const isEditingThis = editingProvider === p;
               const configured = config.api_keys_configured[p] === true;
               const isCurrentModelProvider =
-                model && (model.includes(p) || (preset && preset.models.includes(model)));
+                model && (model.startsWith(`${p}/`) || modelsFor(p).includes(model));
 
               if (isEditingThis) {
                 return (
@@ -511,20 +453,20 @@ function SettingsForm({ sid }: { sid: string }) {
                         />
                       </label>
                       <label className="block text-xs font-medium text-foreground">
-                        默认生效模型
+                        默认生效模型（留空不切换）
                         <Input
                           value={editModel}
                           onChange={(e) => setEditModel(e.target.value)}
-                          placeholder="例如 deepseek-chat"
+                          placeholder="从目录选择或输入完整模型 ID"
                           className="h-8 text-xs font-mono mt-1"
                         />
                       </label>
-                      {preset?.models && (
+                      {modelsFor(p).length > 0 && (
                         <div className="flex flex-wrap gap-1.5 pt-1">
                           <span className="text-[10px] text-muted-foreground mr-1 self-center">
-                            可选预设:
+                            目录候选:
                           </span>
-                          {preset.models.map((m) => (
+                          {modelsFor(p).map((m) => (
                             <button
                               key={m}
                               type="button"
@@ -648,10 +590,7 @@ function SettingsForm({ sid }: { sid: string }) {
                     value={addProvider}
                     onValueChange={(val) => {
                       setAddProvider(val);
-                      const p = providerPresets[val];
-                      if (p) {
-                        setAddModel(p.defaultModel);
-                      }
+                      setAddModel('');
                     }}
                   >
                     <SelectTrigger aria-label="服务提供商" className="h-9 text-xs mt-1">
@@ -699,15 +638,15 @@ function SettingsForm({ sid }: { sid: string }) {
                   <Input
                     value={addModel}
                     onChange={(e) => setAddModel(e.target.value)}
-                    placeholder="例如 deepseek-chat 或 qwen-max"
+                    placeholder="从目录选择或输入完整模型 ID，留空不切换"
                     className="h-8 text-xs font-mono mt-1"
                   />
                 </label>
 
-                {currentAddPreset?.models && (
+                {addModelChoices.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    <span className="text-[10px] text-muted-foreground mr-1">快捷填入:</span>
-                    {currentAddPreset.models.map((m) => (
+                    <span className="text-[10px] text-muted-foreground mr-1">目录候选:</span>
+                    {addModelChoices.map((m) => (
                       <button
                         key={m}
                         type="button"
@@ -751,7 +690,7 @@ function SettingsForm({ sid }: { sid: string }) {
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!addKey.trim() || saving}
+                  disabled={!addProvider || !addKey.trim() || saving}
                   onClick={handleConfirmAdd}
                   className="h-8 text-xs"
                 >
@@ -763,9 +702,9 @@ function SettingsForm({ sid }: { sid: string }) {
             <button
               type="button"
               onClick={() => {
-                setAddProvider('deepseek');
+                setAddProvider('');
                 setAddKey('');
-                setAddModel('deepseek-chat');
+                setAddModel('');
                 setAddBaseUrl('');
                 setIsAdding(true);
               }}
@@ -804,27 +743,13 @@ function SettingsForm({ sid }: { sid: string }) {
                   </SelectContent>
                 </Select>
               </label>
-              <label className="grid gap-1.5 text-xs font-medium text-foreground">
-                工具配置档案
-                <Select
-                  value={config.tool_profile}
-                  onValueChange={(value) => {
-                    void update('tool_profile', value);
-                  }}
-                  disabled={saving}
-                >
-                  <SelectTrigger aria-label="工具配置档案" className="h-9 text-xs">
-                    <SelectValue placeholder="未设置" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {capabilities.data?.profiles.map((value) => (
-                      <SelectItem key={value} value={value}>
-                        {value}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </label>
+              <div className="grid gap-1.5 text-xs font-medium text-foreground">
+                <span>工具状态</span>
+                <div className="flex h-9 items-center rounded-md border bg-muted/30 px-3 text-xs text-muted-foreground">
+                  <span className="inline-block size-2 rounded-full bg-emerald-500 mr-2" />
+                  全量工具已就绪（无条件注入）
+                </div>
+              </div>
             </div>
           </div>
 
@@ -1065,9 +990,133 @@ function SettingsForm({ sid }: { sid: string }) {
         </div>
 
         <details className="space-y-3 rounded-xl border bg-card p-4">
-          <summary className="cursor-pointer text-sm font-semibold">媒体识别独立密钥</summary>
-          <p className="text-xs text-muted-foreground">仅保存到当前会话，不切换聊天模型；保存后清空输入。配置密钥不代表已同意外发附件或开始计费识别。</p>
-          {credentials.filter(([provider]) => provider === 'dashscope' || provider === 'zhipu').map(([, label, key]) => (
+          <summary className="flex cursor-pointer items-center justify-between text-sm font-semibold">
+            <span>识图模型</span>
+            <span className="text-xs font-normal text-muted-foreground">
+              {config.vision_status?.native === true
+                ? '当前：主模型直读'
+                : config.vision_status?.available
+                ? `当前：备用模型 (${config.vision_status.fallback_model})`
+                : config.vision_status?.ocr_available
+                ? '当前：仅本地 OCR'
+                : '当前：能力未确认'}
+            </span>
+          </summary>
+          <form className="flex items-end gap-2" onSubmit={(event) => {
+            event.preventDefault();
+            void update('image_vision_model', String(new FormData(event.currentTarget).get('model') ?? '').trim());
+          }}>
+            <label className="grid flex-1 gap-1 text-xs font-medium">
+              备用识图模型（留空清除）
+              <Input key={config.image_vision_model ?? ''} name="model" list={imageModelListId}
+                defaultValue={config.image_vision_model ?? ''} placeholder="从模型目录选择，或输入供应商/完整模型 ID" maxLength={512} />
+            </label>
+            <datalist id={imageModelListId}>
+              {imageModelCandidates.map((id) => <option key={id} value={id} />)}
+            </datalist>
+            <Button type="submit" size="sm" variant="outline" disabled={saving}>保存识图模型</Button>
+          </form>
+          {(() => {
+            const candidateCustomModel = [config.model, config.image_vision_model].find(
+              (item): item is string =>
+                typeof item === 'string' && (item.startsWith('custom/') || item.startsWith('lmstudio/')),
+            );
+            const customProvider: 'custom' | 'lmstudio' | null = candidateCustomModel?.startsWith('lmstudio/')
+              ? 'lmstudio'
+              : candidateCustomModel?.startsWith('custom/')
+              ? 'custom'
+              : null;
+            const customBareModel =
+              customProvider && candidateCustomModel
+                ? candidateCustomModel.slice(customProvider.length + 1).trim()
+                : '';
+            const customEndpoint =
+              customProvider === 'lmstudio'
+                ? 'http://localhost:1234/v1'
+                : (config.custom_base_url ?? '').trim().replace(/\/+$/, '');
+            const canBindCustom = Boolean(
+              customProvider && customBareModel && /^https?:\/\/[^/\s]+/i.test(customEndpoint),
+            );
+            const currentDecl = config.custom_vision_declaration ?? null;
+            const declMatches = Boolean(
+              canBindCustom &&
+                currentDecl &&
+                currentDecl.provider === customProvider &&
+                currentDecl.endpoint.replace(/\/+$/, '') === customEndpoint &&
+                currentDecl.model === customBareModel,
+            );
+            const declImage = declMatches && currentDecl?.image_input === true;
+            const declWithTools = declImage && currentDecl?.with_tools === true;
+
+            return (
+              <div className="space-y-2 rounded-lg border p-2.5 text-xs">
+                <div className="text-[11px] text-muted-foreground break-all">
+                  {canBindCustom
+                    ? `自定义能力声明绑定目标：${customProvider} · ${customEndpoint} · ${customBareModel}`
+                    : '选择 custom/... 或 lmstudio/... 模型并配置有效端点 URL 后，可为该具体端点与模型单独声明识图与工具能力。'}
+                </div>
+                {currentDecl && !declMatches && (
+                  <div className="text-[11px] text-amber-600 dark:text-amber-400">
+                    已有声明绑定至 {currentDecl.provider}/{currentDecl.model}，未作用于当前模型或端点。
+                  </div>
+                )}
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Checkbox
+                    aria-label="声明支持图片输入"
+                    checked={declImage}
+                    disabled={saving || !canBindCustom}
+                    onCheckedChange={(value) => {
+                      if (!customProvider || !customBareModel || !canBindCustom) return;
+                      const next = value === true
+                        ? {
+                            provider: customProvider,
+                            endpoint: customEndpoint,
+                            model: customBareModel,
+                            image_input: true,
+                            with_tools: declWithTools,
+                          }
+                        : null;
+                      void update('custom_vision_declaration', next);
+                    }}
+                  />
+                  <span>支持图片输入（仅纯识图 / 无工具）</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <Checkbox
+                    aria-label="声明支持图片与工具调用"
+                    checked={declWithTools}
+                    disabled={saving || !canBindCustom || !declImage}
+                    onCheckedChange={(value) => {
+                      if (!customProvider || !customBareModel || !canBindCustom || !declImage) return;
+                      void update('custom_vision_declaration', {
+                        provider: customProvider,
+                        endpoint: customEndpoint,
+                        model: customBareModel,
+                        image_input: true,
+                        with_tools: value === true,
+                      });
+                    }}
+                  />
+                  <span>支持图片 + 工具调用（允许主对话带图调工具）</span>
+                </label>
+              </div>
+            );
+          })()}
+          <p className="text-xs text-muted-foreground">当前模型能看图时直接使用；否则可选择备用模型。目录候选不代表已确认看图能力。密钥在对应供应商连接中管理，外发时仍需确认目标。</p>
+        </details>
+        <details className="space-y-3 rounded-xl border bg-card p-4">
+          <summary className="flex cursor-pointer items-center justify-between text-sm font-semibold">
+            <span>语音识别设置</span>
+            <span className="text-xs font-normal text-muted-foreground">
+              {config.speech_backend && config.speech_backend !== 'whisper_local'
+                ? config.speech_backend === 'none'
+                  ? '当前：已关闭'
+                  : `当前：${config.speech_backend}`
+                : '当前：本地 Whisper（默认）'}
+            </span>
+          </summary>
+          <SpeechSettings sid={sid} watch={JSON.stringify(config)} saving={saving} update={update} />
+          {credentials.filter(([provider]) => provider === 'dashscope').map(([, label, key]) => (
             <MediaCredentialForm key={key} label={label} onSave={(val) => useConfigStore.getState().updateConfig(sid, key, val)} />
           ))}
         </details>

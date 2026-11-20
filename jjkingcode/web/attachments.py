@@ -8,8 +8,8 @@ import sqlite3
 import uuid
 
 from jjkingcode.common.media import MediaError, MediaManager
-from jjkingcode.tools import documents, files
-from jjkingcode.voice import qwen_asr
+from jjkingcode.tools import documents, file
+from jjkingcode.voice.asr_backends import BACKENDS, LIVE_SETTING, RECORDING_SETTING, mode_view, selected
 
 
 MAX_BYTES = 8 * 1024 * 1024
@@ -192,7 +192,7 @@ class AttachmentStore:
                 (token, row["id"], str(uid), row["status"])).rowcount
         if not changed:
             raise MediaError("附件正在处理或已更新，请稍后查看", code="attachment_busy", status=409)
-        metadata = {"processor": processor, "review_required": processor.startswith("cloud_"), "reviewed": False}
+        metadata = {"processor": processor, "review_required": processor.startswith("cloud_") or processor == "local_asr", "reviewed": False}
         try:
             result = process(self.media.read(row["storage_name"]))
             metadata.update({key: value for key, value in result.items() if key not in {"text", "status"}})
@@ -207,29 +207,58 @@ class AttachmentStore:
             raise error from (exc if error is not exc else None)
         return self._finish(uid, row["id"], token, result["text"], result["status"], metadata)
 
-    def transcribe(self, uid, aid, config=None, *, cloud_consent=False):
+    def transcribe(self, uid, aid, config=None, *, cloud_consent=False, backend_id=None):
         row = self._row(uid, aid)
-        if not row["content_type"].startswith("audio/"):
-            raise MediaError("该附件不是可转写的音频", code="unsupported_transcription", status=415)
-        if cloud_consent is not True:
-            raise MediaError("录音需发送到阿里云，请先明确同意云端转写", code="cloud_consent_required")
-        if not qwen_asr.api_key(config):
-            raise MediaError("请配置DashScope Key后再转写录音", code="cloud_not_configured", status=503)
-        return self._process(uid, row, "cloud_asr", lambda data: qwen_asr.transcribe(row["filename"], data, config or {}))
+        if not row["content_type"].startswith(("audio/", "video/")):
+            raise MediaError("该附件没有可转写的音轨", code="unsupported_transcription", status=415)
+        scoped = dict(config or {})
+        active = selected(scoped, RECORDING_SETTING)
+        live_active = selected(scoped, LIVE_SETTING)
+        if backend_id == "whisper_local" and live_active is not None and live_active.transcribe is None:
+            backend = BACKENDS["whisper_local"]
+        else:
+            backend = active
+        if backend is None:
+            raise MediaError("请先在设置里选择支持录音转写的语音后端，或改用本地 Whisper。", code="asr_not_configured", status=409)
+        if backend_id is not None and backend.id != backend_id:
+            raise MediaError("语音后端已变化，请重新确认。", code="speech_backend_changed", status=409)
+        if backend.cloud and cloud_consent is not True:
+            raise MediaError("请先确认向所选语音后端发送录音。", code="cloud_consent_required")
+        readiness = backend.public(scoped)
+        if not readiness["configured"]:
+            raise MediaError("所选语音后端缺少连接配置。", code="cloud_not_configured", status=503)
+        if not readiness["ready"] or backend.transcribe is None:
+            raise MediaError("所选语音后端未就绪。", code="asr_not_ready", status=503)
+        return self._process(uid, row, "cloud_asr" if backend.cloud else "local_asr",
+                             lambda data: backend.transcribe(row["filename"], data, scoped))
 
-    def extract(self, uid, aid, config=None, *, cloud_consent=False):
+    def extract(self, uid, aid, config=None, *, cloud_consent=False, vision_target=None):
         row = self._row(uid, aid)
         if row["content_type"].startswith("image/"):
-            if cloud_consent is not True:
-                raise MediaError("图片需发送到智谱，请先明确同意云端识别", code="cloud_consent_required")
-            if not files.vision_readiness(config)["configured"]:
-                raise MediaError("请配置智谱Key后再识别图片", code="cloud_not_configured", status=503)
-            return self._process(uid, row, "cloud_vision", lambda data: files.understand_image(data, config or {}))
+            scoped = dict(config or {})
+            if cloud_consent is True:
+                vision = file.vision_readiness(scoped)
+                if not vision["available"]:
+                    raise MediaError("备用识图模型未配置或图片输入能力未确认", code="vision_not_ready", status=409)
+                if vision_target != vision["target"]:
+                    raise MediaError("识图目标已变化；请重新核对并同意外发", code="vision_target_changed", status=409)
+                return self._process(uid, row, "cloud_vision", lambda data: file.understand_image(data, scoped))
+
+            def local_ocr(data):
+                text = file.ocr_image_bytes(data, "chi_sim+eng")
+                if not text:
+                    raise MediaError("本地 OCR 未识别到文字，或 OCR 依赖未就绪；你可以手工整理，原图已保留。", code="ocr_not_ready", status=409)
+                if len(text) > MAX_TEXT_CHARS:
+                    raise MediaError("OCR 文本超过上限，请分开处理图片", code="recognition_too_large", status=413)
+                return {"text": text, "segments": [{"raw": text}], "processor": "ocr_local",
+                        "status": "text_extracted", "complete": False}
+
+            return self._process(uid, row, "ocr_local", local_ocr)
         suffix = Path(row["filename"]).suffix.lower()
         if suffix not in {".pdf", ".xlsx"}:
             raise MediaError("该附件不支持文档或图片提取", code="unsupported_extraction", status=415)
         return self._process(uid, row, "pdf_local" if suffix == ".pdf" else "xlsx_local",
-                             lambda data: files.extract_document(row["filename"], data))
+                             lambda data: file.extract_document(row["filename"], data))
 
     def set_transcript(self, uid, aid, text):
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS:
@@ -257,34 +286,45 @@ class AttachmentStore:
             reviewed = row["status"] == "transcript_reviewed"
             suffix = Path(row["filename"]).suffix.lower()
             is_image = row["content_type"].startswith("image/") or suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+            if metadata.get("review_required") and not reviewed:
+                raise MediaError("请先校对并保存识别文字，再作为来源", code="attachment_not_reviewed")
             if not is_image:
-                if metadata.get("review_required") and not reviewed:
-                    raise MediaError("请先校对并保存识别文字，再作为来源", code="attachment_not_reviewed")
                 if not row["text"] or row["status"] not in {"text_extracted", "transcript_reviewed"}:
                     raise MediaError("附件尚无可用文字，请先提取或手工整理", code="attachment_not_ready")
             text = row["text"] or (f"[图片附件: {row['filename']}]" if is_image else "")
             sources.append({"kind": "image" if is_image else ("transcript" if reviewed else "attachment"),
                             "raw": text,
                             "attachment_id": aid, "processor": metadata.get("processor"), "reviewed": reviewed})
-            for segment in metadata.get("segments", []):
+            segments = [] if is_image and reviewed else metadata.get("segments", [])
+            for segment in segments:
                 sources.append({"kind": "attachment", "attachment_id": aid, "reviewed": reviewed,
                                 "processor": metadata.get("processor"), **{key: value for key, value in segment.items()
                                 if key in {"raw", "page", "sheet", "cell_range", "start_seconds", "end_seconds"}}})
-            texts.append(text)
+            origin = metadata.get('processor')
+            if is_image and row['text'] and origin in {'cloud_vision', 'ocr_local'}:
+                label = '备用模型描述' if origin == 'cloud_vision' else '本地 OCR（仅文字）'
+                texts.append(f'[{label}；不是原图]\n{text}')
+            else:
+                texts.append(text)
         return sources, texts
 
     @staticmethod
     def capabilities(config=None):
-        asr = qwen_asr.readiness(config)
-        vision = files.vision_readiness(config)
+        recording = mode_view(config or {}, RECORDING_SETTING)
+        active = selected(config or {}, LIVE_SETTING)
+        asr = next((item for item in recording['backends'] if item['id'] == recording['selected']), None)
+        vision = file.vision_readiness(config)
         pdf, xlsx = documents.available(".pdf"), documents.available(".xlsx")
         return [
             {"id": "attachment_text", "name": "文本附件", "available": True, "description": "本地读取 TXT/CSV/JSON；上传不等于理解。"},
             {"id": "pdf_xlsx", "name": "本地PDF/XLSX提取", "available": pdf and xlsx,
              "pdf_available": pdf, "xlsx_available": xlsx, "description": "受限本地解析，不上传云端；扫描PDF仍需OCR或手工整理。"},
-            {"id": "asr", "name": "云端语音转写", "available": asr["available"], "configured": asr["configured"],
-             "sdk_available": asr["sdk"], "ffmpeg_available": asr["ffmpeg"], "connection": "unverified",
-             "description": "Qwen-Audio-3.1-ASR；需同意外发并校对。已配置不代表连接验证成功。"},
-            {"id": "image_ocr", "name": "云端图片理解", "available": vision["available"], "connection": "unverified",
-             "description": "GLM-4V-Flash；需同意外发并人工校对。"},
+            {"id": "asr", "name": "录音转写", "available": bool(asr and asr['ready']),
+             "configured": bool(asr and asr['configured']), "sdk_available": bool(asr and asr['sdk_available']),
+             "connection": "unverified", "selected": active.id if active else None, "recording": recording,
+             "description": "按会话设置选择后端；本地不外发，云端须同意。转写后须校对。"},
+            {"id": "image_ocr", "name": "图片输入与文字提取", "available": bool(vision["native"] or vision["available"] or vision["ocr_available"]),
+             "native": vision["native"], "fallback_model": vision["fallback_model"], "fallback_available": vision["available"],
+             "ocr_available": vision["ocr_available"],
+             "connection": "unverified", "description": "优先由当前支持图片的模型看图；备用识图需明确同意，本地 OCR 只提取文字。"},
         ]

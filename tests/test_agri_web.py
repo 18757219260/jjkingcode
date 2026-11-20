@@ -166,6 +166,7 @@ def test_media_consent_review_and_attachment_chat_share_owned_session(web, monke
         calls.append(config["dashscope_api_key"])
         return {"text": "待校对文字", "status": "transcribed_unreviewed", "processor": "cloud_asr", "complete": True, "segments": []}
     monkeypatch.setattr(qwen_asr, "transcribe", recognize)
+    web.session.config["speech_backend"] = "dashscope"
     web.session.config["dashscope_api_key"] = "fixture-only"
     attachment = response_json(upload(web, filename="voice.wav", mime="audio/wav", data=b"fixture-audio"))["attachment"]
     path = f"/api/attachments/{attachment['id']}"

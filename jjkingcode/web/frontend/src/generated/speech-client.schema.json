@@ -26,6 +26,13 @@
     "SpeechStart": {
       "additionalProperties": false,
       "properties": {
+        "backend": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Backend",
+          "type": "string"
+        },
         "channels": {
           "const": 1,
           "default": 1,
@@ -33,7 +40,7 @@
           "type": "integer"
         },
         "cloud_consent": {
-          "const": true,
+          "default": false,
           "title": "Cloud Consent",
           "type": "boolean"
         },
@@ -86,7 +93,7 @@
         "session_id",
         "request_key",
         "csrf_token",
-        "cloud_consent"
+        "backend"
       ],
       "title": "SpeechStart",
       "type": "object"

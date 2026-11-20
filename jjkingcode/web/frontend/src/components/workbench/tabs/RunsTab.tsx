@@ -11,13 +11,31 @@ import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, A
 import { EmptyState, ErrorNotice, Loading, display, statusNames } from '@/components/Feedback';
 import { RunLogs } from '../RunLogs';
 
+const RUN_EVENT_COALESCE_MS = 120;
+
+function useRunRefresh(view: ReturnType<typeof useActiveChat>) {
+  const { activeSessionId, connected, ready, eventStream, state, pendingPermission, resourceVersion } = view;
+  const version = JSON.stringify([activeSessionId, eventStream, state?.run_id, state?.run_status,
+    state?.busy, pendingPermission?.request_id, resourceVersion]);
+  const [watch, setWatch] = useState(version);
+  useEffect(() => {
+    const timer = setTimeout(() => setWatch(version), RUN_EVENT_COALESCE_MS);
+    return () => clearTimeout(timer);
+  }, [version]);
+  return { watch, subscribed: !!(activeSessionId && connected && ready && eventStream) };
+}
+
 export function RunPicker({ onSelect }: { onSelect: (id: string) => void }) {
-  const { activeSessionId: sid, resourceVersion } = useActiveChat();
+  const view = useActiveChat();
+  const sid = view.activeSessionId;
+  const { watch, subscribed } = useRunRefresh(view);
   const scope = useWorkbenchStore((state) => state.scope);
   const [offset, setOffset] = useState(0);
   useEffect(() => setOffset(0), [scope, sid]);
   const path = scope === 'session' && !sid ? null : `/api/runs?limit=50&offset=${offset}${scope === 'session' ? `&session_id=${encodeURIComponent(sid!)}` : ''}`;
-  const query = useOwnedQuery<{ runs: RunItem[] }>(path, { pollMs: 2500, watch: resourceVersion });
+  const query = useOwnedQuery<{ runs: RunItem[] }>(path, {
+    pollMs: scope === 'session' && subscribed ? undefined : 2500, watch,
+  });
   return <section className="space-y-3 p-4" aria-label="任务选择">
     <div className="flex items-center justify-between"><h2 className="font-semibold">任务历史</h2><Button variant="ghost" size="icon" aria-label="刷新任务" onClick={query.refresh}><RefreshCw /></Button></div>
     <p className="text-xs text-muted-foreground">观察原生执行器的真实任务；切换对话或浏览器断线不会自动停止已接受任务。</p>
@@ -35,8 +53,12 @@ export function RunPicker({ onSelect }: { onSelect: (id: string) => void }) {
 
 export function RunsTab() {
   const { selectedRunId: rid, selectRun, openFiles, openArtifact, setActiveTab } = useWorkbenchStore();
-  const { activeSessionId, resourceVersion } = useActiveChat();
-  const query = useOwnedQuery<RunDetail>(rid ? `/api/runs/${encodeURIComponent(rid)}` : null, { pollMs: 2000, watch: resourceVersion });
+  const view = useActiveChat();
+  const { activeSessionId } = view;
+  const { watch, subscribed } = useRunRefresh(view);
+  const query = useOwnedQuery<RunDetail>(rid ? `/api/runs/${encodeURIComponent(rid)}` : null, {
+    pollMs: subscribed && view.state?.run_id === rid ? undefined : 2000, watch,
+  });
   const [retry, setRetry] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);

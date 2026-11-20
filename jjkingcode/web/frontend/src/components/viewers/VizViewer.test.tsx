@@ -9,9 +9,10 @@ import { emptySession } from '@/store/chatReducer';
 import { VizViewer } from './VizViewer';
 
 vi.mock('@/components/viewers/MapViewer', () => ({
-  MapViewer: (props: { initialBounds?: LatLngBoundsExpression; initialState?: MapPreviewState }) => <output data-testid="map-props">{JSON.stringify({
-    initialBounds: props.initialBounds ?? null, initialState: props.initialState ?? null,
-  })}</output>,
+  MapViewer: (props: { initialBounds?: LatLngBoundsExpression; initialState?: MapPreviewState; rasterLayers?: { url: string }[] }) => <>
+    <output data-testid="map-props">{JSON.stringify({ initialBounds: props.initialBounds ?? null, initialState: props.initialState ?? null })}</output>
+    <output data-testid="tile-urls">{JSON.stringify(props.rasterLayers?.map((item) => item.url) ?? [])}</output>
+  </>,
 }));
 
 const sha256 = 'a'.repeat(64);
@@ -82,6 +83,22 @@ function displayedMapProps() {
 }
 
 describe('VizViewer', () => {
+  it('passes the resolved fixed display unchanged to the owned tile route', async () => {
+    mockRasterInfo({ [rasterId]: rasterInfo(rasterId) });
+    const rendering = { mode: 'fixed', bands: [3, 2, 1], range: [0.02, 0.3], gamma: 1.2,
+      calibration: 'metadata', mask: { band: 4, valid_values: [1] } } as const;
+    const fixed = { ...rendering, bands: [...rendering.bands], range: [...rendering.range],
+      mask: { ...rendering.mask, valid_values: [...rendering.mask.valid_values] } };
+    render(<VizViewer preview={mapPreview([{ ...layer, rendering: fixed }])} view={{}} onChange={() => undefined} />);
+    const urls: string[] = JSON.parse((await screen.findByTestId('tile-urls')).textContent ?? '[]');
+    expect(urls).toHaveLength(1);
+    const [path, query] = urls[0].split('?');
+    const params = new URLSearchParams(query);
+    expect(path).toBe(`/api/artifacts/${assetId}/resources/${rasterId}/raster-tiles/{z}/{x}/{y}.png`);
+    expect(params.get('sha256')).toBe(sha256);
+    expect(params.get('mode')).toBe('fixed');
+    expect(JSON.parse(params.get('display') ?? '{}')).toEqual(fixed);
+  });
   it('fits a raster map to verified WGS84 metadata bounds when the declaration has no view bounds', async () => {
     mockRasterInfo({ [rasterId]: rasterInfo(rasterId) });
     render(<VizViewer preview={rasterPreview} view={{}} onChange={() => undefined} />);

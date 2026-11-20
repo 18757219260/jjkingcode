@@ -1,0 +1,668 @@
+"""Bounded, read-only vector inspection. No reprojection, repair or map rendering.
+
+SHP/GeoJSON use their native readers; GeoPackage uses its standardized metadata
+and bounded WKB samples, not SQL type-name guesses. All dependencies are lazy.
+"""
+from __future__ import annotations
+
+import codecs
+import datetime as dt
+import json
+import math
+import sqlite3
+import struct
+import time
+from collections import Counter
+from contextlib import closing
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+VECTOR_OPTIONS_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "description": "Vector inspection only: keeps source CRS, never reprojects or repairs. Multiple feature layers require explicit selection. Oversized input is rejected, not silently fully loaded.",
+    "properties": {
+        "view": {"type": "string", "enum": ["auto", "metadata"]},
+        "layer": {"type": "string", "minLength": 1, "description": "Exact layer/table name, not numeric position. Inspect available layers first."},
+        "fields": {"type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": True,
+                   "items": {"type": "string"}, "description": "Exact attribute names to sample; default first 20. Geometry columns are not attributes."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum sampled features, default 10; overrides top-level limit/max_rows."},
+        "encoding": {"type": "string", "description": "SHP DBF encoding override. Otherwise uses CPG, then tentative strict UTF-8. Never silently falls back to GBK/replacement characters."},
+    },
+}
+
+_JSON_BYTES = 8 * 1024 * 1024
+_SHP_BYTES = 32 * 1024 * 1024
+_FEATURE_BYTES = 1024 * 1024
+_VERTICES = 20_000
+_LAYERS = 128
+_FIELDS = 256
+_CELL_CHARS = 200
+
+
+class VectorError(ValueError):
+    def __init__(self, message, code="invalid_vector"):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass
+class VectorInspection:
+    report: str
+    data: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+
+def _options(options, limit):
+    if options is None:
+        options = {}
+    if not isinstance(options, dict) or set(options) - set(VECTOR_OPTIONS_SCHEMA["properties"]):
+        raise VectorError("vector must be an object containing only view/layer/fields/limit/encoding", "invalid_vector_options")
+    out = {"view": "auto", "limit": limit, **options}
+    if out["view"] not in ("auto", "metadata"):
+        raise VectorError("vector.view must be auto or metadata", "invalid_vector_options")
+    if type(out["limit"]) is not int or not 1 <= out["limit"] <= 500:
+        raise VectorError("vector.limit must be an integer in [1,500]", "invalid_vector_options")
+    for name in ("layer", "encoding"):
+        if name in out and (not isinstance(out[name], str) or not out[name].strip() or "\x00" in out[name]):
+            raise VectorError(f"vector.{name} must be a nonempty string without NUL", "invalid_vector_options")
+    if "fields" in out:
+        names = out["fields"]
+        if (not isinstance(names, list) or not 1 <= len(names) <= 64
+                or any(not isinstance(n, str) or not n or "\x00" in n for n in names)
+                or len(set(names)) != len(names)):
+            raise VectorError("vector.fields must contain 1-64 unique nonempty names", "invalid_vector_options")
+    return out
+
+
+def _read_bytes(path, cap, check):
+    if check:
+        denied = check(path)
+        if denied:
+            raise VectorError(str(denied), "path_denied")
+    if path.stat().st_size > cap:
+        raise VectorError(f"{path.name} exceeds {cap:,}-byte inspection budget; use a dedicated bounded GIS script", "vector_budget_exceeded")
+    with path.open("rb") as handle:
+        raw = handle.read(cap + 1)
+    if len(raw) > cap:
+        raise VectorError(f"{path.name} grew beyond the input budget", "vector_budget_exceeded")
+    return raw
+
+
+def _crs(value, source, warnings, *, wkt=False):
+    result = {"status": "missing", "source": source, "name": None, "authority": None, "axis_units": []}
+    if not value:
+        warnings.append("Source CRS is missing; coordinate units are unknown. No CRS assigned or transformation performed.")
+        return result
+    result["declaration"] = value
+    try:
+        from pyproj import CRS
+    except ImportError:
+        result["status"] = "unresolved"
+        warnings.append("pyproj is unavailable; CRS declaration retained without interpretation. Install pyproj to identify name/units.")
+        return result
+    try:
+        crs = CRS.from_wkt(value) if wkt else CRS.from_user_input(value)
+        authority = crs.to_authority()
+        result.update(status="identified", name=crs.name,
+                      authority=":".join(authority) if authority else None,
+                      axis_units=[{"axis": a.name, "direction": a.direction, "unit": a.unit_name} for a in crs.axis_info])
+    except Exception as exc:
+        result["status"] = "unresolved"
+        warnings.append(f"CRS declaration could not be interpreted ({type(exc).__name__}); source coordinates retained, no EPSG guessed.")
+    return result
+
+
+def _bounds(values, source, *, allow_wrap=False):
+    if values is None:
+        return {"value": None, "source": source}
+    if not isinstance(values, (list, tuple)):
+        return {"value": None, "source": source, "warning": "declared extent is not an array"}
+    values = list(values)
+    if len(values) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in values) or (values[0] > values[2] and not allow_wrap) or values[1] > values[3]:
+        return {"value": None, "source": source, "warning": "invalid or missing declared extent"}
+    result = {"value": values, "source": source}
+    if allow_wrap and values[0] > values[2]:
+        result["wraps_antimeridian"] = True
+    return result
+
+
+def _sample_summary():
+    return {"features_checked": 0, "observed_types": {}, "null_geometries": 0, "empty_geometries": 0,
+            "invalid_geometries": 0, "vertices": 0, "dimensions": {}, "bounds": None,
+            "scope": "sample only; not whole-layer geometry or topology validation"}
+
+
+def _merge(summary, observation):
+    summary["features_checked"] += 1
+    for key in ("null_geometries", "empty_geometries", "vertices"):
+        summary[key] += observation.get(key, 0)
+    for key in ("observed_types", "dimensions"):
+        counts = Counter(summary[key])
+        counts.update(observation.get(key, {}))
+        summary[key] = dict(counts)
+    box = observation.get("bounds")
+    if box:
+        old = summary["bounds"]
+        summary["bounds"] = box if old is None else [min(old[0], box[0]), min(old[1], box[1]), max(old[2], box[2]), max(old[3], box[3])]
+
+
+def _point(observation, coordinates, remaining, *, dimensions=None, budget=None):
+    if budget is not None:
+        if budget[0] <= 0:
+            raise VectorError("sample exceeds vertex inspection budget; lower vector.limit", "vector_budget_exceeded")
+        budget[0] -= 1
+    if not isinstance(coordinates, (list, tuple)) or len(coordinates) < 2 or len(coordinates) > 4:
+        raise ValueError("position must have 2-4 ordinates")
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in coordinates):
+        raise ValueError("position contains nonfinite/non-numeric ordinates")
+    if observation["vertices"] >= remaining:
+        raise VectorError(f"sample exceeds {_VERTICES:,} vertices; lower vector.limit or preprocess", "vector_budget_exceeded")
+    observation["vertices"] += 1
+    dimension = dimensions or str(len(coordinates))
+    observation["dimensions"][dimension] = observation["dimensions"].get(dimension, 0) + 1
+    x, y = coordinates[:2]
+    box = observation["bounds"]
+    observation["bounds"] = [x, y, x, y] if box is None else [min(box[0], x), min(box[1], y), max(box[2], x), max(box[3], y)]
+
+
+def _geojson_geometry(geometry, remaining, budget=None):
+    observation = _sample_summary()
+    if geometry is None:
+        observation["null_geometries"] = 1
+        return observation
+
+    def visit(value, depth=0):
+        if depth > 16 or not isinstance(value, dict):
+            raise ValueError("invalid geometry object or nesting exceeds 16")
+        kind = value.get("type")
+        if kind == "GeometryCollection":
+            children = value.get("geometries")
+            if not isinstance(children, list):
+                raise ValueError("GeometryCollection.geometries must be an array")
+            for child in children:
+                visit(child, depth + 1)
+            return
+        levels = {"Point": 0, "MultiPoint": 1, "LineString": 1, "MultiLineString": 2, "Polygon": 2, "MultiPolygon": 3}
+        if kind not in levels:
+            raise ValueError(f"unsupported geometry type {kind!r}")
+        def positions(coords, level):
+            if not isinstance(coords, list):
+                raise ValueError("coordinates must be arrays")
+            if not coords:
+                return
+            if level == 0:
+                _point(observation, coords, remaining, budget=budget)
+            else:
+                for child in coords:
+                    positions(child, level - 1)
+        positions(value.get("coordinates"), levels[kind])
+    visit(geometry)
+    observation["observed_types"] = {geometry["type"]: 1}
+    observation["empty_geometries"] = int(observation["vertices"] == 0)
+    return observation
+
+
+def _cell(value):
+    if isinstance(value, bytes):
+        return {"binary_bytes": len(value), "display": "binary attribute not decoded"}
+    if isinstance(value, (dt.date, dt.datetime)):
+        return value.isoformat()
+    if type(value) is float and not math.isfinite(value):
+        return {"nonfinite": str(value)}
+    if isinstance(value, (dict, list, tuple)):
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False)
+        return {"json_preview": text[:_CELL_CHARS], "truncated": len(text) > _CELL_CHARS}
+    if isinstance(value, str) and len(value) > _CELL_CHARS:
+        return {"text_preview": value[:_CELL_CHARS], "truncated": True, "characters": len(value)}
+    return value
+
+
+def _select_fields(fields, opts, data):
+    if len(fields) > _FIELDS:
+        raise VectorError(f"schema exceeds {_FIELDS} fields; use a dedicated script", "vector_budget_exceeded")
+    names = [f["name"] for f in fields]
+    if len(set(names)) != len(names):
+        raise VectorError("duplicate field names cannot be mapped reliably")
+    chosen = opts.get("fields", names[:20])
+    missing = set(chosen) - set(names)
+    if missing:
+        raise VectorError(f"unknown attribute field(s): {sorted(missing)!r}; GeoJSON fields describe sampled properties only", "invalid_vector_options")
+    data["fields"] = fields
+    data["sample_fields"] = chosen
+    if len(chosen) < len(names):
+        data["warnings"].append(f"Attributes sampled for {len(chosen)} of {len(names)} fields; select vector.fields explicitly for others.")
+    return chosen
+
+
+def _check_layer(name, opts):
+    if "layer" in opts and opts["layer"] != name:
+        raise VectorError(f"unknown layer {opts['layer']!r}; available layer is {name!r}", "invalid_vector_options")
+
+
+def _geojson(path, opts, data, check):
+    if "encoding" in opts:
+        raise VectorError("vector.encoding applies only to SHP DBF; GeoJSON requires UTF-8", "invalid_vector_options")
+    def constant(value):
+        raise ValueError(f"nonstandard JSON constant {value}")
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError(f"duplicate JSON member {key!r}")
+            result[key] = value
+        return result
+    obj = json.loads(_read_bytes(path, _JSON_BYTES, check).decode("utf-8-sig"), parse_constant=constant, object_pairs_hook=pairs)
+    if not isinstance(obj, dict):
+        raise VectorError("GeoJSON root must be an object")
+    kind = obj.get("type")
+    if kind == "FeatureCollection":
+        features = obj.get("features")
+        if not isinstance(features, list):
+            raise VectorError("FeatureCollection.features must be an array")
+    elif kind == "Feature":
+        features = [obj]
+    elif kind in {"Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon", "GeometryCollection"}:
+        features = [{"type": "Feature", "geometry": obj, "properties": {}}]
+    else:
+        raise VectorError(f"unsupported GeoJSON root type {kind!r}")
+    _check_layer(path.stem, opts)
+    data.update(layers=[{"name": path.stem, "type": "features"}], selected_layer=path.stem,
+                total_features={"value": len(features), "exact": True, "source": "bounded JSON container; not geometry validation"})
+    declaration = obj.get("crs")
+    if declaration is None:
+        data["crs"] = _crs("OGC:CRS84", "RFC 7946 format rule (longitude, latitude)", data["warnings"])
+        data["warnings"].append("GeoJSON without crs is interpreted by the RFC 7946 rule, not coordinate inference; nonstandard projected data must be corrected explicitly outside this reader.")
+    else:
+        name = declaration.get("properties", {}).get("name") if isinstance(declaration, dict) and isinstance(declaration.get("properties"), dict) and declaration.get("type") == "name" else None
+        if not isinstance(name, str) or not name.strip() or len(name) > 16 * 1024:
+            data["crs"] = {"status": "unresolved", "source": "malformed legacy GeoJSON crs", "name": None, "authority": None, "axis_units": []}
+            data["warnings"].append("Malformed legacy CRS declaration; no coordinate reference system guessed.")
+        else:
+            data["crs"] = _crs(name, "legacy GeoJSON crs member", data["warnings"])
+        data["warnings"].append("Legacy GeoJSON CRS extension present; coordinates remain unchanged.")
+    bbox = obj.get("bbox")
+    if isinstance(bbox, list) and len(bbox) in (4, 6):
+        bbox = [bbox[0], bbox[1], bbox[len(bbox)//2], bbox[len(bbox)//2+1]]
+    data["bounds"] = _bounds(bbox, "declared GeoJSON bbox, unverified", allow_wrap=declaration is None or data["crs"].get("authority") in ("OGC:CRS84", "EPSG:4326"))
+    data["declared_geometry"] = None
+    if opts["view"] == "metadata":
+        data["warnings"].append("GeoJSON has no declared attribute schema; metadata view does not scan properties/geometries. Input JSON is parsed only within the 8 MiB cap.")
+        return
+    sample = features[:opts["limit"]]
+    types = {}
+    for feature in sample:
+        if not isinstance(feature, dict) or feature.get("type") != "Feature" or "geometry" not in feature:
+            raise VectorError("sampled item is not a Feature with a geometry member")
+        properties = feature.get("properties")
+        if properties is not None and not isinstance(properties, dict):
+            raise VectorError("Feature.properties must be an object or null")
+        for key, value in (properties or {}).items():
+            types.setdefault(key, set()).add("null" if value is None else type(value).__name__)
+            if len(types) > _FIELDS:
+                raise VectorError("sample attribute schema exceeds field budget", "vector_budget_exceeded")
+    fields = [{"name": key, "type": " | ".join(sorted(values)), "source": "sample-inferred, not declared schema"} for key, values in types.items()]
+    chosen = _select_fields(fields, opts, data)
+    summary = data["geometry_sample"]
+    vertex_budget = [_VERTICES]
+    for index, feature in enumerate(sample):
+        props = feature.get("properties") or {}
+        data["sample"].append({"sample_index": index, "attributes": {key: _cell(props[key]) for key in chosen if key in props},
+                               "missing_fields": [key for key in chosen if key not in props]})
+        try:
+            _merge(summary, _geojson_geometry(feature["geometry"], vertex_budget[0], vertex_budget))
+        except VectorError:
+            raise
+        except ValueError as exc:
+            summary["features_checked"] += 1
+            summary["invalid_geometries"] += 1
+            if summary["invalid_geometries"] <= 3:
+                data["warnings"].append(f"Sample feature {index}: {exc}; invalid geometry excluded from sampled bounds.")
+    if bbox is None:
+        data["bounds"] = _bounds(summary["bounds"], "sampled valid coordinates only; not whole dataset")
+    box = summary["bounds"]
+    if declaration is None and box and (box[0] < -180 or box[2] > 180 or box[1] < -90 or box[3] > 90):
+        data["warnings"].append("Sample coordinates exceed RFC 7946 longitude/latitude ranges; possible nonstandard CRS. No replacement CRS guessed.")
+
+
+def _sidecars(path, check):
+    found = {}
+    for index, candidate in enumerate(path.parent.iterdir()):
+        if index >= 4096:
+            raise VectorError("directory exceeds sidecar discovery budget; put the dataset in its own directory", "vector_budget_exceeded")
+        suffix = candidate.suffix.lower()
+        if candidate.stem.casefold() == path.stem.casefold() and suffix in {".shp", ".shx", ".dbf", ".prj", ".cpg"}:
+            if suffix in found:
+                raise VectorError(f"ambiguous SHP sidecars for {suffix}; cannot choose by case")
+            if check:
+                denied = check(candidate)
+                if denied:
+                    raise VectorError(str(denied), "path_denied")
+            found[suffix] = candidate
+    missing = {".shp", ".shx", ".dbf"} - set(found)
+    if missing:
+        raise VectorError(f"SHP inspection requires matching SHP/SHX/DBF; missing {sorted(missing)!r}")
+    if sum(p.stat().st_size for p in found.values()) > _SHP_BYTES:
+        raise VectorError("SHP dataset exceeds 32 MiB inspection budget; use a bounded GIS script", "vector_budget_exceeded")
+    return found
+
+
+def _encoding(value):
+    aliases = {"65001": "utf-8", "936": "gbk", "1252": "cp1252"}
+    value = aliases.get(value.strip(), value.strip())
+    try:
+        codec = codecs.lookup(value).name
+    except LookupError:
+        raise VectorError(f"unknown DBF encoding {value!r}; specify vector.encoding") from None
+    if codec not in {"utf-8", "gbk", "gb18030", "cp1252", "iso8859-1", "ascii"}:
+        raise VectorError(f"DBF encoding {codec!r} is not supported by this inspector; convert explicitly")
+    return codec
+
+
+def _shp_record_guard(shp, shx, index, remaining):
+    shx.seek(100 + index * 8)
+    entry = shx.read(8)
+    if len(entry) != 8:
+        raise VectorError("truncated SHX entry")
+    offset, length = (v * 2 for v in struct.unpack(">II", entry))
+    if length > _FEATURE_BYTES:
+        raise VectorError("SHP geometry exceeds 1 MiB per-feature budget", "vector_budget_exceeded")
+    shp.seek(offset)
+    header = shp.read(8)
+    if len(header) != 8 or struct.unpack(">I", header[4:])[0] * 2 != length:
+        raise VectorError("SHP/SHX record length mismatch")
+    prefix = shp.read(min(length, 44))
+    if len(prefix) < 4:
+        raise VectorError("truncated SHP geometry")
+    kind = struct.unpack_from("<I", prefix)[0]
+    points = 0
+    if kind in (1, 11, 21):
+        points = 1
+    elif kind in (8, 18, 28):
+        points = struct.unpack_from("<I", prefix, 36)[0]
+    elif kind in (3, 5, 13, 15, 23, 25):
+        points = struct.unpack_from("<I", prefix, 40)[0]
+    elif kind != 0:
+        raise VectorError(f"SHP shape type {kind} needs explicit specialized handling")
+    if points > remaining:
+        raise VectorError("SHP sample exceeds vertex budget; lower vector.limit", "vector_budget_exceeded")
+
+
+def _shapefile(path, opts, data, check):
+    import shapefile
+    parts = _sidecars(path, check)
+    _check_layer(path.stem, opts)
+    cpg = _read_bytes(parts[".cpg"], 256, check).decode("ascii", errors="strict").strip() if ".cpg" in parts and "encoding" not in opts else None
+    encoding = _encoding(opts.get("encoding", cpg or "utf-8"))
+    data["encoding"] = {"name": encoding, "source": "explicit override" if "encoding" in opts else "CPG" if cpg else "tentative UTF-8, strict"}
+    if "encoding" in opts and ".cpg" in parts:
+        data["warnings"].append("Explicit encoding overrides source CPG; CPG content not used and original file unchanged.")
+    if not cpg and "encoding" not in opts:
+        data["warnings"].append("No CPG: tentative strict UTF-8, not a confirmed encoding; on failure specify vector.encoding. No GBK guessing or replacement decoding.")
+    prj = _read_bytes(parts[".prj"], 16 * 1024, check).decode("utf-8-sig", errors="strict") if ".prj" in parts else None
+    data["crs"] = _crs(prj, "SHP PRJ sidecar", data["warnings"], wkt=True)
+    with shapefile.Reader(shp=str(parts[".shp"]), shx=str(parts[".shx"]), dbf=str(parts[".dbf"]), encoding=encoding, encodingErrors="strict") as reader:
+        data.update(layers=[{"name": path.stem, "type": "features"}], selected_layer=path.stem,
+                    total_features={"value": len(reader), "exact": False, "source": "DBF header record count; deleted records may be omitted from sample"},
+                    declared_geometry=reader.shapeTypeName,
+                    bounds=_bounds(list(reader.bbox)[:4] if len(reader) and reader.shapeType else None, "SHP header extent, unverified"))
+        fields = [{"name": f[0], "type": f[1], "width": f[2], "decimals": f[3], "source": "DBF declared schema"} for f in reader.fields[1:]]
+        chosen = _select_fields(fields, opts, data)
+        if opts["view"] == "metadata":
+            return
+        # Guard record allocation before pyshp decodes a shape; no full geometry scan.
+        with parts[".shp"].open("rb") as shp, parts[".shx"].open("rb") as shx:
+            for i in range(min(len(reader), opts["limit"])):
+                record = reader.record(i, fields=chosen or None)
+                if record is None:
+                    data["warnings"].append(f"DBF record {i} is deleted; not sampled.")
+                    continue
+                summary = data["geometry_sample"]
+                _shp_record_guard(shp, shx, i, _VERTICES - summary["vertices"])
+                shape = reader.shape(i)
+                observation = _sample_summary()
+                observation["observed_types"] = {shape.shapeTypeName: 1}
+                if shape.shapeType == 0:
+                    observation["null_geometries"] = 1
+                else:
+                    for point in shape.points:
+                        _point(observation, list(point[:2]), _VERTICES - summary["vertices"], dimensions="XYZ" if shape.shapeType in (11, 13, 15, 18) else "XYM" if shape.shapeType in (21, 23, 25, 28) else "XY")
+                    observation["empty_geometries"] = int(not shape.points)
+                _merge(summary, observation)
+                props = record.as_dict()
+                data["sample"].append({"sample_index": i, "attributes": {key: _cell(props.get(key)) for key in chosen}})
+        data["warnings"].append("SHP observed types are format shape families, not inferred Polygon/MultiPolygon topology. Z/M are retained in the source; bounds use XY only.")
+
+
+def _quote(name):
+    if not isinstance(name, str) or "\x00" in name:
+        raise VectorError("invalid SQL identifier in dataset metadata")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _gpkg_geometry(blob, srs_id, remaining, budget=None):
+    if blob is None:
+        result = _sample_summary()
+        result["null_geometries"] = 1
+        return result
+    if not isinstance(blob, bytes) or len(blob) < 8 or blob[:2] != b"GP" or blob[2] != 0:
+        raise ValueError("invalid GeoPackage geometry header")
+    flags = blob[3]
+    envelope = (flags >> 1) & 7
+    if flags & 0xE0 or envelope > 4:
+        raise ValueError("unsupported extended/reserved GeoPackage geometry flags")
+    endian = "<" if flags & 1 else ">"
+    if struct.unpack_from(endian + "i", blob, 4)[0] != srs_id:
+        raise ValueError("geometry header SRS ID conflicts with layer metadata")
+    offset = 8 + (0, 4, 6, 6, 8)[envelope] * 8
+    if len(blob) <= offset:
+        raise ValueError("truncated GeoPackage WKB")
+    import shapely
+    geometry = shapely.from_wkb(blob[offset:])
+    if geometry is None:
+        raise ValueError("missing WKB geometry")
+    result = _sample_summary()
+    result["observed_types"] = {geometry.geom_type: 1}
+    result["empty_geometries"] = int(geometry.is_empty)
+    if bool(flags & 16) != bool(geometry.is_empty):
+        raise ValueError("GeoPackage empty flag conflicts with WKB")
+    if int(shapely.get_num_coordinates(geometry)) > remaining:
+        raise VectorError("GeoPackage sample exceeds vertex budget; lower vector.limit", "vector_budget_exceeded")
+    for point in shapely.get_coordinates(geometry):
+        _point(result, point.tolist(), remaining, dimensions="XYZ" if geometry.has_z else "XY (M not inspected)", budget=budget)
+    return result
+
+
+def _gpkg(path, opts, data, check):
+    if "encoding" in opts:
+        raise VectorError("vector.encoding applies only to SHP DBF", "invalid_vector_options")
+    if check:
+        denied = check(path)
+        if denied:
+            raise VectorError(str(denied), "path_denied")
+    # URI escaping matters for spaces, '?' and '#' in real file names.
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as conn:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA trusted_schema=OFF")
+        deadline = time.monotonic() + 2
+        ticks = 0
+        def progress():
+            nonlocal ticks
+            ticks += 1
+            return int(ticks > 2000 or time.monotonic() > deadline)
+        conn.set_progress_handler(progress, 1000)
+        if hasattr(conn, "setlimit"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * _FEATURE_BYTES)
+        rows = conn.execute("SELECT substr(table_name,1,513),substr(data_type,1,33),srs_id,min_x,min_y,max_x,max_y FROM gpkg_contents ORDER BY table_name LIMIT ?", (_LAYERS + 1,)).fetchall()
+        if any(not isinstance(r[0], str) or len(r[0]) > 512 or type(r[2]) is not int for r in rows):
+            raise VectorError("invalid or oversized GeoPackage layer metadata")
+        data["layers"] = [{"name": r[0], "type": r[1], "srs_id": r[2]} for r in rows[:_LAYERS]]
+        if len(rows) > _LAYERS:
+            data["warnings"].append(f"Layer listing truncated to {_LAYERS}; choose an exact vector.layer name.")
+        selected = opts.get("layer")
+        if selected is not None:
+            matches = conn.execute("SELECT substr(table_name,1,513),substr(data_type,1,33),srs_id,min_x,min_y,max_x,max_y FROM gpkg_contents WHERE table_name=? LIMIT 2", (selected,)).fetchall()
+            if len(matches) != 1:
+                raise VectorError(f"unknown or ambiguous layer {selected!r}", "invalid_vector_options")
+            row = matches[0]
+            if row[1] != "features":
+                raise VectorError(f"layer {selected!r} has type {row[1]!r}, not vector features; tiles/attributes are not interpreted as vectors", "not_vector_layer")
+        else:
+            candidates = [r for r in rows if r[1] == "features"]
+            if len(candidates) != 1 or len(rows) > _LAYERS:
+                data["selection_required"] = bool(candidates) or len(rows) > _LAYERS
+                data["warnings"].append("Select vector.layer explicitly; no first-layer default." if data["selection_required"] else "No feature layers found; tiles and attributes were not read as vector data.")
+                return
+            row = candidates[0]
+        layer, _, srs_id, *bbox = row
+        if not isinstance(layer, str) or len(layer) > 512 or type(srs_id) is not int:
+            raise VectorError("invalid or oversized selected layer metadata")
+        data.update(selected_layer=layer, bounds=_bounds(bbox, "gpkg_contents declared extent, may be stale"))
+        definition = conn.execute("SELECT substr(srs_name,1,256),substr(organization,1,128),organization_coordsys_id,substr(definition,1,16385) FROM gpkg_spatial_ref_sys WHERE srs_id=?", (srs_id,)).fetchone()
+        declaration = None
+        is_wkt = True
+        if definition:
+            name, organization, code, declaration = definition
+            if declaration is not None and (not isinstance(declaration, str) or len(declaration) > 16 * 1024):
+                raise VectorError("CRS definition exceeds 16 KiB budget or is not text", "vector_budget_exceeded")
+            if not declaration or declaration.lower() == "undefined":
+                declaration = f"{organization}:{code}" if organization and organization.upper() not in ("NONE", "UNDEFINED") and type(code) is int and code > 0 else None
+                is_wkt = False
+        data["crs"] = _crs(declaration, "gpkg_spatial_ref_sys joined by internal srs_id", data["warnings"], wkt=is_wkt)
+        data["crs"]["internal_srs_id"] = srs_id
+        data["warnings"].append("GeoPackage srs_id is an internal identifier, not necessarily an EPSG code.")
+        geometries = conn.execute("SELECT substr(column_name,1,513),substr(geometry_type_name,1,129),srs_id,z,m FROM gpkg_geometry_columns WHERE table_name=? LIMIT 2", (layer,)).fetchall()
+        if len(geometries) != 1:
+            raise VectorError("feature layer must declare one geometry column in gpkg_geometry_columns")
+        geometry_column, declared_type, geometry_srs, z, m = geometries[0]
+        if geometry_srs != srs_id:
+            raise VectorError("CRS mismatch between gpkg_contents and gpkg_geometry_columns")
+        data["declared_geometry"] = {"type": declared_type, "z": z, "m": m, "column": geometry_column}
+        if not isinstance(geometry_column, str) or len(geometry_column) > 512 or not isinstance(declared_type, str) or len(declared_type) > 128:
+            raise VectorError("invalid or oversized geometry column metadata")
+        schema_entry = conn.execute("SELECT type,substr(sql,1,64) FROM sqlite_schema WHERE name=?", (layer,)).fetchone()
+        if not schema_entry or schema_entry[0] != "table" or (schema_entry[1] or "").lstrip().upper().startswith("CREATE VIRTUAL"):
+            raise VectorError("only ordinary GeoPackage feature tables are inspected; views/virtual tables require explicit processing")
+        columns = conn.execute('SELECT cid,substr(name,1,513),substr(type,1,129),"notnull",NULL,pk FROM pragma_table_info(?) LIMIT ?', (layer, _FIELDS + 2)).fetchall()
+        if any(len(c[1]) > 512 or len(c[2]) > 128 for c in columns):
+            raise VectorError("oversized field name/type in schema", "vector_budget_exceeded")
+        if len(columns) > _FIELDS + 1:
+            raise VectorError("GeoPackage schema exceeds field budget", "vector_budget_exceeded")
+        if geometry_column not in [c[1] for c in columns]:
+            raise VectorError("declared geometry column is missing from table")
+        fields = [{"name": c[1], "type": c[2], "nullable": not bool(c[3]), "primary_key": bool(c[5]), "source": "declared SQLite schema"} for c in columns if c[1] != geometry_column]
+        chosen = _select_fields(fields, opts, data)
+        if opts["view"] == "metadata":
+            data["total_features"] = {"value": None, "exact": False, "source": "not counted in metadata view"}
+            return
+        geo = _quote(geometry_column)
+        # CASE and substr bound values BEFORE Python materialization, including the extra lookahead row.
+        projections = [f"length({geo})", f"CASE WHEN length({geo})<= {_FEATURE_BYTES} THEN {geo} END"]
+        for column in chosen:
+            q = _quote(column)
+            projections.extend([f"typeof({q})", f"length({q})", f"CASE WHEN typeof({q})='blob' THEN length({q}) WHEN typeof({q})='text' THEN substr({q},1,{_CELL_CHARS + 1}) ELSE {q} END"])
+        cursor = conn.execute(f"SELECT {','.join(projections)} FROM {_quote(layer)} LIMIT ?", (opts["limit"] + 1,))
+        seen, more, sample_bytes = 0, False, 0
+        vertex_budget = [_VERTICES]
+        for i, record in enumerate(cursor):
+            seen += 1
+            if i == opts["limit"]:
+                more = True
+                break
+            length, blob, *values = record
+            if length is not None and length > _FEATURE_BYTES:
+                raise VectorError("GeoPackage geometry exceeds 1 MiB per-feature budget", "vector_budget_exceeded")
+            sample_bytes += length or 0
+            if sample_bytes > _JSON_BYTES:
+                raise VectorError("GeoPackage sampled geometry exceeds 8 MiB cumulative budget; lower vector.limit", "vector_budget_exceeded")
+            attributes = {}
+            for j, key in enumerate(chosen):
+                dtype, original_length, value = values[j*3:j*3+3]
+                if dtype == "blob":
+                    attributes[key] = {"binary_bytes": value, "display": "binary attribute not decoded"}
+                elif dtype == "text" and original_length > _CELL_CHARS:
+                    attributes[key] = {"text_preview": value[:_CELL_CHARS], "truncated": True, "characters": original_length}
+                else:
+                    attributes[key] = _cell(value)
+            data["sample"].append({"sample_index": i, "attributes": attributes})
+            summary = data["geometry_sample"]
+            try:
+                _merge(summary, _gpkg_geometry(blob, srs_id, vertex_budget[0], vertex_budget))
+            except (VectorError, ImportError):
+                raise
+            except Exception as exc:
+                summary["features_checked"] += 1
+                summary["invalid_geometries"] += 1
+                if summary["invalid_geometries"] <= 3:
+                    data["warnings"].append(f"Sample feature {i}: {type(exc).__name__}: {str(exc)[:200]}; geometry excluded from sampled bounds.")
+        data["total_features"] = {"value": seen if not more else None, "exact": not more, "lower_bound": seen, "source": "bounded table row scan, no full COUNT(*)"}
+        data["warnings"].append("GeoPackage geometry parsing uses Shapely; topology and M ordinates are not validated. SQL samples are not random or spatially representative.")
+
+
+def _report(path, data, cap, error=None):
+    titles = {".shp": "Shapefile Vector", ".geojson": "GeoJSON Vector", ".gpkg": "GeoPackage Dataset"}
+    lines = [f"{titles.get(path.suffix.lower(), 'Vector')}: {path.name}",
+             "Read-only inspection: source CRS/coordinates retained; no reprojection, geometry repair or area calculation."]
+    if error:
+        lines.insert(0, f"Error: {error}")
+    labels = {"layers": "Available Layers", "selected_layer": "Selected Layer", "crs": "Source CRS", "bounds": "Bounding Box (source XY units)",
+              "declared_geometry": "Declared Geometry Type", "total_features": "Total Features (accuracy/source)",
+              "encoding": "DBF Encoding", "geometry_sample": "Sample Geometry Summary", "fields": "Fields (types and source)", "sample_fields": "Sampled Fields"}
+    for key, label in labels.items():
+        if key in data:
+            lines.append(f"{label}: {json.dumps(data[key], ensure_ascii=False, allow_nan=False)}")
+    lines.extend(f"Warning: {warning}" for warning in data["warnings"])
+    lines.append("Attribute Preview (bounded sample; missing property differs from null; cell previews may be truncated):")
+    lines.extend(json.dumps(row, ensure_ascii=False, allow_nan=False) for row in data["sample"])
+    report = "\n".join(lines)
+    if len(report) > cap:
+        marker = "\n[Vector output truncated; select fewer vector.fields/features or inspect metadata.]"
+        report = report[:max(0, cap-len(marker))] + marker[:cap]
+        data["report_truncated"] = True
+    return report
+
+
+def inspect_vector(path: Path | str, *, options: dict | None = None, limit: int = 10,
+                   max_output_chars: int = 50_000,
+                   check_path: Callable[[Path], str | None] | None = None) -> VectorInspection:
+    """Inspect supported local vector datasets with bounded samples and provenance.
+
+    GeoJSON: <=8 MiB strict JSON; SHP: <=32 MiB companion dataset; GPKG:
+    bounded SQL time/steps and <=1 MiB sampled geometry. <=500 features and
+    <=20,000 vertices per sample. Budgets fail explicitly, never imply full scans.
+    The optional path checker applies to the source and every discovered sidecar.
+    """
+    p = Path(path)
+    data = {"format": p.suffix.lower(), "warnings": [], "sample": [], "geometry_sample": _sample_summary()}
+    cap = 50_000
+    try:
+        if type(max_output_chars) is not int or max_output_chars < 1:
+            raise VectorError("max_output_chars must be positive", "invalid_vector_options")
+        cap = min(max_output_chars, 50_000)
+        opts = _options(options, limit)
+        if check_path:
+            denied = check_path(p)
+            if denied:
+                raise VectorError(str(denied), "path_denied")
+        if not p.is_file():
+            raise VectorError(f"not a regular file: {p}", "file_not_found")
+        readers = {".shp": _shapefile, ".geojson": _geojson, ".gpkg": _gpkg}
+        reader = readers.get(p.suffix.lower())
+        if reader is None:
+            raise VectorError("supported inspection formats are SHP, GeoPackage and GeoJSON; use a dedicated driver for other formats", "unsupported_vector_format")
+        reader(p, opts, data, check_path)
+        return VectorInspection(_report(p, data, cap), data)
+    except VectorError as exc:
+        return VectorInspection(_report(p, data, cap, str(exc)), data, exc.code)
+    except UnicodeError as exc:
+        message = f"strict text decoding failed ({type(exc).__name__}); for SHP supply a valid CPG or vector.encoding; GeoJSON/PRJ require UTF-8. No replacement decoding used."
+        return VectorInspection(_report(p, data, cap, message), data, "vector_encoding_error")
+    except ImportError as exc:
+        return VectorInspection(_report(p, data, cap, f"missing GIS dependency {exc.name}; install pyshp, pyproj and shapely as needed"), data, "missing_vector_dependency")
+    except (ValueError, OSError, sqlite3.Error, struct.error, RecursionError) as exc:
+        code = "vector_budget_exceeded" if isinstance(exc, sqlite3.OperationalError) and "interrupted" in str(exc).lower() else "vector_read_error"
+        return VectorInspection(_report(p, data, cap, f"{type(exc).__name__}: {str(exc)[:500]}"), data, code)
+    except Exception as exc:
+        # Third-party format exceptions (e.g. pyshp.ShapefileException) are not
+        # all ValueError subclasses. Retain diagnostics rather than crashing Read.
+        return VectorInspection(_report(p, data, cap, f"{type(exc).__name__}: {str(exc)[:500]}"), data, "vector_read_error")

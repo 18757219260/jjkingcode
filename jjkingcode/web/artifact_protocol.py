@@ -17,11 +17,10 @@ def _publication_path(value: str) -> str:
     from jjkingcode.common.media import MediaError
     from .run_requests import relative_path
     if PureWindowsPath(value).drive:
-        raise ValueError('请使用当前任务内的相对文件路径')
-    try:
-        return relative_path(value)
-    except MediaError as exc:
-        raise ValueError(exc.message) from exc
+        raise MediaError('请使用当前任务内的相对文件路径', code="workspace_path_denied", status=403)
+    if value.startswith("./"):
+        value = value[2:]
+    return relative_path(value)
 
 
 class PublicationItem(PublicModel):

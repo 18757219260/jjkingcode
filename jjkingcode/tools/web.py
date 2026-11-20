@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
@@ -343,6 +345,19 @@ async def _stream_identity_bytes_async(
         return None, True, {}, "utf-8", "Error: web request exceeded its elapsed-time budget."
 
 
+_ASYNC_DISPATCH_POOL: ThreadPoolExecutor | None = None
+_ASYNC_DISPATCH_LOCK = threading.Lock()
+
+
+def _get_async_dispatch_pool() -> ThreadPoolExecutor:
+    global _ASYNC_DISPATCH_POOL
+    if _ASYNC_DISPATCH_POOL is None:
+        with _ASYNC_DISPATCH_LOCK:
+            if _ASYNC_DISPATCH_POOL is None:
+                _ASYNC_DISPATCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="webfetch_async")
+    return _ASYNC_DISPATCH_POOL
+
+
 def _stream_bounded_identity_bytes(httpx, url: str, *, params: dict | None,
                                    headers: dict[str, str], max_bytes: int,
                                    deadline: float) -> tuple[bytes | None, bool, dict, str, str | None]:
@@ -364,9 +379,7 @@ def _stream_bounded_identity_bytes(httpx, url: str, *, params: dict | None,
         loop = None
 
     if loop is not None and loop.is_running():
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            return executor.submit(asyncio.run, coro).result()
+        return _get_async_dispatch_pool().submit(asyncio.run, coro).result()
     return asyncio.run(coro)
 
 

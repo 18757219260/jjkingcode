@@ -38,6 +38,7 @@ export function GatewayModels({ sid, provider, onSelect }: {
           className="h-auto w-full justify-start whitespace-normal break-all text-left text-xs"
           onClick={() => onSelect(`${provider}/${m.id}`)}>
           {m.id} · 上下文 {m.context_window ?? '未知'} · 输出 {m.max_output_tokens ?? '未知'}
+          {m.image_input === true ? (m.with_tools === true ? ' · 识图+工具' : ' · 仅识图') : m.image_input === false ? ' · 纯文本' : ''}
         </Button>)}
       </div>
     </>}

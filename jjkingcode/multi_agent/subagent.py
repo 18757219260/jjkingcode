@@ -65,19 +65,6 @@ _BUILTIN_AGENTS: Dict[str, AgentDefinition] = {
         tools=["Read", "Glob", "Grep"],
         source="built-in",
     ),
-    "researcher": AgentDefinition(
-        name="researcher",
-        description="Research agent for exploring codebases and answering questions.",
-        system_prompt=(
-            "You are a research assistant focused on understanding codebases.\n"
-            "- Read and analyze code thoroughly before answering\n"
-            "- Provide factual, evidence-based answers\n"
-            "- Cite specific file paths and line numbers\n"
-            "- Be concise and focused\n"
-        ),
-        tools=["Read", "Glob", "Grep", "WebFetch", "WebSearch"],
-        source="built-in",
-    ),
     "tester": AgentDefinition(
         name="tester",
         description="Testing agent that writes and runs tests.",

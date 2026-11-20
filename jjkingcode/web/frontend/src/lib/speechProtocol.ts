@@ -1,6 +1,117 @@
 import Ajv2020 from 'ajv/dist/2020';
 import schema from '@/generated/speech-event.schema.json';
 import type { SpeechEvent } from '@/generated/protocol';
+import { apiRequest } from './api';
+
+export const SPEECH_SETTING = 'speech_backend';
+export const speechModes = {
+  recording: { setting: 'speech_recording_backend', label: '录音转写后端' },
+  live: { setting: 'speech_live_backend', label: '实时语音后端' },
+} as const;
+export type SpeechMode = keyof typeof speechModes;
+
+export type CredentialFieldMeta = {
+  name: string;
+  label: string;
+  secret: boolean;
+  required: boolean;
+  placeholder?: string;
+  default?: string;
+  configured: boolean;
+};
+
+export type SpeechBackend = {
+  id: string;
+  label: string;
+  cloud: boolean;
+  configured: boolean;
+  sdk_available: boolean;
+  ready: boolean;
+  supports_live?: boolean;
+  supports_file?: boolean;
+  supports_partial?: boolean;
+  hotword_mode?: 'prompt' | 'vocabulary' | 'keywords' | 'none';
+  hotword_limit?: number;
+  reused_llm_key?: boolean;
+  reuse_llm_enabled?: boolean;
+  llm_key_available?: boolean;
+  reuse_llm_provider?: string | null;
+  target_endpoint?: string;
+  target_fingerprint?: string;
+  cloud_consent_granted?: boolean;
+  verified?: boolean;
+  credential_fields?: CredentialFieldMeta[];
+};
+
+export type HotwordPackMeta = { id: string; label: string; count: number };
+export type HotwordState = {
+  packs: HotwordPackMeta[];
+  selected_packs: string[];
+  custom_terms: string[];
+  custom_count: number;
+  send_custom_to_cloud: boolean;
+  effective_count: number;
+};
+
+export type SpeechCapabilities = {
+  selected?: string | null;
+  backends?: SpeechBackend[];
+  hotwords?: HotwordState;
+  recording?: { selected: string | null; backends: SpeechBackend[] };
+  live?: { selected: string | null; backends: SpeechBackend[] };
+};
+
+export function speechCapabilitiesPath(sid: string) {
+  return `/api/speech/capabilities?session_id=${encodeURIComponent(sid)}`;
+}
+
+export async function readySpeechBackend(sid: string, mode: SpeechMode): Promise<SpeechBackend> {
+  const caps = await apiRequest<SpeechCapabilities>(speechCapabilitiesPath(sid));
+  const modeInfo = caps[mode];
+  if (modeInfo && (modeInfo.backends?.length || modeInfo.selected !== undefined)) {
+    const backend = modeInfo.backends.find((item) => item.id === modeInfo.selected);
+    if (backend) {
+      if (!backend.ready) throw new Error(`${backend.label}未就绪，请检查连接配置或本地依赖。`);
+      return backend;
+    }
+    if (mode === 'recording' && caps.selected) {
+      const liveSelected = caps.backends?.find((item) => item.id === caps.selected);
+      if (liveSelected && liveSelected.supports_file === false) {
+        throw new Error(`${liveSelected.label}仅支持实时麦克风，不支持录音文件转写；可改用本地 Whisper 转写。`);
+      }
+    }
+    throw new Error(`请先在设置中选择${speechModes[mode].label}。`);
+  }
+  const unified = caps.backends?.find((item) => item.id === caps.selected);
+  if (!unified) throw new Error('请先在设置中选择语音引擎。');
+  if (!unified.ready) throw new Error(`${unified.label}未就绪，请检查连接配置或本地依赖。`);
+  return unified;
+}
+
+export async function saveSpeechCredentials(
+  sid: string,
+  backendId: string,
+  credentials: Record<string, string>,
+  activate = true,
+  confirmCloudTarget = false,
+): Promise<SpeechCapabilities> {
+  return apiRequest<SpeechCapabilities>(`/api/speech/credentials/${encodeURIComponent(backendId)}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      session_id: sid,
+      credentials,
+      activate,
+      confirm_cloud_target: confirmCloudTarget,
+    }),
+  });
+}
+
+export async function deleteSpeechCredentials(sid: string, backendId: string): Promise<SpeechCapabilities> {
+  return apiRequest<SpeechCapabilities>(
+    `/api/speech/credentials/${encodeURIComponent(backendId)}?session_id=${encodeURIComponent(sid)}`,
+    { method: 'DELETE' },
+  );
+}
 
 const validate = new Ajv2020({ strict: true }).compile<SpeechEvent>(schema);
 

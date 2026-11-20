@@ -186,7 +186,7 @@ register_tool(ToolDef(
         "description": (
             "Spawn a sub-agent to handle a task autonomously. The sub-agent runs in a "
             "separate thread with its own conversation history. Supports specialized agent "
-            "types (coder, reviewer, researcher, tester, or custom from .jjkingcode/agents/), "
+            "types (coder, reviewer, tester, or custom from .jjkingcode/agents/), "
             "isolated git worktrees for parallel work, and background execution.\n\n"
             "When using isolation='worktree', the agent gets its own git branch and "
             "working copy — ideal for parallel coding tasks that shouldn't interfere."
@@ -202,7 +202,7 @@ register_tool(ToolDef(
                     "type": "string",
                     "description": (
                         "Specialized agent type: 'general-purpose', 'coder', 'reviewer', "
-                        "'researcher', 'tester', or any custom type. "
+                        "'tester', or any custom type. "
                         "Use ListAgentTypes to see all available types."
                     ),
                 },

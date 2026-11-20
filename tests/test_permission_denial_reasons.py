@@ -1,7 +1,6 @@
 """Permission causes remain distinct without executing a denied operation."""
 from __future__ import annotations
 
-import threading
 from types import SimpleNamespace
 
 import pytest
@@ -24,7 +23,7 @@ def test_native_denial_reason_is_returned_without_running_tool(tmp_path, monkeyp
         name="PermissionReasonProbe", schema={"name": "PermissionReasonProbe", "description": "permission regression",
             "input_schema": {"type": "object", "properties": {}, "additionalProperties": False}},
         func=lambda params, config: effects.append("executed") or "executed",
-        read_only=False, profiles=frozenset({"full"}), cacheable=False))
+        read_only=False, cacheable=False))
     events = []
     config = {"permission_mode": "manual", "tool_profile": "full", "allowed_root": str(tmp_path), "log_level": "off"}
     for event in agent.run_tool_call("PermissionReasonProbe", {}, config):
@@ -39,6 +38,28 @@ def test_native_denial_reason_is_returned_without_running_tool(tmp_path, monkeyp
     assert effects == []
 
 
+@pytest.fixture
+def owned_permission_session(tmp_path, monkeypatch):
+    from jjkingcode.web import db
+    monkeypatch.setenv("JJKINGCODE_WEB_DB", str(tmp_path / "web.db"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(db, "_engine", None)
+    monkeypatch.setattr(db, "_SessionLocal", None)
+    monkeypatch.setattr(registry, "_registry", dict(registry._registry))
+    db.init_db(tmp_path / "web.db")
+    with db.session_scope() as store:
+        store.add(db.User(id=1, username="owner", password_hash="test-only"))
+    session = api.ChatSession({"model": "test", "log_level": "off"}, user_id=1)
+    session._active_run = session._workspace.begin(1, session.session_id, "test", kind="agent")
+    session._busy.set()
+    yield session
+    session._busy.clear()
+    runtime.release_session_ctx(session.session_id)
+    db._engine.dispose()
+
+
 @pytest.mark.parametrize("outcome,reason,granted", [
     ("timeout", "timeout", False),
     ("cancelled_before_wait", "cancelled", False),
@@ -47,33 +68,40 @@ def test_native_denial_reason_is_returned_without_running_tool(tmp_path, monkeyp
     ("rejected", "rejected", False),
     ("granted", "", True),
 ])
-def test_web_permission_wait_preserves_actual_cause(monkeypatch, outcome, reason, granted):
-    sid = "permission-cause-" + outcome
-    ctx = runtime.get_session_ctx(sid)
-    cancel = threading.Event()
+def test_web_permission_wait_preserves_actual_cause(monkeypatch, outcome, reason, granted, owned_permission_session):
+    session = owned_permission_session
+    ctx = runtime.get_session_ctx(session.session_id)
+    cancel = session._cancel_event
     emitted = []
+    session._broadcast = emitted.append
     if outcome == "cancelled_before_wait":
         cancel.set()
 
     class ControlledWait:
+        def __init__(self):
+            self.signalled = False
+
+        def is_set(self):
+            return self.signalled
+
+        def set(self):
+            self.signalled = True
+
         def wait(self, timeout):
             assert timeout == 300
             if outcome in {"cancelled_at_wait_boundary", "cancelled_response"}:
                 cancel.set()
-            ctx.web_input_value = "y" if outcome == "granted" else "n"
+            if outcome in {"granted", "rejected"}:
+                assert session.approve_permission(outcome == "granted", ctx.web_input_id,
+                    run_id=session._active_run["id"], match_run_id=True)
             return outcome not in {"timeout", "cancelled_at_wait_boundary"}
 
     monkeypatch.setattr(api, "threading", SimpleNamespace(Event=ControlledWait))
-    session = SimpleNamespace(session_id=sid, _cancel_event=cancel, _active_run={"id": "demo-run"},
-                              _pending_permission=None, _broadcast=emitted.append)
     event = agent.PermissionRequest(description="bounded demo operation")
-    try:
-        api.ChatSession._await_permission(session, event)
-        assert event.granted is granted
-        assert event.denial_reason == reason
-        timeout_notices = [message for message in emitted if message.type == "error"]
-        assert bool(timeout_notices) is (outcome == "timeout")
-        assert session._pending_permission is None
-        assert ctx.web_input_event is None and ctx.web_input_id == "" and ctx.web_input_value == ""
-    finally:
-        runtime.release_session_ctx(sid)
+    api.ChatSession._await_permission(session, event)
+    assert event.granted is granted
+    assert event.denial_reason == reason
+    timeout_notices = [message for message in emitted if message.type == "error"]
+    assert bool(timeout_notices) is (outcome == "timeout")
+    assert session._pending_permission is None
+    assert ctx.web_input_event is None and ctx.web_input_id == "" and ctx.web_input_value == ""

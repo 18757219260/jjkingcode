@@ -32,6 +32,25 @@ AGRI_KEYTERMS: list[str] = [
     "亩", "斤", "公斤", "公分", "方水",
 ]
 
+# ── Remote sensing & GIS keyterms ─────────────────────────────────────────
+RS_GIS_KEYTERMS: list[str] = [
+    "Sentinel-2", "Landsat", "UAV", "NDVI", "EVI", "LAI", "NDWI",
+    "GeoTIFF", "Shapefile", "GeoJSON", "WGS84", "GCJ02", "QGIS",
+    "多光谱", "高光谱", "正射影像", "波段", "配准", "镶嵌", "处方图",
+    "栅格", "矢量", "像元", "反射率", "红边", "无人机", "空间分辨率",
+    "投影", "坐标系", "坡度", "高程", "DEM", "DOM", "植被指数", "反演",
+]
+
+# ── Crop growth model keyterms ────────────────────────────────────────────
+CROP_MODEL_KEYTERMS: list[str] = [
+    "WOFOST", "PCSE", "DSSAT", "APSIM", "ORYZA", "RiceGrow", "CERES",
+    "TSUM1", "TSUM2", "TDWI", "SPAN", "SLATB", "Sobol", "Morris", "Optuna",
+    "敏感性分析", "参数率定", "同化", "干物质", "叶面积指数", "有效积温",
+    "生物量", "产量模拟", "蒸散量", "光能利用率", "收获指数", "水分胁迫",
+    "氮素胁迫", "生育期模拟", "气象驱动", "土壤参数", "生育阶段", "DVS",
+    "TAGP", "TWSO",
+]
+
 # ── Global coding keyterms ────────────────────────────────────────────────
 # Terms that speech engines consistently mishear during coding dictation.
 # Exclude anything trivially recognised (e.g. "file", "code") — only add
@@ -83,6 +102,13 @@ GLOBAL_KEYTERMS: list[str] = [
 ]
 
 MAX_KEYTERMS = 50
+
+KEYTERM_PACKS: dict[str, dict] = {
+    "agri": {"label": "农事", "terms": AGRI_KEYTERMS},
+    "rs_gis": {"label": "遥感与 GIS", "terms": RS_GIS_KEYTERMS},
+    "crop_model": {"label": "作物模型", "terms": CROP_MODEL_KEYTERMS},
+    "coding": {"label": "编程开发", "terms": GLOBAL_KEYTERMS},
+}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────
@@ -261,3 +287,83 @@ def get_voice_keyterms(
                 terms.extend(split_identifier(path.stem))
 
     return _unique_keyterms(terms)
+
+
+def sanitize_keyterms(terms, *, max_terms: int = 200, max_len: int = 40) -> list[str]:
+    """Normalize custom or pack keyterms (strips OpenAI forbidden chars < > \\r \\n)."""
+    if max_terms <= 0:
+        return []
+    if isinstance(terms, str):
+        raw_items = terms.splitlines()
+    elif isinstance(terms, (list, tuple, set)):
+        raw_items = terms
+    else:
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in raw_items:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        cleaned = cleaned.replace("<", "").replace(">", "").replace("\r", "").replace("\n", "").strip()
+        if not cleaned:
+            continue
+        if len(cleaned) > max_len:
+            cleaned = cleaned[:max_len].strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        result.append(cleaned)
+        if len(result) >= max_terms:
+            break
+    return result
+
+
+def keyterm_packs_meta() -> list[dict]:
+    """Public metadata for built-in hotword packs."""
+    return [
+        {"id": pack_id, "label": info["label"], "count": len(info["terms"])}
+        for pack_id, info in KEYTERM_PACKS.items()
+    ]
+
+
+def resolve_speech_keyterms(
+    config: dict | None = None,
+    *,
+    cloud: bool = False,
+    limit: int = MAX_KEYTERMS,
+    active_skill: str | None = None,
+) -> list[str]:
+    """Resolve effective speech hotwords with strict cloud privacy boundary.
+
+    Priority:
+      1. User custom glossary (included on cloud ONLY when explicitly opted in)
+      2. Active skill matched pack (e.g. agri-structed -> agri)
+      3. User-selected built-in domain packs (defaults to ['agri'] when unset)
+    """
+    if limit <= 0:
+        return []
+    cfg = config or {}
+    collected: list[str] = []
+
+    allow_custom = (not cloud) or (cfg.get("speech_send_custom_keyterms_to_cloud") is True)
+    if allow_custom:
+        collected.extend(sanitize_keyterms(cfg.get("speech_custom_keyterms") or [], max_terms=200))
+
+    raw_packs = cfg.get("speech_keyterm_packs")
+    if raw_packs is None:
+        selected_packs = ["agri"]
+    elif isinstance(raw_packs, (list, tuple)):
+        selected_packs = [p for p in raw_packs if isinstance(p, str) and p in KEYTERM_PACKS]
+    else:
+        selected_packs = ["agri"]
+
+    if active_skill == "agri-structed" and "agri" not in selected_packs:
+        selected_packs = ["agri", *selected_packs]
+
+    for pack_id in selected_packs:
+        collected.extend(KEYTERM_PACKS[pack_id]["terms"])
+
+    return sanitize_keyterms(collected, max_terms=limit)

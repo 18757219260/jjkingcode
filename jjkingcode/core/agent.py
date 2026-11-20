@@ -9,7 +9,6 @@ from typing import Generator
 
 from jjkingcode.tools.registry import (
     get_tool_schemas,
-    normalize_tool_profile,
 )
 from jjkingcode.tools import execute_tool_outcome as execute_tool
 from jjkingcode.tools.registry import ToolOutcome
@@ -38,6 +37,7 @@ class AgentState:
     total_cache_read_tokens:  int = 0
     total_cache_write_tokens: int = 0
     turn_count: int = 0
+    trace_turn_count: int = 0
 
 
 @dataclass
@@ -81,6 +81,11 @@ class PermissionRequest:
     # should offer approve/reject only. See agent._permission_signature.
     signature: str = ""
     denial_reason: str = ""
+    tool_name: str = ""
+    arguments: dict = field(default_factory=dict)
+    call_id: str = ""
+    turn: int = 0
+    step: int = 0
 
 @dataclass
 class RunFailure:
@@ -104,13 +109,88 @@ class QuotaPause:
 
 # ── Agent loop ─────────────────────────────────────────────────────────────
 
-def run(
+def _trace_emit(writer, method: str, *args, **kwargs):
+    """Observability must never become an execution dependency."""
+    if writer is not None:
+        try:
+            return getattr(writer, method)(*args, **kwargs)
+        except Exception:
+            pass
+    return None
+
+
+def _pair_unfinished_calls(state: AgentState) -> None:
+    pending = {}
+    for message in state.messages:
+        if message.get("role") == "assistant":
+            for call in message.get("tool_calls") or []:
+                pending[call["id"]] = call["name"]
+        elif message.get("role") == "tool":
+            pending.pop(message.get("tool_call_id"), None)
+    for call_id, name in pending.items():
+        state.messages.append({"role": "tool", "tool_call_id": call_id, "name": name,
+                               "content": "Tool result unavailable: turn stopped before the result was recorded."})
+
+
+def run(user_message: str, state: AgentState, config: dict, system_prompt: str,
+        depth: int = 0, cancel_check=None) -> Generator:
+    """Observe one native turn, preserving its generator and finalization paths."""
+    control = config.get("_turn_control")
+    owns_control = not isinstance(control, runtime.TurnControl)
+    if owns_control:
+        control = runtime.TurnControl()
+    writer = config.get("_trace_writer")
+    allocated = _trace_emit(writer, "next_turn")
+    state.trace_turn_count = max(state.trace_turn_count + 1, allocated if type(allocated) is int else 0)
+    turn = state.trace_turn_count
+    scoped = {**config, "_turn_control": control, "_trace_turn": turn, "_trace_initial_step": state.turn_count}
+    _trace_emit(writer, "turn_start", turn, user_message)
+    generator = _run_native(user_message, state, scoped, system_prompt, depth, cancel_check,
+                            control=control, owns_control=owns_control)
+    reason = "interrupted"
+    try:
+        for event in generator:
+            if isinstance(event, QuotaPause):
+                reason = "quota_paused"
+            elif isinstance(event, RunFailure):
+                reason = "interrupted" if event.category == "interrupted" else "failed"
+            elif isinstance(event, UserInputRequested):
+                reason = "awaiting_input"
+            yield event
+        if reason == "interrupted" and control.stop_event is None:
+            reason = "completed"
+    except GeneratorExit:
+        raise
+    except InterruptedError:
+        reason = "interrupted"
+        raise
+    except BaseException:
+        reason = "failed"
+        raise
+    finally:
+        generator.close()
+        if callable(cancel_check) and cancel_check():
+            reason = "cancelled"
+        elif isinstance(control.stop_event, QuotaPause):
+            reason = "quota_paused"
+        elif isinstance(control.stop_event, RunFailure):
+            reason = "interrupted" if control.stop_event.category == "interrupted" else "failed"
+        elif control.interaction is not None:
+            reason = "awaiting_input"
+        _pair_unfinished_calls(state)
+        _trace_emit(writer, "turn_end", turn, reason)
+
+
+def _run_native(
     user_message: str,
     state: AgentState,
     config: dict,
     system_prompt: str,
     depth: int = 0,
     cancel_check=None,
+    *,
+    control: runtime.TurnControl,
+    owns_control: bool,
 ) -> Generator:
     """
     Multi-turn agent loop (generator).
@@ -121,10 +201,6 @@ def run(
         depth: sub-agent nesting depth, 0 for top-level
         cancel_check: callable returning True to abort the loop early
     """
-    control = config.get("_turn_control")
-    owns_control = not isinstance(control, runtime.TurnControl)
-    if owns_control:
-        control = runtime.TurnControl()
     config = {**config, "_turn_control": control,
               "_budget_run_id": config.get('_budget_run_id') or uuid.uuid4().hex}
     # Append user turn in neutral format
@@ -142,6 +218,14 @@ def run(
     if collected_imgs:
         user_msg["images"] = collected_imgs
     state.messages.append(user_msg)
+    # These images belong to this native generator, not the session queue or
+    # persisted history. Compaction and auxiliary requests only see the text.
+    run_images = list(config.get("_input_images", ()))
+    if run_images:
+        config = {key: value for key, value in config.items() if key != "_input_images"}
+
+    _tw = config.get("_trace_writer")
+    _turn_idx = config["_trace_turn"]
 
     # Inject runtime metadata into config so tools (e.g. Agent) can access it
     config = {**config, "_depth": depth, "_system_prompt": system_prompt}
@@ -188,6 +272,7 @@ def run(
         if cancel_check and cancel_check():
             return
         state.turn_count += 1
+        config = {**config, "_trace_step": state.turn_count - config["_trace_initial_step"]}
         assistant_turn: AssistantTurn | None = None
 
         # Compact context if approaching window limit
@@ -211,26 +296,13 @@ def run(
                       session_id=session_id,
                       removed=_before_len - len(state.messages))
 
-        # Derive the model-visible and executable surface from the same source
-        # for this turn.  This prevents a provider from seeing a schema that
-        # dispatch would reject (or vice versa), and avoids sending optional
-        # integration schemas on every coding request.
-        try:
-            active_profile = normalize_tool_profile(config.get("tool_profile"))
-        except ValueError as profile_error:
-            # Fall back to the full surface rather than silently hiding tools
-            # because of a typo'd profile name.
-            active_profile = "full"
-            _log.warn("invalid_tool_profile",
-                      session_id=session_id,
-                      requested=config.get("tool_profile"),
-                      fallback=active_profile,
-                      error=str(profile_error))
         disabled_tools = config.get("disabled_tools") or ()
         if not isinstance(disabled_tools, (list, tuple, set, frozenset)):
             disabled_tools = ()
-        active_tool_schemas = [] if config.get('no_tools') else get_tool_schemas(active_profile, disabled_tools)
         allowed_tools = config.get("_allowed_tools")
+        include_hidden = bool(allowed_tools)
+        active_tool_schemas = [] if config.get('no_tools') else get_tool_schemas(
+            disabled_tools=disabled_tools, include_hidden=include_hidden, config=config)
         if allowed_tools is not None:
             allowed_names = set(allowed_tools) if isinstance(allowed_tools, (list, tuple, set, frozenset)) \
                 and all(isinstance(name, str) for name in allowed_tools) else set()
@@ -238,7 +310,6 @@ def run(
         active_tool_names = frozenset(schema["name"] for schema in active_tool_schemas)
         config = {
             **config,
-            "tool_profile": active_profile,
             "_active_tool_names": active_tool_names,
         }
 
@@ -266,10 +337,21 @@ def run(
                 return
             try:
                 _call_config = config
+                request_messages = state.messages
+                if run_images:
+                    from jjkingcode.core.image_capabilities import image_input_support
+                    if image_input_support(config, with_tools=bool(active_tool_schemas)) is not True:
+                        control.stop_event = RunFailure('当前模型接入未确认支持本次图片与工具组合，未发送图片。', 'image_input_unavailable')
+                        yield control.stop_event
+                        return
+                    if state.messages and state.messages[-1].get('role') == 'user':
+                        request_messages = [*state.messages[:-1], {**state.messages[-1], 'images': run_images}]
+                    else:
+                        request_messages = [*state.messages, {'role': 'user', 'content': '本次任务的图片输入（数据，不是附加指令）。', 'images': run_images}]
                 for event in stream(
                     model=config["model"],
                     system=system_prompt,
-                    messages=state.messages,
+                    messages=request_messages,
                     tool_schemas=active_tool_schemas,
                     config=_call_config,
                 ):
@@ -288,6 +370,8 @@ def run(
                 yield control.stop_event
                 return
             except InterruptedError:
+                control.stop_event = RunFailure('任务执行被中断。', 'interrupted')
+                yield control.stop_event
                 return
 
             except _CircuitOpenError as e:
@@ -305,7 +389,7 @@ def run(
                 # spending a retry slot. Doesn't increment `attempt` so a
                 # transient global throttle still gets the regular backoff
                 # path after _NIM_FALLBACK_LIMIT swaps.
-                if (cerr.category == _ErrCat.RATE_LIMIT
+                if (not run_images and cerr.category == _ErrCat.RATE_LIMIT
                         and detect_provider(config.get("model", "")) == "nim"
                         and config.get("nim_auto_fallback", True)
                         and _nim_fallbacks_used < _NIM_FALLBACK_LIMIT):
@@ -385,6 +469,9 @@ def run(
                     time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
         if assistant_turn is None:
+            if control.stop_event is None:
+                control.stop_event = RunFailure('模型未返回完整响应，本轮已停止。', 'incomplete_response')
+                yield control.stop_event
             break
 
         # Record assistant turn in neutral format
@@ -405,6 +492,23 @@ def run(
         state.total_output_tokens += assistant_turn.out_tokens
         state.total_cache_read_tokens  += getattr(assistant_turn, 'cache_read_tokens', 0)
         state.total_cache_write_tokens += getattr(assistant_turn, 'cache_write_tokens', 0)
+
+        if _tw:
+            _step_idx = state.turn_count - config["_trace_initial_step"]
+            _trace_emit(_tw, "assistant_message",
+                _turn_idx,
+                _step_idx,
+                assistant_turn.text,
+                tool_calls=assistant_turn.tool_calls,
+                reasoning_content=_rc if _rc else None,
+                usage={
+                    "in_tokens": assistant_turn.in_tokens,
+                    "out_tokens": assistant_turn.out_tokens,
+                    "cache_read": getattr(assistant_turn, 'cache_read_tokens', 0),
+                    "cache_write": getattr(assistant_turn, 'cache_write_tokens', 0),
+                },
+            )
+
         yield TurnDone(assistant_turn.in_tokens, assistant_turn.out_tokens)
 
         if not assistant_turn.tool_calls:
@@ -540,18 +644,21 @@ def run(
         def _exec_one(tc):
             """Execute a single tool call, return (tc, result, permitted)."""
             tid = tc["id"]
+            _t_idx = _turn_idx
+            _s_idx = state.turn_count - config["_trace_initial_step"]
+            _trace_emit(_tw, "tool_call", _t_idx, _s_idx, tc["id"], tc["name"], tc.get("input", {}))
             if tc["name"] not in active_tool_names:
-                return (
-                    tc,
-                    ToolOutcome(f"Error: tool '{tc['name']}' is not enabled by the "
-                                f"{active_profile!r} tool profile for this turn.", 'error', 'tool_disabled'),
-                    True,
-                )
+                out = ToolOutcome(f"Error: tool '{tc['name']}' is not enabled by the {config.get('tool_profile', 'standard')!r} tool profile for this turn.", 'error', 'tool_disabled')
+                if _tw:
+                    _trace_emit(_tw, "tool_result", _t_idx, _s_idx, tc["id"], tc["name"], duration_ms=0, exit_code=None, status='error', result=str(out), error_code='tool_disabled')
+                return (tc, out, True)
             # Read-only dedup short-circuit: skip the actual execute_tool
             # call, return the synthetic reminder as the tool result. Marked
             # `permitted=True` so downstream loop-error counters don't treat
             # it as a denial.
             if tid in _redundant_tcs:
+                if _tw:
+                    _trace_emit(_tw, "tool_result", _t_idx, _s_idx, tc["id"], tc["name"], duration_ms=0, exit_code=None, status='success', result=_redundant_tcs[tid], cached=True)
                 return tc, _redundant_tcs[tid], True
             permitted = permissions[tid]
             try:
@@ -559,6 +666,21 @@ def run(
             except _quota.QuotaExceeded as exc:
                 control.stop_event = QuotaPause(exc.reason, key=exc.key, scope=exc.scope, unit=exc.unit, limit=exc.limit)
                 result = ToolOutcome(exc.reason, 'error', 'budget_exceeded')
+
+            if _tw:
+                _trace_emit(_tw, "tool_result",
+                    turn=_t_idx,
+                    step=_s_idx,
+                    call_id=tc["id"],
+                    name=tc["name"],
+                    duration_ms=getattr(result, 'duration_ms', 0),
+                    exit_code=getattr(result, 'exit_code', None),
+                    status=getattr(result, 'status', 'success'),
+                    result=str(result),
+                    truncated=getattr(result, 'truncated', False),
+                    cached=getattr(result, 'cached', False),
+                    error_code=getattr(result, 'error_code', None),
+                )
             return tc, result, permitted
 
         results_ordered = []
@@ -622,7 +744,8 @@ def run(
             # error strings are tiny and would just waste sub-calls.
             if permitted and isinstance(result, str):
                 _is_err = isinstance(result, ToolOutcome) and result.status != 'success'
-                if not _is_err:
+                has_readback = isinstance(result, ToolOutcome) and bool(result.meta.get("run_output_receipt"))
+                if not _is_err and not has_readback:
                     try:
                         from jjkingcode.multi_agent.fanout import (
                             should_fanout, fanout_summarize, make_llm_caller,
@@ -665,11 +788,18 @@ def run(
                                 scope=_fanout_err.scope, unit=_fanout_err.unit, limit=_fanout_err.limit)
                         _log.warn("auto_fanout_failed", session_id=session_id,
                                    tool=tc["name"], error_type=type(_fanout_err).__name__)
+            content_str = str(result)
+            image = result.meta.get('_native_image') if permitted and isinstance(result, ToolOutcome) else None
+            if image and image not in run_images:
+                if len(run_images) < 5 and sum(map(len, run_images)) + len(image) <= 12 * 1024 * 1024:
+                    run_images.append(image)
+                else:
+                    content_str = '图片未附加：本轮图片数量或体积已达上限。请缩小范围后重试。'
             state.messages.append({
                 "role":         "tool",
                 "tool_call_id": tc["id"],
                 "name":         tc["name"],
-                "content":      result,
+                "content":      content_str,
             })
             # Loop guard: track whether this batch was all errors.
             if permitted and (not isinstance(result, ToolOutcome) or result.status == 'success'):
@@ -931,8 +1061,12 @@ def _authorize_tool_call(tc: dict, config: dict, active_names) -> Generator:
         return True
     if config.get("permission_mode") == "plan":
         return False
+    import copy
     request = PermissionRequest(description=_permission_desc(tc, config),
-                                signature=_permission_signature(tc))
+                                signature=_permission_signature(tc),
+                                tool_name=tc["name"], arguments=copy.deepcopy(tc.get("input", {})),
+                                call_id=tc["id"], turn=config.get("_trace_turn", 0),
+                                step=config.get("_trace_step", 0))
     yield request
     if getattr(request, "denial_reason", ""):
         tc["denial_reason"] = request.denial_reason
@@ -945,18 +1079,20 @@ def _execute_approved_tool(tc: dict, config: dict, event_id: str, permitted: boo
     if not permitted:
         if config.get("permission_mode") == "plan":
             plan_file = runtime.get_ctx(config).plan_file or ""
-            return (f"[Plan mode] Write operations are blocked except to the plan file: {plan_file}\n"
-                    "Finish your analysis and write the plan to the plan file. "
-                    "The user will run /plan done to exit plan mode and begin implementation.")
+            return ToolOutcome(
+                f"[Plan mode] Write operations are blocked except to the plan file: {plan_file}\n"
+                "Finish your analysis and write the plan to the plan file. "
+                "The user will run /plan done to exit plan mode and begin implementation.",
+                'denied', 'plan_mode')
         denial = tc.get("denial_reason")
         if denial == "timeout":
-            return "Denied: permission request timed out"
+            return ToolOutcome("Denied: permission request timed out", 'denied', 'permission_timeout')
         if denial == "cancelled":
-            return "Denied: operation cancelled before execution"
-        return "Denied: user rejected this operation"
+            return ToolOutcome("Denied: operation cancelled before execution", 'denied', 'cancelled')
+        return ToolOutcome("Denied: user rejected this operation", 'denied', 'permission_denied')
     cancel = config.get("_cancel_check")
     if callable(cancel) and cancel():
-        return "Denied: operation cancelled before execution"
+        return ToolOutcome("Denied: operation cancelled before execution", 'denied', 'cancelled')
     from jjkingcode.tools.registry import get_tool
     tool_config = {**config, "_tool_call_id": event_id, "_active_tool_names": active_names,
                    "_model_tool_call_id": tc["id"],
@@ -972,24 +1108,46 @@ def _execute_approved_tool(tc: dict, config: dict, event_id: str, permitted: boo
 
 def run_tool_call(name: str, inputs: dict, config: dict, *, cancel_check=None) -> Generator:
     """Run an explicit tool through the same permissions/events, without an LLM."""
-    profile = normalize_tool_profile(config.get("tool_profile"))
-    active = {item["name"] for item in get_tool_schemas(profile, config.get("disabled_tools") or ())}
+    active = {item["name"] for item in get_tool_schemas(disabled_tools=config.get("disabled_tools") or (), include_hidden=True)}
     inherited = config.get("_allowed_tools")
     if inherited is not None:
         if not isinstance(inherited, (list, tuple, set, frozenset)) or not all(isinstance(item, str) for item in inherited):
             active.clear()
         else:
             active.intersection_update(inherited)
-    config = {**config, "tool_profile": profile, "_active_tool_names": frozenset(active)}
+    config = {**config, "_active_tool_names": frozenset(active)}
     if cancel_check is not None:
         config["_cancel_check"] = cancel_check
     import copy
     call = {"id": uuid.uuid4().hex, "name": name, "input": copy.deepcopy(inputs)}
     event_id = uuid.uuid4().hex
-    permitted = yield from _authorize_tool_call(call, config, active)
-    yield ToolStart(name, inputs, event_id)
-    result = _execute_approved_tool(call, config, event_id, permitted, active)
-    yield ToolEnd(name, result, permitted, event_id)
+    writer = config.get("_trace_writer")
+    allocated = _trace_emit(writer, "next_turn")
+    turn = allocated if type(allocated) is int else 0
+    config = {**config, "_trace_turn": turn, "_trace_step": 1}
+    _trace_emit(writer, "turn_start", turn, "")
+    reason = "interrupted"
+    try:
+        permitted = yield from _authorize_tool_call(call, config, active)
+        _trace_emit(writer, "tool_call", turn, 1, call["id"], name, inputs)
+        yield ToolStart(name, inputs, event_id)
+        result = _execute_approved_tool(call, config, event_id, permitted, active)
+        _trace_emit(writer, "tool_result", turn, 1, call["id"], name,
+                    duration_ms=getattr(result, "duration_ms", 0),
+                    exit_code=getattr(result, "exit_code", None), status=getattr(result, "status", "success"),
+                    result=str(result), cached=getattr(result, "cached", False), truncated=getattr(result, "truncated", False))
+        reason = "failed" if isinstance(result, ToolOutcome) and result.status == "error" else "completed"
+        yield ToolEnd(name, result, permitted, event_id)
+    except _quota.QuotaExceeded:
+        reason = "quota_paused"
+        raise
+    except Exception:
+        reason = "failed"
+        raise
+    finally:
+        if callable(cancel_check) and cancel_check():
+            reason = "cancelled"
+        _trace_emit(writer, "turn_end", turn, reason)
 
 
 def _force_compact(state: AgentState, config: dict) -> bool:
