@@ -4,7 +4,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
+import sys
+import tarfile
 from unittest.mock import patch
+import zipfile
 
 import pytest
 
@@ -74,3 +79,55 @@ def test_distribution_refuses_incomplete_or_unsafe_prebuilt_workbench(tmp_path, 
     (dist / 'build-info.json').write_text(json.dumps(metadata))
     with pytest.raises(RuntimeError):
         build_guard()
+
+
+def test_distribution_keeps_frontend_sources_out_of_wheel_but_in_sdist(tmp_path):
+    source = tmp_path / 'source'
+    output = tmp_path / 'packages'
+    source.mkdir()
+    output.mkdir()
+    for name in ('setup.py', 'pyproject.toml', 'MANIFEST.in'):
+        shutil.copyfile(ROOT / name, source / name)
+    (source / 'README.md').write_text('# Package fixture\n', encoding='utf-8')
+    dist, _ = built(source)
+    wheel_resources = {
+        'jjkingcode/__init__.py', 'jjkingcode/web/__init__.py',
+        'jjkingcode/prompts/default.md', 'jjkingcode/agent_templates/example.md',
+        'jjkingcode/web/README.md', 'jjkingcode/web/MIGRATION.md',
+        'jjkingcode/web/favicon.ico', 'jjkingcode/web/static/favicon.png',
+        'jjkingcode/web/static/vendor/leaflet-1.9.4/LICENSE.txt',
+    }
+    frontend_sources = {
+        'jjkingcode/web/frontend/buildInfo.ts', 'jjkingcode/web/frontend/package-lock.json',
+        'jjkingcode/web/frontend/src/components/Input.tsx',
+    }
+    forbidden = 'jjkingcode/web/frontend/node_modules/dependency/fixture.json'
+    for name in wheel_resources | frontend_sources | {forbidden}:
+        target = source / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('', encoding='utf-8')
+
+    # Exercise setuptools itself: manifest matching differs for source and binary distributions.
+    def build(kind):
+        result = subprocess.run(
+            [sys.executable, '-I', '-c', 'import sys; from setuptools import build_meta; '
+             'getattr(build_meta, "build_" + sys.argv[1])(sys.argv[2])', kind, str(output)],
+            cwd=source, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+
+    build('wheel')
+    wheel, = output.glob('*.whl')
+    with zipfile.ZipFile(wheel) as archive:
+        wheel_members = set(archive.namelist())
+    assert not {name for name in wheel_members if name.startswith('jjkingcode/web/frontend/')}
+
+    build('sdist')
+    sdist, = output.glob('*.tar.gz')
+    with tarfile.open(sdist, 'r:gz') as archive:
+        source_members = {member.name.split('/', 1)[1] for member in archive if member.isfile()}
+    assert frontend_sources <= source_members
+    assert forbidden not in source_members
+    expected_runtime = wheel_resources | {file.relative_to(source).as_posix() for file in dist.rglob('*') if file.is_file()}
+    assert expected_runtime <= wheel_members
+    assert expected_runtime <= source_members
