@@ -53,14 +53,14 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
       context = { sid, identity, navigation: state.navigationVersion };
       const target = await readySpeechBackend(sid, 'live');
       if (!matches(context)) return;
-      if (target.cloud && target.cloud_consent_granted !== true) {
-        setConsent({
-          ...context,
-          backend: target.id,
-          label: target.label,
-          endpoint: target.target_endpoint,
-          fingerprint: target.target_fingerprint,
-        });
+      if (target.cloud) {
+        if (!target.target_fingerprint) throw new Error('无法核对云端语音目标，请检查语音设置。');
+        if (target.cloud_consent_granted === true) {
+          await useVoiceInputStore.getState().start(context.sid, before(), target.id, target.target_fingerprint);
+        } else {
+          setConsent({ ...context, backend: target.id, label: target.label,
+            endpoint: target.target_endpoint, fingerprint: target.target_fingerprint });
+        }
       } else {
         await useVoiceInputStore.getState().start(context.sid, before(), target.id);
       }
@@ -69,19 +69,24 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
     } finally { setChecking(false); }
   };
 
+  const listening = voice.phase === 'listening';
+  const stopping = voice.phase === 'stopping';
+  const canStop = listening || voice.buffering;
+  const label = listening ? '停止实时语音' : voice.buffering ? '停止收音'
+    : stopping ? '正在结束实时语音' : checking ? '正在准备实时语音' : active ? '取消语音连接' : '实时语音输入';
+
   return <>
     <Button
       id="voice-input-btn" type="button" size="icon-lg" className="h-12 w-12 shrink-0"
-      variant={voice.phase === 'listening' ? 'destructive' : active ? 'secondary' : 'outline'} aria-pressed={active}
-      aria-label={voice.phase === 'listening' ? '停止实时语音' : '实时语音输入'}
-      title={voice.phase === 'listening' ? '停止实时语音' : voice.phase === 'stopping' ? '正在结束识别…' : active ? '取消语音连接' : '实时语音输入'}
-      disabled={recording || checking || voice.phase === 'stopping'}
+      variant={listening ? 'destructive' : active ? 'secondary' : 'outline'} aria-pressed={active}
+      aria-label={label} title={label}
+      disabled={recording || checking || stopping}
       onClick={() => {
-        if (voice.phase === 'listening') void voice.stop().catch(() => {});
+        if (canStop) void voice.stop().catch(() => {});
         else if (active) voice.cancel();
         else void checkVoice();
       }}>
-      {voice.phase === 'listening' ? <Square className="size-5 fill-current" /> : voice.phase === 'stopping' ? <RefreshCw className="size-5 animate-spin" /> : <Mic className="size-5" />}
+      {canStop ? <Square className="size-5 fill-current" /> : checking || active ? <RefreshCw className="size-5 animate-spin" /> : <Mic className="size-5" />}
     </Button>
     <AlertDialog open={shown !== null} onOpenChange={(open) => { if (!open) setConsent(null); }}>
       <AlertDialogContent>
@@ -94,16 +99,20 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
         </AlertDialogHeader>
         <AlertDialogFooter><AlertDialogCancel>取消</AlertDialogCancel>
           <AlertDialogAction onClick={() => {
-            if (shown && matches(shown)) {
-              if (shown.fingerprint) {
-                void useConfigStore
-                  .getState()
-                  .updateConfig(shown.sid, 'speech_cloud_consent_target', shown.fingerprint)
-                  .catch(() => {});
-              }
-              void useVoiceInputStore.getState().start(shown.sid, before(), shown.backend).catch(report);
-            }
             setConsent(null);
+            if (!shown?.fingerprint || !matches(shown)) return;
+            const fingerprint = shown.fingerprint;
+            setChecking(true);
+            void (async () => {
+              try {
+                await useConfigStore.getState().updateConfig(shown.sid, 'speech_cloud_consent_target', fingerprint);
+                if (matches(shown)) await useVoiceInputStore.getState().start(shown.sid, before(), shown.backend, fingerprint);
+              } catch (cause) {
+                if (matches(shown)) report(cause);
+              } finally {
+                setChecking(false);
+              }
+            })();
           }}>同意并开始</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

@@ -91,7 +91,7 @@ describe('media consent UI parity', () => {
     expect(screen.getByRole('button', { name: '录音转写' }).hasAttribute('disabled')).toBe(false);
     expect(useMediaStore.getState().sessions.s.attachments).toHaveLength(1);
   });
-  it('offers local Whisper fallback when active live speech engine does not support files', async () => {
+  it('offers the configured local adapter explicitly when the active cloud adapter has no file capability', async () => {
     const info = seed('audio');
     vi.mocked(fetch).mockImplementation(async (_url, options) => {
       if (options?.method === 'POST') {
@@ -102,14 +102,17 @@ describe('media consent UI parity', () => {
         json: async () => ({
           selected: 'gemini_live',
           backends: [{ id: 'gemini_live', label: 'Google Gemini Live', cloud: true, ready: true, supports_file: false }],
-          recording: { selected: null, backends: [] },
+          recording: { selected: null, backends: [{ id: 'fixture_local', label: '本地测试引擎', cloud: false, ready: true, supports_file: true }] },
         }),
       } as Response;
     });
     render(<MediaPanel />);
     fireEvent.click(screen.getByRole('button', { name: '录音转写' }));
-    const fallback = await screen.findByRole('button', { name: '用本地 Whisper 转写' });
+    const fallback = await screen.findByRole('button', { name: '用本地转写' });
+    expect(vi.mocked(fetch).mock.calls.every(([, options]) => options?.method !== 'POST')).toBe(true);
     fireEvent.click(fallback);
     await waitFor(() => expect(screen.getByLabelText('fixture.wav校对文本')).toHaveProperty('value', '本地转写结果'));
+    const post = vi.mocked(fetch).mock.calls.find(([, options]) => options?.method === 'POST');
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ cloud_consent: false, backend: 'fixture_local' });
   });
 });

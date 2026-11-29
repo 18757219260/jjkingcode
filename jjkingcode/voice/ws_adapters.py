@@ -17,6 +17,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
+import re
 import struct
 import threading
 import time
@@ -69,10 +70,12 @@ def _normalize_credentials(credentials: dict | str | None) -> dict[str, str]:
 # ── 1. DashScope Inference WS ─────────────────────────────────────────────
 
 def build_dashscope_url(workspace_id: str = "") -> str:
-    ws = workspace_id.strip()
-    if ws:
-        return f"wss://{ws}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference"
-    return "wss://dashscope.aliyuncs.com/api-ws/v1/inference"
+    workspace = workspace_id.strip()
+    # Only one DNS label may vary. The scheme, host suffix and path are fixed.
+    if workspace and not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", workspace):
+        raise ValueError("DashScope Workspace ID 必须是长度不超过 63 的单个 DNS 标签。")
+    host = f"{workspace.lower()}.cn-beijing.maas.aliyuncs.com" if workspace else "dashscope.aliyuncs.com"
+    return f"wss://{host}/api-ws/v1/inference"
 
 
 def build_dashscope_headers(credentials: dict[str, str]) -> dict[str, str]:
@@ -832,8 +835,17 @@ async def _run_ws_session(
         emit({"type": "error", "code": "not_supported"})
         return
 
+    connect = ws_client.connect
+    if backend_id == "dashscope":
+        class DashScopeConnect(ws_client.connect):
+            def process_redirect(self, exc: Exception) -> Exception:
+                # Refuse redirects before a second handshake can reuse the Key.
+                return exc
+
+        connect = DashScopeConnect
+
     terminal_sent = False
-    async with ws_client.connect(url, additional_headers=headers or None, open_timeout=10) as ws:
+    async with connect(url, additional_headers=headers or None, open_timeout=10) as ws:
         credentials.clear()
         headers.clear()
         if backend_id == "dashscope":

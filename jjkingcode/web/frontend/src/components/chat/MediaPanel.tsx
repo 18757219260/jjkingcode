@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { apiRequest } from '@/lib/api';
-import { readySpeechBackend } from '@/lib/speechProtocol';
+import { readySpeechBackend, RecordingUnavailable } from '@/lib/speechProtocol';
 import type { SpeechBackend } from '@/lib/speechProtocol';
 import { useMediaStore, EMPTY_MEDIA, referenceReady } from '@/store/useMediaStore';
 import type { AttachmentInfo, TextSnapshot } from '@/store/useMediaStore';
@@ -26,7 +26,7 @@ function AttachmentCard({ info, sid }: { info: AttachmentInfo; sid: string }) {
   const [consent, setConsent] = useState<'transcribe' | 'extract' | null>(null);
   const [visionTarget, setVisionTarget] = useState<string | null>(null);
   const [recordingTarget, setRecordingTarget] = useState<SpeechBackend | null>(null);
-  const [liveOnlyHint, setLiveOnlyHint] = useState(false);
+  const [localRecording, setLocalRecording] = useState<SpeechBackend>();
   const [checkingSpeech, setCheckingSpeech] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const audio = info.content_type.startsWith('audio/') || info.content_type.startsWith('video/');
@@ -55,7 +55,7 @@ function AttachmentCard({ info, sid }: { info: AttachmentInfo; sid: string }) {
     };
     setCheckingSpeech(true);
     setError(null);
-    setLiveOnlyHint(false);
+    setLocalRecording(undefined);
     try {
       const target = await readySpeechBackend(sid, 'recording');
       if (!stillCurrent()) return;
@@ -66,7 +66,7 @@ function AttachmentCard({ info, sid }: { info: AttachmentInfo; sid: string }) {
     } catch (cause) {
       if (stillCurrent()) {
         const msg = cause instanceof Error ? cause.message : '读取录音转写设置失败。';
-        setLiveOnlyHint(msg.includes('不支持录音文件转写'));
+        setLocalRecording(cause instanceof RecordingUnavailable ? cause.local : undefined);
         setError(msg);
       }
     } finally { setCheckingSpeech(false); }
@@ -98,7 +98,7 @@ function AttachmentCard({ info, sid }: { info: AttachmentInfo; sid: string }) {
     <div className="flex flex-wrap gap-2">
       <Button size="sm" variant="outline" asChild><a href={`/api/attachments/${encodeURIComponent(info.id)}`} target="_blank" rel="noopener noreferrer">打开原附件</a></Button>
       {audio && <Button size="sm" variant="outline" disabled={busy || checkingSpeech} onClick={() => { void requestTranscription(); }}>录音转写</Button>}
-      {audio && liveOnlyHint && <Button size="sm" variant="secondary" disabled={busy || checkingSpeech} onClick={() => { setLiveOnlyHint(false); process('transcribe', false, 'whisper_local'); }}>用本地 Whisper 转写</Button>}
+      {audio && localRecording && <Button size="sm" variant="secondary" disabled={busy || checkingSpeech} onClick={() => { setLocalRecording(undefined); process('transcribe', false, localRecording.id); }}>用本地转写</Button>}
       {(image || document) && <Button size="sm" variant="outline" disabled={busy} onClick={() => process('extract', false)}>{image ? '本地 OCR（仅文字）' : '本地提取文字'}</Button>}
       {image && <Button size="sm" variant="outline" disabled={busy} onClick={() => { void confirmVision(); }}>备用模型识图</Button>}
       <Button size="sm" variant="ghost" onClick={() => useMediaStore.getState().openEditor(sid, info.id)}>{editor?.open ? '收起校对' : audio ? '手工记录或校对转写' : '手工整理或校对文字'}</Button>

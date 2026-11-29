@@ -1105,16 +1105,7 @@ function SettingsForm({ sid }: { sid: string }) {
           <p className="text-xs text-muted-foreground">当前模型能看图时直接使用；否则可选择备用模型。目录候选不代表已确认看图能力。密钥在对应供应商连接中管理，外发时仍需确认目标。</p>
         </details>
         <details className="space-y-3 rounded-xl border bg-card p-4">
-          <summary className="flex cursor-pointer items-center justify-between text-sm font-semibold">
-            <span>语音识别设置</span>
-            <span className="text-xs font-normal text-muted-foreground">
-              {config.speech_backend && config.speech_backend !== 'whisper_local'
-                ? config.speech_backend === 'none'
-                  ? '当前：已关闭'
-                  : `当前：${config.speech_backend}`
-                : '当前：本地 Whisper（默认）'}
-            </span>
-          </summary>
+          <summary className="cursor-pointer text-sm font-semibold">语音识别设置</summary>
           <SpeechSettings sid={sid} watch={JSON.stringify(config)} saving={saving} update={update} />
           {credentials.filter(([provider]) => provider === 'dashscope').map(([, label, key]) => (
             <MediaCredentialForm key={key} label={label} onSave={(val) => useConfigStore.getState().updateConfig(sid, key, val)} />

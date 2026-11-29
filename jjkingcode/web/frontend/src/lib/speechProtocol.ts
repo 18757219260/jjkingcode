@@ -27,6 +27,7 @@ export type SpeechBackend = {
   configured: boolean;
   sdk_available: boolean;
   ready: boolean;
+  reason?: string | null;
   supports_live?: boolean;
   supports_file?: boolean;
   supports_partial?: boolean;
@@ -65,26 +66,37 @@ export function speechCapabilitiesPath(sid: string) {
   return `/api/speech/capabilities?session_id=${encodeURIComponent(sid)}`;
 }
 
+export function localRecordingFallback(caps: SpeechCapabilities): SpeechBackend | undefined {
+  const active = caps.backends?.find((item) => item.id === caps.selected);
+  if (!active?.cloud || active.supports_file !== false) return undefined;
+  return caps.recording?.backends.find((item) => !item.cloud && item.supports_file && item.ready);
+}
+
+export class RecordingUnavailable extends Error {
+  constructor(message: string, readonly local?: SpeechBackend) { super(message); }
+}
+
 export async function readySpeechBackend(sid: string, mode: SpeechMode): Promise<SpeechBackend> {
   const caps = await apiRequest<SpeechCapabilities>(speechCapabilitiesPath(sid));
   const modeInfo = caps[mode];
   if (modeInfo && (modeInfo.backends?.length || modeInfo.selected !== undefined)) {
     const backend = modeInfo.backends.find((item) => item.id === modeInfo.selected);
     if (backend) {
-      if (!backend.ready) throw new Error(`${backend.label}未就绪，请检查连接配置或本地依赖。`);
+      if (!backend.ready) throw new Error(backend.reason || `${backend.label}未就绪，请检查连接配置或本地依赖。`);
       return backend;
     }
     if (mode === 'recording' && caps.selected) {
       const liveSelected = caps.backends?.find((item) => item.id === caps.selected);
       if (liveSelected && liveSelected.supports_file === false) {
-        throw new Error(`${liveSelected.label}仅支持实时麦克风，不支持录音文件转写；可改用本地 Whisper 转写。`);
+        const local = localRecordingFallback(caps);
+        throw new RecordingUnavailable(`${liveSelected.label}仅支持实时麦克风，不支持录音文件转写。`, local);
       }
     }
     throw new Error(`请先在设置中选择${speechModes[mode].label}。`);
   }
   const unified = caps.backends?.find((item) => item.id === caps.selected);
   if (!unified) throw new Error('请先在设置中选择语音引擎。');
-  if (!unified.ready) throw new Error(`${unified.label}未就绪，请检查连接配置或本地依赖。`);
+  if (!unified.ready) throw new Error(unified.reason || `${unified.label}未就绪，请检查连接配置或本地依赖。`);
   return unified;
 }
 
@@ -94,6 +106,7 @@ export async function saveSpeechCredentials(
   credentials: Record<string, string>,
   activate = true,
   confirmCloudTarget = false,
+  targetFingerprint?: string,
 ): Promise<SpeechCapabilities> {
   return apiRequest<SpeechCapabilities>(`/api/speech/credentials/${encodeURIComponent(backendId)}`, {
     method: 'PUT',
@@ -102,6 +115,7 @@ export async function saveSpeechCredentials(
       credentials,
       activate,
       confirm_cloud_target: confirmCloudTarget,
+      target_fingerprint: targetFingerprint,
     }),
   });
 }

@@ -181,16 +181,16 @@ describe('settings parity', () => {
           selected: 'volcengine',
           backends: [
             {
-              id: 'whisper_local', label: '本地 Whisper', cloud: false, configured: true,
+              id: 'xasr_local', label: '本地 X-ASR', cloud: false, configured: true,
               sdk_available: true, ready: true, supports_live: true, supports_file: true,
-              hotword_mode: 'prompt', credential_fields: [],
+              hotword_mode: 'none', credential_fields: [],
             },
             {
               id: 'volcengine', label: '火山引擎 / 豆包语音 v3', cloud: true, configured: false,
               sdk_available: true, ready: false, supports_live: true, supports_file: false,
               hotword_mode: 'vocabulary', verified: false,
               target_endpoint: 'openspeech.bytedance.com/api/v3/sauc/bigmodel_async',
-              target_fingerprint: 'volcengine|openspeech.bytedance.com/api/v3/sauc/bigmodel_async',
+              target_fingerprint: `volcengine|${'c'.repeat(64)}`,
               cloud_consent_granted: false,
               reuse_llm_provider: 'qwen', reuse_llm_enabled: false, llm_key_available: true,
               credential_fields: [
@@ -220,10 +220,10 @@ describe('settings parity', () => {
     render(<SettingsDialog />);
     fireEvent.click(await screen.findByText('语音识别设置'));
     const engineSelect = await screen.findByLabelText('语音引擎');
-    fireEvent.change(engineSelect, { target: { value: 'whisper_local' } });
+    fireEvent.change(engineSelect, { target: { value: 'xasr_local' } });
     await waitFor(() => {
       const patches = vi.mocked(fetch).mock.calls.filter(([, o]) => o?.method === 'PATCH');
-      expect(patches.map(([, o]) => JSON.parse(String(o?.body)).config)).toContainEqual({ speech_backend: 'whisper_local' });
+      expect(patches.map(([, o]) => JSON.parse(String(o?.body)).config)).toContainEqual({ speech_backend: 'xasr_local' });
     });
 
     fireEvent.click(screen.getByLabelText('复用 qwen 聊天密钥'));
@@ -236,6 +236,9 @@ describe('settings parity', () => {
 
     fireEvent.change(screen.getByLabelText(/App Key/), { target: { value: 'app-123' } });
     fireEvent.change(screen.getByLabelText(/Access Key/), { target: { value: 'tok-456' } });
+    const confirmCloud = screen.getByLabelText('保存时确认当前云端语音外发目标');
+    expect(confirmCloud.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(confirmCloud);
     fireEvent.click(screen.getByRole('button', { name: '保存并启用' }));
     await waitFor(() => {
       const puts = vi.mocked(fetch).mock.calls.filter(([, o]) => o?.method === 'PUT');
@@ -245,6 +248,7 @@ describe('settings parity', () => {
         credentials: { app_id: 'app-123', access_key: 'tok-456' },
         activate: true,
         confirm_cloud_target: true,
+        target_fingerprint: `volcengine|${'c'.repeat(64)}`,
       });
     });
 

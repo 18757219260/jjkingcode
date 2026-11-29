@@ -15,9 +15,9 @@ SECOND = "停止后的最终文字。"
 
 def offline_speech_worker(secret, audio, events, overflow):
     # Only this synthetic provider is replaced; process/IPC/transport remain real.
-    key = secret.recv()
+    local = secret.recv()
     secret.close()
-    assert key == "offline-acceptance-only-key"
+    assert local == ({}, [])
     events.put({"type": "ready"})
     frames, size, nonzero = 0, 0, False
     probe = Path.home() / "speech-probe.json"
@@ -46,11 +46,20 @@ def offline_speech_worker(secret, audio, events, overflow):
         save_probe(False)
 
 
-def configure_offline_speech(home):
+def configure_offline_speech(_home):
+    from dataclasses import replace
+    from jjkingcode.voice.asr_backends import BACKENDS, LOCAL_BACKEND_ID
     from jjkingcode.voice.streaming_asr import StreamingRecognizer
-    from jjkingcode.web.routers import speech
-    speech.StreamingRecognizer = lambda: StreamingRecognizer(target=offline_speech_worker)
-    speech._has_sdk = lambda: True
+
+    class OfflineLocalAdapter(StreamingRecognizer):
+        def start(self, credentials, *, keyterms=None):
+            super().start((credentials, keyterms))
+
+    BACKENDS[LOCAL_BACKEND_ID] = replace(
+        BACKENDS[LOCAL_BACKEND_ID],
+        probe=lambda _: {"configured": True, "sdk": True, "available": True},
+        live_factory=lambda: OfflineLocalAdapter(target=offline_speech_worker),
+    )
 
 
 def speech_checks(page, output, home, checks, frames):
@@ -58,19 +67,13 @@ def speech_checks(page, output, home, checks, frames):
     page.locator('#prompt-input').fill('前待替换后')
     initial_mic = page.evaluate('window.__micCalls')
 
-    page.get_by_role('button', name='连接设置', exact=True).first.click()
-    settings = page.get_by_role('dialog', name='连接与执行设置')
-    settings.get_by_text('媒体识别独立密钥', exact=True).click()
-    key = settings.get_by_label('阿里云DashScope语音识别密钥', exact=True)
-    key.fill('offline-acceptance-only-key')
-    with page.expect_response(lambda response: response.request.method == 'PATCH' and '/api/config' in response.url):
-        key.locator('xpath=ancestor::form[1]').get_by_role('button', name='保存', exact=True).click()
-    settings.get_by_role('button', name='Close', exact=True).click()
     capabilities = request(page, f'/api/speech/capabilities?session_id={sid}')['data']
     assert capabilities['configured'] and capabilities['audio_saved'] is False
     assert capabilities['connection_verified'] is False
-    assert 'offline-acceptance-only-key' not in json.dumps(capabilities)
-    checks.append('speech_capability_safe_and_not_claiming_verified_cloud')
+    local = [item for item in capabilities['backends'] if not item['cloud']]
+    assert len(local) == 1 and local[0]['id'] == capabilities['selected']
+    assert local[0]['hotword_mode'] == 'none' and not local[0]['credential_fields']
+    checks.append('speech_capability_safe_and_local_only_by_default')
 
     def begin(text):
         field = page.locator('#prompt-input')
@@ -84,7 +87,7 @@ def speech_checks(page, output, home, checks, frames):
     field = begin('前待替换后')
     expect(field).to_have_value('前' + FIRST + '后')
     assert page.evaluate('window.__micCalls') == initial_mic + 1
-    assert page.locator('#media-record-btn').is_disabled()
+    assert page.locator('#media-record-btn').count() == 0
     page.screenshot(path=str(output / '01-live-speech-listening.png'), full_page=True)
     page.get_by_role('button', name='停止实时语音', exact=True).click()
     page.get_by_role('button', name='实时语音输入', exact=True).wait_for()
@@ -94,7 +97,7 @@ def speech_checks(page, output, home, checks, frames):
     assert probe['even_pcm'] and probe['nonzero']
     assert request(page, f'/api/runs?session_id={sid}')['data']['runs'] == []
     checks.extend(['real_browser_worklet_pcm_and_spawned_worker', 'live_partial_final_selection_replacement',
-                   'live_stop_flush_includes_last_final_without_auto_send', 'shared_microphone_exclusion'])
+                   'live_stop_flush_includes_last_final_without_auto_send', 'single_microphone_entry'])
     page.get_by_role('button', name='撤销本次语音填入', exact=True).click()
     expect(field).to_have_value('前待替换后')
     checks.append('live_undo_restores_pre_capture_draft')
@@ -135,7 +138,8 @@ def speech_checks(page, output, home, checks, frames):
     page.wait_for_timeout(250)
     expect(page.locator('#prompt-input')).to_have_value('前' + FIRST + '后')
     checks.append('session_switch_cancels_capture_and_rejects_late_results')
-    assert any(frame.get('type') == 'start' and frame.get('cloud_consent') is True for frame in frames)
+    starts = [frame for frame in frames if frame.get('type') == 'start']
+    assert starts and all(frame.get('cloud_consent') is False and frame.get('backend') == local[0]['id'] for frame in starts)
     assert any(frame.get('type') == 'stop' and frame.get('speech_id') for frame in frames)
-    assert all('offline-acceptance-only-key' not in json.dumps(frame) for frame in frames)
-    checks.append('speech_ws_consent_and_identity_without_client_secrets')
+    assert all('api_key' not in frame and 'target_fingerprint' not in frame for frame in starts)
+    checks.append('local_ws_without_cloud_credentials_or_consent')

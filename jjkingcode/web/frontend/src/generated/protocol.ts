@@ -192,13 +192,13 @@ export type SpeechCancel = { "type": "cancel"; "speech_id": string };
 
 export type SpeechEnd = { "type": "end"; "session_id": string; "speech_id": string; "reason": "stopped" | "cancelled" | "completed" | "failed" };
 
-export type SpeechError = { "type": "error"; "session_id": string; "speech_id": string; "code": "not_configured" | "not_supported" | "quota_exceeded" | "invalid_audio" | "invalid_message" | "provider_error" | "backpressure" | "timeout" | "authentication_expired" | "session_unavailable" | "service_unavailable"; "message": string };
+export type SpeechError = { "type": "error"; "session_id": string; "speech_id": string; "code": "not_configured" | "target_confirmation_required" | "not_supported" | "quota_exceeded" | "invalid_audio" | "invalid_message" | "provider_error" | "backpressure" | "timeout" | "authentication_expired" | "session_unavailable" | "service_unavailable"; "message": string };
 
 export type SpeechReady = { "type": "ready"; "version": 1; "session_id": string; "speech_id": string; "max_seconds": number; "sample_rate": 16000 };
 
 export type SpeechResult = { "type": "result"; "session_id": string; "speech_id": string; "segment_id": number; "text": string; "final": boolean };
 
-export type SpeechStart = { "type": "start"; "version"?: 1; "session_id": string; "request_key": string; "csrf_token": string; "backend": string; "cloud_consent"?: boolean; "sample_rate"?: 16000; "channels"?: 1; "format"?: "pcm_s16le" };
+export type SpeechStart = { "type": "start"; "version"?: 1; "session_id": string; "request_key": string; "csrf_token": string; "backend": string; "cloud_consent"?: boolean; "target_fingerprint"?: (string | null); "sample_rate"?: 16000; "channels"?: 1; "format"?: "pcm_s16le" };
 
 export type SpeechStop = { "type": "stop"; "speech_id": string };
 

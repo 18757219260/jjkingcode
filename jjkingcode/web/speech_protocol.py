@@ -8,6 +8,9 @@ from pydantic import Field, TypeAdapter, model_validator
 from .protocol import Identifier, PublicModel, RequestKey
 
 
+SpeechTargetFingerprint = Annotated[str, Field(max_length=130, pattern=r"^[a-z0-9_]+\|[0-9a-f]{64}$")]
+
+
 class SpeechStart(PublicModel):
     type: Literal["start"]
     version: Literal[1] = 1
@@ -16,6 +19,7 @@ class SpeechStart(PublicModel):
     csrf_token: str = Field(min_length=16, max_length=256)
     backend: Identifier
     cloud_consent: bool = False
+    target_fingerprint: SpeechTargetFingerprint | None = None
     sample_rate: Literal[16000] = 16000
     channels: Literal[1] = 1
     format: Literal["pcm_s16le"] = "pcm_s16le"
@@ -25,8 +29,8 @@ class SpeechStart(PublicModel):
     def explicit_consent(cls, value):
         if not isinstance(value, dict) or type(value.get("cloud_consent")) is not bool:
             raise ValueError("explicit boolean cloud consent is required")
-        if value.get("backend") != "whisper_local" and value.get("cloud_consent") is not True:
-            raise ValueError("explicit boolean cloud consent is required")
+        # Whether consent is required depends on the server's selected adapter,
+        # not on a provider name embedded in the transport schema.
         if any(key in value and type(value[key]) is not int for key in ("version", "sample_rate", "channels")):
             raise ValueError("audio format fields must be integers")
         return value
@@ -65,7 +69,7 @@ class SpeechResult(PublicModel):
 
 
 SpeechErrorCode = Literal[
-    "not_configured", "not_supported", "quota_exceeded", "invalid_audio",
+    "not_configured", "target_confirmation_required", "not_supported", "quota_exceeded", "invalid_audio",
     "invalid_message", "provider_error", "backpressure", "timeout",
     "authentication_expired", "session_unavailable", "service_unavailable",
 ]

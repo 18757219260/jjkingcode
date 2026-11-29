@@ -45,6 +45,9 @@ agent-web-gis = [
 agent-web-raster = [
     "rasterio>=1.3.10,<2",
 ]
+agent-web-local-speech = [
+    "sherpa-onnx==1.12.40",
+]
 agent-web-media = [
     "dashscope>=1.27.7",
     "pypdf>=5.0",

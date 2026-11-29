@@ -30,10 +30,14 @@ export function VoiceInputControls({ field }: { field: RefObject<HTMLTextAreaEle
     ? (voice.error.includes('识别失败') ? voice.error : `识别失败：${voice.error}`)
     : null;
 
-  const show = voice.canUndo || !!errorMessage || voice.replacement !== null;
+  const status = voice.phase === 'preparing' ? '正在打开麦克风…'
+    : voice.phase === 'connecting' ? (voice.buffering ? '已开始收音，可以说话。识别引擎启动中…' : '正在连接语音服务…')
+      : voice.phase === 'stopping' ? '正在结束识别…' : null;
+  const show = !!status || voice.canUndo || !!errorMessage || voice.replacement !== null;
   if (!show) return null;
 
   return <div className="space-y-2">
+    {status && <p role="status" className="text-xs text-muted-foreground">{status}</p>}
     {voice.canUndo && <div className="flex flex-wrap items-center gap-2 text-xs">
       <Button type="button" size="sm" variant="ghost" onClick={voice.undo}><Undo2 />撤销本次语音填入</Button>
     </div>}

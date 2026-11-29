@@ -6,6 +6,7 @@ import { emptySession } from '@/store/chatReducer';
 import { useMediaStore } from '@/store/useMediaStore';
 import { useVoiceInputStore } from '@/store/useVoiceInputStore';
 
+const fingerprint = `dashscope|${'a'.repeat(64)}`;
 const originalStart = useVoiceInputStore.getState().start;
 const originalStop = useVoiceInputStore.getState().stop;
 const originalSend = useChatStore.getState().sendPrompt;
@@ -14,7 +15,8 @@ beforeEach(() => {
   useChatStore.setState({ activeSessionId: 's', sessions: { s: { ...emptySession(), draft: '原草稿' } } });
   useMediaStore.getState().reset(); useVoiceInputStore.getState().reset();
   vi.mocked(fetch).mockResolvedValue({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
-    json: async () => ({ live: { selected: 'dashscope', backends: [{ id: 'dashscope', label: '语音服务', cloud: true, ready: true }] } }) } as Response);
+    json: async () => ({ live: { selected: 'dashscope', backends: [{ id: 'dashscope', label: '语音服务', cloud: true, ready: true,
+      target_fingerprint: fingerprint, cloud_consent_granted: false }] } }) } as Response);
 });
 afterEach(() => {
   useVoiceInputStore.setState({ start: originalStart, stop: originalStop });
@@ -39,7 +41,7 @@ describe('real voice controls and composer integration', () => {
     input.setSelectionRange(1, 2);
     fireEvent.click(screen.getByRole('button', { name: '实时语音输入' }));
     fireEvent.click(await screen.findByRole('button', { name: '同意并开始' }));
-    await waitFor(() => expect(start).toHaveBeenCalledWith('s', expect.objectContaining({ value: '原草稿', start: 1, end: 2 }), 'dashscope'));
+    await waitFor(() => expect(start).toHaveBeenCalledWith('s', expect.objectContaining({ value: '原草稿', start: 1, end: 2 }), 'dashscope', fingerprint));
   });
   it('sends the final draft after stop resolves, not the earlier partial snapshot', async () => {
     let resolve!: () => void;
@@ -64,16 +66,29 @@ describe('real voice controls and composer integration', () => {
     expect(send).not.toHaveBeenCalled();
     expect(screen.getByLabelText('输入任务、农事记录或咨询')).toHaveProperty('value', '原草稿');
   });
-  it('starts local Whisper directly without a cloud-consent dialog', async () => {
+  it('shows startup feedback immediately while checking the voice backend', async () => {
+    let respond!: (value: Response) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>((resolve) => { respond = resolve; }));
+    const start = vi.fn(async () => {}); useVoiceInputStore.setState({ start });
+    render(<ChatInputArea />);
+    fireEvent.click(screen.getByRole('button', { name: '实时语音输入' }));
+    expect(screen.getByRole('button', { name: '正在准备实时语音' })).toHaveProperty('disabled', true);
+    expect(screen.queryByRole('button', { name: '停止实时语音' })).toBeNull();
+    expect(start).not.toHaveBeenCalled();
+    await act(async () => respond({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
+      json: async () => ({ selected: 'fixture_local', backends: [{ id: 'fixture_local', label: '本地语音', cloud: false, ready: true }] }) } as Response));
+    expect(start).toHaveBeenCalledOnce();
+  });
+  it('starts local X-ASR directly without a cloud-consent dialog', async () => {
     vi.mocked(fetch).mockResolvedValueOnce({
       ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
-      json: async () => ({ selected: 'whisper_local', backends: [{ id: 'whisper_local', label: '本地 Whisper', cloud: false, ready: true }] }),
+      json: async () => ({ selected: 'xasr_local', backends: [{ id: 'xasr_local', label: '本地 X-ASR', cloud: false, ready: true }] }),
     } as Response);
     const start = vi.fn(async () => {});
     useVoiceInputStore.setState({ start });
     render(<ChatInputArea />);
     fireEvent.click(screen.getByRole('button', { name: '实时语音输入' }));
-    await waitFor(() => expect(start).toHaveBeenCalledWith('s', expect.objectContaining({ value: '原草稿' }), 'whisper_local'));
+    await waitFor(() => expect(start).toHaveBeenCalledWith('s', expect.objectContaining({ value: '原草稿' }), 'xasr_local'));
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
   it('starts directly for pre-confirmed cloud target without re-prompting, and persists consent when confirmed in dialog', async () => {
@@ -89,7 +104,7 @@ describe('real voice controls and composer integration', () => {
             backends: [{
               id: 'dashscope', label: '阿里云 DashScope', cloud: true, ready: true,
               target_endpoint: 'dashscope.aliyuncs.com · qwen-audio',
-              target_fingerprint: 'dashscope|dashscope.aliyuncs.com · qwen-audio',
+              target_fingerprint: fingerprint,
               cloud_consent_granted: true,
             }],
           }),
@@ -99,7 +114,7 @@ describe('real voice controls and composer integration', () => {
     });
     render(<ChatInputArea />);
     fireEvent.click(screen.getByRole('button', { name: '实时语音输入' }));
-    await waitFor(() => expect(start).toHaveBeenCalledWith('s', expect.objectContaining({ value: '原草稿' }), 'dashscope'));
+    await waitFor(() => expect(start).toHaveBeenCalledWith('s', expect.objectContaining({ value: '原草稿' }), 'dashscope', fingerprint));
     expect(screen.queryByRole('alertdialog')).toBeNull();
 
     start.mockClear();
@@ -113,7 +128,7 @@ describe('real voice controls and composer integration', () => {
             backends: [{
               id: 'dashscope', label: '阿里云 DashScope', cloud: true, ready: true,
               target_endpoint: 'dashscope.aliyuncs.com · qwen-audio',
-              target_fingerprint: 'dashscope|dashscope.aliyuncs.com · qwen-audio',
+              target_fingerprint: fingerprint,
               cloud_consent_granted: false,
             }],
           }),
@@ -130,10 +145,18 @@ describe('real voice controls and composer integration', () => {
     await waitFor(() => {
       const patches = vi.mocked(fetch).mock.calls.filter(([, o]) => o?.method === 'PATCH');
       expect(patches.map(([, o]) => JSON.parse(String(o?.body)).config)).toContainEqual({
-        speech_cloud_consent_target: 'dashscope|dashscope.aliyuncs.com · qwen-audio',
+        speech_cloud_consent_target: fingerprint,
       });
     });
-    await waitFor(() => expect(start).toHaveBeenCalledWith('s', expect.any(Object), 'dashscope'));
+    await waitFor(() => expect(start).toHaveBeenCalledWith('s', expect.any(Object), 'dashscope', fingerprint));
+  });
+  it('tells the user when local pickup starts and can stop it before recognition is ready', () => {
+    const stop = vi.fn(async () => {}); useVoiceInputStore.setState({ stop, phase: 'connecting', buffering: true, sessionId: 's' });
+    render(<ChatInputArea />);
+    expect(screen.getByText('已开始收音，可以说话。识别引擎启动中…')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '停止实时语音' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '停止收音' }));
+    expect(stop).toHaveBeenCalledOnce();
   });
   it('indicates live speech owns the microphone and allows stopping it', () => {
     useVoiceInputStore.setState({ phase: 'listening', sessionId: 's' });

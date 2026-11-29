@@ -49,6 +49,7 @@
         "code": {
           "enum": [
             "not_configured",
+            "target_confirmation_required",
             "not_supported",
             "quota_exceeded",
             "invalid_audio",

@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from starlette.websockets import WebSocketDisconnect
 
 from test_fastapi_web import web_app, register, new_session
+from jjkingcode.voice import streaming_asr
 from jjkingcode.voice.asr_backends import BACKENDS
 from jjkingcode.web import api
 from jjkingcode.web.routers import speech
@@ -29,7 +30,8 @@ from jjkingcode.voice.streaming_asr import (
 
 def start_message(client, sid, **changes):
     return {"type": "start", "session_id": sid, "request_key": "offline-speech-12345",
-            "csrf_token": client.cookies["ccsrf"], "backend": "dashscope", "cloud_consent": True, **changes}
+            "csrf_token": client.cookies["ccsrf"], "backend": "dashscope", "cloud_consent": True,
+            "target_fingerprint": BACKENDS["dashscope"].target_info({})[1], **changes}
 
 
 class OfflineWorker:
@@ -74,8 +76,10 @@ def speech_app(web_app, monkeypatch):
                               "available": bool(config.get('dashscope_api_key'))}))
     user, headers = register(client)
     sid = new_session(client, headers)
-    api.get_chat_session(sid, user["id"]).config.update(dashscope_api_key="offline-speech-secret",
-                                                         speech_live_backend="dashscope")
+    api.get_chat_session(sid, user["id"]).config.update(
+        dashscope_api_key="offline-speech-secret", speech_live_backend="dashscope",
+        speech_cloud_consent_target=BACKENDS["dashscope"].target_info({})[1],
+    )
     workers = []
 
     def factory():
@@ -87,7 +91,7 @@ def speech_app(web_app, monkeypatch):
     return client, app, sid, workers, headers
 
 
-@pytest.mark.parametrize("consent", [False, None, "true", 1])
+@pytest.mark.parametrize("consent", [None, "true", 1])
 def test_speech_requires_explicit_boolean_consent(consent):
     with pytest.raises(ValidationError):
         SpeechStart.model_validate({"type": "start", "session_id": "sid", "request_key": "offline-key",
@@ -153,10 +157,47 @@ def test_speech_consent_and_csrf_fail_before_worker(speech_app, changes):
     assert workers == []
 
 
+def test_cloud_speech_requires_saved_consent_and_exact_current_target(speech_app):
+    client, _, sid, workers, headers = speech_app
+    old_target = BACKENDS["dashscope"].target_info({})[1]
+
+    def set_consent(fingerprint):
+        response = client.patch("/api/config", headers=headers, json={
+            "session_id": sid, "config": {"speech_cloud_consent_target": fingerprint},
+        })
+        assert response.status_code == 200, response.text
+
+    def reject(fingerprint):
+        with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
+            connection.send_json(start_message(client, sid, target_fingerprint=fingerprint))
+            assert connection.receive_json()["code"] == "target_confirmation_required"
+        assert workers == []
+
+    reject(None)  # Older client with only a boolean must not start the worker.
+    set_consent("")
+    reject(old_target)  # A displayed target is not itself consent.
+    set_consent(old_target)
+    updated = client.put("/api/speech/credentials/dashscope", headers=headers, json={
+        "session_id": sid, "credentials": {"model": "next-test-model"},
+        "confirm_cloud_target": True, "target_fingerprint": old_target,
+    })
+    assert updated.status_code == 200, updated.text
+    selected = next(b for b in updated.json()["backends"] if b["id"] == "dashscope")
+    new_target = selected["target_fingerprint"]
+    assert new_target != old_target and selected["cloud_consent_granted"] is False
+    reject(new_target)  # Credential save with stale confirmation cannot authorize a new model.
+    set_consent(new_target)
+    reject(old_target)  # A stale tab still cannot start the newly confirmed target.
+    with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
+        connection.send_json(start_message(client, sid, target_fingerprint=new_target))
+        assert connection.receive_json()["type"] == "ready"
+    assert len(workers) == 1 and workers[0].closed
+
+
 def test_speech_declines_stale_backend_before_worker(speech_app):
     client, _, sid, workers, _ = speech_app
     with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
-        connection.send_json(start_message(client, sid, backend="whisper_local"))
+        connection.send_json(start_message(client, sid, backend="xasr_local"))
         assert connection.receive_json()["code"] == "not_configured"
     assert workers == []
 
@@ -166,7 +207,7 @@ def test_speech_key_does_not_enable_unselected_backend(speech_app):
     for chat in api._chat_sessions.values():
         chat.config.pop("speech_live_backend", None)
         chat.config.pop("speech_backend", None)
-    assert client.get(f"/api/speech/capabilities?session_id={sid}").json()['live']['selected'] == 'whisper_local'
+    assert client.get(f"/api/speech/capabilities?session_id={sid}").json()['live']['selected'] == 'xasr_local'
     with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
         connection.send_json(start_message(client, sid))
         assert connection.receive_json()["code"] == "not_configured"
@@ -357,17 +398,60 @@ def test_speech_worker_exits_when_its_web_parent_crashes(tmp_path):
             parent.close()
 
 
-def test_local_whisper_live_starts_without_cloud_consent(speech_app, monkeypatch):
+@pytest.mark.parametrize("local,frames,accepted", [(True, 6, True), (True, 13, False), (False, 6, False)])
+def test_startup_audio_credit_only_counts_server_measured_local_wait(speech_app, monkeypatch, local, frames, accepted):
+    client, app, sid, _, _ = speech_app
+    clock = SimpleNamespace(value=0.0)
+    monotonic = SimpleNamespace(monotonic=lambda: clock.value)
+    monkeypatch.setattr(speech, "time", monotonic)
+    monkeypatch.setattr(streaming_asr, "time", monotonic)
+    if local:
+        for chat in api._chat_sessions.values():
+            chat.config["speech_backend"] = "xasr_local"
+        monkeypatch.setitem(BACKENDS, "xasr_local", replace(
+            BACKENDS["xasr_local"], probe=lambda _: {"sdk": True, "configured": True, "available": True},
+        ))
+
+    class SlowStartWorker(OfflineWorker):
+        def start(self, key):
+            assert key == ("" if local else "offline-speech-secret")
+            clock.value += 4  # Time spent starting the worker, not a client-supplied timestamp.
+            self.events.put({"type": "ready"})
+
+        def send_audio(self, frame):
+            self.frames.append(frame)
+
+    worker = SlowStartWorker()
+    app.state.speech_runtime.factory = lambda: worker
+    opts = {"backend": "xasr_local", "cloud_consent": False} if local else {}
+    with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
+        connection.send_json(start_message(client, sid, **opts))
+        ready = connection.receive_json()
+        assert ready["type"] == "ready"
+        for _ in range(frames):
+            connection.send_bytes(b"\0" * 16000)  # 0.5 s of PCM in each frame.
+        connection.send_json({"type": "stop", "speech_id": ready["speech_id"]})
+        event = connection.receive_json()
+        if accepted:
+            assert event["type"] == "end" and event["reason"] == "stopped"
+            assert len(worker.frames) == frames
+        else:
+            assert event["type"] == "error" and event["code"] == "invalid_audio"
+            assert len(worker.frames) < frames
+
+
+def test_local_xasr_live_starts_without_cloud_consent_or_hotwords(speech_app, monkeypatch):
     client, app, sid, _, _ = speech_app
     for chat in api._chat_sessions.values():
         chat.config.pop("speech_live_backend", None)
         chat.config.pop("speech_backend", None)
+        chat.config.update(speech_custom_keyterms=["不应进入本地识别"], speech_send_custom_keyterms_to_cloud=True)
 
     monkeypatch.setitem(
         BACKENDS,
-        "whisper_local",
+        "xasr_local",
         replace(
-            BACKENDS["whisper_local"],
+            BACKENDS["xasr_local"],
             probe=lambda _: {"sdk": True, "configured": True, "available": True},
         ),
     )
@@ -412,7 +496,7 @@ def test_local_whisper_live_starts_without_cloud_consent(speech_app, monkeypatch
 
     app.state.speech_runtime.factory = factory
     with client.websocket_connect("/ws/speech", headers={"Origin": "http://testserver"}) as connection:
-        connection.send_json(start_message(client, sid, backend="whisper_local", cloud_consent=False))
+        connection.send_json(start_message(client, sid, backend="xasr_local", cloud_consent=False))
         ready = connection.receive_json()
         assert ready["type"] == "ready"
         connection.send_bytes(b"\x01\x00" * 160)
@@ -425,3 +509,4 @@ def test_local_whisper_live_starts_without_cloud_consent(speech_app, monkeypatch
     assert len(local_workers) == 1
     assert local_workers[0].frames == [b"\x01\x00" * 160]
     assert local_workers[0].closed is True
+    assert local_workers[0].keyterms == []

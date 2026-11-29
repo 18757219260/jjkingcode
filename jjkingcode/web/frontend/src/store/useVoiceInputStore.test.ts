@@ -24,6 +24,7 @@ class FakeSocket {
   emit(value: unknown) { this.onmessage?.({ data: JSON.stringify(value) } as MessageEvent); }
   close() { this.readyState = 3; this.onclose?.(); }
 }
+const fingerprint = `dashscope|${'a'.repeat(64)}`;
 const snapshot: TextSnapshot = { value: '前待替换后', start: 1, end: 4, direction: 'forward', scrollTop: 13 };
 let capture: SpeechCapture;
 let frame: (data: ArrayBuffer) => void;
@@ -31,11 +32,21 @@ function result(socket: FakeSocket, text: string, final = false, segment = 0) {
   socket.emit({ type: 'result', session_id: 's', speech_id: 'speech-1', segment_id: segment, text, final });
 }
 async function listening(before = snapshot) {
-  await useVoiceInputStore.getState().start('s', before, 'dashscope');
+  await useVoiceInputStore.getState().start('s', before, 'dashscope', fingerprint);
   const socket = FakeSocket.all.at(-1)!;
   socket.open();
   socket.emit({ type: 'ready', version: 1, session_id: 's', speech_id: 'speech-1', max_seconds: 900, sample_rate: 16000 });
   return socket;
+}
+async function connectingLocal() {
+  vi.mocked(fetch).mockResolvedValueOnce({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
+    json: async () => ({ selected: 'fixture_local', backends: [{ id: 'fixture_local', label: '本地语音', cloud: false, ready: true }] }) } as Response);
+  await useVoiceInputStore.getState().start('s', snapshot, 'fixture_local');
+  const socket = FakeSocket.all.at(-1)!; socket.open();
+  return socket;
+}
+function ready(socket: FakeSocket) {
+  socket.emit({ type: 'ready', version: 1, session_id: 's', speech_id: 'speech-1', max_seconds: 900, sample_rate: 16000 });
 }
 const draft = () => useChatStore.getState().sessions.s.draft;
 
@@ -48,20 +59,23 @@ beforeEach(() => {
   capture = { start: vi.fn(), close: vi.fn(), stop: vi.fn(async () => {}) };
   vi.mocked(openSpeechCapture).mockImplementation(async (onFrame) => { frame = onFrame; return capture; });
   vi.mocked(fetch).mockResolvedValue({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
-    json: async () => ({ live: { selected: 'dashscope', backends: [{ id: 'dashscope', label: '语音服务', cloud: true, ready: true }] } }) } as Response);
+    json: async () => ({ live: { selected: 'dashscope', backends: [{ id: 'dashscope', label: '语音服务', cloud: true, ready: true,
+      target_fingerprint: fingerprint, cloud_consent_granted: true }] } }) } as Response);
 });
 afterEach(() => { useChatStore.getState().bindUser(null); vi.useRealTimers(); });
 
 describe('live voice draft ownership', () => {
   it('uses an independent endpoint and explicit consent; capture starts only after ready', async () => {
-    await useVoiceInputStore.getState().start('s', snapshot, 'dashscope');
+    await useVoiceInputStore.getState().start('s', snapshot, 'dashscope', fingerprint);
     expect(capture.start).not.toHaveBeenCalled();
     const socket = FakeSocket.all.at(-1)!; socket.open();
     expect(new URL(socket.url).pathname).toBe('/ws/speech');
     expect(new URL(socket.url).search).toBe('');
     expect(JSON.parse(String(socket.sent[0]))).toMatchObject({ type: 'start', session_id: 's', backend: 'dashscope', cloud_consent: true,
-      csrf_token: 'offline-csrf-token-0123456789', sample_rate: 16000, channels: 1, format: 'pcm_s16le' });
-    socket.emit({ type: 'ready', version: 1, session_id: 's', speech_id: 'speech-1', max_seconds: 900, sample_rate: 16000 });
+      target_fingerprint: fingerprint, csrf_token: 'offline-csrf-token-0123456789', sample_rate: 16000, channels: 1, format: 'pcm_s16le' });
+    frame(new ArrayBuffer(3200)); // Even a stray capture callback must not queue pre-ready cloud audio.
+    ready(socket);
+    expect(socket.sent).toHaveLength(1);
     expect(capture.start).toHaveBeenCalledTimes(1);
     const pcm = new ArrayBuffer(3200); frame(pcm);
     expect(socket.sent.at(-1)).toBe(pcm);
@@ -142,7 +156,7 @@ describe('live voice draft ownership', () => {
   it('closes a late microphone acquisition after cancellation', async () => {
     let resolve!: (value: SpeechCapture) => void;
     vi.mocked(openSpeechCapture).mockReturnValue(new Promise<SpeechCapture>((done) => { resolve = done; }));
-    const pending = useVoiceInputStore.getState().start('s', snapshot, 'dashscope');
+    const pending = useVoiceInputStore.getState().start('s', snapshot, 'dashscope', fingerprint);
     await vi.waitFor(() => expect(openSpeechCapture).toHaveBeenCalled());
     useVoiceInputStore.getState().cancel(); resolve(capture); await pending;
     expect(capture.close).toHaveBeenCalled(); expect(FakeSocket.all).toHaveLength(0);
@@ -156,23 +170,81 @@ describe('live voice draft ownership', () => {
   it('does not acquire a microphone or start cloud transport without a configured key', async () => {
     vi.mocked(fetch).mockResolvedValueOnce({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
       json: async () => ({ live: { selected: 'dashscope', backends: [{ id: 'dashscope', label: '语音服务', cloud: true, ready: false }] } }) } as Response);
-    await useVoiceInputStore.getState().start('s', snapshot, 'dashscope');
+    await useVoiceInputStore.getState().start('s', snapshot, 'dashscope', fingerprint);
     expect(openSpeechCapture).not.toHaveBeenCalled(); expect(FakeSocket.all).toHaveLength(0);
     expect(useVoiceInputStore.getState().error).toContain('未就绪');
   });
-  it('allows local Whisper live start with cloud_consent=false', async () => {
+  it('does not open a microphone after the same backend switches to a different confirmed target', async () => {
+    await useVoiceInputStore.getState().start('s', snapshot, 'dashscope', `dashscope|${'b'.repeat(64)}`);
+    expect(openSpeechCapture).not.toHaveBeenCalled();
+    expect(FakeSocket.all).toHaveLength(0);
+    expect(useVoiceInputStore.getState().error).toContain('已变更');
+  });
+  it('keeps speech captured during local startup and sends it before later frames', async () => {
+    const socket = await connectingLocal();
+    expect(capture.start).toHaveBeenCalledOnce();
+    const first = new ArrayBuffer(3200), second = new ArrayBuffer(3200), live = new ArrayBuffer(3200);
+    frame(first); frame(second);
+    expect(socket.sent).toHaveLength(1); // Only the start message before ready.
+    ready(socket);
+    expect(capture.start).toHaveBeenCalledOnce();
+    frame(live);
+    expect(socket.sent.slice(1)).toEqual([first]); // No startup burst or live frames jumping the queue.
+    await vi.advanceTimersByTimeAsync(250);
+    expect(socket.sent[1]).toBe(first);
+    expect(socket.sent[2]).toBe(second);
+    expect(socket.sent[3]).toBe(live);
+    expect(socket.sent).toHaveLength(4);
+  });
+  it('can stop collecting a short utterance before ready without discarding it', async () => {
+    const socket = await connectingLocal();
+    const early = new ArrayBuffer(3200), tail = new ArrayBuffer(640);
+    frame(early);
+    vi.mocked(capture.stop).mockImplementation(async () => frame(tail));
+    const finished = useVoiceInputStore.getState().stop();
+    void finished.catch(() => {});
+    await Promise.resolve();
+    expect(capture.stop).toHaveBeenCalledOnce();
+    expect(socket.sent).toHaveLength(1);
+    ready(socket);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(socket.sent[1]).toBe(early);
+    expect(socket.sent[2]).toBe(tail);
+    expect(JSON.parse(String(socket.sent[3]))).toMatchObject({ type: 'stop', speech_id: 'speech-1' });
+    result(socket, '开头和尾字。', true);
+    socket.emit({ type: 'end', session_id: 's', speech_id: 'speech-1', reason: 'stopped' });
+    await finished;
+    expect(draft()).toBe('前开头和尾字。后');
+  });
+  it('discards unsent local startup audio on navigation or when its memory bound is reached', async () => {
+    const obsolete = await connectingLocal();
+    frame(new ArrayBuffer(3200));
+    const emitLate = obsolete.onmessage!;
+    useChatStore.setState({ navigationVersion: 100 });
+    emitLate({ data: JSON.stringify({ type: 'ready', version: 1, session_id: 's', speech_id: 'speech-old', max_seconds: 900, sample_rate: 16000 }) } as MessageEvent);
+    expect(obsolete.sent).toHaveLength(1);
+    expect(capture.close).toHaveBeenCalled();
+
+    const capped = await connectingLocal();
+    for (let i = 0; i < 130; i++) frame(new ArrayBuffer(3200));
+    expect(useVoiceInputStore.getState().phase).toBe('error');
+    expect(useVoiceInputStore.getState().error).toContain('缓存');
+    expect(capped.sent).toHaveLength(1);
+    expect(draft()).toBe(snapshot.value);
+  });
+  it('allows local X-ASR live start with cloud_consent=false', async () => {
     vi.mocked(fetch).mockResolvedValueOnce({ ok: true, status: 200, headers: new Headers({ 'Content-Type': 'application/json' }),
       json: async () => ({
-        selected: 'whisper_local',
-        backends: [{ id: 'whisper_local', label: '本地 Whisper', cloud: false, ready: true, live: true, transcribe: true }],
-        live: { selected: 'whisper_local', backends: [{ id: 'whisper_local', label: '本地 Whisper', cloud: false, ready: true }] },
+        selected: 'xasr_local',
+        backends: [{ id: 'xasr_local', label: '本地 X-ASR', cloud: false, ready: true, live: true, transcribe: true }],
+        live: { selected: 'xasr_local', backends: [{ id: 'xasr_local', label: '本地 X-ASR', cloud: false, ready: true }] },
       }) } as Response);
-    await useVoiceInputStore.getState().start('s', snapshot, 'whisper_local');
+    await useVoiceInputStore.getState().start('s', snapshot, 'xasr_local');
     const socket = FakeSocket.all.at(-1)!; socket.open();
     expect(JSON.parse(String(socket.sent[0]))).toMatchObject({
       type: 'start',
       session_id: 's',
-      backend: 'whisper_local',
+      backend: 'xasr_local',
       cloud_consent: false,
       csrf_token: 'offline-csrf-token-0123456789',
     });

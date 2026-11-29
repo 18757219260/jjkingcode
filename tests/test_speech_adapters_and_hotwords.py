@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+import queue
 import struct
-import time
+import sys
 import urllib.parse
+from types import SimpleNamespace
 
 import pytest
 
 from test_fastapi_web import web_app  # noqa: F401
 from jjkingcode.common.media import MediaError
-from jjkingcode.voice import local_live, stt, ws_adapters
+from jjkingcode.voice import stt, ws_adapters, xasr
+from jjkingcode.voice.streaming_asr import SpeechFailure, StreamingRecognizer
 
 
 def _make_pcm(sample_val: int, ms: int) -> bytes:
@@ -17,88 +20,97 @@ def _make_pcm(sample_val: int, ms: int) -> bytes:
     return struct.pack(f"<{n_samples}h", *([sample_val] * n_samples))
 
 
-def _poll_until(worker, *, timeout: float = 3.0) -> list[dict]:
-    deadline = time.monotonic() + timeout
-    events: list[dict] = []
-    while time.monotonic() < deadline:
-        ev = worker.poll()
-        if ev is not None:
-            events.append(ev)
-            if ev.get("type") in ("end", "error"):
-                break
-        else:
-            time.sleep(0.01)
-    return events
+def test_local_xasr_emits_partials_final_segments_and_flushes_on_stop(tmp_path, monkeypatch):
+    texts = iter(["水稻", "水稻播种。", "核对用量"])
+
+    class Stream:
+        pending = False
+        text = ""
+
+        def accept_waveform(self, rate, samples):
+            assert rate == 16000 and samples
+            self.pending = True
+
+        def input_finished(self):
+            self.pending = False
+
+    class Recognizer:
+        def create_stream(self):
+            return Stream()
+
+        def is_ready(self, stream):
+            return stream.pending
+
+        def decode_stream(self, stream):
+            stream.text = next(texts)
+            stream.pending = False
+
+        def get_result(self, stream):
+            return stream.text
+
+        def is_endpoint(self, stream):
+            return stream.text.endswith("。")
+
+        def reset(self, stream):
+            stream.text = ""
+
+    def load(**opts):
+        assert opts["decoding_method"] == "modified_beam_search" and opts["max_active_paths"] == 4
+        assert opts["enable_endpoint_detection"] is True and opts["provider"] == "cpu"
+        assert "hotwords_file" not in opts
+        assert opts["encoder"] == str(tmp_path / "encoder.int8.onnx")
+        return Recognizer()
+
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", SimpleNamespace(OnlineRecognizer=SimpleNamespace(from_transducer=load)))
+    control = SimpleNamespace(recv=lambda: (str(tmp_path), True), close=lambda: None)
+    audio, events = queue.Queue(), queue.Queue()
+    for sample in (100, 200, 300):
+        audio.put(_make_pcm(sample, 100))
+    audio.put(None)
+    from threading import Event
+    xasr._recognize_local(control, audio, events, Event())
+    assert list(events.queue) == [
+        {"type": "ready"},
+        {"type": "result", "segment_id": 0, "text": "水稻", "final": False},
+        {"type": "result", "segment_id": 0, "text": "水稻播种。", "final": True},
+        {"type": "result", "segment_id": 1, "text": "核对用量", "final": False},
+        {"type": "result", "segment_id": 1, "text": "核对用量", "final": True},
+        {"type": "end"},
+    ]
 
 
-def test_local_whisper_live_worker_streams_partials_finals_and_keyterms(monkeypatch):
-    monkeypatch.setattr(stt, "check_stt_availability", lambda **kwargs: (True, "ready"))
-    calls: list[dict] = []
-
-    def fake_transcribe(pcm: bytes, *, keyterms=None, local_files_only=False, config=None, **_kwargs):
-        calls.append({
-            "bytes": len(pcm),
-            "keyterms": list(keyterms or []),
-            "local_files_only": local_files_only,
-            "config": config,
-        })
-        return f"片段{len(calls)}"
-
-    monkeypatch.setattr(stt, "transcribe", fake_transcribe)
-
-    worker = local_live.LocalWhisperLiveWorker(
-        speech_rms=350.0,
-        silence_ms=80,
-        partial_interval_ms=160,
-        max_utterance_ms=5000,
-        min_speech_ms=60,
-    )
-    events: list[dict] = []
+def test_local_xasr_reports_missing_model_without_starting_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv(xasr.MODEL_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(StreamingRecognizer, "start", lambda *_: pytest.fail("unconfigured worker started"))
+    assert not xasr.readiness()["available"]
+    worker = xasr.XasrWorker()
     try:
-        worker.start({"api_key": "should-be-ignored"}, keyterms=["拔节期", "WOFOST"], config={})
-        # Wait for ready
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            ev = worker.poll()
-            if ev is not None:
-                events.append(ev)
-                if ev.get("type") == "ready":
-                    break
-            time.sleep(0.01)
-        assert any(e["type"] == "ready" for e in events)
-
-        loud = _make_pcm(2500, 40)
-        quiet = _make_pcm(0, 40)
-        # 5 * 40ms = 200ms loud >= 160ms partial interval
-        for _ in range(5):
-            worker.send_audio(loud)
-        # 3 * 40ms = 120ms silence >= 80ms silence trigger
-        for _ in range(3):
-            worker.send_audio(quiet)
-        worker.finish()
-        events.extend(_poll_until(worker, timeout=3.0))
+        with pytest.raises(SpeechFailure) as failure:
+            worker.start()
+        assert failure.value.code == "not_configured"
     finally:
         worker.close()
 
-    partials = [e for e in events if e.get("type") == "result" and not e.get("final")]
-    finals = [e for e in events if e.get("type") == "result" and e.get("final")]
-    assert partials
-    assert finals
-    assert finals[0]["segment_id"] == partials[0]["segment_id"]
-    assert any(e.get("type") == "end" for e in events)
-    assert calls and all(c["local_files_only"] is True for c in calls)
-    assert all(c["keyterms"] == ["拔节期", "WOFOST"] for c in calls)
+
+@pytest.mark.parametrize("workspace", ["bad.workspace", "bad_workspace", "-workspace", "workspace-", "x" * 64])
+def test_dashscope_rejects_invalid_workspace_labels(workspace):
+    with pytest.raises(ValueError, match="Workspace ID"):
+        ws_adapters.build_dashscope_url(workspace)
 
 
-def test_local_whisper_live_worker_reports_missing_weights(monkeypatch):
-    monkeypatch.setattr(stt, "check_stt_availability", lambda **kwargs: (False, "missing"))
-    worker = local_live.LocalWhisperLiveWorker()
-    try:
-        worker.start()
-        events = _poll_until(worker, timeout=1.0)
-        assert events == [{"type": "error", "code": "not_supported"}]
-    finally:
-        worker.close()
+def test_dashscope_credentials_reject_non_workspace_id_before_saving(web_app):
+    from test_fastapi_web import register, new_session
+
+    client, _, _ = web_app
+    _, headers = register(client)
+    sid = new_session(client, headers)
+    response = client.put("/api/speech/credentials/dashscope", headers=headers, json={
+        "session_id": sid, "credentials": {"api_key": "offline-placeholder", "workspace_id": "not.a.label"},
+    })
+    assert response.status_code == 400
+    assert "Workspace ID" in response.text
+    selected = client.get(f"/api/speech/capabilities?session_id={sid}").json()["selected"]
+    assert selected == "xasr_local"
 
 
 def test_dashscope_protocol_builders_and_parser():
@@ -383,8 +395,8 @@ def test_speech_credential_vault_encrypts_in_db_never_leaks_and_deletes(web_app)
     )
     assert put_no_activate.status_code == 200, put_no_activate.text
     cap1 = put_no_activate.json()
-    assert cap1["selected"] == "whisper_local"
-    assert cap1["live"]["selected"] == "whisper_local"
+    assert cap1["selected"] == "xasr_local"
+    assert cap1["live"]["selected"] == "xasr_local"
     volc1 = next(item for item in cap1["backends"] if item["id"] == "volcengine")
     assert volc1["configured"] is True
     assert volc1["verified"] is False
@@ -419,6 +431,7 @@ def test_speech_credential_vault_encrypts_in_db_never_leaks_and_deletes(web_app)
             "credentials": {"app_id": "12345", "access_key": "super-secret-volc"},
             "activate": True,
             "confirm_cloud_target": True,
+            "target_fingerprint": volc1["target_fingerprint"],
         },
     )
     assert put_activate.status_code == 200
@@ -453,7 +466,7 @@ def test_speech_credential_vault_encrypts_in_db_never_leaks_and_deletes(web_app)
         headers=headers,
     )
     assert deleted.status_code == 200, deleted.text
-    assert deleted.json()["selected"] == "whisper_local"
+    assert deleted.json()["selected"] == "xasr_local"
     assert api.get_chat_session(sid, uid).config.get("speech_cloud_consent_target", "") == ""
     volc2 = next(item for item in deleted.json()["backends"] if item["id"] == "volcengine")
     assert volc2["configured"] is False
@@ -465,61 +478,45 @@ def test_speech_credential_vault_encrypts_in_db_never_leaks_and_deletes(web_app)
     assert row2 is None
 
 
-def test_local_whisper_slot_shared_and_not_released_early_on_close_timeout(monkeypatch):
-    import threading
+def test_local_xasr_slot_is_shared_and_released_after_worker_close(monkeypatch, tmp_path):
     from jjkingcode.voice import asr_backends
 
-    monkeypatch.setattr(stt, "check_stt_availability", lambda **kwargs: (True, "ready"))
-    entered = threading.Event()
-    release = threading.Event()
-    errors: list[Exception] = []
-
-    def slow_transcribe(pcm: bytes, **_kwargs):
-        entered.set()
-        if not release.wait(5.0):
-            raise RuntimeError("timed out")
-        return "迟到结果"
-
-    monkeypatch.setattr(stt, "transcribe", slow_transcribe)
-
-    w1 = local_live.LocalWhisperLiveWorker(
-        speech_rms=350.0,
-        silence_ms=80,
-        partial_interval_ms=120,
-        min_speech_ms=60,
-    )
-    w1.start()
+    monkeypatch.setenv(xasr.MODEL_DIR_ENV, str(tmp_path))
+    for name in xasr.MODEL_FILES:
+        (tmp_path / name).write_bytes(b"model-placeholder")
+    launched = []
+    monkeypatch.setattr(StreamingRecognizer, "start", lambda self, value: launched.append(value))
+    close = StreamingRecognizer._close
+    active = xasr.XasrWorker()
+    active.start()
     try:
-        loud = _make_pcm(2500, 40)
-        for _ in range(4):
-            w1.send_audio(loud)
-        assert entered.wait(2.0)
-
-        # Force immediate close return while slow_transcribe is still running.
-        w1.close()
-
-        # Slot must still be held: both second live worker and file transcription are rejected cleanly.
-        w2 = local_live.LocalWhisperLiveWorker()
-        w2.start()
-        assert w2.poll() == {"type": "error", "code": "quota_exceeded"}
-        w2.close()
-
-        wav = stt._pcm_to_wav(loud)
-        with pytest.raises(MediaError) as busy_exc:
-            asr_backends._local_transcribe("clip.wav", wav, {})
-        assert busy_exc.value.code == "speech_busy"
-    except Exception as exc:
-        errors.append(exc)
+        with pytest.raises(MediaError) as busy:
+            asr_backends._local_transcribe("clip.wav", stt._pcm_to_wav(_make_pcm(2500, 100)), {})
+        assert busy.value.code == "speech_busy"
+        def not_confirmed(worker):
+            if worker is active:
+                raise SpeechFailure("service_unavailable")
+            close(worker)
+        with monkeypatch.context() as patch:
+            patch.setattr(StreamingRecognizer, "_close", not_confirmed)
+            with pytest.raises(SpeechFailure):
+                active.close()
+            other = xasr.XasrWorker()
+            try:
+                with pytest.raises(SpeechFailure) as quota:
+                    other.start()
+                assert quota.value.code == "quota_exceeded"
+            finally:
+                other.close()
+        assert launched == [(str(tmp_path), True)]
     finally:
-        release.set()
-        if w1._thread is not None:
-            w1._thread.join(timeout=2.0)
-
-    assert not errors
-    # Once old thread exits, slot is cleanly released once and works again.
-    monkeypatch.setattr(stt, "transcribe", lambda pcm, **_kwargs: "恢复识别")
-    out = asr_backends._local_transcribe("clip.wav", stt._pcm_to_wav(_make_pcm(2000, 80)), {})
-    assert out["text"] == "恢复识别"
+        active.close()
+    next_worker = xasr.XasrWorker()
+    try:
+        next_worker.start()
+        assert len(launched) == 2
+    finally:
+        next_worker.close()
 
 
 def test_dashscope_file_prefers_dedicated_speech_key_and_chat_reuse_requires_opt_in(monkeypatch):

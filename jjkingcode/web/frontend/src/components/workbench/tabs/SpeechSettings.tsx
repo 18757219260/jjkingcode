@@ -36,7 +36,7 @@ export function SpeechSettings({
   const [credInputs, setCredInputs] = useState<Record<string, string>>({});
   const [credSaving, setCredSaving] = useState(false);
   const [credError, setCredError] = useState<string | null>(null);
-  const [confirmTarget, setConfirmTarget] = useState(true);
+  const [confirmTarget, setConfirmTarget] = useState(false);
   const [customText, setCustomText] = useState('');
 
   const backends = query.data?.backends ?? query.data?.live?.backends ?? [];
@@ -47,7 +47,7 @@ export function SpeechSettings({
   useEffect(() => {
     setCredInputs({});
     setCredError(null);
-    setConfirmTarget(true);
+    setConfirmTarget(false);
   }, [selectedId, sid]);
 
   useEffect(() => {
@@ -67,7 +67,9 @@ export function SpeechSettings({
     setCredSaving(true);
     setCredError(null);
     try {
-      await saveSpeechCredentials(sid, active.id, payload, true, confirmTarget);
+      await saveSpeechCredentials(sid, active.id, payload, true, confirmTarget,
+        confirmTarget ? active.target_fingerprint : undefined);
+      setConfirmTarget(false);
       setCredInputs({});
       query.refresh();
     } catch (cause) {
@@ -147,7 +149,7 @@ export function SpeechSettings({
           <div className="flex flex-wrap items-center gap-2">
             <span className="font-medium">{active.label}</span>
             <span>· 实时：{active.supports_live !== false ? '支持' : '不支持'}</span>
-            <span>· 录音文件：{active.supports_file ? '支持' : '不支持（可改用本地 Whisper）'}</span>
+            <span>· 录音文件：{active.supports_file ? '支持' : '不支持（可使用本地转写）'}</span>
             <span>· 热词：{hotwordLabels[active.hotword_mode ?? 'none'] ?? '未知'}</span>
             {active.cloud && active.verified === false && (
               <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-400">
@@ -263,11 +265,12 @@ export function SpeechSettings({
         </label>
       )}
 
-      {hotwords && (
+      {active?.reason && <p className="text-xs text-muted-foreground">{active.reason}</p>}
+      {hotwords && active?.cloud && active.hotword_mode !== 'none' && (
         <div className="space-y-2.5 rounded-lg border p-3 text-xs">
           <div className="flex items-center justify-between">
             <span className="font-medium">专业热词增强</span>
-            <span className="text-[11px] text-muted-foreground">当前生效：{hotwords.effective_count} 词</span>
+            <span className="text-[11px] text-muted-foreground">待传入：{hotwords.effective_count} 词</span>
           </div>
           <div className="flex flex-wrap gap-3">
             {hotwords.packs.map((pack) => {
@@ -334,16 +337,12 @@ export function SpeechSettings({
               <span>允许个人热词随云端语音发送</span>
             </label>
           </div>
-          {active?.hotword_mode === 'none' && (
-            <p className="text-[11px] text-amber-600 dark:text-amber-400">
-              当前所选引擎不支持每请求热词参数，词包仅在支持的引擎上生效。
-            </p>
-          )}
+          <p className="text-[11px] text-muted-foreground">热词是云端识别提示，不保证命中。</p>
         </div>
       )}
 
       <p className="text-xs text-muted-foreground">
-        未配置云语音时默认使用本地 Whisper；配置聊天密钥不会自动启用云端语音。首次启用云端目标或变更供应商/端点/模型后需确认一次，确认后点麦克风即可直接使用。
+        未配置云语音时默认使用本地语音；热词仅适用于支持的云端引擎。配置聊天密钥不会自动启用云端语音。首次启用云端目标或变更供应商/端点/模型后需确认一次。
       </p>
     </div>
   );

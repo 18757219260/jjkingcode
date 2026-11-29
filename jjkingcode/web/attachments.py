@@ -9,7 +9,7 @@ import uuid
 
 from jjkingcode.common.media import MediaError, MediaManager
 from jjkingcode.tools import documents, file
-from jjkingcode.voice.asr_backends import BACKENDS, LIVE_SETTING, RECORDING_SETTING, mode_view, selected
+from jjkingcode.voice.asr_backends import BACKENDS, LIVE_SETTING, LOCAL_BACKEND_ID, RECORDING_SETTING, mode_view, selected
 
 
 MAX_BYTES = 8 * 1024 * 1024
@@ -214,21 +214,21 @@ class AttachmentStore:
         scoped = dict(config or {})
         active = selected(scoped, RECORDING_SETTING)
         live_active = selected(scoped, LIVE_SETTING)
-        if backend_id == "whisper_local" and live_active is not None and live_active.transcribe is None:
-            backend = BACKENDS["whisper_local"]
+        if backend_id == LOCAL_BACKEND_ID and live_active is not None and live_active.transcribe is None:
+            backend = BACKENDS[LOCAL_BACKEND_ID]
         else:
             backend = active
         if backend is None:
-            raise MediaError("请先在设置里选择支持录音转写的语音后端，或改用本地 Whisper。", code="asr_not_configured", status=409)
+            raise MediaError("请先在设置里选择支持录音转写的语音后端，或改用本地转写。", code="asr_not_configured", status=409)
         if backend_id is not None and backend.id != backend_id:
             raise MediaError("语音后端已变化，请重新确认。", code="speech_backend_changed", status=409)
         if backend.cloud and cloud_consent is not True:
             raise MediaError("请先确认向所选语音后端发送录音。", code="cloud_consent_required")
         readiness = backend.public(scoped)
-        if not readiness["configured"]:
+        if not readiness["configured"] and backend.cloud:
             raise MediaError("所选语音后端缺少连接配置。", code="cloud_not_configured", status=503)
         if not readiness["ready"] or backend.transcribe is None:
-            raise MediaError("所选语音后端未就绪。", code="asr_not_ready", status=503)
+            raise MediaError(readiness.get("reason") or "所选语音后端未就绪。", code="asr_not_ready", status=503)
         return self._process(uid, row, "cloud_asr" if backend.cloud else "local_asr",
                              lambda data: backend.transcribe(row["filename"], data, scoped))
 

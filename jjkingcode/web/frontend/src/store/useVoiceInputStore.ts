@@ -8,15 +8,23 @@ import type { TextSnapshot } from './useMediaStore';
 import { useChatStore } from './useChatStore';
 
 type Phase = 'idle' | 'preparing' | 'connecting' | 'listening' | 'stopping' | 'error';
+const STARTUP_AUDIO_LIMIT = 10 * 16000 * 2; // Ten seconds of mono PCM16, memory only.
+const CATCH_UP_INTERVAL_MS = 50; // Pace the worklet's ~100 ms frames; don't flood the server queue.
+interface StartupAudio {
+  frames: ArrayBuffer[];
+  bytes: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
 interface State {
   phase: Phase;
+  buffering: boolean;
   sessionId: string | null;
   error: string | null;
   transcript: string;
   replacement: string | null;
   canUndo: boolean;
   restore: TextSnapshot | null;
-  start: (sid: string, before: TextSnapshot, confirmedBackend: string) => Promise<void>;
+  start: (sid: string, before: TextSnapshot, confirmedBackend: string, confirmedTarget?: string) => Promise<void>;
   stop: () => Promise<void>;
   cancel: () => void;
   manualEdit: () => void;
@@ -28,7 +36,7 @@ interface State {
 interface Take {
   sid: string; identity: number; navigation: number; before: TextSnapshot; expected: string;
   auto: boolean; speechId: string | null; capture: SpeechCapture | null; socket: WebSocket | null;
-  captureAbort: AbortController;
+  captureAbort: AbortController; startupAudio: StartupAudio | null; stopInput?: 'flushed' | 'sent';
   segments: Map<number, string>; finals: Set<number>; timer?: ReturnType<typeof setTimeout>;
   limit?: ReturnType<typeof setTimeout>; completion: Promise<void> | null;
   resolve?: () => void; reject?: (error: Error) => void;
@@ -52,6 +60,8 @@ function write(value: string) {
 }
 function dispose(take: Take) {
   clearTimeout(take.timer); clearTimeout(take.limit);
+  if (take.startupAudio) clearTimeout(take.startupAudio.timer);
+  take.startupAudio = null;
   take.captureAbort.abort();
   take.capture?.close(); take.capture = null;
   if (take.socket) {
@@ -62,7 +72,7 @@ function dispose(take: Take) {
 function finish(take: Take, error?: string) {
   if (!current(take)) return;
   dispose(take); active = null; last = take;
-  useVoiceInputStore.setState({ phase: error ? 'error' : 'idle', error: error ?? null,
+  useVoiceInputStore.setState({ phase: error ? 'error' : 'idle', buffering: false, error: error ?? null,
     canUndo: take.auto && draft(take.sid) === take.expected && take.expected !== take.before.value });
   if (error) take.reject?.(new Error(error)); else take.resolve?.();
 }
@@ -71,29 +81,79 @@ function send(take: Take, command: SpeechClientMessage) {
   take.socket.send(JSON.stringify(command));
 }
 
+function sendFrame(take: Take, frame: ArrayBuffer): boolean {
+  const socket = take.socket;
+  if (socket?.readyState === WebSocket.OPEN && socket.bufferedAmount <= 64000) {
+    try { socket.send(frame); return true; } catch { /* The connection failed before it could enqueue the frame. */ }
+  }
+  finish(take, '语音发送跟不上录入速度，已停止；已填文字保留。');
+  return false;
+}
+function watchStop(take: Take) {
+  clearTimeout(take.timer);
+  take.timer = setTimeout(() => finish(take, '语音停止超时，已填文字保留；请核对后重新发送。'), 12000);
+}
+function stopWhenDrained(take: Take) {
+  if (!current(take) || !take.speechId || take.stopInput !== 'flushed' || take.startupAudio?.frames.length) return;
+  try {
+    send(take, { type: 'stop', speech_id: take.speechId });
+    take.stopInput = 'sent';
+    watchStop(take); // Finalization timeout starts after the buffered input was sent.
+  } catch (error) { finish(take, error instanceof Error ? error.message : '停止实时语音失败。'); }
+}
+function drainStartupAudio(take: Take) {
+  if (!current(take) || !take.speechId) return;
+  const audio = take.startupAudio;
+  if (audio) {
+    audio.timer = undefined;
+    const frame = audio.frames.shift();
+    if (frame) {
+      audio.bytes -= frame.byteLength;
+      if (!sendFrame(take, frame)) return;
+      if (audio.frames.length) {
+        audio.timer = setTimeout(() => drainStartupAudio(take), CATCH_UP_INTERVAL_MS);
+        return;
+      }
+    }
+  }
+  stopWhenDrained(take);
+}
+
 export const useVoiceInputStore = create<State>((set, get) => ({
-  phase: 'idle', sessionId: null, error: null, transcript: '', replacement: null, canUndo: false, restore: null,
-  async start(sid, before, confirmedBackend) {
+  phase: 'idle', buffering: false, sessionId: null, error: null, transcript: '', replacement: null, canUndo: false, restore: null,
+  async start(sid, before, confirmedBackend, confirmedTarget) {
     if (active) throw new Error('请先停止当前实时语音。');
     const state = useChatStore.getState();
     if (state.activeSessionId !== sid || state.userId === null) throw new Error('请先选择当前登录会话。');
     if (draft(sid) !== before.value) throw new Error('草稿已变化，请重新点击实时语音。');
     const take: Take = { sid, identity: state.identityVersion, navigation: state.navigationVersion, before,
       expected: before.value, auto: true, speechId: null, capture: null, socket: null, captureAbort: new AbortController(),
-      segments: new Map(), finals: new Set(), completion: null };
+      startupAudio: null, segments: new Map(), finals: new Set(), completion: null };
     active = take; last = null;
-    set({ phase: 'preparing', sessionId: sid, error: null, transcript: '', replacement: null, canUndo: false, restore: null });
+    set({ phase: 'preparing', buffering: false, sessionId: sid, error: null, transcript: '', replacement: null, canUndo: false, restore: null });
     try {
       const backend = await readySpeechBackend(sid, 'live');
       if (!current(take)) return;
       if (backend.id !== confirmedBackend) throw new Error('实时语音后端已变化，请重新确认。');
       const cloudConsent = backend.cloud;
+      if (cloudConsent && (!confirmedTarget || backend.target_fingerprint !== confirmedTarget || backend.cloud_consent_granted !== true)) {
+        throw new Error('云端语音目标未确认或已变更，请重新点击麦克风确认。');
+      }
+      if (backend.cloud === false) take.startupAudio = { frames: [], bytes: 0 };
       const capture = await openSpeechCapture((frame) => {
-        if (!current(take) || !take.speechId || !['listening', 'stopping'].includes(get().phase)) return;
-        if (take.socket?.readyState !== WebSocket.OPEN || take.socket.bufferedAmount > 64000) {
-          finish(take, '语音发送跟不上录入速度，已停止；已填文字保留。'); return;
+        if (!current(take)) return;
+        const phase = get().phase;
+        if (phase !== 'connecting' && phase !== 'listening' && phase !== 'stopping') return;
+        const audio = take.startupAudio;
+        if (audio && (!take.speechId || audio.frames.length)) {
+          if (!frame.byteLength || audio.bytes + frame.byteLength > STARTUP_AUDIO_LIMIT) {
+            finish(take, '本地语音启动缓存已满，已停止收音；请重新点击麦克风。'); return;
+          }
+          audio.frames.push(frame); audio.bytes += frame.byteLength;
+          if (phase === 'connecting' && !get().buffering) set({ buffering: true });
+        } else if (take.speechId) {
+          sendFrame(take, frame);
         }
-        take.socket.send(frame);
       }, (message) => { finish(take, message); }, take.captureAbort.signal);
       if (!current(take)) { capture.close(); return; }
       take.capture = capture;
@@ -106,7 +166,9 @@ export const useVoiceInputStore = create<State>((set, get) => ({
         if (!current(take)) { connection.close(); return; }
         try {
           send(take, { type: 'start', version: 1, session_id: sid, request_key: crypto.randomUUID(),
-            csrf_token: getCsrfToken() ?? '', backend: backend.id, cloud_consent: cloudConsent, sample_rate: 16000, channels: 1, format: 'pcm_s16le' });
+            csrf_token: getCsrfToken() ?? '', backend: backend.id, cloud_consent: cloudConsent,
+            ...(cloudConsent ? { target_fingerprint: confirmedTarget } : {}),
+            sample_rate: 16000, channels: 1, format: 'pcm_s16le' });
         } catch (error) { finish(take, error instanceof Error ? error.message : '实时语音连接失败。'); }
       };
       connection.onmessage = (message) => {
@@ -116,10 +178,17 @@ export const useVoiceInputStore = create<State>((set, get) => ({
           if (event.session_id !== sid || (take.speechId && event.speech_id !== take.speechId)) throw new Error('收到不属于本次录入的语音结果。');
           if (event.type === 'error') { finish(take, event.message); return; }
           if (event.type === 'ready') {
-            if (take.speechId || get().phase !== 'connecting') throw new Error('实时语音就绪事件重复。');
+            const stopping = get().phase === 'stopping';
+            if (take.speechId || (!stopping && get().phase !== 'connecting')) throw new Error('实时语音就绪事件重复。');
             take.speechId = event.speech_id; clearTimeout(take.timer);
-            set({ phase: 'listening' }); capture.start();
-            take.limit = setTimeout(() => { void get().stop().catch(() => {}); }, Math.min(event.max_seconds, 900) * 1000);
+            if (stopping) {
+              watchStop(take);
+            } else {
+              set({ phase: 'listening', buffering: false });
+              if (!take.startupAudio) capture.start(); // Cloud does not capture until ready.
+              take.limit = setTimeout(() => { void get().stop().catch(() => {}); }, Math.min(event.max_seconds, 900) * 1000);
+            }
+            drainStartupAudio(take);
           } else if (event.type === 'result') {
             if (!take.speechId) throw new Error('语音尚未就绪却返回识别文本。');
             if (take.finals.has(event.segment_id)) return;
@@ -145,6 +214,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
       };
       connection.onerror = () => finish(take, '实时语音连接失败，已填文字保留，未自动重试。');
       connection.onclose = () => finish(take, '实时语音连接意外断开，已填文字保留，未自动重试。');
+      if (take.startupAudio) capture.start();
     } catch (error) {
       if (current(take)) finish(take, error instanceof Error ? error.message : '无法开始实时语音。');
     }
@@ -153,18 +223,21 @@ export const useVoiceInputStore = create<State>((set, get) => ({
     const take = active;
     if (!take) return;
     if (take.completion) return take.completion;
-    if (!take.speechId || get().phase === 'preparing' || get().phase === 'connecting') {
+    if (!take.speechId && !(take.startupAudio && take.capture && get().phase === 'connecting')) {
       get().cancel(); throw new Error('语音尚未就绪，已取消，请核对草稿后发送。');
     }
-    set({ phase: 'stopping' });
+    set({ phase: 'stopping', buffering: false });
     clearTimeout(take.limit);
     take.completion = new Promise<void>((resolve, reject) => { take.resolve = resolve; take.reject = reject; });
     // A disconnect can reject while the worklet is still flushing.
     void take.completion.catch(() => {});
-    take.timer = setTimeout(() => finish(take, '语音停止超时，已填文字保留；请核对后重新发送。'), 12000);
+    if (take.speechId) watchStop(take); // Otherwise keep the existing connection deadline.
     try {
       await take.capture?.stop();
-      if (current(take)) send(take, { type: 'stop', speech_id: take.speechId });
+      if (current(take)) {
+        take.stopInput = 'flushed';
+        stopWhenDrained(take);
+      }
     } catch (error) { finish(take, error instanceof Error ? error.message : '停止实时语音失败。'); }
     return take.completion;
   },
@@ -176,7 +249,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
     }
     dispose(take); active = null; last = take;
     take.reject?.(new Error('实时语音已取消，请核对草稿后发送。'));
-    set({ phase: 'idle', canUndo: take.auto && draft(take.sid) === take.expected && take.expected !== take.before.value });
+    set({ phase: 'idle', buffering: false, canUndo: take.auto && draft(take.sid) === take.expected && take.expected !== take.before.value });
   },
   manualEdit() {
     const take = active ?? last;
@@ -204,7 +277,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
   acknowledgeSelection: () => set({ restore: null }),
   reset() {
     get().cancel(); last = null;
-    set({ phase: 'idle', sessionId: null, error: null, transcript: '', replacement: null, canUndo: false, restore: null });
+    set({ phase: 'idle', buffering: false, sessionId: null, error: null, transcript: '', replacement: null, canUndo: false, restore: null });
   },
 }));
 

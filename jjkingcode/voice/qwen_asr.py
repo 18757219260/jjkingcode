@@ -1,4 +1,4 @@
-"""显式同意外发后使用的 Qwen ASR 后端；不改变本地 Whisper 的默认选择。"""
+"""显式同意外发后使用的 Qwen ASR 录音转写适配器。"""
 from __future__ import annotations
 
 import importlib.util

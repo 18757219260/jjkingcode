@@ -2,22 +2,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import importlib.util
-import inspect
+import json
 import os
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlsplit
 
 from jjkingcode.common.media import MediaError
 
-from . import qwen_asr, stt, ws_adapters
+from . import qwen_asr, stt, ws_adapters, xasr
 from .keyterms import resolve_speech_keyterms
-from .local_live import LOCAL_WHISPER_SLOT, LocalWhisperLiveWorker
 
 SPEECH_SETTING = "speech_backend"
 RECORDING_SETTING = "speech_recording_backend"
 LIVE_SETTING = "speech_live_backend"
-_LOCAL_SLOT = LOCAL_WHISPER_SLOT
+LOCAL_BACKEND_ID = "xasr_local"
 
 
 @dataclass(frozen=True)
@@ -110,8 +111,10 @@ class SpeechBackend:
             return "local", ""
         creds, _ = self.resolve_credentials(config)
         if self.id == "dashscope":
-            ws = creds.get("workspace_id", "").strip()
-            host = f"{ws}.cn-beijing.maas.aliyuncs.com" if ws else "dashscope.aliyuncs.com"
+            try:
+                host = urlsplit(ws_adapters.build_dashscope_url(creds.get("workspace_id", ""))).hostname
+            except ValueError:
+                return "DashScope Workspace ID 无效", ""
             model = creds.get("model") or "qwen-audio-3.1-asr-flash-streaming"
             endpoint = f"{host} · {model}"
             vid = creds.get("vocabulary_id", "").strip()
@@ -139,7 +142,11 @@ class SpeechBackend:
             endpoint = f"generativelanguage.googleapis.com · {model}"
         else:
             endpoint = self.id
-        return endpoint, f"{self.id}|{endpoint}"
+        # Hash structured routing fields, not the display string alone. Never
+        # expose or hash API keys or other secret fields into the public value.
+        routing = {f.name: creds[f.name] for f in self.credential_fields if not f.secret and f.name in creds}
+        payload = json.dumps([self.id, endpoint, routing], sort_keys=True, ensure_ascii=True)
+        return endpoint, f"{self.id}|{hashlib.sha256(payload.encode('ascii')).hexdigest()}"
 
     def public(self, config: dict) -> dict:
         status = self.probe(config)
@@ -170,7 +177,8 @@ class SpeechBackend:
             "reuse_llm_enabled": reuse_enabled,
             "llm_key_available": self._llm_key_available(config),
             "sdk_available": bool(status.get("sdk")),
-            "ready": bool(status.get("available")),
+            "ready": bool(status.get("available") and (not self.cloud or fingerprint)),
+            "reason": status.get("reason") or None,
             "supports_live": self.supports_live,
             "supports_file": self.supports_file,
             "supports_partial": self.supports_partial,
@@ -194,43 +202,16 @@ def _has_httpx() -> bool:
     return importlib.util.find_spec("httpx") is not None
 
 
-def _local_probe(_config: dict) -> dict:
-    sdk = any(importlib.util.find_spec(name) is not None for name in ("faster_whisper", "whisper"))
-    # Dependency detection is not a guarantee that model weights are cached.
-    return {"configured": True, "sdk": sdk, "available": sdk}
-
-
-def _local_transcribe(filename: str, data: bytes, config: dict) -> dict:
-    if not _LOCAL_SLOT.acquire(blocking=False):
-        raise MediaError("本地转写正忙，请稍后重试。", code="speech_busy", status=409)
-    try:
-        pcm = stt._audio_file_to_pcm(data, Path(filename).suffix)
-        keyterms = resolve_speech_keyterms(config, cloud=False, limit=40)
-        try:
-            params = inspect.signature(stt.transcribe).parameters
-            if "keyterms" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
-                text = stt.transcribe(pcm, keyterms=keyterms, local_files_only=True, config=config).strip()
-            else:
-                text = stt.transcribe(pcm, local_files_only=True, config=config).strip()
-        except Exception as exc:
-            raise MediaError(
-                "本地 Whisper 未就绪或转写失败；请检查已安装的依赖与本地模型缓存。原录音已保留。",
-                code="asr_not_ready",
-                status=503,
-            ) from exc
-        if not text:
-            raise MediaError("录音没有可转写的文字。", code="empty_recognition", status=400)
-        if len(text) > qwen_asr.MAX_TEXT_CHARS:
-            raise MediaError("转写文字超过上限，请拆分录音。", code="recognition_too_large", status=413)
-        return {
-            "text": text,
-            "segments": [{"raw": text}],
-            "processor": "local_asr",
-            "complete": True,
-            "status": "transcribed_unreviewed",
-        }
-    finally:
-        _LOCAL_SLOT.release()
+def _local_transcribe(filename: str, data: bytes, _config: dict) -> dict:
+    pcm = stt._audio_file_to_pcm(data, Path(filename).suffix)
+    segments = xasr.transcribe_pcm(pcm)
+    text = "\n".join(segment["raw"] for segment in segments)
+    if not text:
+        raise MediaError("录音没有可转写的文字。", code="empty_recognition", status=400)
+    if len(text) > qwen_asr.MAX_TEXT_CHARS:
+        raise MediaError("转写文字超过上限，请拆分录音。", code="recognition_too_large", status=413)
+    return {"text": text, "segments": segments, "processor": "local_asr",
+            "model": "xasr", "complete": True, "status": "transcribed_unreviewed"}
 
 
 def _ws_probe(backend_id: str, config: dict) -> dict:
@@ -282,18 +263,16 @@ def _openai_file(filename: str, data: bytes, config: dict) -> dict:
 
 
 BACKENDS: dict[str, SpeechBackend] = {
-    "whisper_local": SpeechBackend(
-        id="whisper_local",
-        label="本地 Whisper（离线默认）",
+    LOCAL_BACKEND_ID: SpeechBackend(
+        id=LOCAL_BACKEND_ID,
+        label="本地 X-ASR",
         cloud=False,
-        probe=_local_probe,
+        probe=xasr.readiness,
         transcribe=_local_transcribe,
-        live_factory=LocalWhisperLiveWorker,
-        supports_live=True,
+        live_factory=xasr.XasrWorker,
         supports_file=True,
         supports_partial=True,
-        hotword_mode="prompt",
-        hotword_limit=40,
+        hotword_limit=0,
     ),
     "dashscope": SpeechBackend(
         id="dashscope",
@@ -462,7 +441,7 @@ def choices(setting: str) -> tuple[SpeechBackend, ...]:
 
 
 def active_backend(config: dict | None, *, mode: str = "live") -> SpeechBackend | None:
-    """Resolve the active speech backend; unset defaults to whisper_local, never cloud."""
+    """Resolve the active engine; old saved local selections migrate to X-ASR."""
     cfg = config or {}
     raw = cfg.get(SPEECH_SETTING)
     if raw is None or raw == "":
@@ -473,8 +452,8 @@ def active_backend(config: dict | None, *, mode: str = "live") -> SpeechBackend 
             raw = cfg.get(other_key)
     if raw == "none":
         return None
-    if raw is None or raw == "":
-        backend = BACKENDS["whisper_local"]
+    if raw is None or raw in ("", "whisper_local"):
+        backend = BACKENDS[LOCAL_BACKEND_ID]
     else:
         backend = BACKENDS.get(raw)
         if backend is None:
@@ -500,7 +479,7 @@ def validate_updates(updates: dict) -> None:
     if SPEECH_SETTING in updates:
         val = updates[SPEECH_SETTING]
         if not isinstance(val, str) or (val not in ("", "none") and val not in BACKENDS):
-            raise ValueError("请选择有效的语音引擎，留空使用本地 Whisper，或设为 none 关闭。")
+            raise ValueError("请选择有效的语音引擎，留空使用本地语音，或设为 none 关闭。")
     for setting in (RECORDING_SETTING, LIVE_SETTING):
         if setting in updates:
             val = updates[setting]

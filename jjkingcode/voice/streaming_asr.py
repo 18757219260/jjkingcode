@@ -20,6 +20,7 @@ MAX_TEXT_CHARS = 32768
 
 ERROR_MESSAGES = {
     "not_configured": "请先选择实时语音后端并完成该连接配置。",
+    "target_confirmation_required": "云端语音目标未确认或已变更，请重新点击麦克风确认。",
     "not_supported": "服务端未安装实时语音识别依赖，请使用已支持的录音附件流程。",
     "quota_exceeded": "实时语音连接已达上限，请停止其他录入后再试。",
     "invalid_audio": "音频格式或输入速率不符合 16kHz 单声道 PCM16 要求，已停止识别。",
@@ -41,8 +42,9 @@ class SpeechFailure(Exception):
 
 class AudioBudget:
     """Bound total audio, wall time and how far input can run ahead of real time."""
-    def __init__(self, now: float | None = None):
+    def __init__(self, now: float | None = None, *, startup_credit: float = 0):
         self.started = time.monotonic() if now is None else now
+        self.startup_credit = startup_credit
         self.total = 0
 
     def accept(self, data: bytes, now: float | None = None):
@@ -52,7 +54,7 @@ class AudioBudget:
         total = self.total + len(data)
         if total > MAX_AUDIO_BYTES or elapsed > MAX_SECONDS + 2:
             raise SpeechFailure("timeout")
-        if total > (max(0, elapsed) + 2) * PCM_BYTES_PER_SECOND:
+        if total > (max(0, elapsed) + 2 + self.startup_credit) * PCM_BYTES_PER_SECOND:
             raise SpeechFailure("invalid_audio")
         self.total = total
 
@@ -117,7 +119,7 @@ def recognition_callback(base, emit, overflow):
     return Callback()
 
 
-def _worker_main(target, secret, audio, events, overflow):
+def _worker_main(target, secret, audio, events, overflow, address_limit=512 * 1024 * 1024):
     # A killed Web parent cannot run its finally block. Bound the worker even
     # when the SDK is blocked inside start/stop, and close its cloud socket by
     # exiting the process if the parent dies.
@@ -135,7 +137,7 @@ def _worker_main(target, secret, audio, events, overflow):
     threading.Thread(target=watchdog, daemon=True).start()
     try:
         import resource
-        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_AS, (address_limit, address_limit))
     except (ImportError, ValueError, OSError):
         pass
     import logging
@@ -184,8 +186,9 @@ def _recognize(secret, audio, events, overflow):
 
 
 class StreamingRecognizer:
-    def __init__(self, *, target=_recognize):
+    def __init__(self, *, target=_recognize, address_limit=512 * 1024 * 1024):
         self._target = target
+        self._address_limit = address_limit
         self._context = mp.get_context("spawn")
         self._audio = self._context.Queue(maxsize=32)
         self._events = self._context.Queue(maxsize=64)
@@ -197,7 +200,7 @@ class StreamingRecognizer:
     def start(self, key: str):
         reader, writer = self._context.Pipe(duplex=False)
         self._process = self._context.Process(target=_worker_main,
-            args=(self._target, reader, self._audio, self._events, self._overflow), daemon=True)
+            args=(self._target, reader, self._audio, self._events, self._overflow, self._address_limit), daemon=True)
         try:
             self._process.start()
             reader.close()

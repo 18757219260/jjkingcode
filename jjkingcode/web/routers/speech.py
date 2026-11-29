@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from jjkingcode.voice.asr_backends import (
     BACKENDS,
     LIVE_SETTING,
+    LOCAL_BACKEND_ID,
     RECORDING_SETTING,
     SPEECH_SETTING,
     active_backend,
@@ -22,6 +23,7 @@ from jjkingcode.voice.asr_backends import (
     mode_view,
 )
 from jjkingcode.voice.keyterms import KEYTERM_PACKS, keyterm_packs_meta, resolve_speech_keyterms, sanitize_keyterms
+from jjkingcode.voice.ws_adapters import build_dashscope_url
 from jjkingcode.voice.streaming_asr import (
     AudioBudget,
     ERROR_MESSAGES,
@@ -41,6 +43,7 @@ from jjkingcode.web.speech_protocol import (
     SpeechReady,
     SpeechResult,
     SpeechStart,
+    SpeechTargetFingerprint,
 )
 from .context import owned_chat
 
@@ -56,6 +59,7 @@ class SpeechCredentialReq(PublicModel):
     credentials: dict[str, str]
     activate: bool = True
     confirm_cloud_target: bool = False
+    target_fingerprint: SpeechTargetFingerprint | None = None
 
 
 class SpeechRuntime:
@@ -98,8 +102,8 @@ def _capabilities_payload(config: dict) -> dict:
     )
     custom_terms = sanitize_keyterms(config.get("speech_custom_keyterms") or [], max_terms=200)
     send_custom = config.get("speech_send_custom_keyterms_to_cloud") is True
-    limit = active.hotword_limit if active else 50
-    effective = resolve_speech_keyterms(config, cloud=bool(active and active.cloud), limit=limit)
+    effective = (resolve_speech_keyterms(config, cloud=True, limit=active.hotword_limit)
+                 if active and active.cloud and active.hotword_mode != "none" else [])
     return {
         "selected": active.id if active else None,
         "backends": all_backends,
@@ -174,6 +178,12 @@ def put_speech_credentials(
         else:
             existing.pop(field_name, None)
 
+    if backend_id == "dashscope":
+        try:
+            build_dashscope_url(existing.get("workspace_id", ""))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     provider_key = f"speech:{backend_id}"
     if existing:
         db.repo.set_credential(uid, provider_key, json.dumps(existing, ensure_ascii=False))
@@ -185,8 +195,9 @@ def put_speech_credentials(
     cfg_updates: dict = {}
     if body.activate and pub["configured"]:
         cfg_updates[SPEECH_SETTING] = backend_id
-    if body.confirm_cloud_target and pub["configured"] and pub.get("target_fingerprint"):
-        cfg_updates["speech_cloud_consent_target"] = pub["target_fingerprint"]
+    fingerprint = pub.get("target_fingerprint")
+    if body.confirm_cloud_target and pub["configured"] and fingerprint and body.target_fingerprint == fingerprint:
+        cfg_updates["speech_cloud_consent_target"] = fingerprint
     if cfg_updates:
         chat.update_config(cfg_updates)
     return _capabilities_payload(dict(chat.config))
@@ -202,13 +213,15 @@ def delete_speech_credentials(
     backend = BACKENDS.get(backend_id)
     if backend is None:
         raise HTTPException(404, "语音引擎不存在")
+    if not backend.cloud:
+        raise HTTPException(400, "本地引擎不需要配置云端凭据")
     chat = owned_chat(session_id, uid, request)
     db.repo.delete_credential(uid, f"speech:{backend_id}")
     _hydrate_speech_credentials(chat, uid)
     current = active_backend(dict(chat.config), mode="live")
     cfg_updates: dict = {}
     if current and current.id == backend_id and not backend.public(dict(chat.config))["configured"]:
-        cfg_updates[SPEECH_SETTING] = "whisper_local"
+        cfg_updates[SPEECH_SETTING] = LOCAL_BACKEND_ID
     if str(chat.config.get("speech_cloud_consent_target") or "").startswith(f"{backend_id}|"):
         cfg_updates["speech_cloud_consent_target"] = ""
     if cfg_updates:
@@ -251,6 +264,7 @@ async def websocket_speech(websocket: WebSocket):
 
     try:
         first = await asyncio.wait_for(websocket.receive_text(), timeout=10)
+        startup_requested = time.monotonic()
         if len(first.encode("utf-8")) > 4096:
             raise SpeechFailure("invalid_message")
         start = SpeechStart.model_validate_json(first)
@@ -273,25 +287,26 @@ async def websocket_speech(websocket: WebSocket):
                 raise SpeechFailure("not_configured")
             if not pub["sdk_available"]:
                 raise SpeechFailure("not_supported")
+            if not pub["cloud_consent_granted"] or start.target_fingerprint != pub["target_fingerprint"]:
+                raise SpeechFailure("target_confirmation_required")
             legacy_key = backend.key(config) if backend.key else creds.get("api_key", "")
             if len(legacy_key) > 8192:
                 raise SpeechFailure("service_unavailable")
         else:
             creds = {}
             legacy_key = ""
-            if not backend.public(config)["sdk_available"]:
+            pub = backend.public(config)
+            if not pub["sdk_available"]:
                 raise SpeechFailure("not_supported")
+            if not pub["configured"]:
+                raise SpeechFailure("not_configured")
 
         factory = runtime.factory or backend.live_factory
         if factory is None:
             raise SpeechFailure("not_supported")
-        active_skill = getattr(chat, "_selected_skill", None)
-        keyterms = resolve_speech_keyterms(
-            config,
-            cloud=backend.cloud,
-            limit=backend.hotword_limit,
-            active_skill=active_skill,
-        )
+        keyterms = (resolve_speech_keyterms(config, cloud=True, limit=backend.hotword_limit,
+                                             active_skill=getattr(chat, "_selected_skill", None))
+                    if backend.cloud and backend.hotword_mode != "none" else [])
         runtime.leases.acquire(uid, speech_id)
         leased = True
         worker = factory()
@@ -334,8 +349,11 @@ async def websocket_speech(websocket: WebSocket):
                     if ready:
                         raise SpeechFailure("provider_error")
                     ready = True
-                    budget = AudioBudget()
                     last_frame = time.monotonic()
+                    # Local clients may replay a bounded prefix collected while the model loaded.
+                    # Only server-observed wait earns credit, and never for a cloud adapter.
+                    credit = 0 if backend.cloud else min(START_TIMEOUT, last_frame - startup_requested)
+                    budget = AudioBudget(now=last_frame, startup_credit=credit)
                     await send(SpeechReady(session_id=sid, speech_id=speech_id))
                 elif kind == "result":
                     result = SpeechResult(
