@@ -11,12 +11,22 @@ import shutil
 import tempfile
 import threading
 import time
+import uuid
 
 from jjkingcode.common.media import MediaError
+from .gis_constants import MAX_RASTER_CACHE_BYTES, MAX_RASTER_TILE_CACHE_BYTES
+
+
+def _format_limit(limit_bytes: int) -> str:
+    if limit_bytes >= 1024 * 1024 * 1024:
+        return f"{max(1, limit_bytes // (1024 * 1024 * 1024))}GiB"
+    if limit_bytes >= 1024 * 1024:
+        return f"{max(1, limit_bytes // (1024 * 1024))}MiB"
+    return f"{limit_bytes}B"
 
 
 class RasterCache:
-    def __init__(self, *, max_source_bytes=512 * 1024 * 1024, max_tile_bytes=64 * 1024 * 1024):
+    def __init__(self, *, max_source_bytes=MAX_RASTER_CACHE_BYTES, max_tile_bytes=MAX_RASTER_TILE_CACHE_BYTES):
         self._temporary = tempfile.TemporaryDirectory(prefix="jjkingcode-raster-cache-")
         self.root = Path(self._temporary.name)
         os.chmod(self.root, 0o700)
@@ -62,48 +72,71 @@ class RasterCache:
 
     @contextmanager
     def source(self, key, *, size_bytes, sha256, opener):
-        if not 0 < size_bytes <= self.max_source_bytes:
-            raise MediaError("GeoTIFF超过512MiB栅格缓存预算", code="raster_too_large", status=413)
+        if size_bytes <= 0:
+            raise MediaError("GeoTIFF文件为空", code="invalid_raster", status=422)
+        if size_bytes > self.max_source_bytes:
+            raise MediaError(f"GeoTIFF超过{_format_limit(self.max_source_bytes)}栅格缓存预算", code="raster_too_large", status=413)
         token = self._token(key)
+        entry = None
         with self._lock:
             now = time.monotonic()
             self._expire(now)
-            entry = self._sources.get(token)
-            if entry is None:
-                self._reserve(size_bytes)
-                path = self.root / f"{token}.tif"
-                source = opener()
-                checksum, total = hashlib.sha256(), 0
+            existing = self._sources.get(token)
+            if existing is not None:
+                existing["active"] += 1
+                existing["last"] = now
+                self._sources.move_to_end(token)
+                entry = existing
+
+        if entry is None:
+            staging = self.root / f".{token}.{uuid.uuid4().hex[:8]}.part"
+            source = opener()
+            checksum, total = hashlib.sha256(), 0
+            try:
+                descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except Exception:
+                source.close()
+                raise
+            try:
+                with source, os.fdopen(descriptor, "wb") as output:
+                    while data := source.read(512 * 1024):
+                        total += len(data)
+                        if total > size_bytes:
+                            raise MediaError("栅格文件大小已变化，未缓存", code="input_version_conflict", status=409)
+                        checksum.update(data)
+                        output.write(data)
+                    if total != size_bytes or checksum.hexdigest() != sha256:
+                        raise MediaError("栅格文件版本校验失败，未缓存", code="input_version_conflict", status=409)
+                    output.flush()
+                    os.fchmod(output.fileno(), 0o400)
+                    os.fsync(output.fileno())
+                with self._lock:
+                    now = time.monotonic()
+                    self._expire(now)
+                    existing = self._sources.get(token)
+                    if existing is not None:
+                        try:
+                            os.unlink(staging)
+                        except FileNotFoundError:
+                            pass
+                        existing["active"] += 1
+                        existing["last"] = now
+                        self._sources.move_to_end(token)
+                        entry = existing
+                    else:
+                        self._reserve(total)
+                        final_path = self.root / f"{token}.tif"
+                        os.replace(staging, final_path)
+                        entry = {"path": final_path, "size": total, "active": 1, "last": now}
+                        self._sources[token] = entry
+                        self._source_bytes += total
+            except Exception:
                 try:
-                    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                except Exception:
-                    source.close()
-                    raise
-                try:
-                    with source, os.fdopen(descriptor, "wb") as output:
-                        while data := source.read(512 * 1024):
-                            total += len(data)
-                            if total > size_bytes:
-                                raise MediaError("栅格文件大小已变化，未缓存", code="input_version_conflict", status=409)
-                            checksum.update(data)
-                            output.write(data)
-                        if total != size_bytes or checksum.hexdigest() != sha256:
-                            raise MediaError("栅格文件版本校验失败，未缓存", code="input_version_conflict", status=409)
-                        output.flush()
-                        os.fchmod(output.fileno(), 0o400)
-                        os.fsync(output.fileno())
-                except Exception:
-                    try:
-                        os.unlink(path)
-                    except FileNotFoundError:
-                        pass
-                    raise
-                entry = {"path": path, "size": total, "active": 0, "last": now}
-                self._sources[token] = entry
-                self._source_bytes += total
-            entry["active"] += 1
-            entry["last"] = now
-            self._sources.move_to_end(token)
+                    os.unlink(staging)
+                except FileNotFoundError:
+                    pass
+                raise
+
         try:
             yield entry["path"]
         finally:

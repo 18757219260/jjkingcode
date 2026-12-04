@@ -5,6 +5,7 @@ from typing import Annotated, Literal, Union
 
 from pydantic import Field, TypeAdapter, model_validator
 
+from jjkingcode.voice.streaming_asr import MAX_SECONDS, MAX_SEGMENT_CHARS
 from .protocol import Identifier, PublicModel, RequestKey
 
 
@@ -55,7 +56,7 @@ class SpeechReady(PublicModel):
     version: Literal[1] = 1
     session_id: Identifier
     speech_id: Identifier
-    max_seconds: int = 900
+    max_seconds: int = MAX_SECONDS
     sample_rate: Literal[16000] = 16000
 
 
@@ -64,7 +65,7 @@ class SpeechResult(PublicModel):
     session_id: Identifier
     speech_id: Identifier
     segment_id: int = Field(ge=0)
-    text: str = Field(max_length=8192)
+    text: str = Field(max_length=MAX_SEGMENT_CHARS)
     final: bool
 
 

@@ -3,6 +3,7 @@ from typing import Literal
 
 from pydantic import Field, SecretStr, TypeAdapter, model_validator
 
+from .gis_constants import MAX_MAP_ZOOM
 from .map_types import BasemapId
 from .protocol import PublicModel
 
@@ -33,7 +34,7 @@ class GisProviderInfo(PublicModel):
     implemented: bool
     attribution: str
     terms_url: str
-    max_zoom: int = Field(ge=0, le=22)
+    max_zoom: int = Field(ge=0, le=MAX_MAP_ZOOM)
     layers: list[str]
     requires_key: bool
     key_configured: bool

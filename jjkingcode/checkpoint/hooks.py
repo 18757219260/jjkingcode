@@ -4,8 +4,10 @@ Import this module after tools are registered to install the hooks.
 """
 from __future__ import annotations
 
-import threading
+from collections import OrderedDict
+from collections.abc import Callable
 from pathlib import Path
+import threading
 
 from . import store
 
@@ -14,7 +16,20 @@ from . import store
 _lock = threading.Lock()
 _current_session_id: str | None = None
 _tracked_edits: dict[str, str | None] = {}   # legacy single-session fallback
-_session_tracked_edits: dict[str, dict[str, str | None]] = {}
+_session_tracked_edits: OrderedDict[str, dict[str, str | None]] = OrderedDict()
+_MAX_TRACKED_SESSIONS = 64
+
+
+def _session_bucket(sid: str) -> dict[str, str | None]:
+    bucket = _session_tracked_edits.get(sid)
+    if bucket is None:
+        bucket = {}
+        _session_tracked_edits[sid] = bucket
+        while len(_session_tracked_edits) > _MAX_TRACKED_SESSIONS:
+            _session_tracked_edits.popitem(last=False)
+    else:
+        _session_tracked_edits.move_to_end(sid)
+    return bucket
 
 
 def set_session(session_id: str) -> None:
@@ -46,22 +61,41 @@ def reset_tracked(session_id: str | None = None) -> None:
 
 def _backup_before_write(file_path: str, session_id: str | None = None) -> None:
     """Back up a file before it is modified (first-write-wins per snapshot interval)."""
-    with _lock:
-        sid = session_id or _current_session_id
-        if sid is None:
-            return
-
-        edits = _session_tracked_edits.setdefault(sid, {})
-        if file_path in edits or (sid == _current_session_id and file_path in _tracked_edits):
-            return  # already backed up this interval
-
-        backup_name = store.track_file_edit(sid, file_path)
-        edits[file_path] = backup_name
-        if sid == _current_session_id:
-            _tracked_edits[file_path] = backup_name
+    try:
+        Path(file_path).stat()
+    except FileNotFoundError:
+        exists = False
+    except OSError:
+        return
+    else:
+        exists = True
+    committed = _prepare_native_backup(file_path, session_id, exists)
+    if committed is not None:
+        committed()
 
 
 # ── Hook installation ───────────────────────────────────────────────────────
+
+def _prepare_native_backup(file_path: str, session_id: str | None, exists: bool) -> Callable[[], None] | None:
+    """Snapshot before publication, but track an edit only if it commits."""
+    with _lock:
+        sid = session_id or _current_session_id
+        if sid is None:
+            return None
+        if file_path in _session_tracked_edits.get(sid, {}) or (sid == _current_session_id and file_path in _tracked_edits):
+            return None
+        backup_name = store.track_file_edit(sid, file_path) if exists else None
+        if exists and backup_name is None:
+            return None  # a failed backup must not mark an existing path as new
+
+    def committed():
+        with _lock:
+            _session_bucket(sid).setdefault(file_path, backup_name)
+            if sid == _current_session_id:
+                _tracked_edits.setdefault(file_path, backup_name)
+
+    return committed
+
 
 _hooks_installed = False
 
@@ -75,38 +109,19 @@ def install_hooks() -> None:
 
     from jjkingcode.tools.registry import get_tool
 
-    # Hook Write
-    write_tool = get_tool("Write")
-    if write_tool:
-        original_write = write_tool.func
-        def hooked_write(params, config):
-            fp = params.get("file_path", "")
-            sid = (config or {}).get("_session_id") or _current_session_id
-            if fp:
-                _backup_before_write(fp, session_id=sid)
-            return original_write(params, config)
-        write_tool.func = hooked_write
+    # Back up only after a native text edit has prepared and verified its
+    # replacement. Rejected, stale and no-op edits do not change checkpoints.
+    def with_native_checkpoint(handler):
+        def wrapped(params, config):
+            cfg = config or {}
+            if callable(cfg.get('_prepare_native_file_checkpoint')):
+                return handler(params, cfg)
+            sid = cfg.get('_session_id') or _current_session_id
+            return handler(params, {**cfg, '_prepare_native_file_checkpoint':
+                                     lambda path, exists: _prepare_native_backup(path, sid, exists)})
+        return wrapped
 
-    # Hook Edit
-    edit_tool = get_tool("Edit")
-    if edit_tool:
-        original_edit = edit_tool.func
-        def hooked_edit(params, config):
-            fp = params.get("file_path", "")
-            sid = (config or {}).get("_session_id") or _current_session_id
-            if fp:
-                _backup_before_write(fp, session_id=sid)
-            return original_edit(params, config)
-        edit_tool.func = hooked_edit
-
-    # Hook NotebookEdit
-    nb_tool = get_tool("NotebookEdit")
-    if nb_tool:
-        original_nb = nb_tool.func
-        def hooked_nb(params, config):
-            fp = params.get("notebook_path", "")
-            sid = (config or {}).get("_session_id") or _current_session_id
-            if fp:
-                _backup_before_write(fp, session_id=sid)
-            return original_nb(params, config)
-        nb_tool.func = hooked_nb
+    for name in ('Write', 'Edit', 'NotebookEdit'):
+        tool = get_tool(name)
+        if tool:
+            tool.func = with_native_checkpoint(tool.func)

@@ -5,7 +5,7 @@ Usage
 MCP servers are configured in one of two JSON files:
 
   ~/.jjkingcode/mcp.json        (user-level, all projects)
-  .mcp.json                      (project-level, current dir, overrides user)
+  .mcp.json                    (project root, only after local approval)
 
 Format:
     {
@@ -27,9 +27,8 @@ Supported transports:
   sse    — HTTP Server-Sent Events stream
   http   — plain HTTP POST (Streamable HTTP transport)
 
-MCP tools are automatically discovered on startup and registered into the
-tool_registry under the name  mcp__<server>__<tool>.
-Claude can invoke them just like built-in tools.
+Explicit initialization or reload connects permitted servers and registers
+mcp__<server>__<tool> definitions. Import does not start a transport.
 """
 from .types import MCPServerConfig, MCPTool, MCPServerState, MCPTransport  # noqa: F401
 from .client import MCPClient, MCPManager, get_mcp_manager                 # noqa: F401

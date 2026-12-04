@@ -137,6 +137,38 @@
       "title": "ActionResultEvent",
       "type": "object"
     },
+    "ActiveProjectSession": {
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Id"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "title": {
+          "title": "Title",
+          "type": "string"
+        }
+      },
+      "required": [
+        "session_id",
+        "title",
+        "run_id"
+      ],
+      "title": "ActiveProjectSession",
+      "type": "object"
+    },
     "ArtifactReadyData": {
       "additionalProperties": false,
       "properties": {
@@ -253,128 +285,6 @@
         "data"
       ],
       "title": "ArtifactReadyEvent",
-      "type": "object"
-    },
-    "BudgetView": {
-      "additionalProperties": false,
-      "properties": {
-        "available": {
-          "default": true,
-          "title": "Available",
-          "type": "boolean"
-        },
-        "cost_limit": {
-          "anyOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Cost Limit"
-        },
-        "error": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Error"
-        },
-        "max_requests": {
-          "default": 50,
-          "maximum": 500,
-          "minimum": 1,
-          "title": "Max Requests",
-          "type": "integer"
-        },
-        "price_source": {
-          "default": "unknown",
-          "title": "Price Source",
-          "type": "string"
-        },
-        "reserved_cost": {
-          "anyOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Reserved Cost"
-        },
-        "reserved_tokens": {
-          "default": 0,
-          "minimum": 0,
-          "title": "Reserved Tokens",
-          "type": "integer"
-        },
-        "run_requests": {
-          "default": 0,
-          "minimum": 0,
-          "title": "Run Requests",
-          "type": "integer"
-        },
-        "session_cost": {
-          "anyOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Session Cost"
-        },
-        "session_tokens": {
-          "default": 0,
-          "minimum": 0,
-          "title": "Session Tokens",
-          "type": "integer"
-        },
-        "token_limit": {
-          "anyOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Token Limit"
-        },
-        "unresolved_requests": {
-          "default": 0,
-          "minimum": 0,
-          "title": "Unresolved Requests",
-          "type": "integer"
-        }
-      },
-      "required": [
-        "available",
-        "session_tokens",
-        "session_cost",
-        "reserved_tokens",
-        "reserved_cost",
-        "unresolved_requests",
-        "run_requests",
-        "max_requests",
-        "token_limit",
-        "cost_limit",
-        "price_source",
-        "error"
-      ],
-      "title": "BudgetView",
       "type": "object"
     },
     "CommandResultData": {
@@ -530,17 +440,6 @@
     "ErrorData": {
       "additionalProperties": false,
       "properties": {
-        "budget": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/BudgetView"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
         "code": {
           "anyOf": [
             {
@@ -1553,12 +1452,28 @@
           "title": "Role",
           "type": "string"
         },
+        "thinking": {
+          "default": "",
+          "title": "Thinking",
+          "type": "string"
+        },
         "tool_calls": {
           "items": {
             "$ref": "#/$defs/ToolCallView"
           },
           "title": "Tool Calls",
           "type": "array"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnDoneData"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2150,6 +2065,13 @@
             }
           ],
           "default": null
+        },
+        "project_other_active_sessions": {
+          "items": {
+            "$ref": "#/$defs/ActiveProjectSession"
+          },
+          "title": "Project Other Active Sessions",
+          "type": "array"
         },
         "replay_after": {
           "default": 0,
@@ -2750,7 +2672,7 @@
       "additionalProperties": false,
       "properties": {
         "text": {
-          "default": "正在分析任务与核对输入。",
+          "default": "",
           "title": "Text",
           "type": "string"
         }
@@ -3273,22 +3195,35 @@
     "TurnDoneData": {
       "additionalProperties": false,
       "properties": {
-        "budget": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/BudgetView"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
+        "cache_read_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Cache Read Tokens",
+          "type": "integer"
+        },
+        "cache_write_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Cache Write Tokens",
+          "type": "integer"
         },
         "input_tokens": {
           "default": 0,
           "minimum": 0,
           "title": "Input Tokens",
           "type": "integer"
+        },
+        "message_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Message Id"
         },
         "output_tokens": {
           "default": 0,
@@ -3397,17 +3332,6 @@
           "title": "Acknowledged Keys",
           "type": "array"
         },
-        "budget": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/BudgetView"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
         "current_message_id": {
           "anyOf": [
             {
@@ -3423,6 +3347,11 @@
         "current_output": {
           "default": "",
           "title": "Current Output",
+          "type": "string"
+        },
+        "current_thinking": {
+          "default": "",
+          "title": "Current Thinking",
           "type": "string"
         },
         "event_cursor": {

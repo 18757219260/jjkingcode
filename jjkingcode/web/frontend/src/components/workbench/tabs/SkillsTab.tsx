@@ -20,19 +20,17 @@ export function SkillsTab() {
   const [error, setError] = useState<string | null>(null);
   const items = query.data?.skills.filter((skill) => `${skill.name} ${skill.description}`.toLowerCase().includes(search.toLowerCase())) ?? [];
   return <section className="space-y-4 p-4" aria-label="技能中心">
-    <div className="flex items-center justify-between"><h2 className="font-semibold">技能中心</h2>
+    <div className="flex items-center justify-between"><h2 className="font-serif text-base font-bold tracking-wide">技能</h2>
       <Button size="icon" variant="ghost" aria-label="刷新技能" onClick={query.refresh}><RefreshCw /></Button></div>
-    <p className="text-xs leading-relaxed text-muted-foreground">原生发现全部已安装 Skill。只核对声明工具，不执行脚本检测；依赖与云连接仍由实际执行确认。</p>
     <Input type="search" aria-label="搜索技能" placeholder="搜索技能名称或用途" value={search} onChange={(event) => setSearch(event.target.value)} />
     <ErrorNotice message={query.error ?? error} onRetry={query.refresh} />
     {query.loading && !query.data && <Loading />}
-    {!query.loading && !items.length && <EmptyState>没有匹配的已安装 Skill。不会扫描仓库根目录兜底。</EmptyState>}
-    {items.map((skill) => <article key={skill.name} className="space-y-3 rounded-lg border bg-card p-4" data-skill-name={skill.name}>
-      <div className="flex items-start justify-between gap-2"><h3 className="flex min-w-0 items-center gap-2 text-sm font-semibold"><Sparkles className="size-4 shrink-0 text-primary" /><span className="break-all">{skill.name}</span></h3>
+    {!query.loading && !items.length && <EmptyState>未找到匹配技能。</EmptyState>}
+    {items.map((skill) => <article key={skill.name} className="space-y-3 rounded-lg border border-border/80 bg-background/60 p-4 transition-all hover:border-foreground/25 hover:bg-background" data-skill-name={skill.name}>
+      <div className="flex items-start justify-between gap-2"><h3 className="flex min-w-0 items-center gap-2 text-[15px] font-semibold"><Sparkles className="size-4 shrink-0 text-seal" /><span className="break-all">{skill.name}</span></h3>
         <Badge variant="secondary">{skill.source}</Badge></div>
       <p className="text-sm leading-relaxed text-muted-foreground">{skill.description}</p>
-      <p className="text-xs text-muted-foreground">上下文：{skill.context} · 工具：{skill.tools.join('、') || '沿用父级工具范围'}</p>
-      {!skill.available && <p className="text-xs text-destructive">{skill.user_invocable ? `缺少工具：${skill.unavailable_tools.join('、')}` : '此技能不允许用户直接指定'}</p>}
+      {!skill.available && <p className="text-xs text-destructive">{skill.user_invocable ? `缺少工具：${skill.unavailable_tools.join('、')}` : '此技能无法直接使用'}</p>}
       <Button size="sm" variant={chat.activeSkill === skill.name ? 'secondary' : 'outline'} aria-pressed={chat.activeSkill === skill.name}
         disabled={!skill.available || chat.busy || chat.submitting} onClick={async () => {
           setError(null);
@@ -44,7 +42,7 @@ export function SkillsTab() {
             useWorkbenchStore.getState().setMobileView('chat');
             requestAnimationFrame(() => document.getElementById('prompt-input')?.focus());
           } catch (cause) { setError(cause instanceof Error ? cause.message : '无法选择技能。'); }
-        }}>{chat.activeSkill === skill.name ? '本次已选定（点击恢复自动）' : '本次使用'}</Button>
+        }}>{chat.activeSkill === skill.name ? '已选（点击取消）' : '使用此技能'}</Button>
     </article>)}
   </section>;
 }

@@ -16,6 +16,7 @@ PCM_BYTES_PER_SECOND = 32000
 MAX_AUDIO_BYTES = MAX_SECONDS * PCM_BYTES_PER_SECOND
 MAX_FRAME_BYTES = 16 * 1024
 MAX_SEGMENTS = 1024
+MAX_SEGMENT_CHARS = 8192
 MAX_TEXT_CHARS = 32768
 
 ERROR_MESSAGES = {
@@ -77,48 +78,6 @@ class SpeechLeases:
                 del self._users[uid]
 
 
-def recognition_callback(base, emit, overflow):
-    class Callback(base):
-        def __init__(self):
-            self.segment = 0
-            self.done = set()
-
-        def on_open(self):
-            pass
-
-        def on_event(self, result):
-            sentence = result.get_sentence()
-            if not isinstance(sentence, dict) or sentence.get("heartbeat"):
-                return
-            text = sentence.get("text", "")
-            if not isinstance(text, str) or not text:
-                return
-            if len(text) > 8192 or self.segment >= MAX_SEGMENTS:
-                overflow.set()
-                return
-            raw_id = sentence.get("sentence_id", sentence.get("begin_time"))
-            index = raw_id if isinstance(raw_id, int) and 0 <= raw_id <= 2**31 - 1 else self.segment
-            final = sentence.get("end_time") is not None
-            if index in self.done:
-                return
-            emit({"type": "result", "segment_id": index, "text": text, "final": final})
-            if final:
-                self.done.add(index)
-                self.segment += 1
-
-        def on_complete(self):
-            emit({"type": "complete"})
-
-        def on_error(self, result):
-            # Provider messages may contain request URLs/credentials/audio.
-            emit({"type": "error", "code": "provider_error"})
-
-        def on_close(self):
-            pass
-
-    return Callback()
-
-
 def _worker_main(target, secret, audio, events, overflow, address_limit=512 * 1024 * 1024):
     # A killed Web parent cannot run its finally block. Bound the worker even
     # when the SDK is blocked inside start/stop, and close its cloud socket by
@@ -145,48 +104,8 @@ def _worker_main(target, secret, audio, events, overflow, address_limit=512 * 10
     target(secret, audio, events, overflow)
 
 
-def _recognize(secret, audio, events, overflow):
-    # Never import the Web app, user configuration or Agent runtime in this child.
-    def emit(event):
-        try:
-            events.put_nowait(event)
-        except queue.Full:
-            if event["type"] != "result" or event.get("final"):
-                overflow.set()
-
-    try:
-        key = secret.recv()
-        secret.close()
-        from dashscope.audio.asr import Recognition, RecognitionCallback
-        from .qwen_asr import ASR_MODEL
-
-        recognition = Recognition(model=ASR_MODEL, format="pcm", sample_rate=16000,
-                                  callback=recognition_callback(RecognitionCallback, emit, overflow), api_key=key)
-        recognition.start()
-        key = None
-        emit({"type": "ready"})
-        sent = 0
-        while not overflow.is_set():
-            try:
-                frame = audio.get(timeout=.25)
-            except queue.Empty:
-                continue
-            if frame is None:
-                break
-            sent += len(frame)
-            if sent > MAX_AUDIO_BYTES:
-                raise SpeechFailure("invalid_audio")
-            recognition.send_audio_frame(frame)
-        recognition.stop()  # The parent terminates this process if SDK join hangs.
-        emit({"type": "end"})
-    except ImportError:
-        emit({"type": "error", "code": "not_supported"})
-    except Exception:
-        emit({"type": "error", "code": "provider_error"})
-
-
 class StreamingRecognizer:
-    def __init__(self, *, target=_recognize, address_limit=512 * 1024 * 1024):
+    def __init__(self, *, target, address_limit=512 * 1024 * 1024):
         self._target = target
         self._address_limit = address_limit
         self._context = mp.get_context("spawn")
@@ -226,6 +145,14 @@ class StreamingRecognizer:
             raise SpeechFailure("backpressure")
         try:
             return self._events.get_nowait()
+        except queue.Empty:
+            return None
+
+    def wait_event(self, timeout: float = 0.05) -> dict | None:
+        if self._overflow.is_set():
+            raise SpeechFailure("backpressure")
+        try:
+            return self._events.get(timeout=timeout)
         except queue.Empty:
             return None
 

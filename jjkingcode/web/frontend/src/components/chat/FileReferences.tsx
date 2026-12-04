@@ -27,14 +27,14 @@ export function FileReferences({ sid }: { sid: string | null }) {
     <>
       <ErrorNotice message={error} />
       {!!entries.length && (
-        <section aria-label="本轮资料文件引用" className="flex flex-wrap items-center gap-2 py-0.5">
+        <section aria-label="已引用文件" className="flex flex-wrap items-center gap-2 py-0.5">
           {entries.map(([key, value]) => {
             return (
               <div
                 key={key}
                 data-file-reference={key}
                 className="group inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-muted/40 px-2.5 py-1 text-xs select-none hover:bg-muted/70 transition-colors cursor-pointer"
-                title={`点击在工作台预览：${value.filename}`}
+                title={`预览：${value.filename}`}
                 onClick={() => {
                   useWorkbenchStore.getState().openPreview(
                     value.reference.kind === 'artifact' ? 'artifact' : 'data',
@@ -51,7 +51,7 @@ export function FileReferences({ sid }: { sid: string | null }) {
                 <Button
                   size="icon-xs"
                   variant="ghost"
-                  aria-label={`取消引用文件：${value.filename}`}
+                  aria-label={`取消引用：${value.filename}`}
                   className="ml-0.5 h-4 w-4 rounded-full p-0 text-muted-foreground hover:bg-destructive/15 hover:text-destructive transition-colors"
                   onClick={(e) => {
                     e.stopPropagation();

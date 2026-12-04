@@ -12,20 +12,25 @@ MAX_SNAPSHOTS = 100
 class FileBackup:
     """A single file's backup reference within a snapshot.
 
-    backup_filename: hash@vN name in the backups/ dir, or None if the file
-                     did not exist before (meaning restore = delete).
-    version: monotonically increasing per-file version counter.
-    backup_time: ISO timestamp of when the backup was created.
+    backup_filename refers to the post-turn state. A missing reference is a
+    deletion unless the post-turn file could not be backed up. The first edit's
+    pre-image or creation flag also allows rewinding to before any tracked edit.
     """
     backup_filename: str | None
     version: int
     backup_time: str
+    first_before_backup: str | None = None
+    first_edit_created_file: bool = False
+    post_unbacked: bool = False
 
     def to_dict(self) -> dict:
         return {
             "backup_filename": self.backup_filename,
             "version": self.version,
             "backup_time": self.backup_time,
+            "first_before_backup": self.first_before_backup,
+            "first_edit_created_file": self.first_edit_created_file,
+            "post_unbacked": self.post_unbacked,
         }
 
     @classmethod
@@ -34,6 +39,9 @@ class FileBackup:
             backup_filename=data.get("backup_filename"),
             version=data.get("version", 0),
             backup_time=data.get("backup_time", ""),
+            first_before_backup=data.get("first_before_backup"),
+            first_edit_created_file=data.get("first_edit_created_file", False),
+            post_unbacked=data.get("post_unbacked", False),
         )
 
 

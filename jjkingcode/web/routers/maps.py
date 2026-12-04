@@ -4,6 +4,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
 from jjkingcode.web import db
+from jjkingcode.web.gis_constants import MAX_MAP_ZOOM, MAX_TILE_AXIS
 from jjkingcode.web.gis_runtime import gis_dependencies
 from jjkingcode.web.gis_protocol import GisProviderConfig, GisProviderList
 from jjkingcode.web.amap_protocol import AmapLaunch
@@ -47,8 +48,8 @@ def configure_provider(sid: SessionId, provider: BasemapId, body: GisProviderCon
 @router.get("/api/map-tiles/{sid}/{provider}/{revision}/{layer}/{z}/{x}/{y}")
 def tile(sid: SessionId, provider: BasemapId, revision: PacketId,
          layer: Annotated[str, Path(pattern=r"^[a-z_]{1,16}$")],
-         z: Annotated[int, Path(ge=0, le=22)], x: Annotated[int, Path(ge=0, le=4194303)],
-         y: Annotated[int, Path(ge=0, le=4194303)], request: Request, uid: int = Depends(require_user)):
+         z: Annotated[int, Path(ge=0, le=MAX_MAP_ZOOM)], x: Annotated[int, Path(ge=0, le=MAX_TILE_AXIS)],
+         y: Annotated[int, Path(ge=0, le=MAX_TILE_AXIS)], request: Request, uid: int = Depends(require_user)):
     owned_chat(sid, uid, request)
     data, mime = request.app.state.gis.tile(uid, sid, provider, revision, layer, z, x, y)
     return Response(data, media_type=mime, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})

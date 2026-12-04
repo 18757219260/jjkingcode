@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { SettingsDialog, permissionLabels } from './SettingsTab';
+import { SettingsDialog } from './SettingsTab';
 import { useChatStore } from '@/store/useChatStore';
 import { emptySession } from '@/store/chatReducer';
 import { useConfigStore } from '@/store/useConfigStore';
@@ -30,19 +30,38 @@ beforeEach(() => {
 afterEach(() => { useWorkbenchStore.getState().reset(); useChatStore.getState().bindUser(null); });
 
 describe('settings parity', () => {
-  it('renders every server-declared permission mode and writes the exact choice', async () => {
+  it('scopes basic and advanced tabs and omits legacy sections', async () => {
     render(<SettingsDialog />);
-    const trigger = await screen.findByRole('combobox', { name: '权限模式' });
-    trigger.focus();
-    fireEvent.keyDown(trigger, { key: 'ArrowDown' });
-    await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(modes.length));
-    for (const mode of modes) expect(screen.getByRole('option', { name: `${permissionLabels[mode]}（${mode}）` })).toBeDefined();
-    fireEvent.click(screen.getByRole('option', { name: '手动确认（manual）' }));
-    await waitFor(() => {
-      const writes = vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
-      expect(writes).toHaveLength(1);
-      expect(JSON.parse(String(writes[0][1]?.body))).toEqual({ session_id: 's', config: { permission_mode: 'manual' } });
-    });
+    expect(await screen.findByText('识图模型')).toBeDefined();
+
+    // Minimalist 2-tab sidebar only; legacy shells removed
+    expect(screen.getByRole('button', { name: '基础配置' })).toBeDefined();
+    expect(screen.getByRole('button', { name: '高级' })).toBeDefined();
+    expect(screen.queryByRole('button', { name: '账号与余额' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Agent 预设' })).toBeNull();
+    expect(screen.queryByRole('button', { name: '内置插件' })).toBeNull();
+    expect(screen.queryByRole('combobox', { name: '权限模式' })).toBeNull();
+    expect(screen.queryByText('会话隔离')).toBeNull();
+
+    // Default '基础配置' shows merged LLM + preference + media settings, without '高级' panels
+    expect(screen.getByText('语音识别设置')).toBeDefined();
+    expect(screen.getByText('地图底图密钥（高德 / 天地图）')).toBeDefined();
+    expect(screen.getByLabelText('单次任务请求上限')).toBeDefined();
+    expect(screen.getByLabelText('最大生成Token数')).toBeDefined();
+    expect(screen.getByText('展示思考过程')).toBeDefined();
+    expect(screen.queryByText('详细输出')).toBeNull();
+    expect(screen.queryByText('输入建议')).toBeNull();
+    expect(screen.queryByText('反向代理与本地模型接口')).toBeNull();
+    expect(screen.queryByText('对话与运行环境')).toBeNull();
+
+    // Switch to '高级' tab
+    fireEvent.click(screen.getByRole('button', { name: '高级' }));
+    expect(screen.getByText('反向代理与本地模型接口')).toBeDefined();
+    expect(screen.getByText('可选功能配置（JSON）')).toBeDefined();
+    expect(screen.getByText('对话与运行环境')).toBeDefined();
+    expect(screen.queryByText('识图模型')).toBeNull();
+    expect(screen.queryByText('语音识别设置')).toBeNull();
+    expect(screen.queryByText('地图底图密钥（高德 / 天地图）')).toBeNull();
   });
   it('does not select a provider or a model on behalf of a credential-only connection', async () => {
     localStorage.removeItem('jjkingcode_added_providers');
@@ -93,22 +112,25 @@ describe('settings parity', () => {
       return previous(input, options);
     });
     render(<SettingsDialog />);
-    fireEvent.click(await screen.findByRole('button', { name: '编辑' }));
+    const [firstEdit] = await screen.findAllByRole('button', { name: '编辑' });
+    fireEvent.click(firstEdit);
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('/api/models/refresh'))).toBe(false);
-    fireEvent.click(screen.getByRole('button', { name: '刷新网关模型与能力' }));
+    fireEvent.click(screen.getByRole('button', { name: '刷新模型列表' }));
     expect(await screen.findByRole('button', { name: /Vendor\/Model@eu/ })).toBeDefined();
     const refresh = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes('/api/models/refresh'))!;
     expect(refresh[1]?.method).toBe('POST');
     expect(JSON.parse(String(refresh[1]?.body))).toEqual({ session_id: 's', provider: 'requesty' });
-    expect(screen.getByText(/目录可达不代表推理成功/)).toBeDefined();
+    expect(screen.getByText(/点击下方按钮获取最新模型列表/)).toBeDefined();
     localStorage.removeItem('jjkingcode_added_providers');
   });
 
-  it('writes bounded model request limits from the runtime budget controls', async () => {
+  it('writes bounded model request limits from the model limits controls without billing budgets', async () => {
     render(<SettingsDialog />);
-    const requests = await screen.findByLabelText('每任务模型请求上限');
+    const requests = await screen.findByLabelText('单次任务请求上限');
+    expect(screen.queryByLabelText('会话美元估算限额')).toBeNull();
+    expect(screen.queryByLabelText('输入单价（USD／百万 Token）')).toBeNull();
     fireEvent.change(requests, { target: { value: '12' } });
-    fireEvent.click(screen.getByRole('button', { name: '保存运行预算' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存请求上限' }));
     await waitFor(() => {
       const writes = vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
       expect(writes.map(([, options]) => JSON.parse(String(options?.body)).config)).toContainEqual({ max_model_requests_per_run: 12 });
@@ -149,18 +171,62 @@ describe('settings parity', () => {
   });
 
   it('shows independent ASR credentials for a different chat provider and clears a saved secret', async () => {
+    const previous = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, options) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path === '/api/speech/capabilities') {
+        return json({
+          selected: 'dashscope',
+          backends: [
+            {
+              id: 'dashscope', label: '阿里云 DashScope', cloud: true, configured: false,
+              sdk_available: true, ready: false, supports_live: true, supports_file: true,
+              hotword_mode: 'vocabulary', target_endpoint: 'dashscope.aliyuncs.com · qwen-audio-3.1-asr-flash-streaming',
+              target_fingerprint: `dashscope|${'d'.repeat(64)}`, cloud_consent_granted: false,
+              credential_fields: [
+                { name: 'api_key', label: 'DashScope API Key', secret: true, required: true, configured: false },
+                { name: 'workspace_id', label: 'Workspace ID（可选）', secret: false, required: false, configured: false },
+              ],
+            },
+          ],
+        });
+      }
+      if (path === '/api/speech/credentials/dashscope' && options?.method === 'PUT') {
+        return json({
+          selected: 'dashscope',
+          backends: [
+            {
+              id: 'dashscope', label: '阿里云 DashScope', cloud: true, configured: true,
+              sdk_available: true, ready: true, target_endpoint: 'dashscope.aliyuncs.com · qwen-audio-3.1-asr-flash-streaming',
+              target_fingerprint: `dashscope|${'d'.repeat(64)}`, cloud_consent_granted: true,
+              credential_fields: [
+                { name: 'api_key', label: 'DashScope API Key', secret: true, required: true, configured: true },
+              ],
+            },
+          ],
+        });
+      }
+      return previous(input, options);
+    });
     render(<SettingsDialog />);
     fireEvent.click(await screen.findByText('语音识别设置'));
-    const asr = await screen.findByLabelText('阿里云DashScope语音识别密钥');
+    const asr = await screen.findByLabelText(/DashScope API Key/);
     expect(asr.closest('.sr-only')).toBeNull();
     expect(asr.closest('details')?.querySelectorAll('input[type="password"]')).toHaveLength(1);
     expect(asr).toHaveProperty('type', 'password');
     fireEvent.change(asr, { target: { value: 'offline-asr-key' } });
-    fireEvent.submit(asr.closest('form')!);
+    fireEvent.click(screen.getByLabelText('保存并授权向该云端服务发送语音'));
+    fireEvent.click(screen.getByRole('button', { name: '保存并启用' }));
     await waitFor(() => expect(asr).toHaveProperty('value', ''));
-    const writes = vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH');
-    expect(writes).toHaveLength(1);
-    expect(JSON.parse(String(writes[0][1]?.body))).toEqual({ session_id: 's', config: { dashscope_api_key: 'offline-asr-key' } });
+    const puts = vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PUT');
+    expect(puts).toHaveLength(1);
+    expect(JSON.parse(String(puts[0][1]?.body))).toEqual({
+      session_id: 's',
+      credentials: { api_key: 'offline-asr-key' },
+      activate: true,
+      confirm_cloud_target: true,
+      target_fingerprint: `dashscope|${'d'.repeat(64)}`,
+    });
     expect(document.body.textContent).not.toContain('offline-asr-key');
     expect(JSON.stringify(useConfigStore.getState().bySession.s)).not.toContain('offline-asr-key');
   });
@@ -236,9 +302,9 @@ describe('settings parity', () => {
 
     fireEvent.change(screen.getByLabelText(/App Key/), { target: { value: 'app-123' } });
     fireEvent.change(screen.getByLabelText(/Access Key/), { target: { value: 'tok-456' } });
-    const confirmCloud = screen.getByLabelText('保存时确认当前云端语音外发目标');
-    expect(confirmCloud.getAttribute('aria-checked')).toBe('false');
-    fireEvent.click(confirmCloud);
+    const confirmCloud = screen.getByLabelText('保存并授权向该云端服务发送语音');
+    expect((confirmCloud as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/修改参数后，请先保存再勾选授权/)).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '保存并启用' }));
     await waitFor(() => {
       const puts = vi.mocked(fetch).mock.calls.filter(([, o]) => o?.method === 'PUT');
@@ -247,8 +313,7 @@ describe('settings parity', () => {
         session_id: 's',
         credentials: { app_id: 'app-123', access_key: 'tok-456' },
         activate: true,
-        confirm_cloud_target: true,
-        target_fingerprint: `volcengine|${'c'.repeat(64)}`,
+        confirm_cloud_target: false,
       });
     });
 
@@ -276,5 +341,66 @@ describe('settings parity', () => {
         },
       });
     });
+  });
+
+  it('pre-fills active model and key status on edit, auto-selects model on first key-only add, and supports manual connectivity check', async () => {
+    localStorage.removeItem('jjkingcode_added_providers');
+    const previous = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, options) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path === '/api/models') {
+        return json({
+          providers: [
+            { provider: 'deepseek', models: ['deepseek-v4-flash', 'deepseek-v4-pro'], context_limit: 1000000, needs_api_key: true, has_api_key: true },
+          ],
+        });
+      }
+      if (path === '/api/providers/check' && options?.method === 'POST') {
+        return json({ ok: true, status: 'ok', http_status: 200, latency_ms: 88, message: '连通正常' });
+      }
+      if (path.startsWith('/api/config')) {
+        if (options?.method === 'PATCH') {
+          const patch = JSON.parse(String(options.body)).config;
+          return json({
+            ...config,
+            model: patch.model ?? 'ollama/gemma4:e4b',
+            api_keys_configured: { deepseek: true },
+          });
+        }
+        return json({
+          ...config,
+          model: 'ollama/gemma4:e4b',
+          api_keys_configured: {},
+        });
+      }
+      return previous(input, options);
+    });
+
+    render(<SettingsDialog />);
+    fireEvent.click(await screen.findByRole('button', { name: /添加模型提供商/ }));
+    const provider = screen.getByRole('combobox', { name: '服务提供商' });
+    provider.focus();
+    fireEvent.keyDown(provider, { key: 'ArrowDown' });
+    fireEvent.click(await screen.findByRole('option', { name: /DeepSeek/ }));
+    fireEvent.change(screen.getByLabelText('API 密钥'), { target: { value: 'sk-ds-test' } });
+    fireEvent.click(screen.getByRole('button', { name: '确认添加' }));
+
+    await waitFor(() => {
+      const writes = vi.mocked(fetch).mock.calls.filter(([, o]) => o?.method === 'PATCH');
+      expect(writes.map(([, o]) => JSON.parse(String(o?.body)).config)).toContainEqual({
+        model: 'deepseek/deepseek-v4-flash',
+      });
+    });
+
+    // Click 测连通 on DeepSeek row
+    fireEvent.click(await screen.findByRole('button', { name: '测连通' }));
+    expect(await screen.findByText('连通 · 88ms')).toBeDefined();
+
+    // Click 编辑 -> pre-fills deepseek-v4-flash and shows configured status
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    expect(screen.getByText('已配置 API 密钥（留空保持不变）')).toBeDefined();
+    expect(screen.getByPlaceholderText('已配置——输入新密钥可替换')).toBeDefined();
+    expect((screen.getByLabelText('默认模型（留空不改）') as HTMLInputElement).value).toBe('deepseek-v4-flash');
+    localStorage.removeItem('jjkingcode_added_providers');
   });
 });

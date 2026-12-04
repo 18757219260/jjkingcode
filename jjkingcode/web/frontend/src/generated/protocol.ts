@@ -4,11 +4,13 @@ export type ActionResultData = { "action": "approve" | "stop"; "ok": boolean; "r
 
 export type ActionResultEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "action_result"; "data": ActionResultData };
 
+export type ActiveProjectSession = { "session_id": string; "title": string; "run_id": (string | null) };
+
 export type ArtifactReadyData = { "artifact_id": string; "filename": string; "kind": string; "size_bytes": number; "tool_call_id": string };
 
 export type ArtifactReadyEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "artifact_ready"; "data": ArtifactReadyData };
 
-export type ArtifactRecord = { "id": string; "run_id": string; "session_id": string; "skill_name": (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz"; "size_bytes": number; "sha256": string; "metadata": Record<string, JsonValue>; "created_at": number };
+export type ArtifactRecord = { "scope_key"?: (string | null); "id": string; "run_id": string; "session_id": string; "skill_name"?: (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz"; "size_bytes": number; "sha256": string; "metadata"?: Record<string, JsonValue>; "created_at": number };
 
 export type ArtifactVizFile = { "type": "artifact"; "asset_id": string; "sha256": string };
 
@@ -19,8 +21,6 @@ export type BrowserDocument = { "name": string; "text": (string | null); "trunca
 export type BrowserEntry = { "name": string; "path": string; "kind": "directory" | "file"; "size_bytes": (number | null); "source": "folder" | "input" | "run" | "artifact" | "history" | "upload" | "attachment"; "content_type": string; "reference": (FileReference | null); "run_id": (string | null); "artifact_id": (string | null); "attachment_id": (string | null); "session_id": (string | null); "editable": boolean };
 
 export type BrowserListing = { "space": "session" | "uploads"; "session_id": string; "path": string; "entries": Array<BrowserEntry>; "truncated": boolean };
-
-export type BudgetView = { "available": boolean; "session_tokens": number; "session_cost": (number | null); "reserved_tokens": number; "reserved_cost": (number | null); "unresolved_requests": number; "run_requests": number; "max_requests": number; "token_limit": (number | null); "cost_limit": (number | null); "price_source": string; "error": (string | null) };
 
 export type ChartPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "chart"; "data": PreviewChartData };
 
@@ -52,7 +52,7 @@ export type DocumentPreview = { "asset": PreviewAsset; "artifact": (ArtifactReco
 
 export type EmptyData = Record<string, unknown>;
 
-export type ErrorData = { "message": string; "budget"?: (BudgetView | null); "code": (string | null); "request_key": (string | null); "delivery": "rejected" | "unknown" };
+export type ErrorData = { "message": string; "code": (string | null); "request_key": (string | null); "delivery": "rejected" | "unknown" };
 
 export type ErrorEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "error"; "data": ErrorData };
 
@@ -130,7 +130,7 @@ export type MessageData = { "message": MessageView; "request_key": (string | nul
 
 export type MessageEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "message"; "data": MessageData };
 
-export type MessageView = { "id": string; "role": "user" | "assistant" | "system"; "content": string; "created_at": (number | null); "tool_calls": Array<ToolCallView> };
+export type MessageView = { "id": string; "role": "user" | "assistant" | "system"; "content": string; "thinking"?: string; "created_at": (number | null); "tool_calls": Array<ToolCallView>; "usage"?: (TurnDoneData | null) };
 
 export type PendingPermission = { "request_id": string; "description": string; "run_id": (string | null); "session_id": string };
 
@@ -156,11 +156,13 @@ export type PromptAcceptedEvent = { "version": "1.0.0"; "ts": number; "session_i
 
 export type PublicationFailure = { "index": number; "code": string };
 
-export type PublicationItem = { "file_path": string; "title"?: string; "group"?: string; "actions"?: (Array<"preview" | "download"> | null) };
+export type PublicationItem = { "scope_key"?: (string | null); "provenance"?: (PublicationProvenance | null); "file_path": string; "title"?: string; "group"?: string; "actions"?: (Array<"preview" | "download"> | null) };
+
+export type PublicationProvenance = { "inputs"?: Array<string>; "input_versions"?: Array<string>; "parameters"?: Record<string, unknown> };
 
 export type PublicationReceipt = { "index": number; "id": string; "actions": Array<"preview" | "download"> };
 
-export type RasterBandInfo = { "index": number; "dtype": string; "color_interpretation": string; "unit": (string | null); "scale": number; "offset": number; "nodata": (number | null); "nodata_is_nan": boolean };
+export type RasterBandInfo = { "index": number; "dtype": string; "color_interpretation": string; "unit": (string | null); "scale": number; "offset": number; "nodata": (number | null); "nodata_is_nan": boolean; "description"?: (string | null); "min_value"?: (number | null); "max_value"?: (number | null); "p2"?: (number | null); "p98"?: (number | null); "valid_pixels"?: (number | null) };
 
 export type RasterBandValue = { "band": number; "raw_value": (number | number | null); "physical_value": (number | null); "unit": (string | null); "is_nodata": boolean };
 
@@ -174,7 +176,7 @@ export type RawQualityMask = { "band": number; "valid_values": Array<number> };
 
 export type RgbBands = { "mode": "rgb"; "bands": Array<number> };
 
-export type RunStateData = { "session_id": string; "run_id": (string | null); "busy": boolean; "pending_permission": (PendingPermission | null); "event_stream": string; "event_cursor": number; "replay_after": number; "replay_truncated": boolean; "run_status": ("queued" | "running" | "waiting_approval" | "stopping" | "completed" | "failed" | "cancelled" | "interrupted" | null); "run_sequence": number; "request_key": (string | null) };
+export type RunStateData = { "session_id": string; "run_id": (string | null); "busy": boolean; "pending_permission": (PendingPermission | null); "event_stream": string; "event_cursor": number; "replay_after": number; "replay_truncated": boolean; "run_status": ("queued" | "running" | "waiting_approval" | "stopping" | "completed" | "failed" | "cancelled" | "interrupted" | null); "run_sequence": number; "request_key": (string | null); "project_other_active_sessions"?: Array<ActiveProjectSession> };
 
 export type RunStateEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "run_state"; "data": RunStateData };
 
@@ -246,11 +248,11 @@ export type TrajectoryTokens = { "input": number; "output": number; "reasoning":
 
 export type TrajectoryTurn = { "turn": number; "started_at": number; "completed_at": number; "records": Array<TrajectoryRecord> };
 
-export type TurnDoneData = { "input_tokens": number; "output_tokens": number; "budget"?: (BudgetView | null) };
+export type TurnDoneData = { "input_tokens": number; "output_tokens": number; "cache_read_tokens"?: number; "cache_write_tokens"?: number; "message_id"?: (string | null) };
 
 export type TurnDoneEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "turn_done"; "data": TurnDoneData };
 
-export type UiSnapshotData = { "session_id": string; "event_stream": string; "event_cursor": number; "messages": Array<MessageView>; "state": RunStateData; "tool_calls": Array<ToolCallView>; "current_output": string; "current_message_id": (string | null); "truncated": boolean; "acknowledged_keys": Array<string>; "user_interactions": Array<InteractionView>; "budget"?: (BudgetView | null) };
+export type UiSnapshotData = { "session_id": string; "event_stream": string; "event_cursor": number; "messages": Array<MessageView>; "state": RunStateData; "tool_calls": Array<ToolCallView>; "current_output": string; "current_thinking"?: string; "current_message_id": (string | null); "truncated": boolean; "acknowledged_keys": Array<string>; "user_interactions": Array<InteractionView> };
 
 export type UiSnapshotEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "ui_snapshot"; "data": UiSnapshotData };
 
@@ -314,11 +316,11 @@ export type FileImportRequest = { "reference": FileReference; "path": string };
 
 export type PreviewResponse = (ChartPreview | GeoJsonPreview | TablePreview | TextPreview | ContentPreview | DocumentPreview | WorkbookPreview | RasterPreview | VizPreview);
 
-export type PublishedArtifact = { "id": string; "run_id": string; "session_id": string; "skill_name": (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz"; "size_bytes": number; "sha256": string; "metadata": Record<string, JsonValue>; "created_at": number };
+export type PublishedArtifact = { "scope_key"?: (string | null); "id": string; "run_id": string; "session_id": string; "skill_name"?: (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz"; "size_bytes": number; "sha256": string; "metadata"?: Record<string, JsonValue>; "created_at": number };
 
 export type ArtifactPublication = { "version": 1; "status": "published" | "partial" | "error"; "artifacts": Array<PublicationReceipt>; "errors": Array<PublicationFailure> };
 
-export type PublicationRequest = { "file_path"?: (string | null); "title"?: string; "items"?: (Array<PublicationItem> | null) };
+export type PublicationRequest = { "scope_key"?: (string | null); "provenance"?: (PublicationProvenance | null); "file_path"?: (string | null); "title"?: string; "items"?: (Array<PublicationItem> | null) };
 
 export type VizDocument = (ChartViz | MapViz | VectorViz | RasterViz);
 
@@ -326,9 +328,9 @@ export type MapPacketRequest = { "request_key": string; "snapshot": MapSnapshot 
 
 export type MapPacketResponse = (MapPacketInfo | MapPacketDetail | MapCapabilities);
 
-export type VectorImportRequest = { "sources": Array<FileReference>; "crs"?: (string | null); "override_crs"?: boolean; "encoding"?: "UTF-8" | "GBK" | "CP1252" | "LATIN1" };
+export type VectorImportRequest = { "sources": Array<FileReference>; "crs"?: (string | null); "override_crs"?: boolean; "encoding"?: "UTF-8" | "GBK" | "CP1252" | "LATIN1"; "layer"?: (string | null) };
 
-export type VectorImportResult = { "data": Record<string, JsonValue>; "format": "geojson" | "kml" | "gpx" | "shapefile"; "source_crs": string; "target_crs": "EPSG:4326"; "crs_source": "user_override" | "user" | "file_or_format"; "transformed": boolean; "topology_checked": boolean; "warnings": Array<string>; "source_refs": Array<FileReference>; "feature_count": number; "vertex_count": number };
+export type VectorImportResult = { "data": Record<string, JsonValue>; "format": "geojson" | "kml" | "gpx" | "shapefile" | "gpkg"; "source_crs": string; "target_crs": "EPSG:4326"; "crs_source": "user_override" | "user" | "file_or_format"; "transformed": boolean; "topology_checked": boolean; "warnings": Array<string>; "source_refs": Array<FileReference>; "feature_count": number; "vertex_count": number; "layers"?: (Array<string> | null); "selected_layer"?: (string | null) };
 
 export type GisProviderConfig = { "enabled"?: boolean; "network_consent"?: boolean; "license_confirmed"?: boolean; "key"?: (string | null); "security_key"?: (string | null); "clear_credentials"?: boolean; "public_web_key_allowed"?: boolean; "contact"?: string };
 

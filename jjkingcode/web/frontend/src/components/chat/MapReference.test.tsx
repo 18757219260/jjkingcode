@@ -23,7 +23,7 @@ afterEach(() => { useChatStore.getState().bindUser(null); vi.restoreAllMocks(); 
 describe('explicit map reference card and send', () => {
   it('removes only the draft reference without deleting canvas or making a request', () => {
     render(<MapReference sid="s" />);
-    fireEvent.click(screen.getByRole('button', { name: '取消地图引用' }));
+    fireEvent.click(screen.getByRole('button', { name: '取消引用地图' }));
     expect(useMapStore.getState().sessions.s.reference).toBeNull();
     expect(useMapStore.getState().sessions.s.view.geometry).toEqual(mapPoint);
     expect(vi.mocked(fetch).mock.calls).toHaveLength(0);
@@ -47,7 +47,7 @@ describe('explicit map reference card and send', () => {
     } } } } });
     render(<ChatInputArea />);
     expect(screen.getByRole('button', { name: '发送' }).hasAttribute('disabled')).toBe(true);
-    expect(screen.getByText('正在固定地图快照，完成前不会发送旧地图。')).not.toBeNull();
+    expect(screen.getByText('保存地图选区中…')).not.toBeNull();
   });
   it('renders an HTML-looking name as literal text', () => {
     const draft = useMapStore.getState().sessions.s;

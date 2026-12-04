@@ -40,7 +40,7 @@ def amap_target(job):
     values = amap_parameters(job["parameters"])
     for secret in (job["key"], job["security_key"]):
         if not isinstance(secret, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,256}", secret):
-            raise MediaError("高德SDK专用凭据缺失或格式无效", code="gis_key_required", status=400)
+            raise MediaError("高德地图 Key 或安全密钥未配置或格式无效", code="gis_key_required", status=400)
     if values.get("key", job["key"]) != job["key"]:
         raise MediaError("高德SDK Key与所属会话授权不符", code="gis_amap_key", status=403)
     # Ask for data, not upstream executable JSONP. The trusted adapter reconstructs it.

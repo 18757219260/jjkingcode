@@ -262,13 +262,11 @@ def fanout_summarize(
 # ── Provider-backed llm_call factory ─────────────────────────────────────
 
 def make_llm_caller(config: dict) -> Callable[[str, str], str]:
-    """Build a sync (system, user_text) -> response_text using the same
-    provider/model as the parent agent. Tools are disabled for the sub-call
-    so the response is plain text and one round-trip — no nested tool loops.
+    """Build a sync (system, user_text) -> response_text using the configured
+    auxiliary/parent model. Tools are disabled for the sub-call so the response
+    is plain text and one round-trip — no nested tool loops.
     """
-    from jjkingcode.core import providers
-
-    model = config.get("model", "")
+    from jjkingcode.common.auxiliary import stream_auxiliary
 
     def call(system: str, user: str) -> str:
         messages = [{"role": "user", "content": user}]
@@ -280,23 +278,14 @@ def make_llm_caller(config: dict) -> Callable[[str, str], str]:
         # latency predictable.
         sub_config["max_tokens"] = min(int(config.get("max_tokens", 8192) or 8192), 2048)
 
-        event_stream = providers.stream(
-            model=model,
-            system=system,
-            messages=messages,
-            tool_schemas=[],
-            config=sub_config,
-        )
         # Provider adapters reserve and settle each actual request themselves.
-        text = ""
-        for ev in event_stream:
-            cls = ev.__class__.__name__
-            if cls == "TextChunk":
-                text += getattr(ev, "text", "")
-            elif cls == "AssistantTurn":
-                if not text:
-                    text = getattr(ev, "text", "") or ""
-        return text.strip()
+        return stream_auxiliary(
+            system,
+            messages,
+            sub_config,
+            require_complete=True,
+            raise_on_error=True,
+        ).strip()
     return call
 
 

@@ -15,23 +15,23 @@ export function MapReference({ sid }: { sid: string | null }) {
 
   return (
     <TooltipProvider delayDuration={300}>
-      <div className="flex flex-wrap items-center gap-2 py-0.5" aria-label="本轮地图引用">
+      <div className="flex flex-wrap items-center gap-2 py-0.5" aria-label="已引用地图">
         {references.map((selection) => {
           const count = selection?.packet?.feature_count ?? 0;
           let Icon = Globe;
-          let typeLabel = 'GIS 地图';
+          let typeLabel = '地图';
           if (count > 1) {
             Icon = Layers;
-            typeLabel = '要素集合';
+            typeLabel = '多要素';
           } else if (selection.geomType === 'Polygon' || selection.geomType === 'MultiPolygon') {
             Icon = Hexagon;
-            typeLabel = '多边形选区';
+            typeLabel = '多边形';
           } else if (selection.geomType === 'LineString' || selection.geomType === 'MultiLineString') {
             Icon = Spline;
-            typeLabel = '折线路径';
+            typeLabel = '折线';
           } else if (selection.geomType === 'Point' || selection.geomType === 'MultiPoint') {
             Icon = MapPin;
-            typeLabel = '标注点';
+            typeLabel = '标点';
           }
 
           return (
@@ -51,7 +51,7 @@ export function MapReference({ sid }: { sid: string | null }) {
                   <Button
                     size="icon-xs"
                     variant="ghost"
-                    aria-label="取消地图引用"
+                    aria-label="取消引用地图"
                     className="ml-0.5 h-4 w-4 rounded-full p-0 text-muted-foreground hover:bg-destructive/15 hover:text-destructive transition-colors"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -62,9 +62,8 @@ export function MapReference({ sid }: { sid: string | null }) {
                   </Button>
                 </div>
               </TooltipTrigger>
-              <TooltipContent side="top" className="max-w-xs text-xs space-y-1">
-                <p className="font-mono text-[10px] break-all">SHA-256: {selection.packet.reference.sha256}</p>
-                <p className="text-[11px] text-muted-foreground">点击可在右侧工作台查看/编辑此地图要素</p>
+              <TooltipContent side="top" className="max-w-xs text-xs">
+                <p className="text-xs text-muted-foreground">点击在地图中查看或编辑</p>
               </TooltipContent>
             </Tooltip>
           );
@@ -77,7 +76,7 @@ export function MapReference({ sid }: { sid: string | null }) {
               className="inline-flex items-center gap-1.5 rounded-full border bg-muted/60 px-2.5 py-1 text-xs text-muted-foreground select-none"
             >
               <Loader2 className="h-3 w-3 animate-spin text-primary" />
-              <span>正在固定地图快照，完成前不会发送旧地图。</span>
+              <span>保存地图选区中…</span>
             </div>
           ) : (
             <div
@@ -86,12 +85,12 @@ export function MapReference({ sid }: { sid: string | null }) {
             >
               <AlertCircle className="h-3 w-3 shrink-0" />
               <span className="max-w-[200px] truncate">
-                {draft.error || '地图创建结果待核实，原请求编号和快照已保留；重试不会改用当前画布。'}
+                {draft.error || '地图选区保存失败，请重试。'}
               </span>
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-5 px-1.5 text-[11px] text-destructive hover:bg-destructive/10"
+                className="h-5 px-1.5 text-xs text-destructive hover:bg-destructive/10"
                 onClick={() => { void useMapStore.getState().quote(sid); }}
               >
                 重试
@@ -99,7 +98,7 @@ export function MapReference({ sid }: { sid: string | null }) {
               <Button
                 size="icon-xs"
                 variant="ghost"
-                aria-label="放弃等待"
+                aria-label="取消"
                 className="h-4 w-4 rounded-full p-0 text-destructive/70 hover:bg-destructive/15 hover:text-destructive"
                 onClick={() => useMapStore.getState().discardPending(sid)}
               >

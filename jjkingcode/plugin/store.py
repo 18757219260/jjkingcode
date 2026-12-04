@@ -7,7 +7,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+
+from jjkingcode import project_trust
 
 from .types import PluginEntry, PluginManifest, PluginScope, parse_plugin_identifier, sanitize_plugin_name
 
@@ -24,10 +25,12 @@ PLUGIN_PATH_ENV     = "JJKINGCODE_PLUGIN_PATH"
 _EXTERNAL_ENABLED_KEY = "external_enabled"
 
 def _project_plugin_dir() -> Path:
-    return Path.cwd() / ".jjkingcode" / "plugins"
+    root = project_trust.workspace_root()
+    return project_trust.confined_path(root, Path('.jjkingcode/plugins'))
 
 def _project_plugin_cfg() -> Path:
-    return Path.cwd() / ".jjkingcode" / "plugins.json"
+    root = project_trust.workspace_root()
+    return project_trust.confined_path(root, Path('.jjkingcode/plugins.json'))
 
 
 # ── Config read/write ─────────────────────────────────────────────────────────
@@ -111,11 +114,11 @@ def _scan_external_plugins() -> list[PluginEntry]:
 
 # ── List ──────────────────────────────────────────────────────────────────────
 
-def list_plugins(scope: PluginScope | None = None) -> list[PluginEntry]:
+def list_plugins(scope: PluginScope | None = None, *, project_root: Path | str | None = None) -> list[PluginEntry]:
     """Return all installed plugins (optionally filtered by scope).
 
-    External plugins (from $JJKINGCODE_PLUGIN_PATH) are included unless a
-    USER or PROJECT plugin already holds the same name (installed wins).
+    Project entries are inventory only here. The loader resolves conflicts
+    with external plugins after project approval has been checked.
     """
     entries: list[PluginEntry] = []
     installed_scopes = [PluginScope.USER, PluginScope.PROJECT]
@@ -124,10 +127,27 @@ def list_plugins(scope: PluginScope | None = None) -> list[PluginEntry]:
     for sc in scopes:
         if sc == PluginScope.EXTERNAL:
             continue
+        if sc == PluginScope.PROJECT:
+            root = project_trust.workspace_root(Path(project_root) if project_root is not None else None)
+            for name, record in project_trust.project_plugin_records(root).items():
+                try:
+                    directory = project_trust.plugin_directory(root, record)
+                    # Inventory must not open an untrusted manifest. Scope is
+                    # derived from this config's location, not from its data.
+                    entries.append(PluginEntry(name, sc, record.get('source', ''), directory,
+                                               record.get('enabled', True) is True))
+                except (OSError, KeyError, TypeError, ValueError):
+                    continue
+            continue
         cfg = _read_cfg(_plugin_cfg_for(sc))
-        for name, data in cfg.get("plugins", {}).items():
-            entry = PluginEntry.from_dict(data)
-            entry.manifest = PluginManifest.from_plugin_dir(entry.install_dir)
+        for _name, data in cfg.get("plugins", {}).items():
+            if not isinstance(data, dict):
+                continue
+            try:
+                entry = PluginEntry.from_dict(data)
+                entry.manifest = PluginManifest.from_plugin_dir(entry.install_dir)
+            except (KeyError, TypeError, ValueError, OSError):
+                continue
             entries.append(entry)
             installed_names.add(entry.name)
 
@@ -165,16 +185,23 @@ def install_plugin(
     if existing and not force:
         return False, f"Plugin '{safe_name}' is already installed in {scope.value} scope. Use --force to reinstall."
 
-    plugin_dir = _plugin_dir_for(scope) / safe_name
+    def destination(name: str) -> Path:
+        if not name:
+            raise ValueError('Plugin name is empty')
+        path = _plugin_dir_for(scope) / name
+        if scope == PluginScope.PROJECT:
+            path = project_trust.plugin_directory(project_trust.workspace_root(), {'install_dir': str(path)})
+        return path
 
     try:
+        plugin_dir = destination(safe_name)
         if source is None:
             # No source → treat name as a local path if it exists, else error
             local = Path(name)
             if local.exists() and local.is_dir():
                 source = str(local.resolve())
                 safe_name = sanitize_plugin_name(local.name)
-                plugin_dir = _plugin_dir_for(scope) / safe_name
+                plugin_dir = destination(safe_name)
                 existing = get_plugin(safe_name, scope)
                 if existing and not force:
                     return False, f"Plugin '{safe_name}' is already installed in {scope.value} scope. Use --force to reinstall."
@@ -198,13 +225,13 @@ def install_plugin(
                 return False, f"Local path not found: {source}"
             shutil.copytree(str(local_src), str(plugin_dir))
 
-        # Load and validate manifest
-        manifest = PluginManifest.from_plugin_dir(plugin_dir)
-        if manifest is None:
+        # Project-supplied dependency lists are not installation authority.
+        # The operator can review and install those dependencies separately.
+        manifest = None if scope == PluginScope.PROJECT else PluginManifest.from_plugin_dir(plugin_dir)
+        if scope != PluginScope.PROJECT and manifest is None:
             manifest = PluginManifest(name=safe_name, description="(no manifest)")
 
-        # Install pip dependencies
-        if manifest.dependencies:
+        if manifest is not None and manifest.dependencies:
             dep_ok, dep_msg = _install_dependencies(manifest.dependencies)
             if not dep_ok:
                 return False, dep_msg
@@ -219,6 +246,8 @@ def install_plugin(
             manifest=manifest,
         )
         _save_entry(entry)
+        if scope == PluginScope.PROJECT:
+            return True, f"Project plugin '{safe_name}' recorded; review and approve this version from the local terminal."
         return True, f"Plugin '{safe_name}' installed successfully ({scope.value} scope)."
 
     except Exception as e:
@@ -227,6 +256,10 @@ def install_plugin(
 
 def _is_git_url(source: str) -> bool:
     clean = source.partition("#")[0].strip()
+    if not clean or clean.startswith("-") or any(c.isspace() or ord(c) < 32 for c in clean):
+        return False
+    if clean.lower().startswith("ext::"):
+        return False
     return (
         clean.startswith("https://")
         or clean.startswith("git@")
@@ -237,20 +270,42 @@ def _is_git_url(source: str) -> bool:
 
 
 def _clone_plugin(url: str, dest: Path) -> tuple[bool, str]:
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    clean_raw = url.strip()
     branch = None
-    if "#" in url:
-        url, _, branch = url.partition("#")
+    if "#" in clean_raw:
+        clean_raw, _, branch = clean_raw.partition("#")
+        branch = branch.strip()
+    clean_url = clean_raw.strip()
+    if not clean_url or clean_url.startswith("-") or clean_url.lower().startswith("ext::") or any(c.isspace() or ord(c) < 32 for c in clean_url):
+        return False, "invalid git repository URL"
+    if not (clean_url.startswith(("https://", "http://", "ssh://", "git@"))):
+        return False, "git clone only supports explicit remote URLs (https/ssh/git@)"
+    if branch and (branch.startswith("-") or any(c.isspace() or ord(c) < 32 for c in branch)):
+        return False, "invalid git branch name"
 
+    dest.parent.mkdir(parents=True, exist_ok=True)
     cmd = ["git", "clone", "--depth", "1"]
     if branch:
-        cmd.extend(["--branch", branch.strip()])
-    cmd.extend([url.strip(), str(dest)])
+        cmd.extend(["--branch", branch])
+    cmd.extend(["--", clean_url, str(dest)])
 
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         return False, f"git clone failed: {result.stderr.strip()}"
     return True, "cloned"
+
+
+_VALID_PEP508_REQ = r"[A-Za-z0-9][A-Za-z0-9._\[\],<>=!~*\- ]{0,200}"
+
+
+def _is_valid_dep_spec(spec: str) -> bool:
+    import re
+    clean = spec.strip()
+    if not clean or clean.startswith("-"):
+        return False
+    if any(tok in clean for tok in ("://", "@", "\n", "\r", "\0")):
+        return False
+    return re.fullmatch(_VALID_PEP508_REQ, clean) is not None
 
 
 def _dep_distribution_name(spec: str) -> str:
@@ -284,8 +339,11 @@ def _install_dependencies(deps: list[str]) -> tuple[bool, str]:
     missing = _missing_dependencies(deps)
     if not missing:
         return True, "deps already satisfied"
+    bad = [spec for spec in missing if not _is_valid_dep_spec(spec)]
+    if bad:
+        return False, f"rejected unsafe dependency specification: {bad[0]}"
     result = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "--quiet"] + missing,
+        [sys.executable, "-m", "pip", "install", "--quiet", "--"] + missing,
         capture_output=True, text=True,
     )
     if result.returncode != 0:
@@ -379,6 +437,8 @@ def update_plugin(name: str, scope: PluginScope | None = None) -> tuple[bool, st
         return False, f"Plugin '{name}' not found."
     if entry.scope == PluginScope.EXTERNAL:
         return False, f"Plugin '{name}' is external — update the source directory directly."
+    if entry.scope == PluginScope.PROJECT:
+        return False, 'Update the project plugin from a trusted local terminal, then approve its new version.'
     if not _is_git_url(entry.source):
         return False, f"Plugin '{name}' was installed from a local path; cannot auto-update."
     if not entry.install_dir.exists():

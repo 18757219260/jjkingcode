@@ -15,16 +15,17 @@ export function PreviewTabs() {
   useEffect(() => {
     list.current?.querySelector<HTMLElement>('[role="tab"][data-state="active"]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }, [active, fullscreen, labels]);
-  const body = <div className="min-w-0 flex-1 space-y-2">
+  if (!tabs.length && !previewError) return null;
+  const body = <div className={active ? 'min-w-0 flex-1 space-y-2' : 'min-w-0 shrink-0 border-b bg-muted/20 pb-2'}>
     <ErrorNotice message={previewError} />
     {!!tabs.length && <Tabs value={active ?? ''} onValueChange={activatePreview}>
-      <div className="flex min-w-0 items-center gap-2 px-3 pt-3">
+      <div className={active ? 'flex min-w-0 items-center gap-2 px-3 pt-3' : 'flex min-w-0 items-center gap-2 px-3 pt-2'}>
         <TabsList ref={list} aria-label="结果预览标签" className="h-auto min-w-0 flex-1 justify-start overflow-x-auto py-1 gap-1">
           {tabs.map((tab) => <div className="flex shrink-0 items-center rounded-md hover:bg-accent/40" key={tab.key}>
             <TabsTrigger
               value={tab.key}
               data-preview-tab={tab.key}
-              className="max-w-72 min-w-0 justify-start text-left px-2.5 py-1 text-xs"
+              className="max-w-72 min-w-0 justify-start text-left px-2.5 py-1.5 text-sm"
               title={tab.label}
             >
               <span className="truncate">{tab.label}</span>

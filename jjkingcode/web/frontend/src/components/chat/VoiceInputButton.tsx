@@ -41,7 +41,7 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
     direction: field.current?.selectionDirection ?? 'none', scrollTop: field.current?.scrollTop ?? 0,
   });
   const report = (cause: unknown) => useVoiceInputStore.setState({ phase: 'error',
-    error: cause instanceof Error ? cause.message : '无法开始实时语音。' });
+    error: cause instanceof Error ? cause.message : '无法开启语音输入。' });
   const checkVoice = async () => {
     setChecking(true);
     const identity = useChatStore.getState().identityVersion;
@@ -54,7 +54,7 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
       const target = await readySpeechBackend(sid, 'live');
       if (!matches(context)) return;
       if (target.cloud) {
-        if (!target.target_fingerprint) throw new Error('无法核对云端语音目标，请检查语音设置。');
+        if (!target.target_fingerprint) throw new Error('云端语音未配置好，请检查语音设置。');
         if (target.cloud_consent_granted === true) {
           await useVoiceInputStore.getState().start(context.sid, before(), target.id, target.target_fingerprint);
         } else {
@@ -72,13 +72,14 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
   const listening = voice.phase === 'listening';
   const stopping = voice.phase === 'stopping';
   const canStop = listening || voice.buffering;
-  const label = listening ? '停止实时语音' : voice.buffering ? '停止收音'
-    : stopping ? '正在结束实时语音' : checking ? '正在准备实时语音' : active ? '取消语音连接' : '实时语音输入';
+  const label = listening ? '停止语音' : voice.buffering ? '停止收音'
+    : stopping ? '结束中…' : checking ? '准备中…' : active ? '取消语音' : '语音输入';
 
   return <>
     <Button
-      id="voice-input-btn" type="button" size="icon-lg" className="h-12 w-12 shrink-0"
-      variant={listening ? 'destructive' : active ? 'secondary' : 'outline'} aria-pressed={active}
+      id="voice-input-btn" type="button" size="icon-sm"
+      className={`size-7 @sm:size-8 shrink-0 rounded-full ${!listening && !active ? 'text-muted-foreground hover:bg-muted/70 hover:text-foreground' : ''}`}
+      variant={listening ? 'destructive' : active ? 'secondary' : 'ghost'} aria-pressed={active}
       aria-label={label} title={label}
       disabled={recording || checking || stopping}
       onClick={() => {
@@ -86,15 +87,15 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
         else if (active) voice.cancel();
         else void checkVoice();
       }}>
-      {canStop ? <Square className="size-5 fill-current" /> : checking || active ? <RefreshCw className="size-5 animate-spin" /> : <Mic className="size-5" />}
+      {canStop ? <Square className="size-3.5 fill-current" /> : checking || active ? <RefreshCw className="size-4 animate-spin" /> : <Mic className="size-4" />}
     </Button>
     <AlertDialog open={shown !== null} onOpenChange={(open) => { if (!open) setConsent(null); }}>
       <AlertDialogContent>
-        <AlertDialogHeader><AlertDialogTitle>确认开启实时语音？</AlertDialogTitle>
+        <AlertDialogHeader><AlertDialogTitle>开启语音输入？</AlertDialogTitle>
           <AlertDialogDescription>
             麦克风音频将发送到 {shown?.label}
             {shown?.endpoint ? `（${shown.endpoint}）` : ''}
-            ，可能产生费用。取消不会打开麦克风或启动识别。
+            ，可能产生费用。
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter><AlertDialogCancel>取消</AlertDialogCancel>
@@ -113,7 +114,7 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
                 setChecking(false);
               }
             })();
-          }}>同意并开始</AlertDialogAction>
+          }}>同意并开启</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

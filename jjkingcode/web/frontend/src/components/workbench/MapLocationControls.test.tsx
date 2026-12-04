@@ -20,15 +20,15 @@ beforeEach(() => {
 afterEach(() => { useChatStore.getState().bindUser(null); vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 function open(onLocate = vi.fn(), online = false) {
   const view = render(<MapLocationControls sid="s" online={online} onLocate={onLocate} />);
-  fireEvent.click(screen.getByText('地点搜索与设备定位（均须主动操作）', { exact: true }));
+  fireEvent.click(screen.getByText('地点搜索与设备定位', { exact: true }));
   return { ...view, onLocate };
 }
 async function fillSearch() {
-  await screen.findByText(/nominatim.openstreetmap.org；/);
+  await screen.findByText(/nominatim\.openstreetmap\.org/);
   fireEvent.change(screen.getByLabelText('搜索地名'), { target: { value: '合成地点' } });
   fireEvent.change(screen.getByLabelText('地名服务联系信息'), { target: { value: 'https://example.invalid/contact' } });
-  fireEvent.click(screen.getByRole('checkbox', { name: /我同意将手动提交的地名/ }));
-  fireEvent.click(screen.getByRole('checkbox', { name: /我已核对搜索服务规则/ }));
+  fireEvent.click(screen.getByRole('checkbox', { name: /确认向上述服务发送搜索词和联系信息/ }));
+  fireEvent.click(screen.getByRole('checkbox', { name: /确认遵守该搜索服务使用条款/ }));
 }
 function geoStub() {
   let success!: PositionCallback, failure!: PositionErrorCallback;
@@ -38,7 +38,7 @@ function geoStub() {
     failure: (code = 1) => act(() => failure({ code } as GeolocationPositionError)) };
 }
 function requestDevice() {
-  fireEvent.click(screen.getByRole('checkbox', { name: /我同意主动请求浏览器定位/ }));
+  fireEvent.click(screen.getByRole('checkbox', { name: /允许浏览器获取当前设备位置/ }));
   fireEvent.click(screen.getByRole('button', { name: '请求设备位置' }));
 }
 
@@ -46,7 +46,7 @@ describe('explicit search and device location', () => {
   it('only reads service metadata on mount and never autocompletes or requests location', async () => {
     const request = vi.spyOn(api, 'apiRequest').mockResolvedValue(info), geo = geoStub();
     const view = open();
-    await screen.findByText(/nominatim.openstreetmap.org；/);
+    await screen.findByText(/nominatim\.openstreetmap\.org/);
     fireEvent.change(screen.getByLabelText('搜索地名'), { target: { value: '合成地点' } });
     expect(request).toHaveBeenCalledTimes(1); expect(request.mock.calls[0][0]).toBe('/api/map-search/s');
     expect(screen.getByRole('button', { name: '提交地名搜索' }).hasAttribute('disabled')).toBe(true);
@@ -81,14 +81,14 @@ describe('explicit search and device location', () => {
     let done!: (value: unknown) => void;
     const request = vi.spyOn(api, 'apiRequest').mockImplementation((_url, options) => options?.method === 'POST' ? new Promise((resolve) => { done = resolve; }) : Promise.resolve(info));
     const view = open(); await fillSearch(); fireEvent.click(screen.getByRole('button', { name: '提交地名搜索' }));
-    fireEvent.click(screen.getByRole('button', { name: '停止等待并丢弃结果' }));
+    fireEvent.click(screen.getByRole('button', { name: '取消定位' }));
     expect(request.mock.calls.find(([, options]) => options?.method === 'POST')![1]!.signal!.aborted).toBe(true);
     await act(async () => done(result));
     expect(screen.queryByLabelText('地名搜索结果')).toBeNull(); expect(view.onLocate).not.toHaveBeenCalled();
   });
   it('requires device consent, previews accuracy, then explicitly applies without a backend POST', async () => {
     const request = vi.spyOn(api, 'apiRequest').mockResolvedValue(info), geo = geoStub(), view = open(vi.fn(), true);
-    await screen.findByText(/nominatim.openstreetmap.org；/);
+    await screen.findByText(/nominatim\.openstreetmap\.org/);
     expect(screen.getByRole('button', { name: '请求设备位置' }).hasAttribute('disabled')).toBe(true);
     requestDevice(); expect(geo.get).toHaveBeenCalledWith(expect.any(Function), expect.any(Function), { enableHighAccuracy: false, timeout: 10000, maximumAge: 0 });
     geo.success(); await screen.findByLabelText('设备位置核对'); expect(view.onLocate).not.toHaveBeenCalled();
@@ -98,7 +98,7 @@ describe('explicit search and device location', () => {
   });
   it('reports device denial without retrying or using another positioning service', async () => {
     vi.spyOn(api, 'apiRequest').mockResolvedValue(info); const geo = geoStub(), view = open();
-    requestDevice(); geo.failure(); await screen.findByText('设备定位权限被拒绝；不会重试或更换定位方式。');
+    requestDevice(); geo.failure(); await screen.findByText('设备定位权限被拒绝。');
     expect(geo.get).toHaveBeenCalledTimes(1); expect(view.onLocate).not.toHaveBeenCalled();
   });
   it('discards device callbacks after changing identity and after unmount', async () => {
@@ -109,16 +109,16 @@ describe('explicit search and device location', () => {
   });
   it('times out the device wait and discards late positions without retry', async () => {
     vi.spyOn(api, 'apiRequest').mockResolvedValue(info); const geo = geoStub(), view = open();
-    await screen.findByText(/nominatim.openstreetmap.org；/); vi.useFakeTimers();
+    await screen.findByText(/nominatim\.openstreetmap\.org/); vi.useFakeTimers();
     requestDevice(); act(() => { vi.advanceTimersByTime(11000); }); geo.success();
-    expect(screen.getByText('设备定位超时，迟到结果将丢弃；不会自动重试。')).not.toBeNull();
+    expect(screen.getByText('设备定位超时。')).not.toBeNull();
     expect(geo.get).toHaveBeenCalledTimes(1); expect(view.onLocate).not.toHaveBeenCalled();
   });
   it('rejects invalid device coordinates and insecure contexts', async () => {
     vi.spyOn(api, 'apiRequest').mockResolvedValue(info); const geo = geoStub(), view = open();
-    requestDevice(); geo.success(91); await screen.findByText('设备返回的位置或精度无效，未采用。');
+    requestDevice(); geo.success(91); await screen.findByText('定位结果无效，未采用。');
     vi.stubGlobal('isSecureContext', false); fireEvent.click(screen.getByRole('button', { name: '请求设备位置' }));
-    await screen.findByText('当前浏览器或非安全上下文不支持设备定位；可使用本地坐标定位。');
+    await screen.findByText('当前环境不支持定位，请使用 HTTPS 或直接输入坐标。');
     expect(geo.get).toHaveBeenCalledTimes(1); expect(view.onLocate).not.toHaveBeenCalled();
   });
 });

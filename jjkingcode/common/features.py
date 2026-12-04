@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from importlib import import_module
 
 # Retired terminal switches may still be present in an existing config.
-FEATURE_NAMES = frozenset({"proactive", "theme", "input_suggest"})
+FEATURE_NAMES = frozenset({"proactive", "theme"})
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ def normalize_optional_features(value) -> list[str]:
 def feature_enabled(config: dict | None, feature: str) -> bool:
     value = (config or {}).get("optional_features", [])
     if isinstance(value, (list, tuple)):
-        value = [name for name in value if name != "monitor"]
+        value = [name for name in value if name not in {"monitor", "input_suggest"}]
     try:
         return feature in normalize_optional_features(value)
     except ValueError:

@@ -9,9 +9,10 @@ import queue
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, Future
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Any
+from typing import Any, Callable, Dict, List, Optional
 
 
 # ── Agent definition ───────────────────────────────────────────────────────
@@ -126,41 +127,57 @@ def _parse_agent_md(path: Path, source: str = "user") -> AgentDefinition:
     )
 
 
-def load_agent_definitions() -> Dict[str, AgentDefinition]:
+_AGENT_DEFS_LOCK = threading.Lock()
+_AGENT_DEFS_CACHE: tuple[tuple, Dict[str, AgentDefinition]] | None = None
+
+
+def _dir_sig(directory: Path) -> tuple:
+    if not directory.is_dir():
+        return (str(directory), False, ())
+    try:
+        items = tuple(
+            (p.name, p.stat().st_mtime_ns, p.stat().st_size)
+            for p in sorted(directory.glob("*.md"))
+        )
+        return (str(directory), True, items)
+    except OSError:
+        return (str(directory), True, ())
+
+
+def load_agent_definitions(project_root: Path | str | None = None) -> Dict[str, AgentDefinition]:
     """Load all agent definitions: built-ins → user-level → project-level.
 
     Search paths:
       ~/.jjkingcode/agents/*.md   (user-level)
       .jjkingcode/agents/*.md     (project-level, overrides user)
     """
-    defs: Dict[str, AgentDefinition] = dict(_BUILTIN_AGENTS)
-
-    # User-level
+    global _AGENT_DEFS_CACHE
     user_dir = Path.home() / ".jjkingcode" / "agents"
-    if user_dir.is_dir():
-        for p in sorted(user_dir.glob("*.md")):
-            try:
-                d = _parse_agent_md(p, source="user")
-                defs[d.name] = d
-            except Exception:
-                pass
+    base_root = Path(project_root) if project_root is not None else Path.cwd()
+    proj_dir = base_root / ".jjkingcode" / "agents"
+    sig = (_dir_sig(user_dir), _dir_sig(proj_dir))
+    with _AGENT_DEFS_LOCK:
+        if _AGENT_DEFS_CACHE is not None and _AGENT_DEFS_CACHE[0] == sig:
+            return dict(_AGENT_DEFS_CACHE[1])
 
-    # Project-level (overrides user)
-    proj_dir = Path.cwd() / ".jjkingcode" / "agents"
-    if proj_dir.is_dir():
-        for p in sorted(proj_dir.glob("*.md")):
-            try:
-                d = _parse_agent_md(p, source="project")
-                defs[d.name] = d
-            except Exception:
-                pass
+    defs: Dict[str, AgentDefinition] = dict(_BUILTIN_AGENTS)
+    for directory, source in ((user_dir, "user"), (proj_dir, "project")):
+        if directory.is_dir():
+            for p in sorted(directory.glob("*.md")):
+                try:
+                    d = _parse_agent_md(p, source=source)
+                    defs[d.name] = d
+                except Exception:
+                    pass
 
+    with _AGENT_DEFS_LOCK:
+        _AGENT_DEFS_CACHE = (sig, dict(defs))
     return defs
 
 
-def get_agent_definition(name: str) -> Optional[AgentDefinition]:
+def get_agent_definition(name: str, *, project_root: Path | str | None = None) -> Optional[AgentDefinition]:
     """Look up an agent definition by name. Returns None if not found."""
-    return load_agent_definitions().get(name)
+    return load_agent_definitions(project_root=project_root).get(name)
 
 
 # ── SubAgentTask ───────────────────────────────────────────────────────────
@@ -185,6 +202,7 @@ class SubAgentTask:
     turn_count: int = 0
     metadata: Dict[str, Any] = field(default_factory=dict)
     _cancel_flag: bool = False
+    _accepting_messages: bool = True
     _future: Optional[Future] = field(default=None, repr=False)
     _inbox: Any = field(default_factory=queue.Queue, repr=False)  # for send_message
 
@@ -203,44 +221,78 @@ def _git_root(cwd: str) -> Optional[str]:
         return None
 
 
-def _create_worktree(base_dir: str) -> tuple:
-    """Create a temporary git worktree.
+@dataclass(frozen=True)
+class _Worktree:
+    path: str
+    branch: str
+    repo: str
+    baseline: str
 
-    Returns:
-        (worktree_path, branch_name)
-    Raises:
-        subprocess.CalledProcessError or OSError on failure.
-    """
+
+def _create_worktree(base_dir: str) -> _Worktree:
+    # Pin the checkout even if the parent moves HEAD while the child runs.
+    baseline = subprocess.run(
+        ["git", "rev-parse", "--verify", "HEAD"], cwd=base_dir,
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
     branch = f"nano-agent-{uuid.uuid4().hex[:8]}"
-    # mkdtemp gives us a path; remove the empty dir so git can create it
     wt_path = tempfile.mkdtemp(prefix="nano-agent-wt-")
     os.rmdir(wt_path)
     subprocess.run(
-        ["git", "worktree", "add", "-b", branch, wt_path],
+        ["git", "worktree", "add", "-b", branch, wt_path, baseline],
         cwd=base_dir, check=True, capture_output=True, text=True,
     )
-    return wt_path, branch
+    return _Worktree(wt_path, branch, base_dir, baseline)
 
 
-def _remove_worktree(wt_path: str, branch: str, base_dir: str) -> None:
-    """Remove a git worktree and delete its branch (best-effort)."""
+def _finish_worktree(worktree: _Worktree, task: SubAgentTask) -> str:
+    """Discard only verified empty work, and report any remaining locations."""
+    ref = f"refs/heads/{worktree.branch}"
+
+    def git(*args, cwd=worktree.repo, check=True):
+        return subprocess.run(["git", *args], cwd=cwd, check=check,
+                              capture_output=True, text=True)
+
+    def kept(reason: str) -> str:
+        locations = [label for label in (
+            f"worktree {task.worktree_path}" if task.worktree_path else "",
+            f"branch {task.worktree_branch}" if task.worktree_branch else "",
+        ) if label]
+        return f"[Sub-agent work kept: {'; '.join(locations)}. {reason}]"
+
     try:
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", wt_path],
-            cwd=base_dir, capture_output=True,
-        )
-    except Exception:
-        pass
-    try:
-        subprocess.run(
-            ["git", "branch", "-D", branch],
-            cwd=base_dir, capture_output=True,
-        )
-    except Exception:
-        pass
+        if git("symbolic-ref", "HEAD", cwd=worktree.path).stdout.strip() != ref:
+            return kept("HEAD has switched branches; review the worktree before cleanup.")
+        if git("status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching",
+               "--ignore-submodules=none", cwd=worktree.path).stdout:
+            return kept("The worktree contains uncommitted or ignored files.")
+        tip = git("rev-parse", "--verify", ref).stdout.strip()
+        ancestry = git("merge-base", "--is-ancestor", tip, worktree.baseline, check=False)
+        if ancestry.returncode not in (0, 1):
+            return kept("Could not verify the branch history; automatic cleanup was skipped.")
+
+        # No --force: Git also checks for changes made after our inspection.
+        git("worktree", "remove", worktree.path)
+        task.worktree_path = ""
+        if ancestry.returncode == 1:
+            return kept("The branch contains commits not in the starting revision.")
+        if git("rev-parse", "--verify", ref).stdout.strip() != tip:
+            return kept("The branch moved during cleanup; it was not deleted.")
+        # Non-forced deletion also protects branches checked out elsewhere.
+        git("branch", "-d", worktree.branch)
+        task.worktree_branch = ""
+        return ""
+    except (OSError, subprocess.SubprocessError):
+        return kept("Git could not verify or complete cleanup; review the remaining locations.")
 
 
 # ── Internal helpers ───────────────────────────────────────────────────────
+
+def _delegated_tools(config: dict, role_tools: list | None, requested: list[str] | None) -> list[str] | None:
+    """Intersect all tool limits; None is unrestricted, [] disables all tools."""
+    from jjkingcode.tools.registry import intersect_tool_limits
+    return intersect_tool_limits(config.get("_allowed_tools"), config.get("_active_tool_names"), role_tools, requested)
+
 
 def _agent_run(prompt, state, config, system_prompt, depth=0, cancel_check=None):
     """Lazy-import wrapper to avoid circular dependency with agent module.
@@ -270,12 +322,14 @@ class SubAgentManager:
         max_concurrent: int = 3,
         max_depth: int = 3,
         global_max_concurrent: Optional[int] = None,
+        max_retained_tasks: int = 256,
     ):
         self.tasks: Dict[str, SubAgentTask] = {}
         self._by_name: Dict[str, str] = {}   # name → task_id
         self.max_concurrent = max_concurrent
         self.max_depth = max_depth
         self.global_max_concurrent = global_max_concurrent
+        self._max_retained_tasks = max(1, int(max_retained_tasks))
         self._global_semaphore = (
             threading.BoundedSemaphore(global_max_concurrent)
             if global_max_concurrent and global_max_concurrent > 0
@@ -283,6 +337,7 @@ class SubAgentManager:
         )
         self._pools: Dict[int, ThreadPoolExecutor] = {}
         self._pool_lock = threading.Lock()
+        self._state_lock = threading.Lock()
 
     def _get_pool_for_depth(self, depth: int) -> ThreadPoolExecutor:
         with self._pool_lock:
@@ -327,8 +382,9 @@ class SubAgentManager:
             name:                optional human-readable name (addressable via SendMessage)
             parent_state:        optional parent AgentState for token accumulation
             context:             optional structured context dict (e.g. PlanningContext JSON)
-            tools:               optional explicit tool list overriding agent_def.tools
-            permission_handler:  optional callback (PermissionRequest) -> bool for custom authorization
+            tools:                optional tool list that further narrows parent and role tools
+            permission_handler:  trusted human approval callback for calls that require a decision.
+                                 Without it, such requests are denied.
             result_extractor:    optional callable to parse final text into structured data
 
         Returns:
@@ -342,11 +398,21 @@ class SubAgentManager:
             prompt = f"[PlanningContext]\n{json.dumps(context, ensure_ascii=False, indent=2)}\n\n{prompt}"
             task.prompt = prompt
 
-        self.tasks[task_id] = task
-        if name:
-            self._by_name[name] = task_id
+        with self._state_lock:
+            self.tasks[task_id] = task
+            if name:
+                self._by_name[name] = task_id
+            if len(self.tasks) > self._max_retained_tasks:
+                for old_id, old_task in list(self.tasks.items()):
+                    if len(self.tasks) <= self._max_retained_tasks:
+                        break
+                    if old_id != task_id and old_task.status not in ("pending", "running"):
+                        self.tasks.pop(old_id, None)
+                        if old_task.name and self._by_name.get(old_task.name) == old_id:
+                            self._by_name.pop(old_task.name, None)
 
         if depth >= self.max_depth:
+            task._accepting_messages = False
             task.status = "failed"
             task.result = f"Max depth ({self.max_depth}) exceeded"
             return task
@@ -367,74 +433,76 @@ class SubAgentManager:
             if agent_def.system_prompt:
                 eff_system = agent_def.system_prompt.rstrip() + "\n\n" + system_prompt
 
-        # Tools: explicit parameter wins over agent_def.tools
-        effective_tools = tools if tools is not None else (agent_def.tools if agent_def else None)
+        role_tools = (agent_def.tools or None) if agent_def else None
+        effective_tools = _delegated_tools(eff_config, role_tools, tools)
+        eff_config.pop("_active_tool_names", None)
         if effective_tools is not None:
-            eff_config["_allowed_tools"] = list(effective_tools)
+            eff_config["_allowed_tools"] = effective_tools
 
-        # Handle worktree isolation
-        worktree_path = ""
-        worktree_branch = ""
-        base_dir = os.getcwd()
-
+        worktree = None
         if isolation == "worktree":
-            git_root = _git_root(base_dir)
+            if eff_config.get("permission_mode") == "plan":
+                task.status = "failed"
+                task.result = "Cannot create an agent worktree in plan mode."
+                return task
+            if eff_config.get("allowed_root"):
+                task.status = "failed"
+                task.result = "Cannot create an external agent worktree with a fixed allowed_root. Use the existing scoped workspace."
+                return task
+            git_root = _git_root(eff_config.get("_worktree_cwd") or os.getcwd())
             if not git_root:
                 task.status = "failed"
                 task.result = "isolation='worktree' requires a git repository"
                 return task
             try:
-                worktree_path, worktree_branch = _create_worktree(git_root)
-                task.worktree_path = worktree_path
-                task.worktree_branch = worktree_branch
-                notice = (
-                    f"\n\n[Note: You are working in an isolated git worktree at "
-                    f"{worktree_path} (branch: {worktree_branch}). "
-                    f"Your changes are isolated from the main workspace at {git_root}. "
-                    f"Commit your changes before finishing so they can be reviewed/merged.]"
+                worktree = _create_worktree(git_root)
+                task.worktree_path = worktree.path
+                task.worktree_branch = worktree.branch
+                prompt += (
+                    f"\n\n[Note: You are working in the git worktree {worktree.path} "
+                    f"(branch: {worktree.branch}). Work in this copy. Uncommitted changes "
+                    "and new commits will be kept for review; commit only if requested.]"
                 )
-                prompt = prompt + notice
-                eff_config["_worktree_cwd"] = worktree_path
-            except Exception as e:
+                eff_config["_worktree_cwd"] = worktree.path
+            except (OSError, subprocess.SubprocessError) as e:
                 task.status = "failed"
                 task.result = f"Failed to create worktree: {e}"
                 return task
 
+        denials: dict[str, str] = {}
+
         def _handle_event(event):
-            from jjkingcode.core.agent import QuotaPause, RunFailure
+            from jjkingcode.core.agent import PermissionRequest, QuotaPause, RunFailure
             from jjkingcode.core.quota import QuotaExceeded
             if isinstance(event, QuotaPause):
                 raise QuotaExceeded(event.reason, key=event.key, scope=event.scope, unit=event.unit, limit=event.limit)
             if isinstance(event, RunFailure):
                 raise RuntimeError(event.reason)
-            if event.__class__.__name__ == "PermissionRequest":
-                if permission_handler is not None:
-                    try:
-                        event.granted = bool(permission_handler(event))
-                    except Exception:
-                        event.granted = False
-                    return
+            if not isinstance(event, PermissionRequest):
+                return
 
-                from jjkingcode.tools.permissions import auto_approve_on, is_always_allowed
-                from jjkingcode.core import runtime
-                ctx = runtime.get_ctx(eff_config)
-                if (
-                    auto_approve_on(eff_config)
-                    or is_always_allowed(event.signature, eff_config)
-                    or eff_config.get("permission_mode") in ("accept-all", "accept-edits")
-                    or (event.signature and event.signature in ctx.approved_sigs)
-                    or isolation == "worktree"
-                    or eff_config.get("subagent_auto_approve", True)
-                ):
-                    event.granted = True
-                    if event.signature:
-                        ctx.approved_sigs.add(event.signature)
-                else:
+            # The native loop already applied inherited permissions. This event
+            # is a request for a real decision, not another chance to auto-approve.
+            event.granted = False
+            if permission_handler is None:
+                event.denial_reason = "subagent_confirmation_required"
+                reason = "no human approval channel"
+            else:
+                try:
+                    event.granted = permission_handler(event) is True
+                    reason = "not approved"
+                except Exception:
                     event.granted = False
+                    event.denial_reason = "subagent_approval_failed"
+                    reason = "approval handler failed"
+            if not event.granted and len(denials) < 20:
+                name = event.tool_name or event.signature.partition(":")[0] or "tool"
+                denials[name] = reason
 
         def _run():
-            from jjkingcode.core import agent as _agent_mod; AgentState = _agent_mod.AgentState
+            from jjkingcode.core.agent import AgentState
             task.status = "running"
+            final_status = "failed"
             acquired_global = False
             if self._global_semaphore is not None:
                 self._global_semaphore.acquire()
@@ -442,23 +510,23 @@ class SubAgentManager:
             try:
                 state = AgentState()
                 task.state = state
-                gen = _agent_run(
-                    prompt, state, eff_config, eff_system,
-                    depth=depth + 1,
-                    cancel_check=lambda: task._cancel_flag,
-                )
-                for _event in gen:
-                    if task._cancel_flag:
-                        break
-                    _handle_event(_event)
 
+                def run_prompt(message):
+                    with closing(_agent_run(message, state, eff_config, eff_system,
+                                            depth=depth + 1, cancel_check=lambda: task._cancel_flag)) as events:
+                        for event in events:
+                            if task._cancel_flag:
+                                break
+                            _handle_event(event)
+
+                run_prompt(prompt)
                 if task._cancel_flag:
-                    task.status = "cancelled"
+                    final_status = "cancelled"
                     task.result = None
                 else:
                     final_text = _extract_final_text(state.messages)
                     task.result = final_text
-                    task.status = "completed"
+                    final_status = "completed"
                     if final_text:
                         if result_extractor is not None:
                             try:
@@ -479,22 +547,18 @@ class SubAgentManager:
                                 except Exception:
                                     task.structured_result = None
 
-                # Drain inbox: process any messages sent via SendMessage
-                while not task._inbox.empty() and not task._cancel_flag:
-                    inbox_msg = task._inbox.get_nowait()
-                    task.status = "running"
-                    gen2 = _agent_run(
-                        inbox_msg, state, eff_config, eff_system,
-                        depth=depth + 1,
-                        cancel_check=lambda: task._cancel_flag,
-                    )
-                    for _ev in gen2:
-                        if task._cancel_flag:
+                # Drain inbox atomically with closing message acceptance.
+                while True:
+                    with self._state_lock:
+                        if task._cancel_flag or task._inbox.empty():
+                            task._accepting_messages = False
                             break
-                        _handle_event(_ev)
+                        next_msg = task._inbox.get_nowait()
+                    run_prompt(next_msg)
                     if not task._cancel_flag:
                         task.result = _extract_final_text(state.messages)
-                        task.status = "completed"
+                if task._cancel_flag:
+                    final_status = "cancelled"
 
                 # Update task token metrics
                 task.total_input_tokens = state.total_input_tokens
@@ -503,21 +567,33 @@ class SubAgentManager:
                 task.total_cache_write_tokens = state.total_cache_write_tokens
                 task.turn_count = state.turn_count
 
-                # Accumulate into parent state if provided
+                # Accumulate into parent state if provided (thread-safe across sibling workers)
                 if parent_state is not None:
-                    parent_state.total_input_tokens += state.total_input_tokens
-                    parent_state.total_output_tokens += state.total_output_tokens
-                    parent_state.total_cache_read_tokens += state.total_cache_read_tokens
-                    parent_state.total_cache_write_tokens += state.total_cache_write_tokens
+                    with self._state_lock:
+                        parent_state.total_input_tokens += state.total_input_tokens
+                        parent_state.total_output_tokens += state.total_output_tokens
+                        parent_state.total_cache_read_tokens += state.total_cache_read_tokens
+                        parent_state.total_cache_write_tokens += state.total_cache_write_tokens
 
             except Exception as e:
-                task.status = "failed"
+                final_status = "failed"
                 task.result = f"Error: {e}"
             finally:
                 if acquired_global and self._global_semaphore is not None:
                     self._global_semaphore.release()
-                if worktree_path:
-                    _remove_worktree(worktree_path, worktree_branch, base_dir)
+                notes = []
+                if denials:
+                    blocked = "; ".join(f"{name}: {reason}" for name, reason in denials.items())
+                    notes.append(f"[Sub-agent requests not executed: {blocked}.]")
+                if worktree is not None:
+                    kept = _finish_worktree(worktree, task)
+                    if kept:
+                        notes.append(kept)
+                if notes:
+                    task.result = "\n\n".join(filter(None, [task.result, *notes]))
+                with self._state_lock:
+                    task._accepting_messages = False
+                    task.status = final_status
 
         pool = self._get_pool_for_depth(depth)
         task._future = pool.submit(_run)
@@ -546,48 +622,35 @@ class SubAgentManager:
 
     def list_tasks(self) -> List[SubAgentTask]:
         """Return all tracked tasks."""
-        return list(self.tasks.values())
+        with self._state_lock:
+            return list(self.tasks.values())
 
     def send_message(self, task_id_or_name: str, message: str) -> bool:
-        """Send a message to a running background agent.
-
-        The message is queued and the agent will process it after completing
-        its current work.
-
-        Args:
-            task_id_or_name: task ID or the human-readable name passed to spawn()
-            message:         message text to send
-
-        Returns:
-            True if the message was queued, False if task not found or already done.
-        """
-        # Resolve name → task_id
-        task_id = self._by_name.get(task_id_or_name, task_id_or_name)
-        task = self.tasks.get(task_id)
-        if task is None:
-            return False
-        if task.status not in ("running", "pending"):
-            return False
-        task._inbox.put(message)
-        return True
+        """Send a message to a running background agent."""
+        with self._state_lock:
+            task_id = self._by_name.get(task_id_or_name, task_id_or_name)
+            task = self.tasks.get(task_id)
+            if task is None or not task._accepting_messages or task.status not in ("running", "pending"):
+                return False
+            task._inbox.put(message)
+            return True
 
     def cancel(self, task_id: str) -> bool:
-        """Request cancellation of a running task.
-
-        Returns:
-            True if the cancel flag was set, False if task not found or not running.
-        """
-        task = self.tasks.get(task_id)
-        if task is None:
+        """Request cancellation of a running task."""
+        with self._state_lock:
+            task = self.tasks.get(task_id)
+            if task is None:
+                return False
+            if task.status == "running":
+                task._cancel_flag = True
+                return True
             return False
-        if task.status == "running":
-            task._cancel_flag = True
-            return True
-        return False
 
     def shutdown(self) -> None:
         """Cancel all running tasks and shut down the thread pools."""
-        for task in self.tasks.values():
+        with self._state_lock:
+            tasks = list(self.tasks.values())
+        for task in tasks:
             if task.status == "running":
                 task._cancel_flag = True
         with self._pool_lock:

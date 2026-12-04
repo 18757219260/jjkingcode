@@ -21,7 +21,8 @@ def _publish_batch(request, config: dict) -> ToolOutcome:
                           for remaining in range(index, len(request.items)))
             break
         try:
-            published = store.publish(config, item.file_path, item.title)
+            published = store.publish(config, item.file_path, item.title,
+                                      **(request.publish_options() | item.publish_options()))
             available = ["download"] if published["kind"] == "download" else ["preview", "download"]
             actions = [action for action in (item.actions or available) if action in available]
             artifacts.append({"index": index, "id": published["id"], "actions": actions or ["download"]})
@@ -61,7 +62,7 @@ def _publish_artifact(params: dict, config: dict) -> str:
         if request.items is not None:
             return _publish_batch(request, config)
         from jjkingcode.web.workspace import Workspace
-        result = Workspace().publish(config, request.file_path, request.title)
+        result = Workspace().publish(config, request.file_path, request.title, **request.publish_options())
     except MediaError as exc:
         result = {"status": "error", "error": exc.message, "code": exc.code}
         return ToolOutcome(json.dumps(result, ensure_ascii=False, allow_nan=False), "error", exc.code)
@@ -89,6 +90,9 @@ def register_artifact_tools() -> None:
                 "Publish completed output files from the current Web run workspace. "
                 "Provide either one relative file_path with optional title, or items (1-20 files) with an optional collection title. "
                 "Each item has file_path, optional title, group (display heading only), and actions ['preview','download'] or a subset. "
+                "Use optional scope_key (e.g. project:q2) to file results within the current project. "
+                "Provenance may contain public input labels, input_versions and processing parameters only; never include secrets or private URLs. "
+                "Batch items inherit scope_key and provenance unless overridden. "
                 "Array order controls presentation; each item represents an actual file. "
                 "Single-file success returns status=published and a real id; batch returns version=1, status=published|partial|error, "
                 "artifacts [{index,id,actions}] and errors [{index,code}]. Indices refer to items; keep successes and retry only failed items. "

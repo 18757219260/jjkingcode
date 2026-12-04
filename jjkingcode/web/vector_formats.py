@@ -2,13 +2,18 @@
 from __future__ import annotations
 
 import base64
+from contextlib import closing
 import datetime as dt
 import io
 import json
 import math
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import sqlite3
 import stat
+import struct
+import tempfile
+import time
 import zipfile
 
 from jjkingcode.common.media import MediaError
@@ -16,7 +21,7 @@ from .artifact_preview import _json, validate_geojson
 
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 MAX_EXPANDED_BYTES = 32 * 1024 * 1024
-_SUFFIXES = {".geojson", ".json", ".kml", ".gpx", ".shp", ".shx", ".dbf", ".prj", ".cpg"}
+_SUFFIXES = {".geojson", ".json", ".kml", ".gpx", ".shp", ".shx", ".dbf", ".prj", ".cpg", ".gpkg"}
 
 
 def invalid(message):
@@ -46,7 +51,7 @@ def _files(request):
     if len(result) == 1 and next(iter(result)).endswith(".zip"):
         result = _unzip(next(iter(result.values())))
     if any(PurePosixPath(name).suffix not in _SUFFIXES for name in result):
-        invalid("仅支持GeoJSON/KML/GPX或单一SHP数据集及配套文件，不执行其他内容")
+        invalid("仅支持GeoJSON/KML/GPX/GPKG或单一SHP数据集及配套文件，不执行其他内容")
     return result
 
 
@@ -313,11 +318,160 @@ def _normalize(collection):
     return {"type": "FeatureCollection", "features": features}
 
 
+def _quote_sql_ident(name: str) -> str:
+    if not isinstance(name, str) or "\x00" in name:
+        invalid("GeoPackage 元数据包含无效标识符")
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _gpkg_decode_geometry(blob: object, srs_id: int) -> dict | None:
+    if blob is None:
+        return None
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) < 8 or blob[:2] != b"GP" or blob[2] != 0:
+        invalid("GeoPackage 几何二进制头无效")
+    flags = blob[3]
+    envelope = (flags >> 1) & 7
+    if flags & 0xE0 or envelope > 4:
+        invalid("GeoPackage 含不支持的几何扩展标志")
+    endian = "<" if flags & 1 else ">"
+    if struct.unpack_from(endian + "i", blob, 4)[0] != srs_id:
+        invalid("GeoPackage 几何头 SRS ID 与图层元数据冲突")
+    offset = 8 + (0, 4, 6, 6, 8)[envelope] * 8
+    if len(blob) <= offset:
+        invalid("GeoPackage WKB 几何数据截断")
+    import shapely
+    geom = shapely.from_wkb(bytes(blob[offset:]))
+    if geom is None:
+        invalid("GeoPackage 缺少有效 WKB 几何")
+    if bool(flags & 16) != bool(geom.is_empty):
+        invalid("GeoPackage 空几何标记与 WKB 内容冲突")
+    if geom.is_empty:
+        return None
+    return json.loads(json.dumps(geom.__geo_interface__, allow_nan=False))
+
+
+def _gpkg_prop_value(value):
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (bytes, bytearray)):
+        return f"<{len(value)} bytes>"
+    return str(value)
+
+
+def _gpkg(data: bytes, layer: str | None = None):
+    extra_warnings: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="jjkingcode_gpkg_") as tmpdir:
+        tmp_path = Path(tmpdir) / "dataset.gpkg"
+        tmp_path.write_bytes(data)
+        uri = tmp_path.resolve().as_uri() + "?mode=ro"
+        try:
+            conn_cm = closing(sqlite3.connect(uri, uri=True, timeout=1))
+        except sqlite3.Error as exc:
+            raise MediaError("GeoPackage 不是有效 SQLite 数据库", code="invalid_vector") from exc
+
+        with conn_cm as conn:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA trusted_schema=OFF")
+            deadline = time.monotonic() + 2.5
+            ticks = 0
+
+            def _progress():
+                nonlocal ticks
+                ticks += 1
+                return int(ticks > 4000 or time.monotonic() > deadline)
+
+            conn.set_progress_handler(_progress, 1000)
+            if hasattr(conn, "setlimit"):
+                conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * 1024 * 1024)
+
+            contents = conn.execute(
+                "SELECT substr(c.table_name,1,256), substr(c.data_type,1,33), c.srs_id "
+                "FROM gpkg_contents c "
+                "JOIN sqlite_master m ON m.type='table' AND m.name=c.table_name "
+                "WHERE lower(c.data_type)='features' "
+                "ORDER BY c.table_name LIMIT 129"
+            ).fetchall()
+            if not contents:
+                invalid("GeoPackage 中未发现矢量要素图层")
+            available_layers = [row[0] for row in contents[:128]]
+            if len(contents) > 128:
+                extra_warnings.append("GeoPackage 图层数超过 128，仅列出前 128 个图层。")
+
+            if layer is not None:
+                if not isinstance(layer, str) or not layer.strip() or "\x00" in layer:
+                    invalid("指定的 GeoPackage 图层名称无效")
+                matched = [row for row in contents[:128] if row[0] == layer]
+                if len(matched) != 1:
+                    invalid(f"GeoPackage 中不存在要素图层“{layer}”；可用图层：{', '.join(available_layers[:10])}")
+                selected_row = matched[0]
+            else:
+                selected_row = contents[0]
+                if len(available_layers) > 1:
+                    extra_warnings.append(
+                        f"GeoPackage 包含多个图层（共 {len(available_layers)} 个），当前显示第一个图层“{selected_row[0]}”；可切换其他图层。"
+                    )
+
+            selected_layer, _, srs_id = selected_row
+            geom_rows = conn.execute(
+                "SELECT substr(column_name,1,256), srs_id FROM gpkg_geometry_columns WHERE table_name=? LIMIT 2",
+                (selected_layer,),
+            ).fetchall()
+            if len(geom_rows) != 1:
+                invalid("GeoPackage 要素图层必须声明唯一几何列")
+            geom_col, geom_srs = geom_rows[0]
+            if geom_srs != srs_id:
+                invalid("GeoPackage 图层 CRS 与几何列声明不一致")
+
+            srs_cols = {row[1] for row in conn.execute("PRAGMA table_info(gpkg_spatial_ref_sys)").fetchall()}
+            defn_col = "definition_12_063" if "definition_12_063" in srs_cols else "definition"
+            srs_row = conn.execute(
+                f"SELECT substr(organization,1,128), organization_coordsys_id, "
+                f"substr(definition,1,16385), substr({defn_col},1,16385) "
+                f"FROM gpkg_spatial_ref_sys WHERE srs_id=?",
+                (srs_id,),
+            ).fetchone()
+            detected_crs = None
+            if srs_row:
+                org, code, defn1, defn2 = srs_row
+                if isinstance(org, str) and org.upper() == "EPSG" and type(code) is int and code > 0:
+                    detected_crs = _epsg(f"EPSG:{code}")
+                else:
+                    raw_wkt = next(
+                        (d for d in (defn2, defn1) if isinstance(d, str) and d.strip() and d.strip().lower() != "undefined"),
+                        None,
+                    )
+                    if raw_wkt:
+                        detected_crs = _from_prj(raw_wkt.encode("utf-8"))
+
+            table_info = conn.execute(f"PRAGMA table_info({_quote_sql_ident(selected_layer)})").fetchall()
+            col_names = [row[1] for row in table_info]
+            if geom_col not in col_names:
+                invalid("GeoPackage 几何列不在数据表中")
+            attr_cols = [name for name in col_names if name != geom_col][:64]
+            select_cols = ", ".join([_quote_sql_ident(geom_col), *(_quote_sql_ident(col) for col in attr_cols)])
+            rows = conn.execute(
+                f"SELECT {select_cols} FROM {_quote_sql_ident(selected_layer)} LIMIT 1001"
+            ).fetchall()
+            if len(rows) > 1000:
+                invalid("GeoPackage 图层超过 1000 要素预算，请抽稀或裁剪后预览")
+
+            features = []
+            for row in rows:
+                geom_obj = _gpkg_decode_geometry(row[0], srs_id)
+                props = {attr_cols[idx]: _gpkg_prop_value(row[idx + 1]) for idx in range(len(attr_cols))}
+                features.append({"type": "Feature", "properties": props, "geometry": geom_obj})
+
+    return {"type": "FeatureCollection", "features": features}, detected_crs, available_layers, selected_layer, extra_warnings
+
+
 def import_vectors(request):
     files = _files(request)
     declared = _epsg(request["crs"]) if request.get("crs") else None
     override = request.get("override_crs", False)
     warnings, detected = [], None
+    layers_meta, selected_layer = None, None
     if any(name.endswith(".shp") for name in files):
         collection, prj = _shapefile(files, request.get("encoding", "UTF-8"))
         if prj:
@@ -340,6 +494,10 @@ def import_vectors(request):
             if declared and declared != detected:
                 invalid("KML/GPX按格式固定WGS84，不允许悄悄覆盖其坐标含义")
             warnings.append("仅导入几何及名称/描述，KML样式/网络资源和GPX逐点时间不执行；原件保留")
+        elif suffix == ".gpkg":
+            collection, detected, layers_meta, selected_layer, gpkg_warnings = _gpkg(data, layer=request.get("layer"))
+            warnings.extend(gpkg_warnings)
+            format_name = "gpkg"
         elif suffix in {".json", ".geojson"}:
             value = _json(data)
             if not isinstance(value, dict):
@@ -385,9 +543,14 @@ def import_vectors(request):
     encoded = json.dumps(collection, ensure_ascii=False, allow_nan=False).encode()
     if len(encoded) > 2 * 1024 * 1024:
         raise MediaError("矢量显示结果超过2MiB，请减少数据", code="vector_too_large", status=413)
-    return {"data": collection, "format": format_name, "source_crs": source, "target_crs": "EPSG:4326",
-            "crs_source": "user_override" if declared and override else "user" if declared else "file_or_format",
-            "transformed": transformed, "topology_checked": polygons, "warnings": warnings + ["显示结果只保留几何、属性和Feature id；旧bbox/CRS及其他扩展成员不沿用，原件保留", "Z值按原件保留，未做垂直基准转换"]}
+    result = {"data": collection, "format": format_name, "source_crs": source, "target_crs": "EPSG:4326",
+              "crs_source": "user_override" if declared and override else "user" if declared else "file_or_format",
+              "transformed": transformed, "topology_checked": polygons, "warnings": warnings + ["显示结果只保留几何、属性和Feature id；旧bbox/CRS及其他扩展成员不沿用，原件保留", "Z值按原件保留，未做垂直基准转换"]}
+    if layers_meta is not None:
+        result["layers"] = layers_meta
+    if selected_layer is not None:
+        result["selected_layer"] = selected_layer
+    return result
 
 
 def _has_polygon(geometry):

@@ -7,19 +7,16 @@ Provides:
 """
 from __future__ import annotations
 
-from pathlib import Path
 
 from .store import (
-    USER_MEMORY_DIR,
     INDEX_FILENAME,
+    MemoryEntry,
     MAX_INDEX_LINES,
     MAX_INDEX_BYTES,
-    get_memory_dir,
     get_index_content,
-    load_entries,
     search_memory,
 )
-from .scan import scan_all_memories, format_memory_manifest, memory_freshness_text, verified_epoch
+from .scan import memory_freshness_text, verified_epoch
 from .types import MEMORY_SYSTEM_PROMPT
 
 

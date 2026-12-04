@@ -57,6 +57,30 @@ class GisCache:
         self.clock = clock
         self.lock = threading.RLock()
         self.reserved = 0
+        self._index: dict[str, tuple[int, float]] | None = None
+        self._used_bytes = 0
+
+    def _ensure_index_locked(self, fd: int) -> dict[str, tuple[int, float]]:
+        if self._index is not None:
+            return self._index
+        idx: dict[str, tuple[int, float]] = {}
+        used = 0
+        now = self.clock()
+        for name in os.listdir(fd):
+            if not _NAME.fullmatch(name):
+                raise MediaError("地图缓存目录包含未知文件，未清理或覆盖", code="gis_cache_invalid", status=503)
+            try:
+                metadata, _, size = self._read(fd, name)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise MediaError("地图缓存损坏，未擅自清理", code="gis_cache_invalid", status=503) from exc
+            if metadata["expires_at"] <= now:
+                os.unlink(name, dir_fd=fd)
+            else:
+                idx[name] = (size, float(metadata["expires_at"]))
+                used += size
+        self._index = idx
+        self._used_bytes = used
+        return idx
 
     @contextmanager
     def directory(self):
@@ -89,34 +113,46 @@ class GisCache:
     def get(self, key):
         if not isinstance(key, str) or not _NAME.fullmatch(key + ".tile"):
             raise MediaError("无效地图缓存标识", code="gis_cache_invalid", status=400)
+        name = key + ".tile"
         with self.lock, self.directory() as fd:
             try:
-                metadata, data, _ = self._read(fd, key + ".tile")
+                metadata, data, size = self._read(fd, name)
             except FileNotFoundError:
+                if self._index is not None:
+                    removed = self._index.pop(name, None)
+                    if removed is not None:
+                        self._used_bytes = max(0, self._used_bytes - removed[0])
                 return None
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise MediaError("地图缓存损坏或不可读取", code="gis_cache_invalid", status=503) from exc
             if metadata["expires_at"] <= self.clock():
-                os.unlink(key + ".tile", dir_fd=fd)
+                os.unlink(name, dir_fd=fd)
+                if self._index is not None:
+                    removed = self._index.pop(name, None)
+                    if removed is not None:
+                        self._used_bytes = max(0, self._used_bytes - removed[0])
                 return None
+            if self._index is not None:
+                prev = self._index.get(name)
+                if prev is None:
+                    self._index[name] = (size, float(metadata["expires_at"]))
+                    self._used_bytes += size
             return data, metadata["content_type"], metadata["expires_at"]
 
     @contextmanager
     def reserve(self):
         with self.lock, self.directory() as fd:
-            used, count = 0, 0
-            for name in os.listdir(fd):
-                if not _NAME.fullmatch(name):
-                    raise MediaError("地图缓存目录包含未知文件，未清理或覆盖", code="gis_cache_invalid", status=503)
+            idx = self._ensure_index_locked(fd)
+            now = self.clock()
+            expired = [name for name, (_sz, exp) in idx.items() if exp <= now]
+            for name in expired:
+                size, _ = idx.pop(name)
+                self._used_bytes = max(0, self._used_bytes - size)
                 try:
-                    metadata, _, size = self._read(fd, name)
-                except (OSError, ValueError, KeyError, TypeError) as exc:
-                    raise MediaError("地图缓存损坏，未擅自清理", code="gis_cache_invalid", status=503) from exc
-                if metadata["expires_at"] <= self.clock():
                     os.unlink(name, dir_fd=fd)
-                else:
-                    used += size
-                    count += 1
+                except FileNotFoundError:
+                    pass
+            used, count = self._used_bytes, len(idx)
             if used + self.reserved + _RESERVATION > self.max_bytes or count + self.reserved // _RESERVATION >= MAX_ENTRIES:
                 raise MediaError("地图缓存预算不足；保留未过期瓦片，已暂停新出站请求", code="gis_cache_full", status=503)
             disk = os.fstatvfs(fd)
@@ -151,6 +187,12 @@ class GisCache:
                 os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
                 os.unlink(temporary, dir_fd=fd)
                 os.fsync(fd)
+                if self._index is not None:
+                    prev = self._index.get(name)
+                    if prev is not None:
+                        self._used_bytes = max(0, self._used_bytes - prev[0])
+                    self._index[name] = (len(payload), float(expires_at))
+                    self._used_bytes += len(payload)
             finally:
                 try:
                     os.unlink(temporary, dir_fd=fd)

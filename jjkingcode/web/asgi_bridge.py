@@ -38,23 +38,37 @@ class ChatSessionBridge:
             "event_cursor": None, "data": data, **metadata,
         }).model_dump(mode="json")
 
-    def subscribe_snapshot(self, command: ClientSubscribeCmd) -> dict:
+    def subscribe_snapshot(self, command: ClientSubscribeCmd, *, wakeup=None) -> dict:
         if command.session_id != self.session.session_id:
             raise MediaError("会话不存在", status=404)
-        return self.attach(command.pending_request_keys)
+        return self.attach(
+            command.pending_request_keys,
+            after_cursor=command.event_cursor,
+            event_stream=command.event_stream,
+            wakeup=wakeup,
+        )
 
-    def attach(self, pending_request_keys: list[str] | None = None) -> dict:
+    def attach(self, pending_request_keys: list[str] | None = None, *,
+               after_cursor: int | None = None, event_stream: str | None = None,
+               wakeup=None) -> dict:
         """Attach an already owner-checked HTTP or WebSocket transport."""
         self.assert_current()
         if self._event_queue is not None:
             raise RuntimeError("subscription already attached")
-        self._event_queue, snapshot = self.session.subscribe_snapshot()
+        self._event_queue, snapshot = self.session.subscribe_snapshot(
+            after_cursor=after_cursor, event_stream=event_stream, wakeup=wakeup,
+        )
         try:
             snapshot["acknowledged_keys"] = [key for key in pending_request_keys or []
                 if db.repo.find_run_request(self.session.user_id, self.session.session_id, key)]
             snapshot = {key: snapshot[key] for key in UiSnapshotData.model_fields if key in snapshot}
             validated = UiSnapshotData.model_validate(snapshot)
-            self.cursor = validated.event_cursor
+            with self._event_queue.mutex:
+                first = self._event_queue.queue[0] if self._event_queue.queue else None
+            if first is not None and isinstance(first.data.get("event_cursor"), int):
+                self.cursor = first.data["event_cursor"] - 1
+            else:
+                self.cursor = validated.event_cursor
             return self._envelope("ui_snapshot", validated.model_dump(mode="json"),
                 event_cursor=validated.event_cursor, event_stream=validated.event_stream,
                 run_id=validated.state.run_id, run_sequence=validated.state.run_sequence)
@@ -84,6 +98,24 @@ class ChatSessionBridge:
     def has_pending(self) -> bool:
         return self._event_queue is not None and not self._event_queue.empty()
 
+    def _consume_event(self, event: ChatEvent) -> dict:
+        cursor = event.data.get("event_cursor")
+        if not isinstance(cursor, int) or cursor != self.cursor + 1:
+            raise RuntimeError("native event stream has a gap; resynchronization required")
+        result = self.format_event(event)
+        self.cursor = cursor
+        return result
+
+    def poll_nowait(self) -> dict | None:
+        self.assert_current()
+        if self._event_queue is None:
+            raise RuntimeError("subscription not attached")
+        try:
+            event = self._event_queue.get_nowait()
+        except queue.Empty:
+            return None
+        return self._consume_event(event)
+
     def poll(self) -> dict | None:
         self.assert_current()
         if self._event_queue is None:
@@ -92,12 +124,7 @@ class ChatSessionBridge:
             event = self._event_queue.get(timeout=0.25)
         except queue.Empty:
             return None
-        cursor = event.data.get("event_cursor")
-        if not isinstance(cursor, int) or cursor != self.cursor + 1:
-            raise RuntimeError("native event stream has a gap; resynchronization required")
-        result = self.format_event(event)
-        self.cursor = cursor
-        return result
+        return self._consume_event(event)
 
     def watermark(self) -> dict:
         head, _ = self.session.event_checkpoint()
@@ -112,7 +139,7 @@ class ChatSessionBridge:
         payload_model = model.model_fields["data"].annotation
         payload = {key: source[key] for key in payload_model.model_fields if key in source}
         if event.type == "thinking_chunk":
-            payload = {"text": "正在分析任务与核对输入。"}
+            payload = {"text": source.get("text") or ""}
         elif event.type == "text_chunk":
             payload["message_id"] = source.get("message_id") or f"{source.get('run_id') or self.session.session_id}:assistant"
         elif event.type == "tool_end":

@@ -3,47 +3,55 @@
 
 @custom-variant dark (&:is(.dark *));
 
+/* Theme: 水墨宣纸 (ink on rice paper). Ink black is the primary colour;
+   cinnabar red is reserved for destructive/error states only. */
 :root {
   color-scheme: light;
-  --background: oklch(0.985 0.005 80);
-  --foreground: oklch(0.3 0.012 60);
-  --card: oklch(1 0 0);
+  --background: #f6f3ec;          /* 宣纸 */
+  --foreground: #1f1d1a;          /* 墨 */
+  --card: #fbfaf6;
   --card-foreground: var(--foreground);
   --popover: var(--card);
   --popover-foreground: var(--foreground);
-  --primary: oklch(0.55 0.105 44);
-  --primary-foreground: oklch(0.99 0 0);
-  --secondary: oklch(0.955 0.008 75);
+  --primary: #24221f;
+  --primary-foreground: #f6f3ec;
+  --secondary: #ece7dc;
   --secondary-foreground: var(--foreground);
-  --muted: oklch(0.955 0.006 70);
-  --muted-foreground: oklch(0.52 0.012 65);
-  --accent: oklch(0.94 0.025 55);
-  --accent-foreground: oklch(0.4 0.075 43);
-  --destructive: oklch(0.55 0.19 28);
-  --destructive-foreground: oklch(0.99 0 0);
-  --border: oklch(0.9 0.009 75);
+  --muted: #ede8de;
+  --muted-foreground: #635d55;
+  --accent: #e8e2d5;
+  --accent-foreground: var(--foreground);
+  --destructive: #b23a2c;         /* 朱砂 */
+  --destructive-foreground: #fbfaf6;
+  --border: #ddd6c8;
   --input: var(--border);
   --ring: var(--primary);
-  --radius: 0.625rem;
+  --seal: #b23a2c;                /* 朱砂印 */
+  --radius: 0.375rem;
 }
 
 .dark {
   color-scheme: dark;
-  --background: oklch(0.19 0.008 60);
-  --foreground: oklch(0.94 0.006 70);
-  --card: oklch(0.225 0.008 60);
+  --background: #141413;          /* 夜墨 */
+  --foreground: #e9e5dc;
+  --card: #1b1b19;
+  --card-foreground: var(--foreground);
   --popover: var(--card);
-  --primary: oklch(0.72 0.095 50);
-  --primary-foreground: oklch(0.2 0.01 60);
-  --secondary: oklch(0.28 0.009 60);
+  --popover-foreground: var(--foreground);
+  --primary: #e9e5dc;
+  --primary-foreground: #141413;
+  --secondary: #262522;
   --secondary-foreground: var(--foreground);
-  --muted: oklch(0.27 0.008 60);
-  --muted-foreground: oklch(0.72 0.01 65);
-  --accent: oklch(0.3 0.025 55);
-  --accent-foreground: oklch(0.86 0.05 60);
-  --destructive: oklch(0.67 0.18 25);
-  --border: oklch(0.34 0.009 65);
+  --muted: #232220;
+  --muted-foreground: #a6a096;
+  --accent: #2a2925;
+  --accent-foreground: var(--foreground);
+  --destructive: #d0503e;
+  --destructive-foreground: #141413;
+  --border: #33312d;
   --input: var(--border);
+  --ring: var(--primary);
+  --seal: #d0503e;
 }
 
 @theme inline {
@@ -66,12 +74,20 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-seal: var(--seal);
+  --text-xs: 0.84375rem;
+  --text-xs--line-height: 1.3rem;
+  --text-sm: 0.9375rem;
+  --text-sm--line-height: 1.48rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.62rem;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", serif;
 }
 
 @layer base {
@@ -79,23 +95,136 @@
   body { @apply bg-background text-foreground font-sans antialiased; margin: 0; overflow: hidden; }
   button, input, textarea, select { font: inherit; }
   button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
+  input[type="search"]::-webkit-search-cancel-button,
+  input[type="search"]::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
   #root { height: 100dvh; }
 }
 
-.markdown-content { overflow-wrap: anywhere; line-height: 1.75; }
+.markdown-content { overflow-wrap: anywhere; font-size: 0.96875rem; line-height: 1.85; }
 .markdown-content > :first-child { margin-top: 0; }
 .markdown-content > :last-child { margin-bottom: 0; }
-.markdown-content p, .markdown-content ul, .markdown-content ol { margin: .75rem 0; }
-.markdown-content h1, .markdown-content h2, .markdown-content h3 { font-weight: 650; margin: 1rem 0 .5rem; }
-.markdown-content h1 { font-size: 1.35rem; }
-.markdown-content h2 { font-size: 1.2rem; }
-.markdown-content ul { padding-left: 1.4rem; list-style: disc; }
-.markdown-content ol { padding-left: 1.4rem; list-style: decimal; }
-.markdown-content pre { @apply my-3 overflow-x-auto rounded-lg bg-muted p-3 font-mono text-xs; }
-.markdown-content :not(pre) > code { @apply rounded bg-muted px-1 py-0.5 font-mono text-[.9em]; }
-.markdown-content blockquote { @apply my-3 border-l-2 pl-3 text-muted-foreground; }
-.markdown-content table { @apply my-3 w-full border-collapse text-sm; }
-.markdown-content th, .markdown-content td { @apply border px-2 py-1 text-left; }
-.markdown-content a { @apply text-primary underline underline-offset-4; }
+.markdown-content p, .markdown-content ul, .markdown-content ol { margin: .8rem 0; }
+.markdown-content h1, .markdown-content h2, .markdown-content h3 { @apply font-serif; font-weight: 700; margin: 1.35rem 0 .55rem; letter-spacing: .02em; }
+.markdown-content h1 { font-size: 1.5rem; }
+.markdown-content h2 { font-size: 1.28rem; padding-bottom: .3rem; border-bottom: 1px solid var(--border); }
+.markdown-content h3 { font-size: 1.12rem; }
+.markdown-content ul { padding-left: 1.45rem; list-style: disc; }
+.markdown-content ol { padding-left: 1.45rem; list-style: decimal; }
+.markdown-content li { margin: .25rem 0; }
+.markdown-content li::marker { color: var(--seal); }
+.markdown-content pre { @apply my-3.5 overflow-x-auto rounded-md border bg-muted/80 p-3.5 font-mono text-[13.5px] leading-relaxed; }
+.markdown-content :not(pre) > code { @apply rounded-sm bg-muted px-1.5 py-0.5 font-mono text-[.88em]; }
+.markdown-content blockquote { @apply my-3.5 rounded-r-md border-l-2 bg-muted/40 py-2 pl-3.5 pr-3 text-muted-foreground; border-left-color: var(--seal); }
+.markdown-content table { @apply my-3.5 w-full border-collapse text-sm; }
+.markdown-content th { @apply font-serif font-semibold; background: var(--muted); }
+.markdown-content th, .markdown-content td { @apply border px-3 py-1.5 text-left; }
+.markdown-content tbody tr:nth-child(even) { background: color-mix(in oklab, var(--muted) 35%, transparent); }
+.markdown-content a { @apply underline underline-offset-4; color: var(--seal); }
 
 * { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.trajectory-scrollbox {
+  scrollbar-width: auto;
+  scrollbar-color: color-mix(in oklab, var(--foreground) 32%, transparent) color-mix(in oklab, var(--muted) 75%, transparent);
+}
+.trajectory-scrollbox::-webkit-scrollbar { width: 8px; height: 8px; }
+.trajectory-scrollbox::-webkit-scrollbar-track { background: color-mix(in oklab, var(--muted) 75%, transparent); border-radius: 9999px; }
+.trajectory-scrollbox::-webkit-scrollbar-thumb { background: color-mix(in oklab, var(--foreground) 28%, transparent); border-radius: 9999px; border: 2px solid transparent; background-clip: content-box; }
+.trajectory-scrollbox::-webkit-scrollbar-thumb:hover { background: color-mix(in oklab, var(--foreground) 48%, transparent); background-clip: content-box; }
+::selection { background: color-mix(in oklab, var(--seal) 22%, transparent); }
+
+/* ---------- 水墨 visual layer ---------- */
+
+/* Rice-paper grain on the conversation canvas. */
+.paper {
+  background-color: var(--background);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.35 0 0 0 0 0.3 0 0 0 0 0.22 0 0 0 .06 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+.dark .paper {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 0.95 0 0 0 0 0.88 0 0 0 .03 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+/* Theme-adaptive sidebar: warm parchment in light mode, deep night-ink in dark mode. */
+.sidebar-panel {
+  --background: #f0ebe0;
+  --card: #f0ebe0;
+  --secondary: #e3dccd;
+  --muted: #e7e1d3;
+  --accent: #e5dfd1;
+  --border: #dcd4c4;
+  --input: #d2c9b7;
+  --muted-foreground: #666057;
+  background: var(--card);
+  color: var(--foreground);
+}
+.dark .sidebar-panel {
+  --background: #0e0e0d;
+  --card: #0e0e0d;
+  --secondary: #1f1e1c;
+  --muted: #191817;
+  --accent: #232220;
+  --border: #262522;
+  --input: #34322d;
+  --muted-foreground: #ada79c;
+}
+.sidebar-panel [aria-current="page"]::before,
+.ink-panel [aria-current="page"]::before {
+  content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2.5px; border-radius: 2px;
+  background: var(--seal);
+}
+.sidebar-panel .moon { background: #fbf9f3; }
+.dark .sidebar-panel .moon { background: #e8e2d4; }
+
+/* Dark-ink hero surface (used on the split login card). */
+.ink-panel {
+  --background: #1c1b19;
+  --card: #1c1b19;
+  --secondary: #2c2a27;
+  --muted: #262522;
+  --accent: #302e2a;
+  --border: #33312d;
+  --input: #3c3934;
+  --muted-foreground: #ada79c;
+  background: var(--card);
+  color: var(--foreground);
+}
+.dark .ink-panel {
+  --background: #0e0e0d;
+  --card: #0e0e0d;
+  --secondary: #1f1e1c;
+  --muted: #191817;
+  --accent: #232220;
+  --border: #262522;
+}
+
+/* Cinnabar seal button (primary brand action). */
+.seal-btn {
+  background: var(--seal) !important;
+  color: #fbf6ee !important;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .18), inset 0 1px 0 rgba(255, 255, 255, .14);
+}
+.seal-btn:hover:not(:disabled) { background: color-mix(in oklab, var(--seal) 88%, black) !important; }
+.seal-btn:active:not(:disabled) { transform: translateY(0.5px); }
+
+/* Resize handles: a hairline that turns cinnabar on hover. */
+.ink-handle { position: relative; width: 6px; background: transparent; }
+.ink-handle::after { content: ""; position: absolute; inset: 0 auto 0 50%; width: 1px; background: var(--border); transition: background .15s, width .15s; }
+.ink-handle:hover::after, .ink-handle:focus-visible::after, .ink-handle[data-resize-handle-active]::after { width: 2px; background: var(--seal); }
+
+/* Logo medallion: a paper "moon" disc so the black line-art is never shown inverted. */
+.moon {
+  display: inline-flex; align-items: flex-end; justify-content: center; overflow: hidden; border-radius: 9999px;
+  background: #efe9dc;
+  box-shadow: 0 0 0 1px rgba(31, 29, 26, .10), 0 8px 24px -12px rgba(31, 29, 26, .22);
+}
+.moon > img { mix-blend-mode: multiply; }
+.dark .moon, .ink-panel .moon {
+  background: #e8e2d4;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .10), 0 0 36px -6px rgba(232, 226, 212, .26);
+}
+
+.leaflet-control-attribution {
+  max-width: 62%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

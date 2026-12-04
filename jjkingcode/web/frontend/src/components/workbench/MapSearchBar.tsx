@@ -1,10 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Search, X, Loader2 } from 'lucide-react';
+import { Loader2, MapPin, Search, X } from 'lucide-react';
 import { Input } from '@/components/ui/input';
-import { Button } from '@/components/ui/button';
 import { apiRequest } from '@/lib/api';
 import type { MapLocation } from '@/types/map';
-import { gcjToWgs } from '@/lib/mapCoordinates';
 
 export interface PlaceSuggestion {
   name: string;
@@ -20,7 +18,7 @@ interface MapSearchBarProps {
   onClose?: () => void;
 }
 
-export function MapSearchBar({ sid, onLocate, isOpen = true, onClose }: MapSearchBarProps) {
+export function MapSearchBar({ sid, onLocate, isOpen = true }: MapSearchBarProps) {
   const [query, setQuery] = useState('');
   const [suggestions, setSuggestions] = useState<PlaceSuggestion[]>([]);
   const [loading, setLoading] = useState(false);
@@ -28,13 +26,17 @@ export function MapSearchBar({ sid, onLocate, isOpen = true, onClose }: MapSearc
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
 
-  // Focus input when opened
+  // Cancel pending timers/requests on unmount or session change
   useEffect(() => {
-    if (isOpen) {
-      inputRef.current?.focus();
-    }
-  }, [isOpen]);
+    return () => {
+      if (debounceTimer.current) clearTimeout(debounceTimer.current);
+      abortRef.current?.abort();
+      reqSeqRef.current += 1;
+    };
+  }, [sid]);
 
   // Click outside to close dropdown
   useEffect(() => {
@@ -50,23 +52,36 @@ export function MapSearchBar({ sid, onLocate, isOpen = true, onClose }: MapSearc
   const doSearch = useCallback(async (text: string) => {
     const trimmed = text.trim();
     if (trimmed.length < 2) {
+      abortRef.current?.abort();
+      reqSeqRef.current += 1;
       setSuggestions([]);
       setShowDropdown(false);
+      setLoading(false);
       return;
     }
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
 
-    // Query backend search suggest endpoint (supports Tianditu and Nominatim)
     try {
-      const resp = await apiRequest(`/api/map-search/${encodeURIComponent(sid)}/suggest?q=${encodeURIComponent(trimmed)}`);
+      const resp = await apiRequest(`/api/map-search/${encodeURIComponent(sid)}/suggest?q=${encodeURIComponent(trimmed)}`, {
+        signal: controller.signal,
+      });
+      if (seq !== reqSeqRef.current || controller.signal.aborted) return;
       const results: PlaceSuggestion[] = (resp as any)?.results || [];
       setSuggestions(results);
       setShowDropdown(results.length > 0);
     } catch {
-      setSuggestions([]);
+      if (seq === reqSeqRef.current && !controller.signal.aborted) {
+        setSuggestions([]);
+      }
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [sid]);
 
@@ -105,69 +120,69 @@ export function MapSearchBar({ sid, onLocate, isOpen = true, onClose }: MapSearc
   if (!isOpen) return null;
 
   return (
-    <div ref={containerRef} className="relative z-[1050] flex flex-col items-end">
-      {/* Search Input Bar (Figure 4) */}
+    <div ref={containerRef} className="relative z-[1050] flex flex-col items-start">
       <form
         onSubmit={handleSubmit}
-        className="flex h-9 items-center rounded border border-blue-500 bg-background shadow-md overflow-hidden"
+        className="flex h-9 items-center rounded-lg border border-border/90 bg-card/95 pl-3 pr-1 shadow-md backdrop-blur transition-colors focus-within:border-foreground/45"
       >
-        <div className="relative flex items-center">
-          <Input
-            ref={inputRef}
-            type="text"
-            className="h-9 w-60 sm:w-72 border-0 rounded-none bg-transparent px-3 text-xs placeholder:text-muted-foreground focus-visible:ring-0 focus-visible:ring-offset-0"
-            placeholder="搜索地点并定位"
-            value={query}
-            onChange={handleChange}
-            onFocus={() => {
-              if (suggestions.length > 0) setShowDropdown(true);
+        <Input
+          ref={inputRef}
+          type="text"
+          aria-label="搜索地点"
+          className="h-8 w-40 sm:w-48 border-0 rounded-none bg-transparent pl-0 pr-1.5 text-xs shadow-none placeholder:text-muted-foreground focus-visible:ring-0 focus-visible:ring-offset-0"
+          placeholder="搜索地点"
+          value={query}
+          onChange={handleChange}
+          onFocus={() => {
+            if (suggestions.length > 0) setShowDropdown(true);
+          }}
+        />
+        {loading && (
+          <Loader2 className="mr-1.5 h-3.5 w-3.5 shrink-0 animate-spin text-muted-foreground" />
+        )}
+        {!loading && query && (
+          <button
+            type="button"
+            aria-label="清空搜索"
+            className="mr-1 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+            onClick={() => {
+              setQuery('');
+              setSuggestions([]);
+              setShowDropdown(false);
+              inputRef.current?.focus();
             }}
-          />
-          {loading && (
-            <Loader2 className="absolute right-2 h-3.5 w-3.5 animate-spin text-muted-foreground" />
-          )}
-          {!loading && query && (
-            <button
-              type="button"
-              className="absolute right-2 text-muted-foreground hover:text-foreground p-0.5"
-              onClick={() => {
-                setQuery('');
-                setSuggestions([]);
-                setShowDropdown(false);
-                inputRef.current?.focus();
-              }}
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </div>
-        <Button
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        )}
+        <button
           type="submit"
-          size="sm"
-          className="h-9 rounded-none border-l border-blue-500 bg-white dark:bg-zinc-800 text-foreground px-4 text-xs font-normal hover:bg-neutral-100 dark:hover:bg-zinc-700 shadow-none transition-colors"
+          aria-label="搜索"
+          title="搜索"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         >
-          搜索
-        </Button>
+          <Search className="h-3.5 w-3.5" />
+        </button>
       </form>
 
-      {/* Dropdown Suggestions (Figure 5) */}
       {showDropdown && suggestions.length > 0 && (
-        <div className="absolute top-10 right-0 w-72 sm:w-80 max-h-72 overflow-y-auto rounded-md border border-neutral-200 bg-white/98 dark:bg-zinc-900/98 dark:border-zinc-800 shadow-xl backdrop-blur py-1">
+        <div className="absolute top-10 left-0 max-h-72 w-64 sm:w-72 overflow-y-auto rounded-xl border border-border bg-card/98 py-1 shadow-xl backdrop-blur">
           {suggestions.map((item, idx) => (
             <button
               key={`${item.name}-${idx}`}
               type="button"
-              className="w-full text-left px-3 py-2 border-b border-neutral-100 dark:border-zinc-800/60 last:border-b-0 hover:bg-neutral-100 dark:hover:bg-zinc-800/80 transition-colors cursor-pointer group"
+              className="group flex w-full items-start gap-2 border-b border-border/40 px-3 py-2 text-left transition-colors last:border-b-0 hover:bg-muted/70"
               onClick={() => handleSelect(item)}
             >
-              <div className="font-semibold text-xs text-neutral-900 dark:text-zinc-100 group-hover:text-primary transition-colors">
-                {item.name}
+              <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground group-hover:text-seal" />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-xs font-medium text-foreground">{item.name}</div>
+                {item.address && (
+                  <div className="mt-0.5 line-clamp-1 text-[11px] text-muted-foreground">
+                    {item.address}
+                  </div>
+                )}
               </div>
-              {item.address && (
-                <div className="text-[11px] text-neutral-500 dark:text-zinc-400 mt-0.5 line-clamp-1">
-                  {item.address}
-                </div>
-              )}
             </button>
           ))}
         </div>

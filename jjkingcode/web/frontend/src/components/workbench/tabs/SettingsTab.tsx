@@ -1,25 +1,18 @@
 import { useEffect, useId, useState } from 'react';
 import {
-  Bot,
-  Sliders,
-  Code,
-  User,
-  Settings,
-  Sparkles,
   Check,
-  Plus,
-  Trash2,
+  ChevronRight,
+  Code,
   Copy,
-  Cpu,
+  Plus,
+  Settings,
   X,
-  Layers,
-  Wrench,
 } from 'lucide-react';
 import type { JsonValue } from '@/generated/protocol';
+import { apiRequest } from '@/lib/api';
 import { useConfigStore } from '@/store/useConfigStore';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
-import { useAuthStore } from '@/store/useAuthStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import type { Capabilities } from '@/types/workbench';
 import { Button } from '@/components/ui/button';
@@ -42,31 +35,8 @@ import {
 } from '@/components/ui/select';
 import { ErrorNotice, Loading } from '@/components/Feedback';
 import { GatewayModels } from './GatewayModels';
-import { BudgetSettings } from './BudgetSettings';
+import { ModelLimitsSettings } from './ModelLimitsSettings';
 import { SpeechSettings } from './SpeechSettings';
-
-export const permissionLabels: Record<string, string> = {
-  auto: '自动权限判断',
-  'accept-edits': '自动接受文件编辑',
-  'accept-all': '自动接受工具操作',
-  manual: '手动确认',
-  plan: '只规划、不执行',
-};
-
-export const credentials = [
-  ['anthropic', 'Anthropic', 'anthropic_api_key'],
-  ['openai', 'OpenAI', 'openai_api_key'],
-  ['gemini', 'Gemini', 'gemini_api_key'],
-  ['kimi', 'Kimi', 'kimi_api_key'],
-  ['qwen', 'Qwen 模型', 'qwen_api_key'],
-  ['deepseek', 'DeepSeek', 'deepseek_api_key'],
-  ['minimax', 'MiniMax', 'minimax_api_key'],
-  ['requesty', 'Requesty', 'requesty_api_key'],
-  ['runcrate', 'Runcrate', 'runcrate_api_key'],
-  ['custom', '自定义模型', 'custom_api_key'],
-  ['zhipu', '智谱', 'zhipu_api_key'],
-  ['dashscope', '阿里云DashScope语音识别', 'dashscope_api_key'],
-] as const;
 
 export interface ProviderMeta {
   name: string;
@@ -90,53 +60,16 @@ export const providerPresets: Record<string, ProviderMeta> = {
 };
 
 const navItems = [
-  { id: 'account', label: '账号与余额', icon: User },
-  { id: 'general', label: '通用设置', icon: Settings },
-  { id: 'models', label: '模型', icon: Cpu },
-  { id: 'plugins', label: '内置插件', icon: Sliders },
-  { id: 'agent', label: 'Agent 预设', icon: Bot },
-  { id: 'advanced', label: '高级设置', icon: Code },
+  { id: 'basic', label: '基础配置', icon: Settings },
+  { id: 'advanced', label: '高级', icon: Code },
 ] as const;
-
-function MediaCredentialForm({
-  label,
-  onSave,
-}: {
-  label: string;
-  onSave: (val: string) => Promise<void>;
-}) {
-  const [val, setVal] = useState('');
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  return <div className="space-y-2">
-    <form className="flex flex-wrap items-end gap-2" onSubmit={async (event) => {
-      event.preventDefault();
-      if (saving || !val.trim()) return;
-      setSaving(true); setError(null);
-      try {
-        await onSave(val.trim());
-        setVal('');
-      } catch {
-        setError('媒体密钥保存失败，请核对连接后重试。');
-      } finally { setSaving(false); }
-    }}>
-      <label className="grid min-w-0 flex-1 gap-1 text-xs font-medium">
-        {label}
-        <Input type="password" autoComplete="new-password" data-1p-ignore="true" data-lpignore="true" data-form-type="other"
-          aria-label={`${label}密钥`} value={val} onChange={(event) => setVal(event.target.value)} />
-      </label>
-      <Button type="submit" size="sm" disabled={saving || !val.trim()}>保存</Button>
-    </form>
-    <ErrorNotice message={error} />
-  </div>;
-}
 
 function routedModel(provider: string, input: string): string {
   const value = input.trim();
   if (!value || !provider) return '';
   const otherGateway = provider === 'requesty' ? 'runcrate/' : provider === 'runcrate' ? 'requesty/' : null;
   if (value === `${provider}/` || (otherGateway && (value.startsWith(otherGateway) || value.startsWith(`${provider}/${provider}/`)))) {
-    throw new Error('请填写所选供应商的完整模型 ID，不要重复或混用网关前缀。');
+    throw new Error('请填写完整的模型 ID，不要重复加前缀。');
   }
   return value.startsWith(`${provider}/`) ? value : `${provider}/${value}`;
 }
@@ -147,8 +80,6 @@ function SettingsForm({ sid }: { sid: string }) {
   const gatewayCatalogues = useConfigStore((state) => state.catalogues);
   const imageModelListId = useId();
   const error = useConfigStore((state) => state.errors[sid]);
-  const user = useAuthStore((state) => state.user);
-  const uid = useChatStore((state) => state.userId);
   const capabilities = useOwnedQuery<Capabilities>(
     `/api/platform/capabilities?session_id=${encodeURIComponent(sid)}`,
     { watch: JSON.stringify(config) }
@@ -159,9 +90,7 @@ function SettingsForm({ sid }: { sid: string }) {
   const [model, setModel] = useState('');
   const [maxTokens, setMaxTokens] = useState('');
   const [features, setFeatures] = useState('');
-  const [activeTab, setActiveTab] = useState<
-    'account' | 'general' | 'models' | 'plugins' | 'agent' | 'advanced'
-  >('models');
+  const [activeTab, setActiveTab] = useState<'basic' | 'advanced'>('basic');
 
   // Provider Management State
   const [addedProviders, setAddedProviders] = useState<string[]>(() => {
@@ -188,9 +117,24 @@ function SettingsForm({ sid }: { sid: string }) {
   const [editKey, setEditKey] = useState('');
   const [editModel, setEditModel] = useState('');
   const [editBaseUrl, setEditBaseUrl] = useState('');
+  const [checkingProvider, setCheckingProvider] = useState<Record<string, boolean>>({});
+  const [checkResults, setCheckResults] = useState<
+    Record<string, { ok: boolean; status: string; latency_ms: number; message: string }>
+  >({});
+
+  const [customProviderLabel, setCustomProviderLabel] = useState<string>(() => {
+    try { return localStorage.getItem('jjkingcode_custom_provider_name') || ''; }
+    catch { return ''; }
+  });
 
   const [configViewerOpen, setConfigViewerOpen] = useState(false);
   const [copiedConfig, setCopiedConfig] = useState(false);
+  const [copiedSid, setCopiedSid] = useState(false);
+
+  const [amapKeyInput, setAmapKeyInput] = useState('');
+  const [amapSecInput, setAmapSecInput] = useState('');
+  const [tiandituKeyInput, setTiandituKeyInput] = useState('');
+  const [mapKeyNotice, setMapKeyNotice] = useState<string | null>(null);
 
   useEffect(() => {
     void useConfigStore.getState().fetchConfig(sid);
@@ -198,14 +142,17 @@ function SettingsForm({ sid }: { sid: string }) {
       .getState()
       .fetchModels()
       .catch((cause) =>
-        setLocalError(cause instanceof Error ? cause.message : '无法读取模型清单。')
+        setLocalError(cause instanceof Error ? cause.message : '无法加载模型列表。')
       );
   }, [sid]);
 
   useEffect(() => {
-    const configured = ['requesty', 'runcrate'].filter((provider) => config?.api_keys_configured[provider]);
-    if (configured.length) setAddedProviders((current) => Array.from(new Set([...current, ...configured])));
-  }, [config?.api_keys_configured.requesty, config?.api_keys_configured.runcrate]);
+    if (!config?.api_keys_configured) return;
+    const configured = Object.keys(providerPresets).filter((provider) => config.api_keys_configured[provider]);
+    if (configured.length) {
+      setAddedProviders((current) => Array.from(new Set([...current, ...configured])));
+    }
+  }, [config?.api_keys_configured]);
 
   useEffect(() => {
     setModel(config?.model ?? '');
@@ -219,7 +166,7 @@ function SettingsForm({ sid }: { sid: string }) {
     try {
       await useConfigStore.getState().updateConfig(sid, key, value);
     } catch (cause) {
-      setLocalError(cause instanceof Error ? cause.message : '配置保存失败。');
+      setLocalError(cause instanceof Error ? cause.message : '保存失败。');
     } finally {
       setSaving(false);
     }
@@ -232,7 +179,19 @@ function SettingsForm({ sid }: { sid: string }) {
     try {
       const preset = providerPresets[addProvider];
       const keyName = preset?.keyName ?? `${addProvider}_api_key`;
-      const nextModel = routedModel(addProvider, addModel);
+      let nextModel = routedModel(addProvider, addModel);
+      if (!nextModel) {
+        const currentProv = model.includes('/') ? model.split('/', 1)[0] : '';
+        const hasActiveConfiguredModel = Boolean(
+          currentProv && config?.api_keys_configured?.[currentProv] === true,
+        );
+        if (!hasActiveConfiguredModel) {
+          const fallbackChoices = modelsFor(addProvider);
+          if (fallbackChoices.length > 0) {
+            nextModel = routedModel(addProvider, fallbackChoices[0]);
+          }
+        }
+      }
       await useConfigStore.getState().updateConfig(sid, keyName, addKey.trim());
       setAddKey('');
 
@@ -243,6 +202,11 @@ function SettingsForm({ sid }: { sid: string }) {
       if (addProvider === 'custom' && addBaseUrl.trim()) {
         await useConfigStore.getState().updateConfig(sid, 'custom_base_url', addBaseUrl.trim());
       }
+      if (addProvider === 'custom' && addCustomName.trim()) {
+        const trimmedLabel = addCustomName.trim();
+        setCustomProviderLabel(trimmedLabel);
+        try { localStorage.setItem('jjkingcode_custom_provider_name', trimmedLabel); } catch { /* ignore */ }
+      }
 
       const nextProviders = Array.from(new Set([...addedProviders, addProvider]));
       setAddedProviders(nextProviders);
@@ -252,10 +216,16 @@ function SettingsForm({ sid }: { sid: string }) {
         // ignore
       }
 
+      setCheckResults((prev) => {
+        if (!(addProvider in prev)) return prev;
+        const next = { ...prev };
+        delete next[addProvider];
+        return next;
+      });
       setIsAdding(false);
       setAddKey('');
     } catch (cause) {
-      setLocalError(cause instanceof Error ? cause.message : '添加服务商失败。');
+      setLocalError(cause instanceof Error ? cause.message : '添加失败。');
     } finally {
       setSaving(false);
     }
@@ -264,34 +234,44 @@ function SettingsForm({ sid }: { sid: string }) {
   const handleStartEdit = (p: string) => {
     setEditingProvider(p);
     setEditKey('');
-    setEditModel('');
+    const currentBare = model.startsWith(`${p}/`)
+      ? model.slice(p.length + 1)
+      : (modelsFor(p).includes(model) ? model : '');
+    setEditModel(currentBare);
     setEditBaseUrl(String((config as unknown as Record<string, unknown>)?.custom_base_url ?? ''));
   };
 
   const handleSaveEdit = async () => {
     if (!editingProvider) return;
+    const targetProvider = editingProvider;
     setSaving(true);
     setLocalError(null);
     try {
-      const preset = providerPresets[editingProvider];
-      const keyName = preset?.keyName ?? `${editingProvider}_api_key`;
+      const preset = providerPresets[targetProvider];
+      const keyName = preset?.keyName ?? `${targetProvider}_api_key`;
 
-      const nextModel = routedModel(editingProvider, editModel);
+      const nextModel = routedModel(targetProvider, editModel);
       if (editKey.trim()) {
         await useConfigStore.getState().updateConfig(sid, keyName, editKey.trim());
         setEditKey('');
+        setCheckResults((prev) => {
+          if (!(targetProvider in prev)) return prev;
+          const next = { ...prev };
+          delete next[targetProvider];
+          return next;
+        });
       }
       if (nextModel) {
         await useConfigStore.getState().updateConfig(sid, 'model', nextModel);
         setModel(nextModel);
       }
-      if (editingProvider === 'custom' && editBaseUrl.trim()) {
+      if (targetProvider === 'custom' && editBaseUrl.trim()) {
         await useConfigStore.getState().updateConfig(sid, 'custom_base_url', editBaseUrl.trim());
       }
 
       setEditingProvider(null);
     } catch (cause) {
-      setLocalError(cause instanceof Error ? cause.message : '更新服务商配置失败。');
+      setLocalError(cause instanceof Error ? cause.message : '更新失败。');
     } finally {
       setSaving(false);
     }
@@ -305,16 +285,48 @@ function SettingsForm({ sid }: { sid: string }) {
       const nextProviders = addedProviders.filter((item) => item !== p);
       setAddedProviders(nextProviders);
       try { localStorage.setItem('jjkingcode_added_providers', JSON.stringify(nextProviders)); } catch { /* names only */ }
+      setCheckResults((prev) => {
+        if (!(p in prev)) return prev;
+        const next = { ...prev };
+        delete next[p];
+        return next;
+      });
     } catch (cause) {
-      setLocalError(cause instanceof Error ? cause.message : '密钥未能清除，请重试。');
+      setLocalError(cause instanceof Error ? cause.message : '清除失败，请重试。');
     } finally { setSaving(false); }
+  };
+
+  const handleCheckProvider = async (p: string) => {
+    setCheckingProvider((prev) => ({ ...prev, [p]: true }));
+    try {
+      const res = await apiRequest<{ ok: boolean; status: string; latency_ms: number; message: string }>(
+        '/api/providers/check',
+        {
+          method: 'POST',
+          body: JSON.stringify({ session_id: sid, provider: p }),
+        },
+      );
+      setCheckResults((prev) => ({ ...prev, [p]: res }));
+    } catch (cause) {
+      setCheckResults((prev) => ({
+        ...prev,
+        [p]: {
+          ok: false,
+          status: 'error',
+          latency_ms: 0,
+          message: cause instanceof Error ? cause.message : '检测失败',
+        },
+      }));
+    } finally {
+      setCheckingProvider((prev) => ({ ...prev, [p]: false }));
+    }
   };
 
   if (!config) {
     return (
       <div className="p-8">
         <ErrorNotice message={error ?? localError} />
-        <Loading text="正在读取当前会话配置…" />
+        <Loading text="加载中…" />
       </div>
     );
   }
@@ -331,35 +343,27 @@ function SettingsForm({ sid }: { sid: string }) {
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden divide-x divide-border">
       {/* Left Navigation Sidebar */}
-      <aside className="w-44 sm:w-52 shrink-0 bg-muted/20 p-3 space-y-1 select-none flex flex-col justify-between overflow-y-auto">
-        <div className="space-y-1">
-          <div className="px-3 py-2 text-sm font-bold text-foreground">设置</div>
-          {navItems.map(({ id, label, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setActiveTab(id)}
-              className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
-                activeTab === id
-                  ? 'bg-accent font-semibold text-accent-foreground shadow-2xs'
-                  : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+      <aside className="w-36 sm:w-44 shrink-0 bg-muted/20 p-3 space-y-1 select-none overflow-y-auto">
+        <div className="px-3 py-2 text-sm font-bold text-foreground">设置</div>
+        {navItems.map(({ id, label, icon: Icon }) => (
+          <button
+            key={id}
+            type="button"
+            onClick={() => setActiveTab(id)}
+            className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+              activeTab === id
+                ? 'bg-accent font-semibold text-accent-foreground shadow-2xs'
+                : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+            }`}
+          >
+            <Icon
+              className={`size-4 shrink-0 ${
+                activeTab === id ? 'text-primary' : 'text-muted-foreground'
               }`}
-            >
-              <Icon
-                className={`size-4 shrink-0 ${
-                  activeTab === id ? 'text-primary' : 'text-muted-foreground'
-                }`}
-              />
-              <span className="truncate">{label}</span>
-            </button>
-          ))}
-        </div>
-        <div className="rounded-xl border bg-background/50 p-2.5 text-[11px] text-muted-foreground space-y-1">
-          <div className="font-medium text-foreground">会话隔离保障</div>
-          <p className="text-[10px] leading-tight text-muted-foreground/80">
-            模型与密钥配置严格作用于会话，切换不受影响。
-          </p>
-        </div>
+            />
+            <span className="truncate">{label}</span>
+          </button>
+        ))}
       </aside>
 
       {/* Right Content Area */}
@@ -370,20 +374,12 @@ function SettingsForm({ sid }: { sid: string }) {
         <div className="flex items-start justify-between gap-4 border-b pb-3">
           <div>
             <h3 className="text-base font-bold text-foreground">
-              {navItems.find((item) => item.id === activeTab)?.label ?? '模型'}
+              {navItems.find((item) => item.id === activeTab)?.label ?? '基础配置'}
             </h3>
             <p className="text-xs text-muted-foreground mt-0.5">
-              {activeTab === 'models'
-                ? '填入各提供商的 API 密钥即可使用其模型。'
-                : activeTab === 'general'
-                ? '调整工具操作授权、单次生成 Token 上限及交互偏好。'
-                : activeTab === 'account'
-                ? '当前用户身份信息及工作环境隔离状态。'
-                : activeTab === 'plugins'
-                ? '平台已挂载的农业时空智能与地理计算扩展工具集。'
-                : activeTab === 'agent'
-                ? '按农业作业与代码工程任务定制的智能体预设。'
-                : '配置私有反向代理接口与实验性功能参数。'}
+              {activeTab === 'basic'
+                ? '配置模型、密钥、识图、语音识别与地图底图设置。'
+                : '配置代理接口、可选功能与当前对话环境。'}
             </p>
           </div>
           <Button
@@ -393,17 +389,18 @@ function SettingsForm({ sid }: { sid: string }) {
             onClick={() => setConfigViewerOpen(true)}
             className="h-7 text-xs rounded-lg text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
           >
-            打开配置文件
+            查看配置
           </Button>
         </div>
 
-        {/* Models & Providers Tab */}
-        <div className={activeTab === 'models' ? 'space-y-4' : 'hidden'}>
+        {/* Basic Settings Tab */}
+        {activeTab === 'basic' && (
+        <div className="space-y-4">
           {/* Active Model Indicator if set */}
           {model && (
             <div className="flex items-center justify-between rounded-xl bg-muted/30 px-3.5 py-2 text-xs border border-border/50">
-              <span className="text-muted-foreground">当前会话生效模型：</span>
-              <span className="font-mono font-semibold text-foreground bg-background px-2 py-0.5 rounded border border-border/40 text-[11px]">
+              <span className="text-muted-foreground">当前使用模型：</span>
+              <span className="font-mono font-semibold text-foreground bg-background px-2 py-0.5 rounded border border-border/40 text-xs">
                 {model}
               </span>
             </div>
@@ -438,8 +435,14 @@ function SettingsForm({ sid }: { sid: string }) {
                     </div>
 
                     <div className="space-y-2">
+                      {configured && (
+                        <div className="flex items-center gap-2 rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-700 dark:text-emerald-400">
+                          <span className="inline-block size-2 rounded-full bg-emerald-500" />
+                          <span>已配置 API 密钥（留空保持不变）</span>
+                        </div>
+                      )}
                       <label className="block text-xs font-medium text-foreground">
-                        新 API 密钥（留空保持现有密钥）
+                        新 API 密钥（留空不改）
                         <Input
                           type="password"
                           autoComplete="new-password"
@@ -448,30 +451,30 @@ function SettingsForm({ sid }: { sid: string }) {
                           data-form-type="other"
                           value={editKey}
                           onChange={(e) => setEditKey(e.target.value)}
-                          placeholder="输入新密钥将覆盖现有配置"
+                          placeholder={configured ? '已配置——输入新密钥可替换' : '输入新密钥'}
                           className="h-8 text-xs font-mono mt-1"
                         />
                       </label>
                       <label className="block text-xs font-medium text-foreground">
-                        默认生效模型（留空不切换）
+                        默认模型（留空不改）
                         <Input
                           value={editModel}
                           onChange={(e) => setEditModel(e.target.value)}
-                          placeholder="从目录选择或输入完整模型 ID"
+                          placeholder="选择或输入模型 ID"
                           className="h-8 text-xs font-mono mt-1"
                         />
                       </label>
                       {modelsFor(p).length > 0 && (
                         <div className="flex flex-wrap gap-1.5 pt-1">
-                          <span className="text-[10px] text-muted-foreground mr-1 self-center">
-                            目录候选:
+                          <span className="text-[11px] text-muted-foreground mr-1 self-center">
+                            可选模型：
                           </span>
                           {modelsFor(p).map((m) => (
                             <button
                               key={m}
                               type="button"
                               onClick={() => setEditModel(m)}
-                              className={`px-2 py-0.5 text-[10px] rounded transition-all cursor-pointer ${
+                              className={`px-2 py-0.5 text-[11px] rounded transition-all cursor-pointer ${
                                 editModel === m
                                   ? 'bg-primary text-primary-foreground font-medium'
                                   : 'bg-muted/70 text-foreground hover:bg-muted'
@@ -522,26 +525,52 @@ function SettingsForm({ sid }: { sid: string }) {
                 );
               }
 
+              const checkResult = checkResults[p];
+              const isChecking = Boolean(checkingProvider[p]);
+
               return (
                 <div
                   key={p}
-                  className="flex items-center justify-between rounded-xl border bg-card px-4 py-3 sm:py-3.5 shadow-2xs hover:border-border transition-all"
+                  className="flex items-center justify-between gap-2 rounded-xl border bg-card px-4 py-3 sm:py-3.5 shadow-2xs hover:border-border transition-all"
                 >
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                     <span className="font-semibold text-sm text-foreground">
-                      {preset?.name ?? p}
+                      {p === 'custom' && customProviderLabel ? customProviderLabel : (preset?.name ?? p)}
                     </span>
                     <span className={`inline-block size-2 rounded-full ${configured ? 'bg-emerald-500' : 'bg-muted-foreground'}`} />
                     <span className="text-xs text-muted-foreground font-medium">
-                      {configured ? '已配置（未验证推理）' : '未配置'}
+                      {configured ? '已配置' : '未配置'}
                     </span>
                     {isCurrentModelProvider && (
-                      <span className="text-[11px] font-mono bg-muted text-muted-foreground px-2 py-0.5 rounded">
+                      <span className="text-xs font-mono bg-muted text-muted-foreground px-2 py-0.5 rounded">
                         {model}
                       </span>
                     )}
+                    {checkResult && (
+                      <span
+                        className={`text-xs px-2 py-0.5 rounded ${
+                          checkResult.ok
+                            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
+                            : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                        }`}
+                      >
+                        {checkResult.ok ? `连通 · ${checkResult.latency_ms}ms` : checkResult.message}
+                      </span>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 shrink-0">
+                    {configured && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={isChecking || saving}
+                        onClick={() => void handleCheckProvider(p)}
+                        className="h-7 px-3 text-xs rounded-lg text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        {isChecking ? '检测中…' : '测连通'}
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant="outline"
@@ -612,7 +641,7 @@ function SettingsForm({ sid }: { sid: string }) {
                     <Input
                       value={addCustomName}
                       onChange={(e) => setAddCustomName(e.target.value)}
-                      placeholder="例如 zai-coding-cn 或 local-vllm"
+                      placeholder="例如 my-provider 或 local-vllm"
                       className="h-8 text-xs font-mono mt-1"
                     />
                   </label>
@@ -628,7 +657,7 @@ function SettingsForm({ sid }: { sid: string }) {
                     data-form-type="other"
                     value={addKey}
                     onChange={(e) => setAddKey(e.target.value)}
-                    placeholder="输入 API 密钥，保存后自动隐匿"
+                    placeholder="输入 API 密钥"
                     className="h-8 text-xs font-mono mt-1"
                   />
                 </label>
@@ -638,20 +667,20 @@ function SettingsForm({ sid }: { sid: string }) {
                   <Input
                     value={addModel}
                     onChange={(e) => setAddModel(e.target.value)}
-                    placeholder="从目录选择或输入完整模型 ID，留空不切换"
+                    placeholder="选择或输入模型 ID（留空不切换）"
                     className="h-8 text-xs font-mono mt-1"
                   />
                 </label>
 
                 {addModelChoices.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    <span className="text-[10px] text-muted-foreground mr-1">目录候选:</span>
+                    <span className="text-[11px] text-muted-foreground mr-1">可选模型：</span>
                     {addModelChoices.map((m) => (
                       <button
                         key={m}
                         type="button"
                         onClick={() => setAddModel(m)}
-                        className={`px-2 py-0.5 text-[10px] rounded transition-all cursor-pointer ${
+                        className={`px-2 py-0.5 text-[11px] rounded transition-all cursor-pointer ${
                           addModel === m
                             ? 'bg-primary text-primary-foreground font-medium'
                             : 'bg-muted/70 text-foreground hover:bg-muted'
@@ -699,64 +728,53 @@ function SettingsForm({ sid }: { sid: string }) {
               </div>
             </div>
           ) : (
-            <button
-              type="button"
-              onClick={() => {
-                setAddProvider('');
-                setAddKey('');
-                setAddModel('');
-                setAddBaseUrl('');
-                setIsAdding(true);
-              }}
-              className="w-full rounded-xl border-2 border-dashed border-border/80 hover:border-primary/60 hover:bg-primary/5 py-3.5 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-all cursor-pointer group shadow-2xs"
-            >
-              <Plus className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
-              <span>添加模型提供商</span>
-            </button>
-          )}
-          <BudgetSettings sid={sid} config={config} />
-        </div>
-
-        {/* General Settings Tab */}
-        <div className={activeTab === 'general' ? 'space-y-5' : 'hidden'}>
-          <div className="rounded-xl border bg-card p-4 space-y-4 shadow-xs">
-            <h4 className="font-semibold text-sm text-foreground">执行权限与配置档案</h4>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="grid gap-1.5 text-xs font-medium text-foreground">
-                权限模式
-                <Select
-                  value={config.permission_mode}
-                  onValueChange={(value) => {
-                    void update('permission_mode', value);
-                  }}
-                  disabled={saving}
-                >
-                  <SelectTrigger aria-label="权限模式" className="h-9 text-xs">
-                    <SelectValue placeholder="未设置" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {capabilities.data?.permission_modes.map((value) => (
-                      <SelectItem key={value} value={value}>
-                        {permissionLabels[value] ?? value}（{value}）
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </label>
-              <div className="grid gap-1.5 text-xs font-medium text-foreground">
-                <span>工具状态</span>
-                <div className="flex h-9 items-center rounded-md border bg-muted/30 px-3 text-xs text-muted-foreground">
-                  <span className="inline-block size-2 rounded-full bg-emerald-500 mr-2" />
-                  全量工具已就绪（无条件注入）
-                </div>
-              </div>
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setAddProvider('');
+                  setAddCustomName('');
+                  setAddKey('');
+                  setAddModel('');
+                  setAddBaseUrl('');
+                  setIsAdding(true);
+                }}
+                className="w-full rounded-xl border-2 border-dashed border-border/80 hover:border-primary/60 hover:bg-primary/5 py-3.5 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-all cursor-pointer group shadow-2xs"
+              >
+                <Plus className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
+                <span>添加模型提供商</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAddProvider('custom');
+                  setAddCustomName('');
+                  setAddKey('');
+                  setAddModel('');
+                  setAddBaseUrl('');
+                  setIsAdding(true);
+                }}
+                className="w-full rounded-xl border-2 border-dashed border-border/80 hover:border-primary/60 hover:bg-primary/5 py-3.5 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-all cursor-pointer group shadow-2xs"
+              >
+                <Plus className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
+                <span>添加自定义提供商</span>
+              </button>
             </div>
-          </div>
-
+          )}
           <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
-            <h4 className="font-semibold text-sm text-foreground">生成输出上限</h4>
+            <h4 className="font-semibold text-sm text-foreground">对话与输出偏好</h4>
+            <label className="flex items-center gap-2.5 rounded-lg border p-2.5 text-xs hover:bg-muted/40 cursor-pointer transition-colors">
+              <Checkbox
+                checked={config.thinking !== false}
+                disabled={saving}
+                onCheckedChange={(value) => {
+                  void update('thinking', value === true);
+                }}
+              />
+              <span className="font-medium text-foreground">展示思考过程</span>
+            </label>
             <form
-              className="flex items-end gap-2"
+              className="flex items-end gap-2 border-t pt-3"
               onSubmit={(event) => {
                 event.preventDefault();
                 const value = Number(maxTokens);
@@ -784,160 +802,258 @@ function SettingsForm({ sid }: { sid: string }) {
             </form>
           </div>
 
-          <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
-            <h4 className="font-semibold text-sm text-foreground">交互与输出偏好</h4>
-            <div className="grid gap-3 sm:grid-cols-3 text-xs">
-              {(['thinking', 'verbose', 'input_suggest'] as const).map((key) => (
-                <label
-                  key={key}
-                  className="flex items-center gap-2.5 rounded-lg border p-2.5 hover:bg-muted/40 cursor-pointer transition-colors"
-                >
-                  <Checkbox
-                    checked={config[key] === true}
-                    disabled={saving}
-                    onCheckedChange={(value) => {
-                      void update(key, value === true);
-                    }}
-                  />
-                  <span className="font-medium text-foreground">
-                    {{ thinking: '公开思考摘要', verbose: '详细输出', input_suggest: '输入建议' }[key]}
-                  </span>
-                </label>
-              ))}
-            </div>
-          </div>
-        </div>
+          <ModelLimitsSettings sid={sid} config={config} />
 
-        {/* Account Tab */}
-        <div className={activeTab === 'account' ? 'space-y-5' : 'hidden'}>
-          <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
-            <h4 className="font-semibold text-sm text-foreground">用户身份</h4>
-            <div className="grid gap-2 sm:grid-cols-2 text-xs">
-              <div className="rounded-lg bg-muted/40 p-2.5">
-                <span className="text-muted-foreground block text-[10px]">用户名</span>
-                <span className="font-semibold">{user?.username ?? '未知用户'}</span>
-              </div>
-              <div className="rounded-lg bg-muted/40 p-2.5">
-                <span className="text-muted-foreground block text-[10px]">用户 ID</span>
-                <span className="font-semibold">{uid ?? '未登录'}</span>
-              </div>
-            </div>
-          </div>
+          <details className="group space-y-3 rounded-xl border bg-card p-4">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center gap-1.5">
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                <span>识图模型</span>
+              </span>
+              <span className="text-xs font-normal text-muted-foreground">
+                {config.vision_status?.native === true
+                  ? '当前：主模型直读'
+                  : config.vision_status?.available
+                  ? `当前：备用模型 (${config.vision_status.fallback_model})`
+                  : config.vision_status?.ocr_available
+                  ? '当前：仅本地 OCR'
+                  : '当前：能力未确认'}
+              </span>
+            </summary>
+            <form className="flex items-end gap-2" onSubmit={(event) => {
+              event.preventDefault();
+              void update('image_vision_model', String(new FormData(event.currentTarget).get('model') ?? '').trim());
+            }}>
+              <label className="grid flex-1 gap-1 text-xs font-medium">
+                备用识图模型（留空清除）
+                <Input key={config.image_vision_model ?? ''} name="model" list={imageModelListId}
+                  defaultValue={config.image_vision_model ?? ''} placeholder="从模型目录选择，或输入供应商/完整模型 ID" maxLength={512} />
+              </label>
+              <datalist id={imageModelListId}>
+                {imageModelCandidates.map((id) => <option key={id} value={id} />)}
+              </datalist>
+              <Button type="submit" size="sm" variant="outline" disabled={saving}>保存识图模型</Button>
+            </form>
+            {(() => {
+              const candidateCustomModel = [config.model, config.image_vision_model].find(
+                (item): item is string =>
+                  typeof item === 'string' && (item.startsWith('custom/') || item.startsWith('lmstudio/')),
+              );
+              const customProvider: 'custom' | 'lmstudio' | null = candidateCustomModel?.startsWith('lmstudio/')
+                ? 'lmstudio'
+                : candidateCustomModel?.startsWith('custom/')
+                ? 'custom'
+                : null;
+              const customBareModel =
+                customProvider && candidateCustomModel
+                  ? candidateCustomModel.slice(customProvider.length + 1).trim()
+                  : '';
+              const customEndpoint =
+                customProvider === 'lmstudio'
+                  ? 'http://localhost:1234/v1'
+                  : (config.custom_base_url ?? '').trim().replace(/\/+$/, '');
+              const canBindCustom = Boolean(
+                customProvider && customBareModel && /^https?:\/\/[^/\s]+/i.test(customEndpoint),
+              );
+              const currentDecl = config.custom_vision_declaration ?? null;
+              const declMatches = Boolean(
+                canBindCustom &&
+                  currentDecl &&
+                  currentDecl.provider === customProvider &&
+                  currentDecl.endpoint.replace(/\/+$/, '') === customEndpoint &&
+                  currentDecl.model === customBareModel,
+              );
+              const declImage = declMatches && currentDecl?.image_input === true;
+              const declWithTools = declImage && currentDecl?.with_tools === true;
 
-          <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
-            <h4 className="font-semibold text-sm text-foreground">当前会话信息</h4>
-            <div className="text-xs space-y-1.5">
-              <div className="text-muted-foreground">
-                会话 ID：
-                <code className="text-foreground font-mono bg-muted px-1.5 py-0.5 rounded">
-                  {sid}
-                </code>
-              </div>
-              <div className="text-muted-foreground">
-                执行环境状态：
-                <span className="text-foreground">
-                  {capabilities.data?.execution?.message ?? '本机环境运行中'}
+              return (
+                <div className="space-y-2 rounded-lg border p-2.5 text-xs">
+                  <div className="text-xs text-muted-foreground break-all">
+                    {canBindCustom
+                      ? `当前绑定：${customProvider} · ${customEndpoint} · ${customBareModel}`
+                      : '使用自定义或本地模型并填好接口地址后，可在此设置是否支持看图和工具调用。'}
+                  </div>
+                  {currentDecl && !declMatches && (
+                    <div className="text-xs text-amber-600 dark:text-amber-400">
+                      已有设置绑定到 {currentDecl.provider}/{currentDecl.model}，对当前模型未生效。
+                    </div>
+                  )}
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <Checkbox
+                      aria-label="声明支持图片输入"
+                      checked={declImage}
+                      disabled={saving || !canBindCustom}
+                      onCheckedChange={(value) => {
+                        if (!customProvider || !customBareModel || !canBindCustom) return;
+                        const next = value === true
+                          ? {
+                              provider: customProvider,
+                              endpoint: customEndpoint,
+                              model: customBareModel,
+                              image_input: true,
+                              with_tools: declWithTools,
+                            }
+                          : null;
+                        void update('custom_vision_declaration', next);
+                      }}
+                    />
+                    <span>支持看图（不支持同时调工具）</span>
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <Checkbox
+                      aria-label="声明支持图片与工具调用"
+                      checked={declWithTools}
+                      disabled={saving || !canBindCustom || !declImage}
+                      onCheckedChange={(value) => {
+                        if (!customProvider || !customBareModel || !canBindCustom || !declImage) return;
+                        void update('custom_vision_declaration', {
+                          provider: customProvider,
+                          endpoint: customEndpoint,
+                          model: customBareModel,
+                          image_input: true,
+                          with_tools: value === true,
+                        });
+                      }}
+                    />
+                    <span>支持看图并调用工具</span>
+                  </label>
+                </div>
+              );
+            })()}
+            <p className="text-xs text-muted-foreground">当前模型不支持看图时，可指定备用识图模型。</p>
+          </details>
+
+          <details className="group space-y-3 rounded-xl border bg-card p-4">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center gap-1.5">
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                <span>语音识别设置</span>
+              </span>
+            </summary>
+            <SpeechSettings sid={sid} watch={JSON.stringify(config)} saving={saving} update={update} />
+          </details>
+
+          <details className="group space-y-3 rounded-xl border bg-card p-4">
+            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
+              <span className="flex items-center gap-1.5">
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                <span>地图底图密钥（高德 / 天地图）</span>
+              </span>
+            </summary>
+            <div className="space-y-3 text-xs">
+              <div className="flex flex-wrap gap-2">
+                <span className="rounded bg-muted px-2 py-0.5">
+                  高德 Key：{config.api_keys_configured?.amap ? '已配置' : '未配置'}
+                </span>
+                <span className="rounded bg-muted px-2 py-0.5">
+                  高德安全密钥：{config.api_keys_configured?.amap_security ? '已配置' : '未配置'}
+                </span>
+                <span className="rounded bg-muted px-2 py-0.5">
+                  天地图 Key：{config.api_keys_configured?.tianditu ? '已配置' : '未配置'}
                 </span>
               </div>
-            </div>
-          </div>
-        </div>
-
-        {/* Plugins Tab */}
-        <div className={activeTab === 'plugins' ? 'space-y-4' : 'hidden'}>
-          <div className="grid gap-3 sm:grid-cols-2">
-            {[
-              {
-                title: '农事时空决策引擎',
-                desc: '水稻/小麦全生育期水肥药处方模型与田块结构化建档',
-                tag: '核心内置',
-              },
-              {
-                title: '矢量地理信息工具 (GIS)',
-                desc: 'GeoJSON / Shapefile / KML 矢量地块解析、坐标投影转换与拓扑校验',
-                tag: '已挂载',
-              },
-              {
-                title: '遥感影像栅格解译',
-                desc: '高分辨率多光谱 COG / GeoTIFF 像素切片与波段植被指数计算',
-                tag: '已挂载',
-              },
-              {
-                title: '沙箱代码执行与终端',
-                desc: '受限工作区脚本运行环境、Python 农事算法计算引擎',
-                tag: '运行中',
-              },
-            ].map((tool) => (
-              <div
-                key={tool.title}
-                className="rounded-xl border bg-card p-3.5 space-y-1.5 shadow-2xs"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-xs text-foreground">{tool.title}</span>
-                  <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-                    {tool.tag}
-                  </span>
-                </div>
-                <p className="text-[11px] text-muted-foreground leading-relaxed">{tool.desc}</p>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <label className="grid gap-1">
+                  <span>高德 Web JS Key</span>
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder="已配置时留空保持不变"
+                    value={amapKeyInput}
+                    onChange={(e) => { setAmapKeyInput(e.target.value); setMapKeyNotice(null); }}
+                    className="h-8 text-xs font-mono"
+                  />
+                </label>
+                <label className="grid gap-1">
+                  <span>高德安全密钥 (Security JsCode)</span>
+                  <Input
+                    type="password"
+                    autoComplete="new-password"
+                    placeholder="已配置时留空保持不变"
+                    value={amapSecInput}
+                    onChange={(e) => { setAmapSecInput(e.target.value); setMapKeyNotice(null); }}
+                    className="h-8 text-xs font-mono"
+                  />
+                </label>
               </div>
-            ))}
-          </div>
-        </div>
-
-        {/* Agent Presets Tab */}
-        <div className={activeTab === 'agent' ? 'space-y-4' : 'hidden'}>
-          <div className="space-y-3">
-            {[
-              {
-                name: '农事规划智能体 (默认)',
-                desc: '面向水稻/小麦农事决策，提供精准施肥、灌溉、病虫害防控策略与田块级操作规范。',
-                active: true,
-              },
-              {
-                name: '全栈地理信息工程师',
-                desc: '面向多源遥感解译、矢量地图图层编辑与空间分析算法设计。',
-                active: false,
-              },
-              {
-                name: '代码与系统诊断专家',
-                desc: '专精高质量代码重构、测试驱动开发 (TDD) 与运行时性能调优。',
-                active: false,
-              },
-            ].map((preset) => (
-              <div
-                key={preset.name}
-                className="flex items-center justify-between rounded-xl border bg-card p-3.5 shadow-2xs"
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-xs text-foreground">{preset.name}</span>
-                    {preset.active && (
-                      <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10px] font-medium text-primary">
-                        生效中
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-muted-foreground mt-0.5">{preset.desc}</p>
-                </div>
+              <label className="grid gap-1">
+                <span>天地图 Key (tk)</span>
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="已配置时留空保持不变"
+                  value={tiandituKeyInput}
+                  onChange={(e) => { setTiandituKeyInput(e.target.value); setMapKeyNotice(null); }}
+                  className="h-8 text-xs font-mono"
+                />
+              </label>
+              {mapKeyNotice && <p className="text-emerald-600">{mapKeyNotice}</p>}
+              <div className="flex flex-wrap gap-2">
                 <Button
-                  variant={preset.active ? 'secondary' : 'outline'}
+                  type="button"
                   size="sm"
-                  className="h-7 text-xs px-3 shrink-0"
+                  className="h-8 text-xs"
+                  disabled={saving || (!amapKeyInput.trim() && !amapSecInput.trim() && !tiandituKeyInput.trim())}
+                  onClick={async () => {
+                    setMapKeyNotice(null);
+                    if (amapKeyInput.trim()) await update('amap_key', amapKeyInput.trim());
+                    if (amapSecInput.trim()) await update('amap_security_key', amapSecInput.trim());
+                    if (tiandituKeyInput.trim()) await update('tianditu_key', tiandituKeyInput.trim());
+                    setAmapKeyInput('');
+                    setAmapSecInput('');
+                    setTiandituKeyInput('');
+                    setMapKeyNotice('地图密钥已保存，重新打开地图生效。');
+                  }}
                 >
-                  {preset.active ? '当前预设' : '切换'}
+                  保存地图密钥
                 </Button>
+                {(config.api_keys_configured?.amap || config.api_keys_configured?.amap_security) && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs"
+                    disabled={saving}
+                    onClick={async () => {
+                      await update('amap_key', '');
+                      await update('amap_security_key', '');
+                      setMapKeyNotice('已清除高德密钥。');
+                    }}
+                  >
+                    清除高德密钥
+                  </Button>
+                )}
+                {config.api_keys_configured?.tianditu && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs"
+                    disabled={saving}
+                    onClick={async () => {
+                      await update('tianditu_key', '');
+                      setMapKeyNotice('已清除天地图密钥。');
+                    }}
+                  >
+                    清除天地图密钥
+                  </Button>
+                )}
               </div>
-            ))}
-          </div>
+            </div>
+          </details>
         </div>
+        )}
 
         {/* Advanced Tab */}
-        <div className={activeTab === 'advanced' ? 'space-y-5' : 'hidden'}>
+        {activeTab === 'advanced' && (
+        <div className="space-y-5">
           <div className="rounded-xl border bg-card p-4 space-y-4 shadow-xs">
             <h4 className="font-semibold text-sm text-foreground">反向代理与本地模型接口</h4>
-            {(['custom_base_url', 'ollama_base_url'] as const).map((key) => (
+            {(['custom_base_url', 'ollama_base_url'] as const).map((key) => {
+              const currentUrl = String((config as unknown as Record<string, unknown>)?.[key] ?? '');
+              return (
               <form
-                key={key}
+                key={`${key}:${currentUrl}`}
                 className="flex items-end gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
@@ -952,6 +1068,7 @@ function SettingsForm({ sid }: { sid: string }) {
                   <Input
                     name="url"
                     type="url"
+                    defaultValue={currentUrl}
                     aria-label={key}
                     placeholder="例如 https://api.openai-proxy.com/v1 或 http://localhost:11434"
                     className="h-9 text-xs font-mono"
@@ -961,7 +1078,8 @@ function SettingsForm({ sid }: { sid: string }) {
                   应用
                 </Button>
               </form>
-            ))}
+              );
+            })}
           </div>
 
           <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
@@ -980,137 +1098,47 @@ function SettingsForm({ sid }: { sid: string }) {
                 try {
                   void update('optional_features', JSON.parse(features) as JsonValue);
                 } catch {
-                  setLocalError('可选功能配置不是有效 JSON。');
+                  setLocalError('JSON 格式不正确。');
                 }
               }}
             >
               应用可选功能
             </Button>
           </div>
-        </div>
 
-        <details className="space-y-3 rounded-xl border bg-card p-4">
-          <summary className="flex cursor-pointer items-center justify-between text-sm font-semibold">
-            <span>识图模型</span>
-            <span className="text-xs font-normal text-muted-foreground">
-              {config.vision_status?.native === true
-                ? '当前：主模型直读'
-                : config.vision_status?.available
-                ? `当前：备用模型 (${config.vision_status.fallback_model})`
-                : config.vision_status?.ocr_available
-                ? '当前：仅本地 OCR'
-                : '当前：能力未确认'}
-            </span>
-          </summary>
-          <form className="flex items-end gap-2" onSubmit={(event) => {
-            event.preventDefault();
-            void update('image_vision_model', String(new FormData(event.currentTarget).get('model') ?? '').trim());
-          }}>
-            <label className="grid flex-1 gap-1 text-xs font-medium">
-              备用识图模型（留空清除）
-              <Input key={config.image_vision_model ?? ''} name="model" list={imageModelListId}
-                defaultValue={config.image_vision_model ?? ''} placeholder="从模型目录选择，或输入供应商/完整模型 ID" maxLength={512} />
-            </label>
-            <datalist id={imageModelListId}>
-              {imageModelCandidates.map((id) => <option key={id} value={id} />)}
-            </datalist>
-            <Button type="submit" size="sm" variant="outline" disabled={saving}>保存识图模型</Button>
-          </form>
-          {(() => {
-            const candidateCustomModel = [config.model, config.image_vision_model].find(
-              (item): item is string =>
-                typeof item === 'string' && (item.startsWith('custom/') || item.startsWith('lmstudio/')),
-            );
-            const customProvider: 'custom' | 'lmstudio' | null = candidateCustomModel?.startsWith('lmstudio/')
-              ? 'lmstudio'
-              : candidateCustomModel?.startsWith('custom/')
-              ? 'custom'
-              : null;
-            const customBareModel =
-              customProvider && candidateCustomModel
-                ? candidateCustomModel.slice(customProvider.length + 1).trim()
-                : '';
-            const customEndpoint =
-              customProvider === 'lmstudio'
-                ? 'http://localhost:1234/v1'
-                : (config.custom_base_url ?? '').trim().replace(/\/+$/, '');
-            const canBindCustom = Boolean(
-              customProvider && customBareModel && /^https?:\/\/[^/\s]+/i.test(customEndpoint),
-            );
-            const currentDecl = config.custom_vision_declaration ?? null;
-            const declMatches = Boolean(
-              canBindCustom &&
-                currentDecl &&
-                currentDecl.provider === customProvider &&
-                currentDecl.endpoint.replace(/\/+$/, '') === customEndpoint &&
-                currentDecl.model === customBareModel,
-            );
-            const declImage = declMatches && currentDecl?.image_input === true;
-            const declWithTools = declImage && currentDecl?.with_tools === true;
-
-            return (
-              <div className="space-y-2 rounded-lg border p-2.5 text-xs">
-                <div className="text-[11px] text-muted-foreground break-all">
-                  {canBindCustom
-                    ? `自定义能力声明绑定目标：${customProvider} · ${customEndpoint} · ${customBareModel}`
-                    : '选择 custom/... 或 lmstudio/... 模型并配置有效端点 URL 后，可为该具体端点与模型单独声明识图与工具能力。'}
-                </div>
-                {currentDecl && !declMatches && (
-                  <div className="text-[11px] text-amber-600 dark:text-amber-400">
-                    已有声明绑定至 {currentDecl.provider}/{currentDecl.model}，未作用于当前模型或端点。
-                  </div>
-                )}
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <Checkbox
-                    aria-label="声明支持图片输入"
-                    checked={declImage}
-                    disabled={saving || !canBindCustom}
-                    onCheckedChange={(value) => {
-                      if (!customProvider || !customBareModel || !canBindCustom) return;
-                      const next = value === true
-                        ? {
-                            provider: customProvider,
-                            endpoint: customEndpoint,
-                            model: customBareModel,
-                            image_input: true,
-                            with_tools: declWithTools,
-                          }
-                        : null;
-                      void update('custom_vision_declaration', next);
-                    }}
-                  />
-                  <span>支持图片输入（仅纯识图 / 无工具）</span>
-                </label>
-                <label className="flex items-center gap-2 cursor-pointer">
-                  <Checkbox
-                    aria-label="声明支持图片与工具调用"
-                    checked={declWithTools}
-                    disabled={saving || !canBindCustom || !declImage}
-                    onCheckedChange={(value) => {
-                      if (!customProvider || !customBareModel || !canBindCustom || !declImage) return;
-                      void update('custom_vision_declaration', {
-                        provider: customProvider,
-                        endpoint: customEndpoint,
-                        model: customBareModel,
-                        image_input: true,
-                        with_tools: value === true,
-                      });
-                    }}
-                  />
-                  <span>支持图片 + 工具调用（允许主对话带图调工具）</span>
-                </label>
+          <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
+            <h4 className="font-semibold text-sm text-foreground">对话与运行环境</h4>
+            <div className="text-xs space-y-2">
+              <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
+                <span>对话 ID：</span>
+                <code className="text-foreground font-mono bg-muted px-1.5 py-0.5 rounded">
+                  {sid}
+                </code>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-6 px-2 text-[11px] gap-1"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(sid);
+                    setCopiedSid(true);
+                    setTimeout(() => setCopiedSid(false), 2000);
+                  }}
+                >
+                  {copiedSid ? <Check className="size-3" /> : <Copy className="size-3" />}
+                  {copiedSid ? '已复制' : '复制'}
+                </Button>
               </div>
-            );
-          })()}
-          <p className="text-xs text-muted-foreground">当前模型能看图时直接使用；否则可选择备用模型。目录候选不代表已确认看图能力。密钥在对应供应商连接中管理，外发时仍需确认目标。</p>
-        </details>
-        <details className="space-y-3 rounded-xl border bg-card p-4">
-          <summary className="cursor-pointer text-sm font-semibold">语音识别设置</summary>
-          <SpeechSettings sid={sid} watch={JSON.stringify(config)} saving={saving} update={update} />
-          {credentials.filter(([provider]) => provider === 'dashscope').map(([, label, key]) => (
-            <MediaCredentialForm key={key} label={label} onSave={(val) => useConfigStore.getState().updateConfig(sid, key, val)} />
-          ))}
-        </details>
+              <div className="text-muted-foreground">
+                执行环境状态：
+                <span className="text-foreground">
+                  {capabilities.data?.execution?.message ?? '本机环境运行中'}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+        )}
       </main>
 
       {/* Config File Viewer Dialog */}
@@ -1119,10 +1147,10 @@ function SettingsForm({ sid }: { sid: string }) {
           <DialogHeader>
             <DialogTitle className="text-base font-bold flex items-center gap-2">
               <Code className="size-4 text-primary" />
-              当前会话配置 (JSON)
+              当前配置 (JSON)
             </DialogTitle>
             <DialogDescription className="text-xs text-muted-foreground">
-              当前会话（{sid}）的完整参数快照
+              当前对话（{sid}）的完整参数
             </DialogDescription>
           </DialogHeader>
           <div className="relative mt-2">
@@ -1158,7 +1186,7 @@ export function SettingsDialog() {
   useEffect(() => {
     if (settingsOpen && !activeSessionId) {
       void ensureSession().catch((cause) =>
-        setError(cause instanceof Error ? cause.message : '无法建立设置会话。')
+        setError(cause instanceof Error ? cause.message : '无法打开设置，请重试。')
       );
     }
   }, [settingsOpen, activeSessionId, ensureSession]);
@@ -1171,10 +1199,10 @@ export function SettingsDialog() {
             <div>
               <DialogTitle className="text-base font-bold flex items-center gap-2">
                 <Settings className="size-4 text-primary" />
-                连接与执行设置
+                系统设置
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground mt-0.5">
-                与当前会话绑定，不覆盖其他会话的模型和权限。
+                配置仅对当前对话生效。
               </DialogDescription>
             </div>
           </div>
@@ -1184,7 +1212,7 @@ export function SettingsDialog() {
           <SettingsForm key={`${identity}:${activeSessionId}`} sid={activeSessionId} />
         ) : (
           <div className="p-8">
-            <Loading text="正在初始化设置…" />
+            <Loading text="加载中…" />
           </div>
         )}
       </DialogContent>

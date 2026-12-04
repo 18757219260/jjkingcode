@@ -20,7 +20,7 @@ from .gis_providers import TILE_MAX_BYTES, tile_target
 from .search_provider import SEARCH_MAX_BYTES, search_target, validate_search
 from .amap_proxy import AMAP_MAX_BYTES, amap_target, validate_amap
 
-_slots = threading.BoundedSemaphore(4 if os.environ.get("PYTEST_CURRENT_TEST") else 32)
+_slots = threading.BoundedSemaphore(32)
 
 
 def validate_tile(data, content_type):
@@ -110,16 +110,20 @@ def fetch_pinned_amap(job):
 
 def _fetch_pinned(job, target, max_bytes, accept, validate):
     host, path = target(job)
+    # Enforce public-address SSRF guard even when routing through an upstream HTTP proxy.
+    public_addresses(host)
     proxy = (
         os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
         or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY")
         or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
     )
-    if proxy and not os.environ.get("PYTEST_CURRENT_TEST"):
+    if proxy:
         from urllib.parse import urlparse
         parsed = urlparse(proxy)
-        p_host = parsed.hostname or "127.0.0.1"
-        p_port = parsed.port or 7890
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise MediaError("代理地址协议无效，仅支持 http/https 代理", code="gis_connection_error", status=502)
+        p_host = parsed.hostname
+        p_port = parsed.port or (443 if parsed.scheme == "https" else 80)
         connection = http.client.HTTPSConnection(p_host, port=p_port, timeout=8, context=ssl.create_default_context())
         connection.set_tunnel(host, 443)
     else:
@@ -149,7 +153,7 @@ def _fetch_pinned(job, target, max_bytes, accept, validate):
     except MediaError:
         raise
     except Exception as exc:
-        raise MediaError("地图服务连接失败，未自动换源或重试", code="gis_connection_error", status=502) from exc
+        raise MediaError("地图服务连接失败，请检查网络或代理配置后重试", code="gis_connection_error", status=502) from exc
     finally:
         connection.close()
 
@@ -181,10 +185,9 @@ def _fetch_worker(job, max_bytes):
         with tempfile.TemporaryDirectory(prefix="jjkingcode-map-http-") as directory:
             environment = {"PATH": os.environ.get("PATH", ""), "HOME": directory, "USERPROFILE": directory,
                 "LANG": "C.UTF-8", "JJKINGCODE_DISABLE_PLUGINS": "1", "PYTHON_DOTENV_DISABLED": "1"}
-            if not os.environ.get("PYTEST_CURRENT_TEST"):
-                for k in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"):
-                    if k in os.environ:
-                        environment[k] = os.environ[k]
+            for k in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"):
+                if k in os.environ:
+                    environment[k] = os.environ[k]
             try:
                 process = subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).with_name("gis_http_worker.py"))],
                     input=json.dumps(job, allow_nan=False).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,

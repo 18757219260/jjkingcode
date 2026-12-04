@@ -75,7 +75,7 @@ def agent_request(prompt: str, skill_name: str | None, attachments: list[dict], 
 
 
 def command_request(value: object) -> dict:
-    allowed = {"path", "runtime", "args", "include_paths", "sha256", "timeout", "request_key"}
+    allowed = {"path", "runtime", "args", "include_paths", "sha256", "timeout", "request_key", "review_file"}
     if not isinstance(value, dict) or set(value) - allowed:
         raise MediaError("运行只接受入口、运行时、参数、输入路径、文件版本和超时", status=400)
     path = relative_path(value.get("path"))
@@ -94,9 +94,16 @@ def command_request(value: object) -> dict:
     timeout = value.get("timeout", 300)
     if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 3600:
         raise MediaError("运行超时须为1至3600秒的整数", status=400)
-    return {"version": 1, "kind": "command", "path": path, "runtime": runtime,
-            "args": args, "include_paths": includes, "sha256": content_hash(value.get("sha256")),
-            "timeout": timeout}
+    result = {"version": 1, "kind": "command", "path": path, "runtime": runtime,
+              "args": args, "include_paths": includes, "sha256": content_hash(value.get("sha256")),
+              "timeout": timeout}
+    if "review_file" in value:
+        declaration = relative_path(value["review_file"])
+        if PurePosixPath(declaration).suffix.lower() != '.json':
+            raise MediaError('可审阅结果声明必须是JSON文件', status=400)
+        result['review_file'] = declaration
+        result['include_paths'] = list(dict.fromkeys([*includes, declaration]))
+    return result
 
 
 def runtime_catalog() -> list[dict]:

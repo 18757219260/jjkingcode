@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeGeoJsonCenterAndZoom, displayGeometry, gcjToWgs, wgsToGcj } from './mapCoordinates';
+import { computeFeatureCollectionAreaMu, computeGeoJsonCenterAndZoom, computeGeometryAreaMu, displayGeometry, extractFeatureDisplayName, gcjToWgs, wgsToGcj } from './mapCoordinates';
 import { appendDrawingPoint, finishDrawing } from './mapDrawing';
 import { mapSnapshot } from './maps';
 import { EMPTY_MAP_DRAFT } from '@/store/useMapStore';
@@ -128,5 +128,32 @@ describe('computeGeoJsonCenterAndZoom geometric centroid / bounding box centerin
 
   it('returns null when input has no valid points', () => {
     expect(computeGeoJsonCenterAndZoom({ type: 'FeatureCollection', features: [] })).toBeNull();
+  });
+
+  it('computes spherical area in mu for polygons and returns null for points', () => {
+    expect(computeGeometryAreaMu({ type: 'Point', coordinates: [118.0, 32.0] })).toBeNull();
+    const poly = {
+      type: 'Polygon' as const,
+      coordinates: [[[118.0, 32.0], [118.001058, 32.0], [118.001058, 32.000899], [118.0, 32.000899], [118.0, 32.0]]],
+    };
+    const mu = computeGeometryAreaMu(poly);
+    expect(mu).not.toBeNull();
+    expect(mu!).toBeGreaterThan(13);
+    expect(mu!).toBeLessThan(17);
+
+    const totalMu = computeFeatureCollectionAreaMu([
+      { type: 'Feature', properties: {}, geometry: poly },
+      { type: 'Feature', properties: {}, geometry: poly },
+    ]);
+    expect(totalMu).not.toBeNull();
+    expect(totalMu!).toBeCloseTo(mu! * 2, 0);
+  });
+
+  it('extracts human-readable feature display names from common shapefile attributes before index fallback', () => {
+    const geom = { type: 'Point' as const, coordinates: [120, 32] };
+    expect(extractFeatureDisplayName({ type: 'Feature', properties: { name: '东1田', plot: 'V1T1D1' }, geometry: geom }, 'layer.shp', 0, 42)).toBe('东1田');
+    expect(extractFeatureDisplayName({ type: 'Feature', properties: { plot: 'V1T1D2', id: 2 }, geometry: geom }, 'layer.shp', 1, 42)).toBe('V1T1D2');
+    expect(extractFeatureDisplayName({ type: 'Feature', properties: {}, geometry: geom }, 'layer.shp', 2, 42)).toBe('layer.shp #3');
+    expect(extractFeatureDisplayName({ type: 'Feature', properties: {}, geometry: geom }, 'single.shp', 0, 1)).toBe('single.shp');
   });
 });

@@ -54,6 +54,21 @@
           "title": "Run Id",
           "type": "string"
         },
+        "scope_key": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scope Key"
+        },
         "session_id": {
           "maxLength": 160,
           "minLength": 1,
@@ -88,13 +103,11 @@
         "id",
         "run_id",
         "session_id",
-        "skill_name",
         "filename",
         "content_type",
         "kind",
         "size_bytes",
         "sha256",
-        "metadata",
         "created_at"
       ],
       "title": "ArtifactRecord",
@@ -703,7 +716,7 @@
         },
         "zoom": {
           "default": 2,
-          "maximum": 22,
+          "maximum": 26,
           "minimum": 0,
           "title": "Zoom",
           "type": "number"

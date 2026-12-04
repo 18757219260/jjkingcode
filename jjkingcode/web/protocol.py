@@ -19,6 +19,16 @@ class PublicModel(BaseModel):
                               json_schema_serialization_defaults_required=True)
 
 
+def _optional_extensions(schema: dict) -> None:
+    # Additive fields remain optional for clients replaying older wire events.
+    schema['required'] = [key for key in schema.get('required', [])
+                          if key not in (
+                              'budget', 'status', 'error_code', 'project_other_active_sessions',
+                              'thinking', 'current_thinking', 'usage',
+                              'cache_read_tokens', 'cache_write_tokens', 'message_id',
+                          )]
+
+
 class FileReference(PublicModel):
     kind: Literal["data", "artifact"]
     id: Identifier
@@ -39,12 +49,24 @@ class ToolCallView(PublicModel):
     result: str = ""
 
 
+class TurnDoneData(PublicModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    cache_read_tokens: int = Field(default=0, ge=0)
+    cache_write_tokens: int = Field(default=0, ge=0)
+    message_id: str | None = None
+
+
 class MessageView(PublicModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
     id: str
     role: Literal["user", "assistant", "system"]
     content: str
+    thinking: str = ""
     created_at: float | None = None
     tool_calls: list[ToolCallView] = Field(default_factory=list)
+    usage: TurnDoneData | None = None
 
 
 class PendingPermission(PublicModel):
@@ -69,7 +91,7 @@ class TextChunkData(PublicModel):
 
 
 class ThinkingChunkData(PublicModel):
-    text: str = "正在分析任务与核对输入。"
+    text: str = ""
 
 
 class ToolStartData(PublicModel):
@@ -79,10 +101,10 @@ class ToolStartData(PublicModel):
     skill_name: str | None = None
 
 
-def _optional_extensions(schema: dict) -> None:
-    # Additive fields remain optional for clients replaying older wire events.
-    schema['required'] = [key for key in schema.get('required', [])
-                          if key not in ('budget', 'status', 'error_code')]
+class ActiveProjectSession(PublicModel):
+    session_id: str
+    title: str
+    run_id: str | None = None
 
 
 class ToolEndData(PublicModel):
@@ -110,13 +132,6 @@ class PermissionResponseData(PublicModel):
     request_id: str
 
 
-class TurnDoneData(PublicModel):
-    model_config = ConfigDict(json_schema_extra=_optional_extensions)
-    input_tokens: int = Field(default=0, ge=0)
-    output_tokens: int = Field(default=0, ge=0)
-    budget: BudgetView | None = None
-
-
 class StatusData(PublicModel):
     state: Literal["running", "idle", "stopping", "stopped"]
 
@@ -124,7 +139,6 @@ class StatusData(PublicModel):
 class ErrorData(PublicModel):
     model_config = ConfigDict(json_schema_extra=_optional_extensions)
     message: str
-    budget: BudgetView | None = None
     code: str | None = None
     request_key: str | None = None
     delivery: Literal["rejected", "unknown"] = "unknown"
@@ -190,6 +204,7 @@ class PromptAcceptedData(PublicModel):
 
 
 class RunStateData(PublicModel):
+    model_config = ConfigDict(json_schema_extra=_optional_extensions)
     session_id: str
     run_id: str | None = None
     busy: bool = False
@@ -201,6 +216,7 @@ class RunStateData(PublicModel):
     run_status: RunStatus | None = None
     run_sequence: int = Field(default=0, ge=0)
     request_key: str | None = None
+    project_other_active_sessions: list[ActiveProjectSession] = Field(default_factory=list)
 
 
 class GatewayRefreshRequest(PublicModel):
@@ -226,21 +242,6 @@ class GatewayCatalogue(PublicModel):
     inference_verified: Literal[False] = False
 
 
-class BudgetView(PublicModel):
-    available: bool = True
-    session_tokens: int = Field(default=0, ge=0)
-    session_cost: float | None = None
-    reserved_tokens: int = Field(default=0, ge=0)
-    reserved_cost: float | None = None
-    unresolved_requests: int = Field(default=0, ge=0)
-    run_requests: int = Field(default=0, ge=0)
-    max_requests: int = Field(default=50, ge=1, le=500)
-    token_limit: int | None = None
-    cost_limit: float | None = None
-    price_source: str = 'unknown'
-    error: str | None = None
-
-
 class UiSnapshotData(PublicModel):
     model_config = ConfigDict(json_schema_extra=_optional_extensions)
     session_id: str
@@ -250,11 +251,11 @@ class UiSnapshotData(PublicModel):
     state: RunStateData
     tool_calls: list[ToolCallView] = Field(default_factory=list)
     current_output: str = ""
+    current_thinking: str = ""
     current_message_id: str | None = None
     truncated: bool = False
     acknowledged_keys: list[str] = Field(default_factory=list)
     user_interactions: list[InteractionView] = Field(default_factory=list)
-    budget: BudgetView | None = None
 
 
 class WatermarkData(PublicModel):

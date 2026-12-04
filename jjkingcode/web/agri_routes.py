@@ -1,77 +1,35 @@
-"""农事 Skill 的薄 Web 接入：认证上下文与只读领域看板。"""
+"""Web adapter for the built-in farming module and its attachment integration."""
 from __future__ import annotations
 
-import hashlib
-import importlib
-import importlib.util
-from pathlib import Path
 import re
 import sys
-import threading
 from urllib.parse import parse_qs, unquote
 
 from jjkingcode.common.media import MediaError
+from jjkingcode.domains.agri_structed import agent_tools
+from jjkingcode.domains.agri_structed.storage import SQLiteStore
+from jjkingcode.domains.agri_structed.validation import RecordError
 from jjkingcode.skill import loader
+from jjkingcode.tools.registry import get_active_tool_names
 from .attachments import AttachmentStore
 from .attachment_routes import get_attachments
 from .responses import RouteResponse, json_response as _json_response, error as _error, valid_id as _valid_id, failure as _failure
 
 
-_import_lock = threading.RLock()
-
-
-def _installed_skill(name: str):
-    """只使用 loader 已发现的安装路径；不搜索仓库，也不复制 Skill 源码。"""
-    skill = next((item for item in loader.load_skills() if item.name == name), None)
-    if skill is None or not skill.file_path or skill.file_path.startswith("<"):
-        raise ImportError(f"Skill {name} is not installed")
-    directory = Path(skill.file_path).resolve().parent
-    initializer = directory / "__init__.py"
-    if not initializer.is_file():
-        raise ImportError(f"Skill {name} does not provide its Python entry point")
-    module_name = "_installed_skill_" + hashlib.sha256(str(directory).encode()).hexdigest()[:16]
-    with _import_lock:
-        if module_name not in sys.modules:
-            spec = importlib.util.spec_from_file_location(module_name, initializer,
-                submodule_search_locations=[str(directory)])
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = module
-            try:
-                spec.loader.exec_module(module)
-            except Exception:
-                sys.modules.pop(module_name, None)
-                raise
-        return sys.modules[module_name]
-
-
-def get_backend():
-    """获取农事领域核心模块：优先标准直接导入，回退到技能加载器路径。"""
-    try:
-        import agri_structed
-        for child in ("schema", "validation", "storage", "agent_tools"):
-            importlib.import_module("agri_structed." + child)
-        return agri_structed
-    except ImportError:
-        module = _installed_skill("agri-structed")
-        for child in ("schema", "validation", "storage", "agent_tools"):
-            importlib.import_module(module.__name__ + "." + child)
-        return module
-
-
-def register_skill_tools() -> bool:
-    try:
-        backend = get_backend()
-    except (ImportError, OSError):
-        return False
-
+def register_agri_tools() -> None:
     def sources(uid, sid, identifiers):
         try:
-            return get_attachments().sources(uid, sid, identifiers)
+            return get_attachments().review_sources(uid, sid, identifiers)
         except MediaError as exc:
-            raise backend.validation.RecordError(exc.message, code=exc.code, status=exc.status, details=exc.details) from exc
+            raise RecordError(exc.message, code=exc.code, status=exc.status, details=exc.details) from exc
 
-    backend.agent_tools.register(attachment_sources=sources)
-    return True
+    def guard(db, uid, sid, expected):
+        try:
+            AttachmentStore.guard_sources(db, uid, sid, expected)
+        except MediaError as exc:
+            raise RecordError(exc.message, code=exc.code, status=exc.status, details=exc.details) from exc
+
+    agent_tools.register(attachment_sources=sources, attachment_guard=guard)
 
 
 def _safe_skill_text(value: object, limit: int) -> str:
@@ -106,32 +64,309 @@ def _mcp_connection_status() -> dict:
     return {"status": "unknown", "errors_count": count, "message": f"连接状态未知；缓存连接错误 {count} 项，不代表已连接。"}
 
 
+def _draft(method, tail, values, body, uid, get_session_config):
+    sid = _valid_id(tail[1])
+    config = get_session_config(uid, sid) if sid else None
+    if config is None:
+        return _error(404, "会话不存在")
+    if method == "GET" and len(tail) == 2:
+        draft = agent_tools.draft_review(str(uid), sid)
+        if draft and draft["status"] == "preview":
+            info = {}
+            media = get_attachments()
+            for evidence in draft["field_evidence"]:
+                aid = evidence["attachment_id"]
+                if aid not in info:
+                    try:
+                        info[aid] = media.metadata(str(uid), aid)["attachment"]
+                    except MediaError:
+                        info[aid] = {}
+                evidence["playable"] = (info[aid].get("session_id") == sid and
+                    info[aid].get("content_type", "").startswith(("audio/", "video/")))
+        return _json_response({"draft": draft})
+    if method == "POST" and len(tail) == 4 and tail[3] == "confirm":
+        if not isinstance(body, dict) or set(body) != {"digest", "acknowledge_warnings", "allow_duplicate"} \
+                or not isinstance(body["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", body["digest"]) \
+                or type(body["acknowledge_warnings"]) is not bool or type(body["allow_duplicate"]) is not bool:
+            return _error(400, "请确认所显示草稿的精确版本及警告选项")
+        from .platform_routes import _active_tools
+        if config.get("permission_mode") == "plan" or "AgriCommit" not in _active_tools(config):
+            return _error(403, "当前会话不允许保存农事记录")
+        identifier = _valid_id(tail[2])
+        if not identifier:
+            return _error(404, "草稿不存在")
+        receipt = agent_tools.confirm_draft(str(uid), sid, identifier, **body)
+        return _json_response(receipt)
+    if method == "GET" and len(tail) == 3 and tail[2] == "evidence":
+        aid, version = (values.get(key, [None])[0] for key in ("attachment_id", "version"))
+        draft = agent_tools.draft_review(str(uid), sid)
+        if not draft or draft["status"] != "preview" or not any(
+                source["attachment_id"] == aid and source["attachment_version"] == version
+                for source in draft["field_evidence"]):
+            return _error(404, "草稿证据不存在或已更新")
+        mime, data = get_attachments().review_audio(str(uid), sid, aid, version)
+        return RouteResponse(200, mime, data,
+                             "Cache-Control: private, no-store\r\nX-Content-Type-Options: nosniff\r\n")
+    return _error(404, "接口不存在")
+
+
 def route(method: str, path: str, query: str, body: object, uid: int, *, get_session_config) -> RouteResponse:
-    """农事 HTTP 仅查询；写入由 Skill 工具经过逐次审批后执行。"""
+    """The only write is explicit owner confirmation of an immutable draft."""
     parts = path.rstrip("/").split("/")
-    if parts[:3] != ["", "api", "agri"] or method.upper() != "GET":
+    method = method.upper()
+    if parts[:3] != ["", "api", "agri"]:
         return _error(404, "接口不存在；请在聊天中使用农事 Skill。")
     tail = [unquote(value) for value in parts[3:]]
     values = parse_qs(query)
     try:
+        if len(tail) >= 2 and tail[0] == "drafts":
+            return _draft(method, tail, values, body, uid, get_session_config)
+        if method == "GET" and tail == ["plots", "geometries"]:
+            store = SQLiteStore()
+            return _json_response(store.list_plot_geometries(str(uid)))
+        if method == "POST" and tail == ["plots"]:
+            if not isinstance(body, dict):
+                return _error(400, "请求体必须是 JSON 对象")
+            unknown = set(body) - {"name", "area_mu", "geometry", "geometry_name", "source", "approximate"}
+            if unknown:
+                return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
+            store = SQLiteStore()
+            return _json_response(
+                store.create_plot(
+                    str(uid),
+                    name=body.get("name"),
+                    area_mu=body.get("area_mu"),
+                    geometry=body.get("geometry"),
+                    geometry_name=body.get("geometry_name"),
+                    source=body.get("source", "map_draw"),
+                    approximate=bool(body.get("approximate", False)),
+                )
+            )
+        if len(tail) == 3 and tail[0] == "plots" and tail[2] == "geometries":
+            plot_id = _valid_id(tail[1])
+            if not plot_id:
+                return _error(404, "管理分区不存在")
+            if method != "POST":
+                return _error(405, "不支持的请求方法")
+            if not isinstance(body, dict):
+                return _error(400, "请求体必须是 JSON 对象")
+            for flag in ("approximate", "apply_area_mu", "fill_empty_area"):
+                if flag in body and type(body[flag]) is not bool:
+                    return _error(400, f"{flag} 必须为布尔值")
+            store = SQLiteStore()
+            if "items" in body:
+                unknown = set(body) - {"items", "apply_area_mu", "fill_empty_area"}
+                if unknown:
+                    return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
+                return _json_response(
+                    store.add_plot_geometries(
+                        str(uid),
+                        plot_id,
+                        items=body["items"],
+                        apply_area_mu=body.get("apply_area_mu", False),
+                        fill_empty_area=body.get("fill_empty_area", False),
+                    )
+                )
+            if "geometry" not in body:
+                return _error(400, "请求体须包含 geometry 对象或 items 数组")
+            unknown = set(body) - {"geometry", "name", "source", "approximate", "apply_area_mu", "fill_empty_area"}
+            if unknown:
+                return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
+            return _json_response(
+                store.add_plot_geometry(
+                    str(uid),
+                    plot_id,
+                    geometry=body["geometry"],
+                    name=body.get("name"),
+                    source=body.get("source", "map_draw"),
+                    approximate=body.get("approximate", False),
+                    apply_area_mu=body.get("apply_area_mu", False),
+                    fill_empty_area=body.get("fill_empty_area", False),
+                )
+            )
+        if len(tail) == 4 and tail[0] == "plots" and tail[2] == "geometries":
+            plot_id = _valid_id(tail[1])
+            geometry_id = _valid_id(tail[3])
+            if not plot_id or not geometry_id:
+                return _error(404, "地块边界不存在")
+            store = SQLiteStore()
+            if method == "PATCH":
+                if not isinstance(body, dict):
+                    return _error(400, "请求体必须是 JSON 对象")
+                unknown = set(body) - {"name", "geometry", "source", "approximate"}
+                if unknown:
+                    return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
+                if "approximate" in body and type(body["approximate"]) is not bool:
+                    return _error(400, "approximate 必须为布尔值")
+                kwargs = {}
+                if "name" in body:
+                    kwargs["name"] = body["name"]
+                if "geometry" in body:
+                    kwargs["geometry"] = body["geometry"]
+                if "source" in body:
+                    kwargs["source"] = body["source"]
+                if "approximate" in body:
+                    kwargs["approximate"] = body["approximate"]
+                return _json_response(store.update_plot_geometry(str(uid), plot_id, geometry_id, **kwargs))
+            if method == "DELETE":
+                return _json_response(store.delete_plot_geometry(str(uid), plot_id, geometry_id))
+            return _error(405, "不支持的请求方法")
+        if len(tail) == 3 and tail[0] == "plots" and tail[2] == "geometry":
+            plot_id = _valid_id(tail[1])
+            if not plot_id:
+                return _error(404, "地块不存在")
+            store = SQLiteStore()
+            if method == "GET":
+                return _json_response(store.get_plot_geometry(str(uid), plot_id))
+            if method == "PUT":
+                if not isinstance(body, dict) or "geometry" not in body:
+                    return _error(400, "请求体须包含 geometry 对象")
+                unknown = set(body) - {"geometry", "name", "source", "approximate", "apply_area_mu", "fill_empty_area"}
+                if unknown:
+                    return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
+                for flag in ("approximate", "apply_area_mu", "fill_empty_area"):
+                    if flag in body and type(body[flag]) is not bool:
+                        return _error(400, f"{flag} 必须为布尔值")
+                return _json_response(
+                    store.set_plot_geometry(
+                        str(uid),
+                        plot_id,
+                        geometry=body["geometry"],
+                        name=body.get("name"),
+                        source=body.get("source", "map_draw"),
+                        approximate=body.get("approximate", False),
+                        apply_area_mu=body.get("apply_area_mu", False),
+                        fill_empty_area=body.get("fill_empty_area", False),
+                    )
+                )
+            if method == "DELETE":
+                return _json_response(store.delete_plot_geometry(str(uid), plot_id))
+            return _error(405, "不支持的请求方法")
+        if method == "PATCH" and len(tail) == 2 and tail[0] == "plots":
+            plot_id = _valid_id(tail[1])
+            if not plot_id:
+                return _error(404, "地块不存在")
+            if not isinstance(body, dict):
+                return _error(400, "请求体必须是 JSON 对象")
+            unknown = set(body) - {"name", "area_mu"}
+            if unknown:
+                return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
+            store = SQLiteStore()
+            kwargs = {}
+            if "name" in body:
+                kwargs["name"] = body["name"]
+            if "area_mu" in body:
+                kwargs["area_mu"] = body["area_mu"]
+            return _json_response(store.update_plot(str(uid), plot_id, **kwargs))
+        if method == "POST" and tail == ["seasons"]:
+            if not isinstance(body, dict):
+                return _error(400, "请求体必须是 JSON 对象")
+            unknown = set(body) - {"plot_id", "label", "crop_type", "wheat_type"}
+            if unknown:
+                return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
+            store = SQLiteStore()
+            return _json_response(
+                store.create_season(
+                    str(uid),
+                    plot_id=body.get("plot_id"),
+                    label=body.get("label"),
+                    crop_type=body.get("crop_type"),
+                    wheat_type=body.get("wheat_type"),
+                )
+            )
+        if method == "PATCH" and len(tail) == 2 and tail[0] == "seasons":
+            season_id = _valid_id(tail[1])
+            if not season_id:
+                return _error(404, "作季不存在")
+            if not isinstance(body, dict):
+                return _error(400, "请求体必须是 JSON 对象")
+            unknown = set(body) - {"label", "crop_type", "wheat_type"}
+            if unknown:
+                return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
+            store = SQLiteStore()
+            kwargs = {}
+            if "label" in body:
+                kwargs["label"] = body["label"]
+            if "crop_type" in body:
+                kwargs["crop_type"] = body["crop_type"]
+            if "wheat_type" in body:
+                kwargs["wheat_type"] = body["wheat_type"]
+            return _json_response(store.update_season(str(uid), season_id, **kwargs))
+        if method == "DELETE" and len(tail) == 2 and tail[0] == "seasons":
+            season_id = _valid_id(tail[1])
+            if not season_id:
+                return _error(404, "作季不存在")
+            store = SQLiteStore()
+            return _json_response(store.delete_season(str(uid), season_id))
+        if method == "POST" and tail == ["events"]:
+            if not isinstance(body, dict):
+                return _error(400, "请求体必须是 JSON 对象")
+            expected = body.get("expected_version")
+            if expected is not None and (type(expected) is not int or expected < 0):
+                return _error(400, "expected_version 必须是非负整数")
+            store = SQLiteStore()
+            return _json_response(
+                store.upsert_event_manual(
+                    str(uid),
+                    plot_id=body.get("plot_id"),
+                    season_id=body.get("season_id"),
+                    patch=body,
+                    expected_version=expected,
+                )
+            )
+        if len(tail) == 4 and tail[0] == "records" and tail[2] == "events":
+            rid = _valid_id(tail[1])
+            eid = tail[3]
+            if not rid or not eid:
+                return _error(404, "农事事件不存在")
+            store = SQLiteStore()
+            if method == "PATCH":
+                if not isinstance(body, dict):
+                    return _error(400, "请求体必须是 JSON 对象")
+                expected = body.get("expected_version")
+                if expected is not None and (type(expected) is not int or expected < 0):
+                    return _error(400, "expected_version 必须是非负整数")
+                return _json_response(
+                    store.upsert_event_manual(
+                        str(uid),
+                        record_id=rid,
+                        event_id=eid,
+                        patch=body,
+                        expected_version=expected,
+                    )
+                )
+            if method == "DELETE":
+                expected = None
+                if isinstance(body, dict) and "expected_version" in body and body["expected_version"] is not None:
+                    expected = body["expected_version"]
+                    if type(expected) is not int or expected < 0:
+                        return _error(400, "expected_version 必须是非负整数")
+                elif "expected_version" in values:
+                    try:
+                        expected = int(values["expected_version"][0])
+                    except (TypeError, ValueError):
+                        return _error(400, "expected_version 必须是非负整数")
+                return _json_response(store.delete_event_manual(str(uid), rid, eid, expected_version=expected))
+        if method != "GET":
+            return _error(404, "接口不存在；请在聊天中使用农事 Skill。")
         if tail == ["capabilities"]:
             sid = values.get("session_id", [None])[0]
             config = get_session_config(uid, sid) if sid else None
             if sid and config is None:
                 return _error(404, "对话不存在")
-            ready = register_skill_tools()
+            ready = {"AgriRead", "AgriPreview", "AgriCommit"} <= get_active_tool_names()
             model = bool(config and config.get("model"))
             capabilities = [
                 {"id": "structured_record", "name": "农事 Skill 记录", "available": ready,
-                 "description": "Skill 提取、校验和预览；明确确认后写入 SQLite。" if ready else "agri structed Skill 未安装或依赖未就绪。"},
+                 "description": "内置 Skill 提取、校验和预览；明确确认后写入 SQLite。"},
                 {"id": "text_extraction", "name": "通用 Agent 对话", "available": ready and model,
-                 "description": "由当前对话模型调度已安装农事 Skill；未配置模型时不可自动提取。"},
+                 "description": "由当前对话模型调度内置农事 Skill；未配置模型时不可自动提取。"},
                 *AttachmentStore.capabilities(config),
             ]
             return _json_response({"capabilities": capabilities, "skills": _skill_summaries(), "mcp_status": _mcp_connection_status()})
         if tail not in (["context"], ["records"]) and not (len(tail) in (2, 3) and tail[0] == "records"):
             return _error(404, "接口不存在")
-        store = get_backend().storage.SQLiteStore()
+        store = SQLiteStore()
         if tail == ["context"]:
             return _json_response(store.context(str(uid)))
         if tail == ["records"]:

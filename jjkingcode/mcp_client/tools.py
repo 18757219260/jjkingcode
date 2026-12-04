@@ -1,56 +1,61 @@
-"""Register MCP tools into the central tool_registry.
+"""Register the tools of explicitly configured and connected MCP servers.
 
-Importing this module:
-1. Loads .mcp.json config files
-2. Connects to each configured MCP server
-3. Discovers tools from each server
-4. Registers each tool into tool_registry so Claude can use them
-
-MCP tool qualified names follow the pattern:
-    mcp__<server_name>__<tool_name>
-
-This matches the Claude Code convention (mcp__serverName__toolName).
+Import is side-effect free; project entries are gated before any transport is
+started. Qualified tool names follow mcp__<server_name>__<tool_name>.
 """
 from __future__ import annotations
 
 import threading
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
-from jjkingcode.tools.registry import ToolDef, register_tool
+from jjkingcode.tools.registry import ToolDef, ToolOutcome, register_tool, unregister_tool
 from .client import MCPClient, MCPManager, get_mcp_manager
 from .config import load_mcp_configs
-from .types import MCPServerConfig, MCPTool
+from .types import MCPTool
 
 
 # ── Global state ──────────────────────────────────────────────────────────────
 
 _initialized = False
-_init_lock = threading.Lock()
+_init_lock = threading.RLock()
 _connect_errors: Dict[str, Optional[str]] = {}   # server → error or None
+_managed_servers: set[str] = set()
+_registered_tools: dict[str, list[ToolDef]] = {}
 
 
 # ── Tool wrapper ──────────────────────────────────────────────────────────────
 
-def _make_mcp_func(qualified_name: str):
-    """Return a tool func that calls the MCP server for a given qualified name."""
+def _make_mcp_func(tool: MCPTool, client: MCPClient):
+    """Bind a registration to the vetted connection, never to a future namesake."""
     def _mcp_tool(params: dict, config: dict) -> str:
-        mgr = get_mcp_manager()
+        if client not in get_mcp_manager().list_servers():
+            return ToolOutcome('This MCP registration is no longer active.', 'denied', 'mcp_inactive')
         try:
-            return mgr.call_tool(qualified_name, params)
-        except Exception as e:
-            return f"Error calling MCP tool '{qualified_name}': {e}"
+            if not client.alive:
+                client.reconnect()
+                client.list_tools()
+            return client.call_tool(tool.tool_name, params)
+        except PermissionError as exc:
+            return ToolOutcome(str(exc), 'denied', 'project_trust_required')
+        except Exception as exc:
+            return ToolOutcome(f'Error calling MCP tool: {type(exc).__name__}', 'error', 'mcp_error')
     return _mcp_tool
 
 
-def _register_tool(tool: MCPTool) -> None:
-    td = ToolDef(
-        name=tool.qualified_name,
-        schema=tool.to_tool_schema(),
-        func=_make_mcp_func(tool.qualified_name),
-        read_only=tool.read_only,
-        concurrent_safe=False,
-    )
-    register_tool(td)
+def _register_tools(client: MCPClient) -> None:
+    key = MCPManager._sanitize_name(client.config.name)
+    definitions = []
+    for tool in client._tools:
+        td = ToolDef(name=tool.qualified_name, schema=tool.to_tool_schema(), func=_make_mcp_func(tool, client),
+                     read_only=tool.read_only, concurrent_safe=False)
+        register_tool(td)
+        definitions.append(td)
+    _registered_tools[key] = definitions
+
+
+def _unregister_tools(key: str) -> None:
+    for definition in _registered_tools.pop(key, []):
+        unregister_tool(definition.name, expected=definition)
 
 
 # ── Initialization ────────────────────────────────────────────────────────────
@@ -66,23 +71,22 @@ def initialize_mcp(verbose: bool = False) -> Dict[str, Optional[str]]:
         if _initialized:
             return _connect_errors
 
-        configs = load_mcp_configs()
-        if not configs:
-            _initialized = True
-            return {}
-
         mgr = get_mcp_manager()
+        configs = {MCPManager._sanitize_name(cfg.name): cfg for cfg in load_mcp_configs().values()}
+        for key in _managed_servers | configs.keys():
+            _unregister_tools(key)
+            if key not in configs:
+                mgr.remove_server(key)
         for cfg in configs.values():
             mgr.add_server(cfg)
+        _managed_servers.clear()
+        _managed_servers.update(configs)
 
-        errors = mgr.connect_all()
+        errors = mgr.connect_all() if configs or mgr.list_servers() else {}
         _connect_errors = errors
-
-        # Register tools from all successfully connected servers
         for client in mgr.list_servers():
-            if client.state.value == "connected":
-                for tool in client._tools:
-                    _register_tool(tool)
+            if client.state.value == 'connected':
+                _register_tools(client)
                 if verbose:
                     print(f"[MCP] {client.config.name}: {len(client._tools)} tool(s) registered")
 
@@ -95,39 +99,34 @@ def reload_mcp() -> Dict[str, Optional[str]]:
     global _initialized
     with _init_lock:
         _initialized = False
-    return initialize_mcp()
+        return initialize_mcp()
 
 
 def refresh_server(server_name: str) -> Optional[str]:
-    """Reconnect a single server and re-register its tools. Returns error or None."""
-    mgr = get_mcp_manager()
-    client = next((c for c in mgr.list_servers() if c.config.name == server_name), None)
-    if client is None:
-        return f"Server '{server_name}' not configured"
-    try:
-        mgr.reload_server(server_name)
-        for tool in client._tools:
-            _register_tool(tool)
-        return None
-    except Exception as e:
-        return str(e)
+    """Reload one server's current vetted config, rather than reconnecting stale settings."""
+    key = MCPManager._sanitize_name(server_name)
+    with _init_lock:
+        configs = {MCPManager._sanitize_name(cfg.name): cfg for cfg in load_mcp_configs().values()}
+        mgr = get_mcp_manager()
+        cfg = configs.get(key)
+        _unregister_tools(key)
+        if cfg is None or cfg.disabled:
+            if key in _managed_servers:
+                mgr.remove_server(key)
+                _managed_servers.discard(key)
+                _connect_errors.pop(key, None)
+            return f"Server '{server_name}' is disabled, not configured, or not approved"
+        try:
+            mgr.add_server(cfg)
+            _managed_servers.add(key)
+            client = mgr.connect_server(key)
+            _register_tools(client)
+            _connect_errors[key] = None
+            return None
+        except Exception as exc:
+            _connect_errors[key] = str(exc)
+            return str(exc)
 
 
 def get_connect_errors() -> Dict[str, Optional[str]]:
     return dict(_connect_errors)
-
-
-# ── Background initialization helper ──────────────────────────────────────────
-
-def _background_init():
-    try:
-        initialize_mcp()
-    except Exception:
-        pass
-
-
-def init_mcp_background() -> threading.Thread:
-    """Start MCP initialization in a background thread on-demand."""
-    t = threading.Thread(target=_background_init, daemon=True)
-    t.start()
-    return t

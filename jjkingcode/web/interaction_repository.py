@@ -1,4 +1,4 @@
-"""Transactional persistence mixed into the existing Web repository."""
+"""Transactional interaction persistence mixed into the Web repository (v2 single-user)."""
 from __future__ import annotations
 
 import json
@@ -11,7 +11,7 @@ from jjkingcode.common.media import MediaError
 from .models import ChatSessionRow, Message, UserInteraction, WebRun
 from .run_requests import digest
 
-_FIELDS = ('id', 'user_id', 'session_id', 'origin_run_id', 'tool_call_id', 'tool_path_json',
+_FIELDS = ('id', 'session_id', 'origin_run_id', 'tool_call_id', 'tool_path_json',
            'skill_context_json', 'question', 'schema_json', 'schema_sha256', 'status',
            'values_json', 'response_request_key', 'response_digest', 'response_run_id',
            'created_at', 'expires_at')
@@ -21,16 +21,16 @@ def interaction_record(row):
     if row is None:
         return None
     result = {name: getattr(row, name) for name in _FIELDS}
+    result['user_id'] = 1
     if result['status'] == 'pending' and result['expires_at'] <= time.time():
         result['status'] = 'expired'
     return result
 
 
-def owned_interaction_query(user_id):
+def owned_interaction_query(user_id=None):
     return select(UserInteraction).join(ChatSessionRow, UserInteraction.session_id == ChatSessionRow.id).join(
         WebRun, UserInteraction.origin_run_id == WebRun.id).where(
-        UserInteraction.user_id == user_id, ChatSessionRow.user_id == user_id,
-        WebRun.user_id == user_id, WebRun.session_id == UserInteraction.session_id)
+        WebRun.session_id == UserInteraction.session_id)
 
 
 class InteractionRepository:
@@ -84,7 +84,7 @@ class InteractionRepository:
         with session_scope() as db:
             message = db.scalar(select(Message).join(ChatSessionRow).where(
                 Message.id == message_id, Message.session_id == session_id,
-                Message.role == 'user', ChatSessionRow.user_id == user_id))
+                Message.role == 'user'))
             if message is None:
                 raise MediaError('交互回复消息不存在', code='interaction_conflict', status=409)
             message.model_content = model_content
@@ -114,8 +114,7 @@ class InteractionRepository:
         with session_scope() as db:
             db.execute(text('BEGIN IMMEDIATE'))
             source = db.scalar(select(WebRun).join(ChatSessionRow).where(
-                WebRun.id == origin_run_id, WebRun.user_id == user_id,
-                WebRun.session_id == session_id, ChatSessionRow.user_id == user_id))
+                WebRun.id == origin_run_id, WebRun.session_id == session_id))
             if source is None or source.status != 'running':
                 raise MediaError('来源任务已停止，不能创建交互', code='interaction_source_unavailable', status=409)
             existing = db.scalar(owned_interaction_query(user_id).where(
@@ -127,7 +126,7 @@ class InteractionRepository:
             for old in db.scalars(owned_interaction_query(user_id).where(
                     UserInteraction.session_id == session_id, UserInteraction.status == 'pending')):
                 old.status = 'superseded'
-            row = UserInteraction(id=uuid.uuid4().hex, user_id=user_id, session_id=session_id,
+            row = UserInteraction(id=uuid.uuid4().hex, session_id=session_id,
                 origin_run_id=origin_run_id, tool_call_key=call_key, tool_call_id=origin['tool_call_id'],
                 tool_path_json=json.dumps(origin.get('tool_path', [])),
                 skill_context_json=json.dumps({'skill': origin.get('skill'), 'allowed_tools': origin.get('allowed_tools', []),

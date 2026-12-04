@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { BudgetView, GatewayCatalogue, JsonValue } from '@/generated/protocol';
+import type { GatewayCatalogue, JsonValue } from '@/generated/protocol';
 import { apiRequest } from '@/lib/api';
 import { useChatStore } from './useChatStore';
 
@@ -33,18 +33,16 @@ export interface SafeConfig {
   speech_custom_keyterms?: string[];
   speech_send_custom_keyterms_to_cloud?: boolean;
   permission_mode?: string; max_tokens?: number;
-  thinking?: boolean; verbose?: boolean; thinking_budget?: number;
-  tool_profile?: string; optional_features?: JsonValue; input_suggest?: boolean;
-  session_token_budget?: number | null; session_cost_budget?: number | null;
+  thinking?: boolean; thinking_budget?: number;
+  reasoning_effort?: '' | 'off' | 'low' | 'medium' | 'high';
+  tool_profile?: string; optional_features?: JsonValue;
   max_model_requests_per_run?: number;
-  model_pricing?: Record<string, { input: number; output: number }>;
   model_limits?: Record<string, { context_window: number; max_output_tokens: number }>;
-  budget?: BudgetView;
   api_keys_configured: Record<string, boolean>;
 }
 export interface ProviderInfo {
   provider: string; models: string[]; context_limit: number;
-  needs_api_key: boolean; has_api_key: boolean;
+  needs_api_key: boolean; has_api_key: boolean; configured_in_app?: boolean;
 }
 interface State {
   bySession: Record<string, SafeConfig>;
@@ -92,6 +90,9 @@ export const useConfigStore = create<State>((set) => ({
       if (uid === useChatStore.getState().userId && identity === useChatStore.getState().identityVersion) {
         set((state) => ({ bySession: { ...state.bySession, [sid]: config }, errors: { ...state.errors, [sid]: '' },
           ...(key.endsWith('_api_key') ? { catalogues: {} } : {}) }));
+        if (key.endsWith('_api_key') || key === 'custom_base_url') {
+          void useConfigStore.getState().fetchModels().catch(() => {});
+        }
       }
     });
     writes.set(sid, work);

@@ -11,6 +11,8 @@ import datetime as dt
 import hashlib
 import json
 import os
+from pathlib import Path
+import stat
 import uuid
 
 from pydantic import ValidationError
@@ -24,11 +26,13 @@ from .file_protocol import BrowserDocument, BrowserEntry, BrowserListing
 from .protocol import FileReference
 from .run_requests import relative_path
 from .uploads import CHUNK_BYTES, UploadService
-from .workspace import Workspace
+from .workspace import Workspace, _NOISE_DIRS
 
 MAX_REFERENCES = 10
 MAX_INPUT_BYTES = 256 * 1024 * 1024
 MAX_SESSION_INPUTS = 1000
+_RUN_FILES_ROOT = "run_files"
+_RUN_FILES_ALIASES = frozenset({"run_files", "skill_outputs"})
 
 
 class SessionFiles:
@@ -168,6 +172,34 @@ class SessionFiles:
     def pin_all(self, uid: int, sid: str, references, *, cancelled=None) -> list[dict]:
         return [self.pin(uid, sid, reference, cancelled=cancelled) for reference, _ in self.references(uid, references)]
 
+    def _run_has_input_files(self, uid: int, sid: str, run_id: str) -> bool:
+        try:
+            _, directory = self.workspace._run_directory(uid, sid, run_id)
+        except (FileNotFoundError, MediaError):
+            return False
+        inputs_fd = None
+        try:
+            inputs_fd = os.open(
+                "inputs",
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=directory,
+            )
+            with os.scandir(inputs_fd) as listing:
+                for item in listing:
+                    try:
+                        info = item.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+                            return True
+                    except OSError:
+                        continue
+            return False
+        except OSError:
+            return False
+        finally:
+            if inputs_fd is not None:
+                os.close(inputs_fd)
+            os.close(directory)
+
     @staticmethod
     def _entry(asset: dict, *, scope: str) -> BrowserEntry:
         path = asset["id"] if scope == "upload" else "skill_inputs/" + asset_name(asset["id"], asset["filename"], "input")
@@ -175,7 +207,7 @@ class SessionFiles:
             source="upload" if scope == "upload" else "input", content_type=asset["content_type"],
             reference=FileReference(kind="data", id=asset["id"], sha256=asset["sha256"]))
 
-    def list(self, uid: int, sid: str, *, space="session", path="") -> BrowserListing:
+    def list(self, uid: int, sid: str, *, space="session", path="", flat: bool = False) -> BrowserListing:
         self.ensure(uid, sid)
         path = relative_path(path, directory=True)
         entries, truncated = [], False
@@ -202,15 +234,53 @@ class SessionFiles:
             raise MediaError("无效文件空间", status=400)
         elif not path:
             entries = [BrowserEntry(name=role, path=role, kind="directory", source="folder")
-                       for role in ("skill_inputs", "skill_outputs", "artifacts")]
+                       for role in ("skill_inputs", _RUN_FILES_ROOT, "artifacts")]
             entries.append(BrowserEntry(name="messages.jsonl", path="messages.jsonl", kind="file", source="history", content_type="application/x-ndjson"))
         elif path == "skill_inputs":
             assets = db.repo.list_data_assets(uid, sid, scope="input", limit=501)
-            entries = [self._entry(asset, scope="input") for asset in assets[:499]]
-            entries.append(BrowserEntry(name="attachments（按任务保留的附件副本）", path="skill_inputs/attachments", kind="directory", source="folder"))
-            truncated = len(assets) > 499
+            pinned_entries = [self._entry(asset, scope="input") for asset in assets[:499]]
+            pinned_source_ids = {
+                (asset.get("metadata") or {}).get("source_id")
+                for asset in assets
+                if isinstance(asset.get("metadata"), dict) and (asset.get("metadata") or {}).get("source_id")
+            }
+            extra_combined = []
+            for attachment in get_attachments().list_files(str(uid)):
+                if attachment["session_id"] != sid:
+                    continue
+                try:
+                    created = dt.datetime.fromisoformat(attachment["created_at"]).timestamp()
+                except (ValueError, TypeError):
+                    created = 0
+                extra_combined.append((created, BrowserEntry(
+                    name=attachment["filename"], path="skill_inputs/attachment/" + attachment["id"],
+                    kind="file", size_bytes=attachment["size"], source="attachment",
+                    content_type=attachment["content_type"], attachment_id=attachment["id"], session_id=sid,
+                )))
+            for asset in db.repo.list_data_assets(uid, sid, scope="upload", limit=501):
+                if asset["id"] in pinned_source_ids:
+                    continue
+                extra_combined.append((asset["created_at"], BrowserEntry(
+                    name=asset["filename"], path="skill_inputs/upload/" + asset["id"],
+                    kind="file", size_bytes=asset["size_bytes"], source="upload",
+                    content_type=asset["content_type"],
+                    reference=FileReference(kind="data", id=asset["id"], sha256=asset["sha256"]),
+                )))
+            extra_combined.sort(key=lambda item: item[0], reverse=True)
+            has_run_inputs = any(
+                self._run_has_input_files(uid, sid, run["id"])
+                for run in self._run_index(uid, sid)[:50]
+            )
+            combined_entries = [*pinned_entries, *(entry for _, entry in extra_combined)]
+            if has_run_inputs:
+                combined_entries.append(BrowserEntry(
+                    name="attachments（按任务保留的附件副本）",
+                    path="skill_inputs/attachments", kind="directory", source="folder",
+                ))
+            entries = combined_entries[:500]
+            truncated = len(assets) > 499 or len(combined_entries) > 500
         elif path == "skill_inputs/attachments":
-            runs = self._run_index(uid, sid)
+            runs = [run for run in self._run_index(uid, sid) if self._run_has_input_files(uid, sid, run["id"])]
             entries = [BrowserEntry(name=run["title"] + " · " + run["id"][:8], path="skill_inputs/attachments/" + run["id"],
                 kind="directory", source="run", run_id=run["id"]) for run in runs[:500]]
             truncated = len(runs) > 500
@@ -235,23 +305,76 @@ class SessionFiles:
                     kind=entry["kind"], source="run", run_id=parts[2], size_bytes=entry["size_bytes"])
                     for entry in listing["entries"] if entry["readable"]]
                 truncated = listing["truncated"]
-        elif path == "skill_outputs":
+        elif path in _RUN_FILES_ALIASES:
             runs = self._run_index(uid, sid)
-            entries = [BrowserEntry(name=run["title"] + " · " + run["id"][:8], path="skill_outputs/" + run["id"],
-                       kind="directory", source="run", run_id=run["id"], editable=run["editable"]) for run in runs[:500]]
-            truncated = len(runs) > 500
-        elif path.startswith("skill_outputs/"):
+            rids = [run["id"] for run in runs]
+            layouts = db.repo.list_run_layouts(uid, sid, rids)
+            checkpoints = db.repo.list_turn_checkpoints_by_runs(sid, rids)
+            if flat:
+                published_by_run: dict[str, set[tuple[str, int]]] = {}
+                for art in self._artifact_index(uid, sid):
+                    art_rid = art.get("run_id")
+                    if art_rid:
+                        published_by_run.setdefault(art_rid, set()).add((art["filename"], art["size_bytes"]))
+                seen_rel: set[str] = set()
+                flat_entries: list[BrowserEntry] = []
+                for run in runs:
+                    files = self._run_intermediate_files(
+                        uid,
+                        sid,
+                        run,
+                        layout=layouts.get(run["id"]),
+                        checkpoint=checkpoints.get(run["id"]),
+                        checkpoint_loaded=True,
+                    )
+                    published_set = published_by_run.get(run["id"], set())
+                    for item in files:
+                        rel = item["path"]
+                        if rel in seen_rel:
+                            continue
+                        if (Path(rel).name, item["size_bytes"]) in published_set:
+                            continue
+                        seen_rel.add(rel)
+                        flat_entries.append(BrowserEntry(
+                            name=rel,
+                            path=f"{path}/{run['id']}/{rel}",
+                            kind="file",
+                            size_bytes=item["size_bytes"],
+                            source="run",
+                            run_id=run["id"],
+                            editable=run["editable"],
+                        ))
+                        if len(flat_entries) > 500:
+                            break
+                    if len(flat_entries) > 500:
+                        break
+                entries = flat_entries[:500]
+                truncated = len(flat_entries) > 500
+            else:
+                matching_runs = [
+                    run for run in runs
+                    if self._run_intermediate_files(
+                        uid,
+                        sid,
+                        run,
+                        layout=layouts.get(run["id"]),
+                        checkpoint=checkpoints.get(run["id"]),
+                        checkpoint_loaded=True,
+                    )
+                ]
+                entries = [BrowserEntry(name=run["title"] + " · " + run["id"][:8], path=f"{path}/{run['id']}",
+                           kind="directory", source="run", run_id=run["id"], editable=run["editable"]) for run in matching_runs[:500]]
+                truncated = len(matching_runs) > 500
+        elif "/" in path and path.split("/", 1)[0] in _RUN_FILES_ALIASES:
             parts = path.split("/")
-            run = self.workspace.owned_run(uid, parts[1])
+            prefix = parts[0]
+            rid = parts[1]
+            subpath = "/".join(parts[2:])
+            run = self.workspace.owned_run(uid, rid)
             if run["session_id"] != sid:
                 raise MediaError("任务不属于当前会话", status=404)
-            listing = self.workspace.list_files(uid, parts[1], "/".join(parts[2:]))
-            for entry in listing["entries"]:
-                if not entry["readable"]:
-                    continue
-                entries.append(BrowserEntry(name=entry["name"], path="skill_outputs/" + parts[1] + "/" + entry["path"],
-                    kind=entry["kind"], size_bytes=entry["size_bytes"], source="run", run_id=parts[1], editable=listing["editable"]))
-            truncated = listing["truncated"]
+            files = self._run_intermediate_files(uid, sid, run)
+            entries, truncated = self._virtual_dir_entries(files, subpath, prefix=prefix, rid=rid, editable=run["editable"])
         elif path == "artifacts":
             artifacts = self._artifact_index(uid, sid)
             entries = [BrowserEntry(name=asset["filename"], path="artifacts/" + asset["id"] + "_" + safe_filename(asset["filename"]),
@@ -270,6 +393,171 @@ class SessionFiles:
             if len(page) < 100:
                 break
         return rows
+
+    def _run_intermediate_files(
+        self,
+        uid: int,
+        sid: str,
+        run: dict,
+        *,
+        layout: str | None = None,
+        checkpoint: dict | None = None,
+        checkpoint_loaded: bool = False,
+    ) -> list[dict]:
+        rid = run["id"]
+        if layout is None:
+            storage = db.repo.run_storage(uid, rid)
+            if storage is None or storage["session_id"] != sid:
+                return []
+            layout = storage["layout"]
+
+        if layout == "project":
+            cp = checkpoint if checkpoint_loaded else db.repo.get_turn_checkpoint_by_run(sid, rid)
+            if cp is None:
+                return []
+            try:
+                root = self.workspace._run_workspace_path(uid, sid, rid).resolve()
+            except (MediaError, OSError):
+                return []
+            if not root.is_dir():
+                return []
+
+            collected: list[dict] = []
+            seen: set[str] = set()
+            for item in cp.get("file_changes") or []:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("kind") not in {"created", "modified"} or item.get("after_exists") is not True:
+                    continue
+                raw_path = item.get("path")
+                if not isinstance(raw_path, str) or not raw_path.strip():
+                    continue
+                try:
+                    rel = self.workspace._file_path(uid, sid, rid, raw_path.replace("\\", "/"))
+                except MediaError:
+                    continue
+                parts = Path(rel).parts
+                if not parts or parts[0] == "inputs" or any(part in _NOISE_DIRS for part in parts):
+                    continue
+                if rel in seen:
+                    continue
+                cur = root
+                symlink_found = False
+                for part in parts:
+                    cur = cur / part
+                    try:
+                        if cur.is_symlink():
+                            symlink_found = True
+                            break
+                    except OSError:
+                        symlink_found = True
+                        break
+                if symlink_found:
+                    continue
+                try:
+                    info = cur.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+                    continue
+                seen.add(rel)
+                collected.append({"path": rel, "size_bytes": info.st_size})
+                if len(collected) >= 500:
+                    break
+            collected.sort(key=lambda row: row["path"])
+            return collected
+
+        if layout in {"session", "legacy"}:
+            collected = []
+            seen: set[str] = set()
+            queue = [""]
+            visited_dirs: set[str] = set()
+            while queue and len(collected) < 500:
+                current_dir = queue.pop(0)
+                if current_dir in visited_dirs:
+                    continue
+                visited_dirs.add(current_dir)
+                try:
+                    listing = self.workspace.list_files(uid, rid, current_dir)
+                except MediaError:
+                    continue
+                for entry in listing["entries"]:
+                    if len(collected) >= 500:
+                        break
+                    name = entry["name"]
+                    if (current_dir == "" and name == "inputs") or name in _NOISE_DIRS or not entry["readable"]:
+                        continue
+                    if entry["kind"] == "directory":
+                        queue.append(entry["path"])
+                    elif entry["kind"] == "file":
+                        rel = entry["path"]
+                        if rel in seen:
+                            continue
+                        seen.add(rel)
+                        collected.append({"path": rel, "size_bytes": entry["size_bytes"]})
+            collected.sort(key=lambda row: row["path"])
+            return collected
+
+        return []
+
+    @staticmethod
+    def _virtual_dir_entries(
+        files: list[dict],
+        subpath: str,
+        *,
+        prefix: str,
+        rid: str,
+        editable: bool,
+    ) -> tuple[list[BrowserEntry], bool]:
+        sub = subpath.strip("/")
+        dirs: set[str] = set()
+        direct: list[tuple[str, int | None]] = []
+        if sub:
+            needle = sub + "/"
+            for item in files:
+                if not item["path"].startswith(needle):
+                    continue
+                rest = item["path"][len(needle):]
+                if "/" in rest:
+                    dirs.add(rest.split("/", 1)[0])
+                else:
+                    direct.append((rest, item["size_bytes"]))
+            if not dirs and not direct:
+                raise MediaError("目录不存在", status=404)
+        else:
+            for item in files:
+                rest = item["path"]
+                if "/" in rest:
+                    dirs.add(rest.split("/", 1)[0])
+                else:
+                    direct.append((rest, item["size_bytes"]))
+
+        base_prefix = f"{prefix}/{rid}/{sub}/" if sub else f"{prefix}/{rid}/"
+        entries: list[BrowserEntry] = [
+            BrowserEntry(
+                name=name,
+                path=base_prefix + name,
+                kind="directory",
+                size_bytes=None,
+                source="run",
+                run_id=rid,
+                editable=editable,
+            )
+            for name in sorted(dirs)
+        ]
+        entries.extend(
+            BrowserEntry(
+                name=name,
+                path=base_prefix + name,
+                kind="file",
+                size_bytes=size_bytes,
+                source="run",
+                run_id=rid,
+                editable=editable,
+            )
+            for name, size_bytes in sorted(direct, key=lambda row: row[0])
+        )
+        return entries[:500], len(entries) > 500
 
     def _artifact_index(self, uid, sid):
         rows = []
@@ -296,6 +584,16 @@ class SessionFiles:
             raise MediaError("无效文件空间", status=400)
         if path == "messages.jsonl":
             return "history", None
+        if len(parts) == 3 and parts[:2] == ["skill_inputs", "attachment"]:
+            attachment = get_attachments().metadata(str(uid), parts[2])["attachment"]
+            if attachment["session_id"] != sid:
+                raise MediaError("附件不属于当前会话", status=404)
+            return "attachment", attachment
+        if len(parts) == 3 and parts[:2] == ["skill_inputs", "upload"]:
+            asset = self.uploads.asset(uid, parts[2]).model_dump()
+            if asset["scope"] != "upload" or asset["session_id"] != sid:
+                raise MediaError("上传文件不属于当前会话", status=404)
+            return "reference", FileReference(kind="data", id=asset["id"], sha256=asset["sha256"])
         if len(parts) >= 4 and parts[:2] == ["skill_inputs", "attachments"]:
             run = self.workspace.owned_run(uid, parts[2])
             if run["session_id"] != sid:
@@ -311,11 +609,21 @@ class SessionFiles:
             if asset["session_id"] != sid or asset["id"] + "_" + safe_filename(asset["filename"]) != parts[1]:
                 raise MediaError("会话工件不存在", status=404)
             return "reference", FileReference(kind="artifact", id=asset["id"], sha256=asset["sha256"])
-        if len(parts) >= 3 and parts[0] == "skill_outputs":
+        if len(parts) >= 3 and parts[0] in _RUN_FILES_ALIASES:
             run = self.workspace.owned_run(uid, parts[1])
             if run["session_id"] != sid:
                 raise MediaError("任务不属于当前会话", status=404)
-            return "run", (parts[1], "/".join(parts[2:]))
+            rel = "/".join(parts[2:])
+            storage = db.repo.run_storage(uid, parts[1])
+            if storage and storage["layout"] == "project":
+                rel_norm = self.workspace._file_path(uid, sid, parts[1], rel)
+                allowed = {
+                    item["path"]
+                    for item in self._run_intermediate_files(uid, sid, run, layout="project")
+                }
+                if rel_norm not in allowed:
+                    raise MediaError("该文件不属于此次任务生成的中间文件", status=404)
+            return "run", (parts[1], rel)
         raise MediaError("文件不存在", status=404)
 
     @staticmethod

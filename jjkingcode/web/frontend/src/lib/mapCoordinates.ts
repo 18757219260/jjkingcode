@@ -1,10 +1,11 @@
 import type { Feature, FeatureCollection, Geometry, Position } from 'geojson';
+import { SQM_PER_MU } from './mapConstants';
 
 // Display approximation, not an EPSG transform or survey correction. Regression reference:
 // https://github.com/wandergis/coordtransform (documented 116.404,39.915 example).
 const radians = Math.PI / 180, axis = 6378245, eccentricity = 0.006693421622965943;
 function valid(point: Position): void {
-  if (point.length < 2 || !point.every(Number.isFinite) || Math.abs(point[0]) > 180 || Math.abs(point[1]) > 90) throw new Error('显示转换只接受有限WGS84/GCJ02经纬度。');
+  if (point.length < 2 || !point.every(Number.isFinite) || Math.abs(point[0]) > 180 || Math.abs(point[1]) > 90) throw new Error('仅支持有效的经纬度坐标（WGS84/GCJ02）。');
 }
 function outside([longitude, latitude]: Position): boolean { return longitude < 72.004 || longitude > 137.8347 || latitude < .8293 || latitude > 55.8271; }
 export function wgsToGcj(point: Position): Position {
@@ -28,7 +29,7 @@ export function gcjToWgs(point: Position): Position {
     guess = [guess[0] - longitudeError, guess[1] - latitudeError, ...point.slice(2)];
     if (Math.max(Math.abs(longitudeError), Math.abs(latitudeError)) < 1e-9) return guess;
   }
-  throw new Error('显示反变换未收敛，未将近似坐标当作WGS84输入。');
+  throw new Error('坐标转换失败，请检查坐标范围。');
 }
 export function displayGeometry(geometry: Geometry, convert = wgsToGcj): Geometry {
   if (geometry.type === 'GeometryCollection') return { type: geometry.type, geometries: geometry.geometries.map((item) => displayGeometry(item, convert)) };
@@ -88,11 +89,19 @@ export function computeGeoJsonCenterAndZoom(data: FeatureCollection | Geometry |
     if (pt[1] > maxLat) maxLat = pt[1];
   }
 
+  return computeBoundsCenterAndZoom([minLng, minLat, maxLng, maxLat]);
+}
+
+export function computeBoundsCenterAndZoom(
+  bounds: [number, number, number, number] | null | undefined,
+): { center: [number, number]; zoom: number; bounds: [number, number, number, number] } | null {
+  if (!bounds || bounds.length !== 4 || !bounds.every(Number.isFinite)) return null;
+  const [minLng, minLat, maxLng, maxLat] = bounds;
+  if (minLng > maxLng || minLat > maxLat) return null;
+
   const centerLat = (minLat + maxLat) / 2;
   const centerLng = (minLng + maxLng) / 2;
-  const latSpan = Math.abs(maxLat - minLat);
-  const lngSpan = Math.abs(maxLng - minLng);
-  const maxSpan = Math.max(latSpan, lngSpan);
+  const maxSpan = Math.max(Math.abs(maxLat - minLat), Math.abs(maxLng - minLng));
 
   let zoom = 15;
   if (maxSpan > 20) zoom = 4;
@@ -114,4 +123,101 @@ export function computeGeoJsonCenterAndZoom(data: FeatureCollection | Geometry |
     zoom,
     bounds: [minLng, minLat, maxLng, maxLat],
   };
+}
+
+const EARTH_RADIUS_M = 6378137;
+
+function sphericalRingAreaM2(ring: Position[]): number {
+  if (ring.length < 3) return 0;
+  let total = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const p1 = ring[i];
+    const p2 = ring[(i + 1) % ring.length];
+    const lon1 = p1[0] * radians;
+    const lat1 = p1[1] * radians;
+    const lon2 = p2[0] * radians;
+    const lat2 = p2[1] * radians;
+    total += (lon2 - lon1) * (Math.sin(lat1) + Math.sin(lat2));
+  }
+  return Math.abs(total) * ((EARTH_RADIUS_M * EARTH_RADIUS_M) / 2);
+}
+
+function polygonAreaM2(rings: Position[][]): number {
+  if (!rings.length) return 0;
+  let area = sphericalRingAreaM2(rings[0]);
+  for (let i = 1; i < rings.length; i++) {
+    area -= sphericalRingAreaM2(rings[i]);
+  }
+  return Math.max(0, area);
+}
+
+function geometryAreaM2(geometry: Geometry | null | undefined): number {
+  if (!geometry) return 0;
+  if (geometry.type === 'Polygon') {
+    return polygonAreaM2(geometry.coordinates);
+  }
+  if (geometry.type === 'MultiPolygon') {
+    return geometry.coordinates.reduce((sum, poly) => sum + polygonAreaM2(poly), 0);
+  }
+  if (geometry.type === 'GeometryCollection') {
+    return geometry.geometries.reduce((sum, child) => sum + geometryAreaM2(child), 0);
+  }
+  return 0;
+}
+
+export function computeGeometryAreaMu(geometry: Geometry | null | undefined): number | null {
+  const areaM2 = geometryAreaM2(geometry);
+  if (areaM2 <= 0) return null;
+  return Number((areaM2 / SQM_PER_MU).toFixed(2));
+}
+
+export function computeFeatureCollectionAreaMu(features: Feature[] | null | undefined): number | null {
+  if (!features?.length) return null;
+  const totalM2 = features.reduce((sum, feature) => sum + geometryAreaM2(feature?.geometry), 0);
+  if (totalM2 <= 0) return null;
+  return Number((totalM2 / SQM_PER_MU).toFixed(2));
+}
+
+const FEATURE_NAME_KEYS = ['name', '名称', '地块名称', '地块名', 'plot_name', 'plot', 'label', 'title', 'bh', 'code'] as const;
+
+export function extractFeatureDisplayName(
+  feature: Feature | null | undefined,
+  fallbackLabel: string,
+  index: number,
+  totalCount: number,
+): string {
+  const props = feature?.properties;
+  if (props && typeof props === 'object') {
+    for (const key of FEATURE_NAME_KEYS) {
+      const val = (props as Record<string, unknown>)[key];
+      if (typeof val === 'string' && val.trim()) {
+        return val.trim();
+      }
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        return String(val);
+      }
+    }
+  }
+  return totalCount > 1 ? `${fallbackLabel} #${index + 1}` : fallbackLabel;
+}
+
+export function computeFeatureLabelPoint(geometry: Geometry | null | undefined): [number, number] | null {
+  if (!geometry) return null;
+  if (geometry.type !== 'Polygon' && geometry.type !== 'MultiPolygon') return null;
+  const info = computeGeoJsonCenterAndZoom(geometry);
+  if (!info) return null;
+  return [info.center[1], info.center[0]]; // [lng, lat]
+}
+
+export function formatPolygonCanvasLabel(feature: Feature): string | null {
+  const rawName = feature.properties?.name;
+  if (typeof rawName !== 'string') return null;
+  const cleanName = rawName.trim();
+  if (!cleanName || cleanName === '地图范围') return null;
+  const muRaw = feature.properties?.computed_area_mu;
+  const estMu =
+    typeof muRaw === 'number' && Number.isFinite(muRaw) && muRaw > 0
+      ? Number(muRaw.toFixed(2))
+      : computeGeometryAreaMu(feature.geometry);
+  return estMu !== null ? `${cleanName} · ${estMu}亩` : cleanName;
 }

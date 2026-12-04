@@ -1,8 +1,10 @@
 """tools_security.py — Path-traversal guard and bash safety check."""
 from __future__ import annotations
 
+import hashlib
 import os
 import shlex
+from dataclasses import dataclass
 from pathlib import Path
 
 # ── Read-only shell vocabulary ────────────────────────────────────────────
@@ -50,7 +52,7 @@ _READ_ONLY_SUBCOMMANDS = {
         "log", "status", "diff", "show", "branch", "remote", "tag", "blame",
         "describe", "rev-parse", "rev-list", "ls-files", "ls-tree", "ls-remote",
         "cat-file", "shortlog", "whatchanged", "reflog", "count-objects",
-        "grep", "annotate", "difftool", "verify-commit", "check-ignore",
+        "grep", "annotate", "verify-commit", "check-ignore",
         "config", "stash", "worktree", "submodule", "bisect", "notes",
     }),
     "docker":  frozenset({"ps", "images", "image", "logs", "inspect", "version",
@@ -155,31 +157,318 @@ def _guard_no_flags(banned: set[str]):
     return guard
 
 
+def _is_safe_sed_script(script: str) -> bool:
+    """Reject sed command execution (`e`) and file writes (`w`/`W`) fail-closed."""
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if ch in " \t\r\n;{}":
+            i += 1
+            continue
+        if ch == "#":
+            nl = script.find("\n", i)
+            if nl < 0:
+                break
+            i = nl + 1
+            continue
+        # Skip optional sed addresses: numbers, $, +, ~, ,, !, /re/, \<d>re<d>
+        while i < n:
+            c = script[i]
+            if c in " \t":
+                i += 1
+            elif c.isdigit() or c in "$,+~!":
+                i += 1
+            elif c == "/":
+                i += 1
+                while i < n:
+                    if script[i] == "\\":
+                        i += 2
+                    elif script[i] == "/":
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                else:
+                    return False
+            elif c == "\\" and i + 1 < n and script[i + 1] not in "\r\n":
+                delim = script[i + 1]
+                i += 2
+                while i < n:
+                    if script[i] == "\\":
+                        i += 2
+                    elif script[i] == delim:
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                else:
+                    return False
+            else:
+                break
+        if i >= n:
+            break
+        cmd = script[i]
+        if cmd in " \t\r\n;{}":
+            continue
+        if cmd in ("e", "w", "W"):
+            return False
+        i += 1
+        if cmd in ("s", "y"):
+            if i >= n:
+                return False
+            delim = script[i]
+            i += 1
+            for _ in range(2):
+                while i < n:
+                    if script[i] == "\\":
+                        i += 2
+                    elif script[i] == delim:
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                else:
+                    return False
+            if cmd == "s":
+                while i < n and script[i] not in ";}\r\n":
+                    if script[i] in ("e", "w", "W"):
+                        return False
+                    i += 1
+        elif cmd in (":", "b", "t", "T"):
+            while i < n and script[i] not in ";}\r\n":
+                i += 1
+        elif cmd in ("a", "i", "c"):
+            while i < n:
+                if script[i] == "\\" and i + 1 < n and script[i + 1] == "\n":
+                    i += 2
+                    continue
+                if script[i] == "\n":
+                    i += 1
+                    break
+                i += 1
+        elif cmd in ("r", "R"):
+            return False
+        else:
+            # Simple commands (p, d, D, n, N, g, G, h, H, x, l, q, Q, =, P, z, etc.)
+            pass
+    return True
+
+
+def _guard_sed(args: list[str]) -> bool:
+    """Block in-place edits, external script files, and e/w/W/r/R commands."""
+    banned_long = {"--in-place", "--separate", "--file"}
+    scripts: list[str] = []
+    positionals: list[str] = []
+    expect_expr = False
+    after_double_dash = False
+    for a in args:
+        if expect_expr:
+            scripts.append(a)
+            expect_expr = False
+            continue
+        if after_double_dash:
+            positionals.append(a)
+            continue
+        if a == "--":
+            after_double_dash = True
+            continue
+        if a.startswith("--"):
+            opt = a.split("=", 1)[0]
+            if opt in banned_long:
+                return False
+            if a == "--expression":
+                expect_expr = True
+            elif a.startswith("--expression="):
+                scripts.append(a.split("=", 1)[1])
+            continue
+        if a.startswith("-") and a != "-":
+            flags = a[1:]
+            for idx, ch in enumerate(flags):
+                if ch in ("i", "s", "f"):
+                    return False
+                if ch == "e":
+                    tail = flags[idx + 1:]
+                    if tail:
+                        scripts.append(tail)
+                    else:
+                        expect_expr = True
+                    break
+            continue
+        positionals.append(a)
+    if expect_expr:
+        return False
+    if not scripts:
+        if not positionals:
+            return False
+        scripts.append(positionals[0])
+    return all(_is_safe_sed_script(s) for s in scripts)
+
+
+_TAR_BANNED_LONG = frozenset({
+    "--extract", "--get", "--create", "--append", "--update", "--delete",
+    "--to-command", "--checkpoint-action", "--rsh-command",
+    "--use-compress-program", "--info-script", "--new-volume-script",
+})
+
+
+def _matches_banned_long(flag: str, banned: frozenset[str], min_prefix: int = 5) -> bool:
+    if flag in banned:
+        return True
+    if len(flag) >= min_prefix:
+        return any(item.startswith(flag) for item in banned)
+    return False
+
+
+def _guard_tar(args: list[str]) -> bool:
+    has_list = False
+    for idx, a in enumerate(args):
+        if a == "--":
+            break
+        if idx == 0 and not a.startswith("-") and a:
+            # Traditional tar clustered flags without leading dash (e.g. `tar xf ...`)
+            if any(ch in "xcruIF" for ch in a):
+                return False
+            if "t" in a:
+                has_list = True
+            continue
+        if a in ("-t", "--list"):
+            has_list = True
+        elif a.startswith("--"):
+            flag = a.split("=", 1)[0]
+            if _matches_banned_long(flag, _TAR_BANNED_LONG):
+                return False
+            if flag == "--list":
+                has_list = True
+        elif a.startswith("-") and a != "-":
+            if any(ch in "xcruIF" for ch in a[1:]):
+                return False
+            if "t" in a[1:]:
+                has_list = True
+    return has_list
+
+
+def _guard_rg(args: list[str]) -> bool:
+    banned = frozenset({"--pre", "--pre-glob"})
+    for a in args:
+        if a == "--":
+            break
+        if a.startswith("--"):
+            if _matches_banned_long(a.split("=", 1)[0], banned, min_prefix=5):
+                return False
+    return True
+
+
+def _guard_sort(args: list[str]) -> bool:
+    banned = frozenset({"--output", "--compress-program"})
+    for a in args:
+        if a == "--":
+            break
+        if a in ("-o", "--output"):
+            return False
+        if a.startswith("--"):
+            if _matches_banned_long(a.split("=", 1)[0], banned, min_prefix=5):
+                return False
+        elif a.startswith("-") and a != "-":
+            if "o" in a[1:]:
+                return False
+    return True
+
+
+def _guard_xxd(args: list[str]) -> bool:
+    # Second positional argument in xxd is an output file path.
+    value_flags = frozenset({"-c", "-g", "-l", "-o", "-s"})
+    value_long = frozenset({"--cols", "--groupsize", "--len", "--offset", "--seek"})
+    positionals = 0
+    skip_next = False
+    end_opts = False
+    for a in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if not end_opts:
+            if a == "--":
+                end_opts = True
+                continue
+            if a.startswith("--"):
+                flag = a.split("=", 1)[0]
+                if flag in ("--revert", "--include") or _matches_banned_long(flag, frozenset({"--revert", "--include"}), min_prefix=5):
+                    return False
+                if flag in value_long and "=" not in a:
+                    skip_next = True
+                continue
+            if a.startswith("-") and a != "-":
+                if any(ch in "ri" for ch in a[1:]):
+                    return False
+                if a in value_flags:
+                    skip_next = True
+                continue
+        positionals += 1
+        if positionals > 1:
+            return False
+    return True
+
+
+def _guard_gunzip(args: list[str]) -> bool:
+    for a in args:
+        if a == "--":
+            break
+        if a in ("-c", "--stdout", "--to-stdout", "-l", "--list", "-t", "--test"):
+            return True
+        if a.startswith("-") and not a.startswith("--") and any(ch in "clt" for ch in a[1:]):
+            return True
+    return False
+
+
+_CURL_BANNED_LONG = frozenset({
+    "--output", "--remote-name", "--remote-name-all", "--output-dir", "--create-dirs",
+    "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--json",
+    "--form", "--form-string", "--request", "--upload-file",
+    "--config", "--dump-header", "--cookie-jar", "--cookie",
+    "--trace", "--trace-ascii", "--stderr", "--write-out", "--next",
+    "--netrc-file", "--unix-socket", "--abstract-unix-socket",
+    "--proxy", "--proxy-user", "--user", "--oauth2-bearer", "--url-query",
+})
+_CURL_BANNED_SHORT = frozenset("oOdFXTKDcbwxUu")
+
+
+def _guard_curl(args: list[str]) -> bool:
+    has_head = False
+    for a in args:
+        if a in ("-I", "--head"):
+            has_head = True
+        elif a.startswith("--"):
+            if a.split("=", 1)[0] in _CURL_BANNED_LONG:
+                return False
+        elif a.startswith("-") and a != "-":
+            if any(ch in _CURL_BANNED_SHORT for ch in a[1:]):
+                return False
+            if "I" in a[1:]:
+                has_head = True
+    return has_head
+
+
 _COMMAND_FLAG_GUARDS = {
     "find":  _guard_find,
     "fd":    _guard_no_flags({"-x", "--exec", "-X", "--exec-batch"}),
-    "sed":   _guard_no_flags({"-i", "--in-place", "-s"}),
-    "sort":  _guard_no_flags({"-o", "--output"}),
-    # archives: listing only
-    "tar":   lambda args: any(a in ("-t", "--list") or
-                              (a.startswith("-") and not a.startswith("--") and "t" in a)
-                              for a in args)
-             and not any(a in ("-x", "-c", "--extract", "--create", "-r", "-u")
-                         or (a.startswith("-") and not a.startswith("--")
-                             and any(ch in a for ch in "xcru"))
-                         for a in args),
+    "rg":    _guard_rg,
+    "sed":   _guard_sed,
+    "sort":  _guard_sort,
+    "xxd":   _guard_xxd,
+    "yq":    _guard_no_flags({"-i", "--inplace"}),
+    # archives: listing / stdout / test only
+    "tar":   _guard_tar,
+    "gunzip": _guard_gunzip,
     "unzip": lambda args: any(a in ("-l", "-v", "-t") for a in args),
     # network: header-only requests, never a body fetch or an -o download
-    "curl":  lambda args: any(a in ("-I", "--head") for a in args)
-             and not any(a in ("-o", "--output", "-O", "--remote-name",
-                               "-d", "--data", "-X", "--request", "-T",
-                               "--upload-file") for a in args),
+    "curl":  _guard_curl,
     # `top` must be in batch mode or it never exits
     "top":   lambda args: any(a.startswith("-b") for a in args),
     # `env` alone prints the environment; `env FOO=1 cmd` runs a command
     "env":   lambda args: not args,
     "command": lambda args: bool(args) and args[0] in ("-v", "-V"),
     "type":  lambda args: True,
+    "ulimit": lambda args: not args or args == ['-a'],
 }
 
 # Never auto-approved, even as a pipeline member: these run whatever they are
@@ -200,133 +489,267 @@ _NEVER_SAFE = frozenset({
 _INFO_ONLY_FLAGS = frozenset({"--version", "-V", "--help", "--usage",
                               "version", "help"})
 
-# Structures that can smuggle a second command past segment parsing.
-_UNSAFE_SUBSTRINGS = ("`", "$(", "<(", ">(", "&>", "|&", "${!")
+# Shell control and state commands are not independent reusable operations.
+_SHELL_STATE_COMMANDS = frozenset({
+    '!', '.', ':', 'alias', 'bg', 'bind', 'break', 'builtin', 'case', 'cd', 'continue',
+    'declare', 'disown', 'do', 'done', 'elif', 'else', 'enable', 'esac', 'eval', 'exec',
+    'exit', 'export', 'fg', 'fi', 'for', 'function', 'getopts', 'hash', 'if', 'let',
+    'local', 'logout', 'mapfile', 'pushd', 'popd', 'read', 'readarray', 'readonly',
+    'return', 'select', 'set', 'shift', 'shopt', 'source', 'suspend', 'then', 'times',
+    'trap', 'typeset', 'umask', 'unalias', 'unset', 'until', 'wait', 'while',
+})
+_NO_REMEMBER = _SHELL_STATE_COMMANDS | frozenset({
+    'command', 'env', 'ulimit', 'sudo', 'doas', 'su', 'sh', 'bash', 'zsh', 'fish', 'dash', 'ksh',
+})
+_SYSTEM_BIN_DIRS = frozenset({'/bin', '/sbin', '/usr/bin', '/usr/sbin', '/usr/local/bin', '/usr/local/sbin'})
+BASH_GRANT_PREFIX = 'Bash:v2:'
 
-# Shell operators that separate one command from the next.
-_SEGMENT_SEPARATORS = {"|", "||", "&&", ";", "\n"}
 
-# Operators we refuse outright: output redirection writes files, `&`
-# backgrounds a process past the turn, parentheses spawn a subshell.
-_REJECTED_OPERATORS = {">", ">>", ">|", "&", "(", ")"}
+@dataclass(frozen=True)
+class _ShellSegment:
+    source: str
+    words: list[str]
 
 
-def _classify_segment(tokens: list[str], extra_safe: frozenset[str]) -> bool:
+def _shell_segments(command: str) -> list[_ShellSegment] | None:
+    """Recognize only literal POSIX command lists; do not guess shell grammar."""
+    if (os.name != 'posix' or not isinstance(command, str) or not command
+            or len(command) > 65536 or '\0' in command):
+        return None
+    source = command.strip(' \t\n')
+    segments = []
+
+    def append_segment(start, end):
+        part = source[start:end].strip(' \t')
+        if not part or len(segments) >= 64:
+            return False
+        try:
+            words = shlex.split(part, comments=False, posix=True)
+        except ValueError:
+            return False
+        if not words:
+            return False
+        segments.append(_ShellSegment(part, words))
+        return True
+
+    start = i = 0
+    quote = ''
+    while i < len(source):
+        c = source[i]
+        if quote == "'":
+            if c == quote:
+                quote = ''
+        elif c == '\\':
+            if i + 1 == len(source) or source[i + 1] in '\r\n':
+                return None
+            i += 1  # preserve the escape for the word lexer
+        elif c in '$`':
+            return None  # expansion or substitution outside literal single quotes
+        elif quote:
+            if c == quote:
+                quote = ''
+        elif c in "\"'":
+            quote = c
+        elif c in '#<>()[]{}*?~\r':
+            return None  # redirects, comments, grouping and dynamic shell words
+        elif c in ';&|\n':
+            next_char = source[i + 1:i + 2]
+            if c == '&' and next_char != '&':
+                return None
+            if not append_segment(start, i):
+                return None
+            if c in '&|' and next_char == c:
+                i += 1
+            start = i + 1
+        i += 1
+    if quote or not append_segment(start, len(source)):
+        return None
+    return segments
+
+
+_SUBCOMMAND_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--context", "-n",
+})
+
+
+_FILE_ARG_COMMANDS = frozenset({
+    "cat", "head", "tail", "nl", "wc", "od", "xxd", "strings", "base64",
+    "md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum",
+    "diff", "cmp", "comm", "sort", "uniq", "cut", "tr", "rev", "fold",
+    "paste", "join", "column", "jq", "yq", "sed", "grep", "egrep",
+    "fgrep", "rg", "ag", "tar", "unzip", "zipinfo", "gunzip", "zcat",
+})
+_SECRET_BASENAMES = frozenset({
+    "web_secret", "web.db", "web.db-wal", "web.db-shm",
+    "agri.sqlite3", "secrets.json", "id_rsa", "id_ed25519", "id_dsa",
+    ".netrc", ".pgpass",
+})
+_SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+
+
+def _arg_targets_secret(args: list[str], config: dict | None) -> bool:
+    if os.environ.get("JJKINGCODE_FS_NO_SANDBOX", "0") == "1":
+        return False
+    base = Path((config or {}).get("_worktree_cwd") or Path.cwd())
+    candidates: list[str] = []
+    for a in args:
+        if not a or a == "--":
+            continue
+        if a.startswith("--") and "=" in a:
+            candidates.append(a.split("=", 1)[1])
+        elif not a.startswith("-"):
+            candidates.append(a)
+    for raw in candidates:
+        lower = raw.lower().rstrip("/")
+        basename = os.path.basename(lower)
+        if basename in _SECRET_BASENAMES or basename.endswith(_SECRET_SUFFIXES):
+            return True
+        if basename == ".env" or (basename.startswith(".env.") and not basename.endswith(_SAFE_ENV_SUFFIXES)):
+            return True
+        if ".ssh/" in lower or "/.jjkingcode/" in lower or lower.startswith(".jjkingcode/"):
+            return True
+        try:
+            p = Path(raw).expanduser()
+            resolved = p.resolve() if p.is_absolute() else (base / p).resolve()
+            if _is_secret_path(resolved):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _classify_segment(tokens: list[str], extra_safe: frozenset[str], config: dict | None = None) -> bool:
     """Return True if one pipeline segment is a known read-only invocation."""
-    if not tokens:
+    if not tokens or not tokens[0]:
         return False
     prog_raw = tokens[0]
-    # `VAR=value cmd` — an assignment prefix hides the real program.
-    if "=" in prog_raw and not prog_raw.startswith("-"):
+    # A shell assignment or a local executable sharing a familiar basename
+    # is not automatically covered by the read-only vocabulary.
+    if '=' in prog_raw:
         return False
     prog = os.path.basename(prog_raw)
     args = tokens[1:]
-
-    if prog in _NEVER_SAFE and prog not in extra_safe:
-        # `python --version` and friends stay safe — nothing is executed.
-        return bool(args) and all(a in _INFO_ONLY_FLAGS for a in args)
+    if prog in _SHELL_STATE_COMMANDS:
+        return False
+    if '/' in prog_raw and os.path.dirname(prog_raw) not in _SYSTEM_BIN_DIRS:
+        return prog_raw in extra_safe
 
     if args and all(a in _INFO_ONLY_FLAGS for a in args):
-        return True
+        return prog in _READ_ONLY_COMMANDS or prog in _READ_ONLY_SUBCOMMANDS or prog in _NEVER_SAFE or prog in extra_safe
+    if prog in _NEVER_SAFE and prog not in extra_safe:
+        return False
+
+    if prog == 'git' and any(a == '-c' or (a.startswith('-c') and not a.startswith('--'))
+                             or a.startswith(('--config-env', '--exec-path', '--ext-diff', '--textconv', '--output'))
+                             for a in args):
+        return False
 
     if prog in _READ_ONLY_SUBCOMMANDS:
         # Skip global flags before the subcommand, including the ones that
         # take a value — `git -C /repo status` is still `git status`.
-        _VALUE_FLAGS = {"-C", "-c", "--git-dir", "--work-tree", "--namespace",
-                        "--exec-path", "--context", "-n", "--namespace"}
-        sub, skip = "", False
-        for a in args:
+        sub, sub_idx, skip = "", -1, False
+        for idx, a in enumerate(args):
             if skip:
                 skip = False
                 continue
             if a.startswith("-"):
-                skip = a in _VALUE_FLAGS and "=" not in a
+                skip = a in _SUBCOMMAND_GLOBAL_VALUE_FLAGS and "=" not in a
                 continue
             sub = a
+            sub_idx = idx
             break
         if sub not in _READ_ONLY_SUBCOMMANDS[prog]:
             return False
         guard = _SUBCOMMAND_FLAG_GUARDS.get((prog, sub))
         if guard:
-            rest = args[args.index(sub) + 1:]
-            return bool(guard(rest))
+            return bool(guard(args[sub_idx + 1:]))
         return True
 
     if prog in _READ_ONLY_COMMANDS or prog in extra_safe:
+        if prog in _FILE_ARG_COMMANDS and _arg_targets_secret(args, config):
+            return False
         guard = _COMMAND_FLAG_GUARDS.get(prog)
         return bool(guard(args)) if guard else True
 
     return False
 
 
+def _extra_readonly(config: dict | None) -> frozenset[str]:
+    extra = (config or {}).get('bash_safe_extra')
+    if not isinstance(extra, (list, set, tuple, frozenset)):
+        return frozenset()
+    return frozenset(name for name in extra if isinstance(name, str))
+
+
 def _is_safe_bash(cmd: str, config: dict | None = None) -> bool:
-    """Return True if cmd is read-only and never needs a permission prompt.
+    """True only if every parsed command is known read-only."""
+    segments = _shell_segments(cmd)
+    extra = _extra_readonly(config)
+    return bool(segments) and all(_classify_segment(segment.words, extra, config) for segment in segments)
 
-    The command is parsed, split on pipeline/list operators, and *every*
-    segment must be a known read-only invocation — so `git log | head -20`
-    and `ls -la | grep test` auto-run, while `ls && rm -rf build` does not.
-    Output redirection, backgrounding, subshells and command substitution are
-    refused outright, since they can act (or hide a second command) after a
-    safe-looking prefix.
 
-    ``config['bash_safe_extra']`` may list additional program names to treat
-    as read-only (see docs/guides/reference.md).
-    """
-    c = (cmd or "").strip()
-    if not c:
+def _segment_grant(segment: _ShellSegment) -> str:
+    program = segment.words[0]
+    if not program or '=' in program or os.path.basename(program) in _NO_REMEMBER:
+        return ''
+    # Hash the literal segment, not the program basename or a normalized
+    # argv approximation. No command arguments enter persisted grant values.
+    return BASH_GRANT_PREFIX + hashlib.sha256(segment.source.encode('utf-8', 'surrogatepass')).hexdigest()
+
+
+def bash_grant_signature(command: str) -> str:
+    """Return a reusable key for one literal command, or no key."""
+    segments = _shell_segments(command)
+    return _segment_grant(segments[0]) if segments and len(segments) == 1 else ''
+
+
+def bash_grants_cover(command: str, grants: set[str], config: dict) -> bool:
+    """Check each segment independently. Old program-only keys are inert."""
+    if not any(isinstance(key, str) and key.startswith(BASH_GRANT_PREFIX) for key in grants):
         return False
-    if any(s in c for s in _UNSAFE_SUBSTRINGS):
-        return False
-
-    extra = config.get("bash_safe_extra") if config else None
-    extra_safe = frozenset(extra) if isinstance(extra, (list, tuple, set)) else frozenset()
-
-    try:
-        lexer = shlex.shlex(c, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return False   # unbalanced quotes — don't guess
-    if not tokens:
-        return False
-
-    segment: list[str] = []
-    for tok in tokens:
-        if tok in _REJECTED_OPERATORS or tok.startswith(">"):
-            return False
-        if tok in _SEGMENT_SEPARATORS:
-            if not _classify_segment(segment, extra_safe):
-                return False
-            segment = []
-            continue
-        if tok == "<":
-            continue   # input redirection reads a file: harmless
-        segment.append(tok)
-    return _classify_segment(segment, extra_safe)
+    segments = _shell_segments(command)
+    extra = _extra_readonly(config)
+    return bool(segments) and all(
+        _classify_segment(segment.words, extra) or (key := _segment_grant(segment)) and key in grants
+        for segment in segments
+    )
 
 
 # Path patterns that hold credentials or system secrets — never accessed by
 # default, even when no allowed_root is configured. Set
 # JJKINGCODE_FS_NO_SANDBOX=1 to bypass (e.g. when intentionally auditing
 # your own secrets).
-_HOME = Path.home()
-_SECRET_DIRS = (
-    _HOME / ".aws",
-    _HOME / ".gnupg",
-    _HOME / ".kube",
-    _HOME / ".docker",
-    Path("/root"),
-    Path("/etc/sudoers.d"),
-)
-_SECRET_FILES = (
-    _HOME / ".netrc",
-    _HOME / ".pgpass",
-    Path("/etc/shadow"),
-    Path("/etc/gshadow"),
-    Path("/etc/sudoers"),
-)
-_SECRET_SSH_PREFIX = _HOME / ".ssh"
-_SECRET_SSH_PUBLIC = {"config", "known_hosts", "known_hosts.old", "authorized_keys"}
+_SAFE_ENV_SUFFIXES = (".example", ".sample", ".template", ".dist", ".schema", ".default")
+_SECRET_SSH_PUBLIC = frozenset({"config", "known_hosts", "known_hosts.old", "authorized_keys"})
+_SECRET_CACHE: tuple[Path, tuple[Path, ...], tuple[Path, ...], Path] | None = None
+
+
+def _resolved_secrets() -> tuple[tuple[Path, ...], tuple[Path, ...], Path]:
+    global _SECRET_CACHE
+    home = Path.home()
+    if _SECRET_CACHE is not None and _SECRET_CACHE[0] == home:
+        return _SECRET_CACHE[1], _SECRET_CACHE[2], _SECRET_CACHE[3]
+    dirs = tuple(p.resolve(strict=False) for p in (
+        home / '.jjkingcode' / 'project-trust',
+        home / ".aws",
+        home / ".gnupg",
+        home / ".kube",
+        home / ".docker",
+        Path("/root"),
+        Path("/etc/sudoers.d"),
+    ))
+    files = tuple(p.resolve(strict=False) for p in (
+        home / ".jjkingcode" / "web_secret",
+        home / ".jjkingcode" / "web.db",
+        home / ".netrc",
+        home / ".pgpass",
+        Path("/etc/shadow"),
+        Path("/etc/gshadow"),
+        Path("/etc/sudoers"),
+    ))
+    ssh_prefix = (home / ".ssh").resolve(strict=False)
+    _SECRET_CACHE = (home, dirs, files, ssh_prefix)
+    return dirs, files, ssh_prefix
 
 
 def _is_secret_path(resolved: Path) -> bool:
@@ -334,30 +757,18 @@ def _is_secret_path(resolved: Path) -> bool:
     name = resolved.name.lower()
     if name == ".env":
         return True
-    if name.startswith(".env."):
-        # Non-secret templates or schemas must not be blocked
-        _SAFE_ENV_SUFFIXES = (".example", ".sample", ".template", ".dist", ".schema", ".default")
-        if not any(name.endswith(suffix) for suffix in _SAFE_ENV_SUFFIXES):
-            return True
-    for d in _SECRET_DIRS:
-        try:
-            resolved.relative_to(d.resolve(strict=False))
-            return True
-        except ValueError:
-            continue
-    for f in _SECRET_FILES:
-        try:
-            if resolved == f.resolve(strict=False):
-                return True
-        except OSError:
-            continue
+    if name.startswith(".env.") and not name.endswith(_SAFE_ENV_SUFFIXES):
+        return True
+    secret_dirs, secret_files, ssh_prefix = _resolved_secrets()
+    if any(resolved.is_relative_to(d) for d in secret_dirs):
+        return True
+    if resolved in secret_files:
+        return True
     # ~/.ssh: deny everything except the documented public files (config,
     # known_hosts, authorized_keys). Private keys (id_*) are always denied.
-    try:
-        rel = resolved.relative_to(_SECRET_SSH_PREFIX.resolve(strict=False))
+    if resolved.is_relative_to(ssh_prefix):
+        rel = resolved.relative_to(ssh_prefix)
         return rel.name not in _SECRET_SSH_PUBLIC or rel.parent != Path(".")
-    except ValueError:
-        pass
     return False
 
 

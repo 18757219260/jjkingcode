@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
 from jjkingcode.web.file_responses import download_file
+from jjkingcode.web.gis_constants import MAX_MAP_ZOOM, MAX_TILE_AXIS
 from jjkingcode.web.workspace import Workspace
 from jjkingcode.web.artifact_protocol import PreviewResponse
 from jjkingcode.web.artifact_preview import PREVIEW_BYTES, describe, static_report
@@ -18,14 +19,15 @@ AssetId = Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")]
 Version = Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")]
 Page = Annotated[int, Query(ge=1, le=50)]
 Sheet = Annotated[str, Query(min_length=1, max_length=100)]
-TileZoom = Annotated[int, Path(ge=0, le=22)]
-TileAxis = Annotated[int, Path(ge=0, le=4194303)]
+TileZoom = Annotated[int, Path(ge=0, le=MAX_MAP_ZOOM)]
+TileAxis = Annotated[int, Path(ge=0, le=MAX_TILE_AXIS)]
 TileMode = Annotated[Literal["singleband", "rgb", "fixed"], Query()]
 TileDisplay = Annotated[str | None, Query(max_length=7500)]
 TileBand = Annotated[int | None, Query(ge=1, le=64)]
 TileValue = Annotated[float | None, Query()]
 TilePalette = Annotated[str | None, Query(max_length=16)]
 TileBands = Annotated[str | None, Query(max_length=16)]
+TileDatum = Annotated[Literal["wgs84", "gcj02"], Query()]
 Longitude = Annotated[float, Query(ge=-180, le=180)]
 Latitude = Annotated[float, Query(ge=-90, le=90)]
 
@@ -62,31 +64,31 @@ def _tile_response(data: bytes):
     return Response(data, media_type="image/png", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
-def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display):
+def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum="wgs84"):
     return request.app.state.raster.tile(uid, kind, asset_id, parent_id, sha256, z, x, y,
-        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display)
+        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display, datum=datum)
 
 
 @router.get("/api/artifacts/{aid}/raster-tiles/{z}/{x}/{y}.png")
 def artifact_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
                          mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
-                         palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user), display: TileDisplay = None):
-    return _tile_response(_tile(request, uid, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display))
+                         palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user), display: TileDisplay = None, datum: TileDatum = "wgs84"):
+    return _tile_response(_tile(request, uid, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum))
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-tiles/{z}/{x}/{y}.png")
 def resource_raster_tile(aid: AssetId, resource_id: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version,
                          request: Request, mode: TileMode, band: TileBand = None, vmin: TileValue = None,
                          vmax: TileValue = None, palette: TilePalette = None, bands: TileBands = None,
-                         uid: int = Depends(require_user), display: TileDisplay = None):
-    return _tile_response(_tile(request, uid, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display))
+                         uid: int = Depends(require_user), display: TileDisplay = None, datum: TileDatum = "wgs84"):
+    return _tile_response(_tile(request, uid, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum))
 
 
 @router.get("/api/data-assets/{aid}/raster-tiles/{z}/{x}/{y}.png")
 def data_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
                      mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
-                     palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user), display: TileDisplay = None):
-    return _tile_response(_tile(request, uid, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display))
+                     palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user), display: TileDisplay = None, datum: TileDatum = "wgs84"):
+    return _tile_response(_tile(request, uid, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum))
 
 
 @router.get("/api/artifacts/{aid}/raster-point", response_model=RasterPointInfo)

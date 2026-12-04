@@ -183,7 +183,7 @@
           "type": "array"
         },
         "zoom": {
-          "maximum": 22,
+          "maximum": 26,
           "minimum": 0,
           "title": "Zoom",
           "type": "number"

@@ -15,14 +15,14 @@ export function ApprovalCard({ permission, onRespond }: {
   const respond = async (granted: boolean) => {
     setError(null);
     try { await onRespond(permission.request_id, granted); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : '审批未确认，请同步状态。'); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : '操作未确认，请重试。'); }
   };
-  return <section className="approval-card my-3 space-y-3 rounded-xl border border-primary/50 bg-accent/25 p-4" role="region" aria-label="需要你的确认" data-request-id={permission.request_id}>
-    <h3 className="flex items-center gap-2 text-sm font-semibold"><ShieldAlert className="size-4 text-primary" />需要你的确认</h3>
-    <p className="text-xs text-muted-foreground">回应仅作用于此请求；拒绝或超时不会执行。不会因为自动批准模式而跳过农事正式提交确认。</p>
-    <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-card p-3 font-sans text-sm leading-relaxed">{permission.description}</pre>
+  return <section className="approval-card my-3 space-y-3 rounded-xl border border-seal/40 bg-card p-4 shadow-xs" role="region" aria-label="需要你的确认" data-request-id={permission.request_id}>
+    <h3 className="flex items-center gap-2 font-serif text-base font-bold tracking-wide"><ShieldAlert className="size-4 text-seal" />需要你的确认</h3>
+    <p className="text-sm text-muted-foreground">仅本次生效，拒绝后不会执行。</p>
+    <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg border bg-background p-3.5 font-sans text-sm leading-relaxed">{permission.description}</pre>
     <ErrorNotice message={error} />
-    <div className="flex flex-wrap items-center gap-2"><Button className="allow min-h-10" disabled={!ready || submitted} onClick={() => { void respond(true); }}>确认</Button><Button variant="outline" className="deny min-h-10" disabled={!ready || submitted} onClick={() => { void respond(false); }}>拒绝</Button>
-      {submitted && <span role="status" className="text-xs text-muted-foreground">回应已发送，等待服务端确认…</span>}</div>
+    <div className="flex flex-wrap items-center gap-2"><Button className="allow seal-btn min-h-10 px-5" disabled={!ready || submitted} onClick={() => { void respond(true); }}>确认</Button><Button variant="outline" className="deny min-h-10 px-5" disabled={!ready || submitted} onClick={() => { void respond(false); }}>拒绝</Button>
+      {submitted && <span role="status" className="text-sm text-muted-foreground">处理中…</span>}</div>
   </section>;
 }

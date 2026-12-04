@@ -1,6 +1,5 @@
 """Trusted provider registry, not a user-controlled URL or authorization list."""
 from dataclasses import dataclass
-import os
 import re
 from typing import get_args
 from urllib.parse import urlencode
@@ -59,23 +58,17 @@ def tile_target(job):
         raise MediaError("底图图层或瓦片坐标无效", code="gis_tile_invalid", status=400)
     contact = validate_contact(job.get("contact", ""))
     if provider == "osm":
-        if not contact:
-            contact = os.environ.get("JJKINGCODE_OSM_CONTACT") or os.environ.get("OSM_CONTACT") or "https://jjkingcode.local"
+        contact = contact or "https://jjkingcode.local"
         return "tile.openstreetmap.org", f"/{z}/{x}/{y}.png"
     if provider == "esri-imagery":
         return "services.arcgisonline.com", f"/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
     if provider == "google-imagery":
         return "mt1.google.com", f"/vt/lyrs=s&x={x}&y={y}&z={z}"
     if provider == "mapbox-imagery":
-        token = os.environ.get("JJKINGCODE_MAPBOX_TOKEN") or os.environ.get("MAPBOX_TOKEN") or os.environ.get("MAPBOX_KEY") or ""
-        if token:
-            return "api.mapbox.com", f"/v4/mapbox.satellite/{z}/{x}/{y}.png?access_token={token}"
         return "services.arcgisonline.com", f"/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
     key = job.get("key", "")
-    if not key:
-        key = os.environ.get("JJKINGCODE_TIANDITU_KEY") or os.environ.get("TIANDITU_KEY") or os.environ.get("TIANDITU_TK") or ""
     if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,256}", key):
-        raise MediaError("天地图专用Key未配置或格式无效", code="gis_key_required", status=400)
+        raise MediaError("天地图 Key 未配置或格式无效", code="gis_key_required", status=400)
     query = urlencode({"SERVICE": "WMTS", "REQUEST": "GetTile", "VERSION": "1.0.0", "LAYER": layer[:-2],
         "STYLE": "default", "TILEMATRIXSET": "w", "FORMAT": "tiles", "TILEMATRIX": z, "TILEROW": y, "TILECOL": x, "tk": key})
     return "t0.tianditu.gov.cn", f"/{layer}/wmts?{query}"

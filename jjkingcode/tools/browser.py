@@ -16,18 +16,29 @@ _INSTALL_HINT = (
 
 def _web_browse(params: dict, config: dict) -> str:
     """Browse a URL with a headless browser, rendering JavaScript."""
-    try:
-        from playwright.sync_api import sync_playwright
-    except ImportError:
-        return _INSTALL_HINT
-
     from urllib.parse import urlparse
+    from jjkingcode.tools.security import _check_path_allowed
+    from jjkingcode.tools.web import validate_public_url
+
     url = params.get("url", "")
     parsed = urlparse(url)
     if parsed.scheme.lower() not in ("http", "https"):
         return f"Error: only http:// and https:// URLs are supported (got '{url}')."
+    ssrf_err = validate_public_url(url)
+    if ssrf_err:
+        return ssrf_err
 
     action = params.get("action", "extract")
+    explicit_save_path = (params.get("path") or params.get("file_path")) if action == "screenshot" else None
+    if explicit_save_path:
+        denied = _check_path_allowed(explicit_save_path, config, read_only=False)
+        if denied:
+            return denied
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return _INSTALL_HINT
     selector = params.get("selector")
     wait_seconds = min(params.get("wait", 3), 30)
 
@@ -38,6 +49,11 @@ def _web_browse(params: dict, config: dict) -> str:
                 page = browser.new_page()
                 page.set_default_timeout(30000)
                 page.goto(url, wait_until="networkidle", timeout=30000)
+                landed_url = getattr(page, "url", None)
+                if isinstance(landed_url, str) and landed_url:
+                    ssrf_after = validate_public_url(landed_url)
+                    if ssrf_after:
+                        return ssrf_after
 
                 if wait_seconds > 0:
                     page.wait_for_timeout(int(wait_seconds * 1000))
@@ -48,18 +64,14 @@ def _web_browse(params: dict, config: dict) -> str:
                     from pathlib import Path
                     from jjkingcode.core import runtime
                     from jjkingcode.common.config import CONFIG_DIR
-                    from jjkingcode.tools.security import _check_path_allowed
+                    from jjkingcode.tools.registry import ToolOutcome, _pending_images_lock
                     screenshot = page.screenshot(full_page=False)
                     b64 = base64.b64encode(screenshot).decode()
-                    # Attach image to session context for multimodal model inspection
-                    ctx = runtime.get_ctx(config)
-                    if hasattr(ctx, "pending_images") and isinstance(ctx.pending_images, list):
-                        ctx.pending_images.append(b64)
-                    ctx.pending_image = b64
                     # Save screenshot to disk with path scoping guard
                     save_path = params.get("path") or params.get("file_path")
                     if not save_path:
-                        save_dir = CONFIG_DIR / "screenshots"
+                        worktree = (config or {}).get("_worktree_cwd")
+                        save_dir = (Path(worktree) if worktree else CONFIG_DIR) / "screenshots"
                         save_dir.mkdir(parents=True, exist_ok=True)
                         save_path = str(save_dir / f"screenshot_{int(time.time())}.png")
                     denied = _check_path_allowed(save_path, config, read_only=False)
@@ -67,10 +79,17 @@ def _web_browse(params: dict, config: dict) -> str:
                         return denied
                     Path(save_path).parent.mkdir(parents=True, exist_ok=True)
                     Path(save_path).write_bytes(screenshot)
-                    return (
+                    # Attach image to session context for multimodal model inspection
+                    ctx = runtime.get_ctx(config)
+                    with _pending_images_lock:
+                        if hasattr(ctx, "pending_images") and isinstance(ctx.pending_images, list):
+                            ctx.pending_images.append(b64)
+                        ctx.pending_image = b64
+                    return ToolOutcome(
                         f"Screenshot captured ({len(screenshot)} bytes).\n"
                         f"Saved to: {save_path}\n"
-                        "Image has been attached to the session context for multimodal inspection."
+                        "Image has been attached to the session context for multimodal inspection.",
+                        meta={"_attached_images": [b64]},
                     )
 
                 elif action == "click":

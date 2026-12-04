@@ -18,11 +18,12 @@ afterEach(() => {
 });
 
 describe('streamlined map source switcher (Figure 4 style)', () => {
-  it('renders all map provider options directly in a clean menu', async () => {
+  it('renders all map provider options directly without 无底图', async () => {
     vi.spyOn(api, 'apiRequest').mockResolvedValue(gisProviders(true));
     const select = vi.fn();
     render(<BasemapControls sid="s" selected={null} onSelect={select} />);
     await waitFor(() => {
+      expect(screen.queryByText('无底图')).toBeNull();
       expect(screen.getByText('高德矢量')).not.toBeNull();
       expect(screen.getByText('高德卫星')).not.toBeNull();
       expect(screen.getByText('OpenStreetMap')).not.toBeNull();
@@ -31,7 +32,6 @@ describe('streamlined map source switcher (Figure 4 style)', () => {
       expect(screen.getByText('Mapbox 卫星影像')).not.toBeNull();
       expect(screen.getByText('Google 卫星影像')).not.toBeNull();
       expect(screen.getByText('Esri 卫星影像')).not.toBeNull();
-      // 无底图 removed
     });
     // Disclaimers, key inputs, and checkboxes must not exist
     expect(screen.queryByLabelText('地图专用Key')).toBeNull();
@@ -59,7 +59,7 @@ describe('streamlined map source switcher (Figure 4 style)', () => {
     vi.spyOn(api, 'apiRequest').mockResolvedValue({ ...gisProviders(), session_id: 'other-session' });
     const select = vi.fn();
     render(<BasemapControls sid="s" selected={null} onSelect={select} />);
-    await screen.findByText('地图配置返回的会话不一致。');
+    await screen.findByText('底图配置与当前对话不匹配。');
     expect(select).not.toHaveBeenCalled();
   });
 

@@ -10,8 +10,10 @@ from jjkingcode.common.config import load_config
 from jjkingcode.common.media import MediaError
 from jjkingcode.web import agri_routes, attachment_routes, platform_routes
 from jjkingcode.web.api import get_chat_session
+from jjkingcode.web.file_responses import download_file
 from jjkingcode.web.responses import RouteResponse
 from jjkingcode.web.security import require_user
+from jjkingcode.web.workspace import Workspace
 
 router = APIRouter(tags=["platform"])
 
@@ -38,6 +40,8 @@ def dispatch(method: str, path: str, query: str, body: dict, uid: int, base_conf
         chat = get_chat_session(sid, owner, base_config)
         if chat is None:
             raise MediaError("会话不存在", status=404)
+        if action == 'review':
+            return chat.submit_workbook_revision(rid, payload)
         return chat.submit_file_run(rid, payload) if action == "execute" else chat.retry_run(rid, payload)
 
     if path == "/api/skills" or any(path == prefix or path.startswith(prefix + "/")
@@ -70,6 +74,19 @@ async def endpoint(request: Request, uid: int = Depends(require_user)):
     result = await run_in_threadpool(dispatch, request.method, request.url.path,
                                     request.url.query, body, uid, base)
     return to_fastapi_response(result)
+
+
+@router.get("/api/artifacts/{aid}/download")
+def download_artifact(aid: str, uid: int = Depends(require_user)):
+    valid = platform_routes.valid_id(aid)
+    if not valid:
+        raise HTTPException(404, "工件不存在")
+    metadata, source = Workspace().open_artifact(uid, valid)
+    try:
+        return download_file(source, metadata["filename"], metadata["size_bytes"], metadata["sha256"])
+    except Exception:
+        source.close()
+        raise
 
 
 for prefix in ("/api/skills", "/api/platform", "/api/runs", "/api/artifacts", "/api/attachments", "/api/agri"):

@@ -1,4 +1,4 @@
-import Ajv2020 from 'ajv/dist/2020';
+import { compileLazy } from './ajv';
 import type { AmapLaunch } from '@/generated/protocol';
 import schema from '@/generated/amap-launch.schema.json';
 import type { Position } from 'geojson';
@@ -48,16 +48,16 @@ export interface AmapSdk {
   Pixel?: new (x: number, y: number) => unknown;
   Scale?: new () => unknown;
   TileLayer: (new (options?: Record<string, unknown>) => AmapTileLayerInstance) & {
-    Satellite: new () => unknown;
-    RoadNet: new () => unknown;
+    Satellite: new (options?: Record<string, unknown>) => unknown;
+    RoadNet: new (options?: Record<string, unknown>) => unknown;
   };
 }
 
 declare global { interface Window { AMap?: AmapSdk; _AMapSecurityConfig?: { serviceHost: string } } }
-const validate = new Ajv2020({ strict: true }).compile<AmapLaunch>(schema);
+const validate = compileLazy<AmapLaunch>(schema);
 export function parseAmapLaunch(value: unknown, sid: string, provider: string, revision: string): AmapLaunch {
   const expected = `/api/map-amap/${sid}/${provider}/${revision}/_AMapService`;
-  if (!validate(value) || value.session_id !== sid || value.provider !== provider || value.revision !== revision || value.service_host !== expected) throw new Error('高德SDK授权响应归属、修订或代理地址不一致。');
+  if (!validate(value) || value.session_id !== sid || value.provider !== provider || value.revision !== revision || value.service_host !== expected) throw new Error('高德地图授权信息不匹配，请重试。');
   return value;
 }
 
@@ -65,13 +65,13 @@ let loaded: { identity: string; promise: Promise<AmapSdk> } | null = null;
 export function loadAmap(launch: AmapLaunch): Promise<AmapSdk> {
   const identity = JSON.stringify([launch.session_id, launch.revision, launch.public_key]);
   if (loaded) {
-    if (loaded.identity !== identity) return Promise.reject(new Error('本页面高德SDK已绑定另一会话/Key/授权修订，不能安全热切换。请先导出未保存选区，再手动刷新页面并选择已授权底图；不会自动刷新或混用Key。'));
+    if (loaded.identity !== identity) return Promise.reject(new Error('高德地图已切换，请先保存当前选区并刷新页面。'));
     if (window._AMapSecurityConfig) {
       window._AMapSecurityConfig.serviceHost = new URL(launch.service_host, window.location.origin).href;
     }
     return loaded.promise;
   }
-  if (window.AMap || window._AMapSecurityConfig) return Promise.reject(new Error('页面已有未知来源的高德SDK配置，已拒绝覆盖；请保存草稿后刷新。'));
+  if (window.AMap || window._AMapSecurityConfig) return Promise.reject(new Error('页面中已有未知来源的高德地图配置，请保存草稿后刷新页面。'));
   const promise = new Promise<AmapSdk>((resolve, reject) => {
     const script = document.createElement('script');
     let settled = false;
@@ -94,11 +94,11 @@ export function loadAmap(launch: AmapLaunch): Promise<AmapSdk> {
     script.src = `https://webapi.amap.com/maps?v=2.0&key=${encodeURIComponent(launch.public_key)}&plugin=AMap.Scale`;
     script.async = true; script.referrerPolicy = 'origin'; script.dataset.amapOfficialSdk = 'true';
     script.onload = () => {
-      if (!window.AMap || typeof window.AMap.Map !== 'function' || typeof window.AMap.Polygon !== 'function' || typeof window.AMap.CircleMarker !== 'function') finish(new Error('官方高德SDK未返回所需接口；不会换用裸瓦片。请保存草稿后刷新并手动重试。'));
+      if (!window.AMap || typeof window.AMap.Map !== 'function' || typeof window.AMap.Polygon !== 'function' || typeof window.AMap.CircleMarker !== 'function') finish(new Error('高德地图组件未加载完整，请刷新页面后重试。'));
       else finish();
     };
-    script.onerror = () => finish(new Error('官方高德SDK加载失败；不会自动重试或换源，请保存草稿后刷新再试。'));
-    const timeout = setTimeout(() => finish(new Error('官方高德SDK加载超时；本次不会创建地图，迟到回调失效。重试前请保存草稿并刷新页面。')), 15000);
+    script.onerror = () => finish(new Error('高德地图加载失败，请检查网络并刷新重试。'));
+    const timeout = setTimeout(() => finish(new Error('高德地图加载超时，请刷新页面后重试。')), 15000);
     document.head.appendChild(script);
   });
   loaded = { identity, promise };

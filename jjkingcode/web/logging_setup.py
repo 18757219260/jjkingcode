@@ -1,10 +1,9 @@
 """Structured JSON logging for the web UI.
 
 Loggers used elsewhere in the package:
-    web.server   — connection/request lifecycle, access logs
-    web.api      — chat session operations
-    web.db       — DB init, migration, errors
-    web.auth     — login/register/logout (never the password itself)
+    web.asgi.reaper — background session and upload cleanup
+    web.api         — chat session operations
+    web.db          — database operations
 
 Configure at process start by calling `setup_logging()`. Idempotent.
 

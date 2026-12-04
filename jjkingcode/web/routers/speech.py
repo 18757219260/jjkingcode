@@ -14,20 +14,21 @@ from pydantic import ValidationError
 
 from jjkingcode.voice.asr_backends import (
     BACKENDS,
-    LIVE_SETTING,
     LOCAL_BACKEND_ID,
     RECORDING_SETTING,
     SPEECH_SETTING,
     active_backend,
     choices,
-    mode_view,
+    selected,
 )
 from jjkingcode.voice.keyterms import KEYTERM_PACKS, keyterm_packs_meta, resolve_speech_keyterms, sanitize_keyterms
+from jjkingcode.voice.pcm import CHANNELS, SAMPLE_RATE
 from jjkingcode.voice.ws_adapters import build_dashscope_url
 from jjkingcode.voice.streaming_asr import (
     AudioBudget,
     ERROR_MESSAGES,
     MAX_SECONDS,
+    MAX_SEGMENT_CHARS,
     MAX_SEGMENTS,
     MAX_TEXT_CHARS,
     SpeechFailure,
@@ -35,7 +36,7 @@ from jjkingcode.voice.streaming_asr import (
 )
 from jjkingcode.web import api, db
 from jjkingcode.web.protocol import Identifier, PublicModel
-from jjkingcode.web.security import allowed_origin, cookie_value, get_jwt_user_id, require_user, same_token
+from jjkingcode.web.security import LOCAL_OWNER_ID, allowed_host, allowed_origin, cookie_value, require_user, same_token
 from jjkingcode.web.speech_protocol import (
     SPEECH_COMMAND,
     SpeechEnd,
@@ -89,10 +90,22 @@ def _hydrate_speech_credentials(chat, uid: int) -> None:
 
 def _capabilities_payload(config: dict) -> dict:
     active = active_backend(config, mode="live")
-    live = mode_view(config, LIVE_SETTING)
-    rec = mode_view(config, RECORDING_SETTING)
-    all_backends = [item.public(config) for item in choices(SPEECH_SETTING)]
-    active_pub = next((item for item in all_backends if active and item["id"] == active.id), None)
+    rec_active = selected(config, RECORDING_SETTING)
+    all_items = choices(SPEECH_SETTING)
+    all_backends = [item.public(config) for item in all_items]
+    by_id = {item["id"]: item for item in all_backends}
+    live = {
+        "selected": active.id if active else None,
+        "backends": [by_id[item.id] for item in all_items if item.live_factory is not None],
+    }
+    rec = {
+        "selected": rec_active.id if rec_active else None,
+        "backends": [
+            (item.public(config, mode="recording") if item.recording_probe is not None else by_id[item.id])
+            for item in all_items if item.transcribe is not None
+        ],
+    }
+    active_pub = by_id.get(active.id) if active else None
 
     raw_packs = config.get("speech_keyterm_packs")
     selected_packs = (
@@ -119,8 +132,8 @@ def _capabilities_payload(config: dict) -> dict:
         "sdk_available": bool(active_pub and active_pub["sdk_available"]),
         "recording": rec,
         "live": live,
-        "sample_rate": 16000,
-        "channels": 1,
+        "sample_rate": SAMPLE_RATE,
+        "channels": CHANNELS,
         "format": "pcm_s16le",
         "max_seconds": MAX_SECONDS,
         "cloud_consent_required": bool(
@@ -166,7 +179,7 @@ def put_speech_credentials(
     if set(body.credentials) - allowed_fields:
         raise HTTPException(400, "包含未知凭据字段")
     for field_name, val in body.credentials.items():
-        if not isinstance(val, str) or len(val) > 8192 or any(c in val for c in ("\n", "\r", "\x00")):
+        if not isinstance(val, str) or len(val) > MAX_SEGMENT_CHARS or any(c in val for c in ("\n", "\r", "\x00")):
             raise HTTPException(400, f"凭据字段 {field_name} 必须是有界的单行文本")
 
     _hydrate_speech_credentials(chat, uid)
@@ -231,15 +244,12 @@ def delete_speech_credentials(
 
 @router.websocket("/ws/speech")
 async def websocket_speech(websocket: WebSocket):
-    if not allowed_origin(websocket.scope, websocket.headers.get("origin")):
+    if not allowed_host(websocket.scope, websocket.headers.get("host")) \
+            or not allowed_origin(websocket.scope, websocket.headers.get("origin")):
         await websocket.close(code=1008)
         return
     cookie = websocket.headers.get("cookie", "")
-    no_auth = getattr(websocket.app.state, "no_auth", False)
-    uid = 1 if no_auth else await asyncio.to_thread(get_jwt_user_id, cookie)
-    if uid is None:
-        await websocket.close(code=1008)
-        return
+    uid = LOCAL_OWNER_ID
     await websocket.accept()
     runtime = websocket.app.state.speech_runtime
     speech_id = uuid.uuid4().hex
@@ -254,13 +264,23 @@ async def websocket_speech(websocket: WebSocket):
         await asyncio.wait_for(websocket.send_json(event.model_dump()), timeout=3)
 
     async def finish_worker():
-        nonlocal leased
-        if worker is not None:
-            await asyncio.to_thread(worker.close)
-            runtime.workers.pop(worker, None)
-        if leased:
-            runtime.leases.release(uid, speech_id)
-            leased = False
+        nonlocal worker, leased
+        current = worker
+        cleaned = True
+        try:
+            if current is not None:
+                await asyncio.to_thread(current.close)
+        except Exception:
+            cleaned = False
+            raise
+        else:
+            worker = None
+            if current is not None:
+                runtime.workers.pop(current, None)
+        finally:
+            if leased and cleaned:
+                runtime.leases.release(uid, speech_id)
+                leased = False
 
     try:
         first = await asyncio.wait_for(websocket.receive_text(), timeout=10)
@@ -289,8 +309,14 @@ async def websocket_speech(websocket: WebSocket):
                 raise SpeechFailure("not_supported")
             if not pub["cloud_consent_granted"] or start.target_fingerprint != pub["target_fingerprint"]:
                 raise SpeechFailure("target_confirmation_required")
-            legacy_key = backend.key(config) if backend.key else creds.get("api_key", "")
-            if len(legacy_key) > 8192:
+            legacy_key = (
+                creds.get("api_key")
+                or creds.get("access_key")
+                or creds.get("access_key_secret")
+                or creds.get("client_secret")
+                or ""
+            )
+            if len(legacy_key) > MAX_SEGMENT_CHARS:
                 raise SpeechFailure("service_unavailable")
         else:
             creds = {}
@@ -330,10 +356,6 @@ async def websocket_speech(websocket: WebSocket):
         while True:
             now = time.monotonic()
             if now >= next_auth:
-                current_uid = 1 if no_auth else await asyncio.to_thread(get_jwt_user_id, cookie)
-                if current_uid != uid:
-                    close_code = 4401
-                    raise SpeechFailure("authentication_expired")
                 current_chat = await asyncio.to_thread(owned_chat, sid, uid, websocket)
                 if current_chat is not chat:
                     raise SpeechFailure("session_unavailable")
@@ -402,7 +424,7 @@ async def websocket_speech(websocket: WebSocket):
                     raise SpeechFailure("invalid_audio")
                 frame = message["bytes"]
                 budget.accept(frame)
-                worker.send_audio(frame)
+                await asyncio.to_thread(worker.send_audio, frame)
                 last_frame = time.monotonic()
             elif message.get("text") is not None:
                 text = message["text"]
@@ -417,7 +439,7 @@ async def websocket_speech(websocket: WebSocket):
                     return
                 if stopped_at is None:
                     stopped_at = time.monotonic()
-                    worker.finish()
+                    await asyncio.to_thread(worker.finish)
             else:
                 raise SpeechFailure("invalid_message")
             pending_receive = asyncio.create_task(websocket.receive())

@@ -83,18 +83,7 @@ class ToolDef:
 # --------------- internal state ---------------
 
 _registry: Dict[str, ToolDef] = {}
-
-_PROFILE_NAMES = frozenset({"full"})
-
-
-def normalize_tool_profile(profile: str | None = None) -> str:
-    """Return canonical profile name; all tools are unconditionally active."""
-    return "full"
-
-
-def get_tool_profiles() -> list[str]:
-    """Canonical profile names for clients."""
-    return ["full"]
+_registry_lock = threading.RLock()
 
 # --------------- result cache (read-only tools only) ---------------
 
@@ -102,6 +91,7 @@ _CACHE_MAX = 64  # max cached entries
 _cache: Dict[str, ToolOutcome] = {}   # bounded content with trusted metadata
 _cache_order: list[str] = []  # LRU eviction order
 _cache_lock = threading.RLock()
+_pending_images_lock = threading.Lock()
 _cache_generation = 0
 _DEFAULT_CACHE_VALUE_MAX = 12_000
 _CACHE_CONFIG_KEYS = (
@@ -136,7 +126,7 @@ def _cache_key(
         if key not in (config or {}):
             continue
         value = (config or {}).get(key)
-        # Active/disabled tool sets alter profile-aware redirects and hints.
+        # Active/disabled tool sets affect result hints.
         # Serialize them deterministically rather than relying on set repr.
         if isinstance(value, (set, frozenset)):
             value = sorted(map(str, value))
@@ -181,7 +171,15 @@ def _tool_invalidates_cache(tool: ToolDef | None, name: str) -> bool:
 
 def register_tool(tool_def: ToolDef) -> None:
     """Register a tool, overwriting any existing tool with the same name."""
-    _registry[tool_def.name] = tool_def
+    with _registry_lock:
+        _registry[tool_def.name] = tool_def
+
+
+def unregister_tool(name: str, *, expected: ToolDef) -> None:
+    """Remove only this caller's registration, not a newer replacement."""
+    with _registry_lock:
+        if _registry.get(name) is expected:
+            _registry.pop(name)
 
 
 def get_tool(name: str) -> Optional[ToolDef]:
@@ -191,26 +189,16 @@ def get_tool(name: str) -> Optional[ToolDef]:
 
 def get_all_tools() -> List[ToolDef]:
     """Return all registered tools (insertion order)."""
-    return list(_registry.values())
-
-
-_DEFAULT_HIDDEN_TOOLS: frozenset[str] = frozenset()
+    with _registry_lock:
+        return list(_registry.values())
 
 
 def get_tool_schemas(
-    profile: Any = None,
-    disabled_tools: Iterable[str] | None = None,
-    include_hidden: bool = False,
-    *, config: dict | None = None,
+    *, disabled_tools: Iterable[str] | None = None, config: dict | None = None,
 ) -> List[Dict[str, Any]]:
-    """Return schemas visible to the model (all registered tools except disabled ones)."""
-    if isinstance(profile, (list, tuple, set, frozenset)):
-        disabled = set(profile)
-    else:
-        disabled = set(disabled_tools or ())
-    if not include_hidden:
-        disabled.update(_DEFAULT_HIDDEN_TOOLS)
-    return [tool.schema for tool in _registry.values() if tool.name not in disabled and tool_available(tool, config)]
+    """Return schemas for enabled, available tools."""
+    disabled = set(disabled_tools or ())
+    return [tool.schema for tool in get_all_tools() if tool.name not in disabled and tool_available(tool, config)]
 
 
 def tool_available(tool: ToolDef, config: dict | None) -> bool:
@@ -221,24 +209,26 @@ def tool_available(tool: ToolDef, config: dict | None) -> bool:
     return callable(resolve) and resolve(config) is not None
 
 
-def get_active_tool_names(
-    profile: Any = None,
-    disabled_tools: Iterable[str] | None = None,
-) -> FrozenSet[str]:
-    """Return the executable counterpart to :func:`get_tool_schemas`."""
-    if isinstance(profile, (list, tuple, set, frozenset)):
-        disabled = set(profile)
-    else:
-        disabled = set(disabled_tools or ())
-    return frozenset(name for name in _registry if name not in disabled)
+def get_active_tool_names(*, disabled_tools: Iterable[str] | None = None) -> FrozenSet[str]:
+    """Return registered names not explicitly disabled, before per-run availability checks."""
+    disabled = set(disabled_tools or ())
+    return frozenset(tool.name for tool in get_all_tools() if tool.name not in disabled)
 
 
-def get_profile_tool_names(
-    profile: Any = None,
-    disabled_tools: Iterable[str] | None = None,
-) -> FrozenSet[str]:
-    """Return the active tool surface."""
-    return get_active_tool_names(profile, disabled_tools)
+def intersect_tool_limits(*limits) -> Optional[List[str]]:
+    """Intersect tool-name limits; None is unrestricted, [] disables all tools."""
+    result: Optional[List[str]] = None
+    for limit in limits:
+        if limit is None:
+            continue
+        if not isinstance(limit, (list, tuple, set, frozenset)) or not all(isinstance(name, str) for name in limit):
+            return []
+        if result is None:
+            result = sorted(limit) if isinstance(limit, (set, frozenset)) else list(dict.fromkeys(limit))
+        else:
+            names = set(limit)
+            result = [name for name in result if name in names]
+    return result
 
 
 def _effective_output_cap(config: Dict[str, Any], max_output: int) -> int:
@@ -358,11 +348,15 @@ def execute_tool_outcome(
 
     from jjkingcode.core import runtime
     ctx = runtime.get_ctx(config) if config else None
-    prev_images = list(getattr(ctx, "pending_images", [])) if ctx else []
+    with _pending_images_lock:
+        prev_images = list(getattr(ctx, "pending_images", [])) if ctx else []
 
     # Result caching is strictly decoupled from permissions (read_only).
     # Only tools that are both read_only and explicitly cacheable are cached.
     use_cache = bool(tool.read_only and tool.cacheable)
+    if use_cache and name == 'Read':
+        from jjkingcode.tools.file import read_requires_fresh_preview
+        use_cache = not read_requires_fresh_preview(params, config or {})
     mutates_state = _tool_invalidates_cache(tool, name)
     if use_cache:
         sid = (config or {}).get("_session_id", "") or ""
@@ -377,10 +371,11 @@ def execute_tool_outcome(
         if cached is not None:
             cached_images = cached.meta.get("_attached_images") if cached.meta else None
             if cached_images and ctx and hasattr(ctx, "pending_images"):
-                for img in cached_images:
-                    if img not in ctx.pending_images:
-                        ctx.pending_images.append(img)
-                ctx.pending_image = cached_images[-1]
+                with _pending_images_lock:
+                    for img in cached_images:
+                        if img not in ctx.pending_images:
+                            ctx.pending_images.append(img)
+                    ctx.pending_image = cached_images[-1]
             # Cache values are already bounded, but cap again because a later
             # call can have a smaller context window than the original one.
             dur = (time.perf_counter() - start_time) * 1000
@@ -425,10 +420,12 @@ def execute_tool_outcome(
 
     dur = (time.perf_counter() - start_time) * 1000
     outcome = result if isinstance(result, ToolOutcome) else ToolOutcome(str(result))
-    curr_images = getattr(ctx, "pending_images", []) if ctx else []
-    new_images = curr_images[len(prev_images):]
-    if new_images:
-        outcome.meta["_attached_images"] = list(new_images)
+    if "_attached_images" not in outcome.meta:
+        with _pending_images_lock:
+            curr_images = getattr(ctx, "pending_images", []) if ctx else []
+            new_images = curr_images[len(prev_images):]
+            if new_images:
+                outcome.meta["_attached_images"] = list(new_images)
     raw_content = outcome.content
     is_truncated = outcome.truncated or len(raw_content) > output_cap
     call_id = outcome.meta.get("retained_output_call_id")

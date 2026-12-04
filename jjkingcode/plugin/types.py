@@ -5,7 +5,10 @@ import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from jjkingcode.project_trust import Approval
 
 
 class PluginScope(str, Enum):
@@ -86,6 +89,7 @@ class PluginEntry:
     install_dir: Path
     enabled: bool = True
     manifest: PluginManifest | None = None
+    approval: Approval | None = field(default=None, repr=False, compare=False)
 
     @property
     def qualified_name(self) -> str:

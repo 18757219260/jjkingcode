@@ -13,11 +13,9 @@ import queue
 import secrets
 import threading
 import time
-import traceback
 import uuid
 from dataclasses import dataclass, field
 from functools import wraps
-from pathlib import Path
 from typing import Optional
 
 from jjkingcode.common.media import MediaError
@@ -61,17 +59,14 @@ def _web_handle_slash(line: str, state, config, *, session=None):
 # ── Chat Session ───────────────────────────────────────────────────────────
 
 _IDLE_TIMEOUT = 1800  # 30 min before session is considered stale
+_transport_local = threading.local()
 
 def initialize_web_tools() -> None:
     from jjkingcode.tools.artifacts import register_artifact_tools
+    from jjkingcode.web.agri_routes import register_agri_tools
+
     register_artifact_tools()
-    # Domain tools are optional; a broken/uninstalled farming Skill must not
-    # prevent the general workspace from starting.
-    try:
-        from jjkingcode.web.agri_routes import register_skill_tools
-        register_skill_tools()
-    except Exception:
-        pass
+    register_agri_tools()
 
 
 def _serialized_view(method):
@@ -138,15 +133,31 @@ class ChatSession:
     for fast replay; event queue/buffer stay in-memory only.
     """
 
-    def __init__(self, base_config: dict, user_id: int, *,
+    def __init__(self, base_config: dict, user_id: int = 1, *,
                  session_id: Optional[str] = None,
-                 title: Optional[str] = None):
+                 title: Optional[str] = None,
+                 project_id: Optional[str] = None):
         from jjkingcode.web import db as _db
+        from jjkingcode.web.config_policy import load_safe_project_config
         _db.init_db()
 
         # Hydrate-from-DB path vs new-session path
         existing = (_db.repo.get_session(session_id, user_id)
                     if session_id else None)
+
+        if existing:
+            self.project_id = existing["project_id"]
+            self.project_path = existing["project_path"]
+        elif project_id:
+            proj = _db.repo.get_project(project_id)
+            if proj is None:
+                raise MediaError("项目不存在", code="project_not_found", status=404)
+            self.project_id = proj["id"]
+            self.project_path = proj["root_path"]
+        else:
+            proj = _db.repo.ensure_default_project()
+            self.project_id = proj["id"]
+            self.project_path = proj["root_path"]
 
         self.session_id: str = (existing["id"] if existing
                                 else (session_id or uuid.uuid4().hex[:12]))
@@ -157,17 +168,52 @@ class ChatSession:
                                   else time.time())
         self.last_active: float = time.monotonic()
 
-        # Deep-copy config so permission_mode changes don't leak
-        # Runtime observers own locks/file state, not persistent configuration.
-        # A rehydrated session creates its own writer below instead of copying
-        # an old live writer (which is neither pickleable nor a config value).
+        # Deep-copy config so permission_mode changes don't leak.
+        # Merge order: global base_config <- project .jjkingcode/config.json (safe keys) <- session overrides.
         base = copy.deepcopy({key: value for key, value in base_config.items() if key != "_trace_writer"})
+        project_overrides = load_safe_project_config(self.project_path)
+        if project_overrides:
+            base.update(project_overrides)
         if existing and existing.get("config"):
             base.update(existing["config"])
         self.config: dict = base
         self.config["_command_surface"] = "web"
+        self.config["_single_user_local"] = True
         self.config["_session_id"] = self.session_id
         self.config["_authenticated_user_id"] = self.user_id
+        self.config["_project_id"] = self.project_id
+        self.config["_project_root"] = self.project_path
+        self.config["_worktree_cwd"] = self.project_path
+        self.config["allowed_root"] = self.project_path
+
+        # Hydrate user-scoped API credentials from DB before resolving default model
+        creds: dict[str, str] = {}
+        try:
+            creds = _db.repo.get_credentials(self.user_id)
+            _apply_user_credentials(self.config, creds)
+        except Exception:
+            pass
+
+        if existing is None and "model" not in project_overrides:
+            try:
+                get_pref = getattr(_db.repo, "get_preference", None)
+                saved_default = get_pref("default_model") if callable(get_pref) else None
+            except Exception:
+                saved_default = None
+            if isinstance(saved_default, str) and saved_default.strip():
+                try:
+                    from jjkingcode.core.providers import PROVIDERS, bare_model, detect_provider
+                    prov = detect_provider(saved_default)
+                    cfg_key = _API_KEY_CONFIG_MAP.get(prov)
+                    if (
+                        prov in PROVIDERS
+                        and bare_model(saved_default)
+                        and (creds.get(prov) or (cfg_key and self.config.get(cfg_key)))
+                    ):
+                        self.config["model"] = saved_default.strip()
+                except Exception:
+                    pass
+
         initialize_web_tools()
         from jjkingcode.web.workspace import Workspace
         self._workspace = Workspace()
@@ -198,21 +244,16 @@ class ChatSession:
         self._current_text_chunks: list[str] = []
         self._transport_lock = threading.RLock()
         self._view_output = ""
+        self._view_thinking = ""
         self._view_truncated = False
         self._view_user_index: int | None = None
         self._view_message_id: str | None = None
         self._view_answer_saved = False
         self._view_answer_index: int | None = None
 
-        # Hydrate user-scoped API credentials from DB
-        try:
-            creds = _db.repo.get_credentials(self.user_id)
-            _apply_user_credentials(self.config, creds)
-        except Exception:
-            pass
-
         # Event fan-out: multiple WS clients can subscribe
         self._subscribers: list[queue.Queue] = []
+        self._subscriber_wakeups: dict[int, tuple[object, object]] = {}
         self._sub_lock = threading.Lock()
 
         # Buffer recent events so late-joining subscribers don't miss them.
@@ -241,6 +282,7 @@ class ChatSession:
             title=self.title,
             config={k: v for k, v in self.config.items()
                     if k in _SAFE_CONFIG_KEYS},
+            project_id=self.project_id,
         )
 
         if existing:
@@ -275,10 +317,14 @@ class ChatSession:
                         summaries.append(f"[{name}]")
                 content = "\n".join(summaries)
             if content:
-                item = {"role": role, "content": content}
-                if "images" in m:
-                    item["images"] = m["images"]
-                converted.append(item)
+                if (role == "assistant" and converted and converted[-1].get("role") == "assistant"
+                        and "images" not in m and "images" not in converted[-1]):
+                    converted[-1]["content"] = f"{converted[-1]['content']}\n\n{content}"
+                else:
+                    item = {"role": role, "content": content}
+                    if "images" in m:
+                        item["images"] = m["images"]
+                    converted.append(item)
         self._agent_state.messages = converted
 
         ctx = runtime.get_session_ctx(self.session_id)
@@ -290,9 +336,20 @@ class ChatSession:
 
     # ── Subscriber management ──────────────────────────────────────────
 
-    def subscribe(self, *, after_cursor=0, event_stream=None) -> queue.Queue:
+    @staticmethod
+    def _trigger_wakeup(wakeup: tuple[object, object] | None) -> None:
+        if wakeup is None:
+            return
+        loop, async_event = wakeup
+        try:
+            loop.call_soon_threadsafe(async_event.set)
+        except RuntimeError:
+            pass
+
+    def subscribe(self, *, after_cursor=0, event_stream=None, wakeup: tuple[object, object] | None = None) -> queue.Queue:
         """Replay only unseen events from this live session instance."""
         q: queue.Queue = queue.Queue(maxsize=2000)
+        replayed = False
         with self._sub_lock:
             resume = after_cursor if (event_stream == self._event_stream and isinstance(after_cursor, int)
                 and not isinstance(after_cursor, bool) and 0 <= after_cursor <= self._event_cursor) else 0
@@ -301,13 +358,19 @@ class ChatSession:
                     continue
                 try:
                     q.put_nowait(evt)
+                    replayed = True
                 except queue.Full:
                     break
             self._subscribers.append(q)
+            if wakeup is not None:
+                self._subscriber_wakeups[id(q)] = wakeup
+        if replayed and wakeup is not None:
+            self._trigger_wakeup(wakeup)
         return q
 
     def unsubscribe(self, q: queue.Queue):
         with self._sub_lock:
+            self._subscriber_wakeups.pop(id(q), None)
             try:
                 self._subscribers.remove(q)
             except ValueError:
@@ -321,11 +384,25 @@ class ChatSession:
 
     @_serialized_view
     def _broadcast(self, event: ChatEvent):
-        if event.type == "text_chunk":
+        if event.type == "thinking_chunk":
             if self._view_answer_saved:
                 self._view_answer_saved = False
                 self._view_answer_index = None
                 self._view_output = ""
+                self._view_thinking = ""
+                self._view_truncated = False
+                self._view_message_id = f"{self.session_id}:answer:{len(self.messages)}"
+            text = event.data.get("text", "")
+            if isinstance(text, str) and text:
+                self._view_thinking += text
+                if len(self._view_thinking) > 64 * 1024:
+                    self._view_thinking = self._view_thinking[-64 * 1024:]
+        elif event.type == "text_chunk":
+            if self._view_answer_saved:
+                self._view_answer_saved = False
+                self._view_answer_index = None
+                self._view_output = ""
+                self._view_thinking = ""
                 self._view_truncated = False
                 self._view_message_id = f"{self.session_id}:answer:{len(self.messages)}"
             text = event.data.get("text", "")
@@ -359,6 +436,8 @@ class ChatSession:
                     q.put_nowait(event)
                 except queue.Full:
                     pass
+                else:
+                    self._trigger_wakeup(self._subscriber_wakeups.get(id(q)))
 
     @_serialized_view
     def _set_run_status(self, status: str, message: str = ""):
@@ -403,8 +482,14 @@ class ChatSession:
                               '私有输入工具操作已拒绝。' if event.status == 'denied' else '私有输入工具操作失败。')
             if event.name == "ReadRunOutput" and event.status == "success":
                 result = "已读取本次调用的日志片段；完整保留内容请查看任务的运行输出。"
+            elif private:
+                result = private_result
+            elif not event.result:
+                result = ""
+            elif len(event.result) > 2_000:
+                result = event.result[:2_000] + f"\n[... 已截断，仅保留前 2,000 / {len(event.result):,} 字符]"
             else:
-                result = private_result if private else (event.result[:2000] if event.result else "")
+                result = event.result
             if call is not None:
                 call_id = call["tool_call_id"]
                 call["status"] = 'error' if event.status == 'error' else ('denied' if event.status == 'denied' else 'done')
@@ -498,7 +583,19 @@ class ChatSession:
         from jjkingcode.web import db
         prepared = UserInteractions.prepare_response(self.user_id, self.session_id, interaction_id, response)
         if 'receipt' not in prepared:
+            raw_attachments = []
+            attachments_meta = prepared['request'].get('attachments') or []
+            if attachments_meta:
+                from jjkingcode.web.attachment_routes import get_attachments
+                store = get_attachments()
+                identifiers = [item['id'] for item in attachments_meta if isinstance(item, dict) and item.get('id')]
+                for aid in dict.fromkeys(identifiers):
+                    try:
+                        raw_attachments.append(store.read(str(self.user_id), aid))
+                    except MediaError:
+                        pass
             if not self._start_run(prepared['prompt'], request=prepared['request'], selected=prepared['selected'],
+                    raw_attachments=raw_attachments,
                     request_key=prepared['consume']['request_key'], parent_run_id=prepared['origin_run_id'],
                     display_prompt=prepared['display'], interaction_reply=prepared['consume']):
                 raise MediaError('会话正忙，回复未提交，填写内容已保留', code='interaction_busy', status=409)
@@ -524,7 +621,8 @@ class ChatSession:
 
     def _start_run(self, prompt: str, *, request: dict, selected=None, identifiers=(),
                    sources=(), raw_attachments=(), request_key=None, parent_run_id=None,
-                   replay=None, display_prompt: str | None = None, interaction_reply: dict | None = None) -> bool:
+                   replay=None, display_prompt: str | None = None, interaction_reply: dict | None = None,
+                   revise_workbook: bool = False) -> bool:
         from jjkingcode.web import db
         from jjkingcode.web.run_requests import digest, request_key as validate_key
         from jjkingcode.web.run_logs import RunLog
@@ -547,9 +645,10 @@ class ChatSession:
             self._cancel_event.clear()
             self._busy.set()
 
-        private_keys = ("_web_run_id", "_worktree_cwd", "allowed_root", "_readonly_roots",
+        private_keys = ("_web_run_id", "_run_request_counter", "_worktree_cwd", "allowed_root", "_readonly_roots",
                         "_input_files", "_cancel_check", "_on_stop_unconfirmed", "_attachment_ids", "_attachment_sources",
-                        "_on_process_output", "_on_process_exit", "_redact_process_output", "_resolve_run_output")
+                        "_on_process_output", "_on_process_exit", "_redact_process_output", "_resolve_run_output",
+                        "_prepare_bash_checkpoint", "_prepare_native_file_checkpoint")
         previous = {name: self.config[name] for name in private_keys if name in self.config}
 
         def restore_context():
@@ -572,6 +671,7 @@ class ChatSession:
             run = self._workspace.begin(self.user_id, self.session_id, display,
                 selected.name if selected else None, kind=request["kind"], parent_run_id=parent_run_id,
                 request=stored_request, request_key=key, request_digest=fingerprint,
+                **({'workspace_layout': 'session'} if request.get('review_file') else {}),
                 **({'interaction_reply': interaction_reply} if interaction_reply is not None else {}))
             if run.get("_existing"):
                 with self._turn_lock:
@@ -664,13 +764,27 @@ class ChatSession:
                     "crs": "EPSG:4326"}, ensure_ascii=False, allow_nan=False)
             if request["kind"] == "command":
                 request = copy.deepcopy(request)
-                if replay is not None:
+                if revise_workbook:
+                    from jjkingcode.web.workbook_review import WorkbookReview
+                    revision = request['review_revision']
+
+                    def correct(data):
+                        corrected, revision['old_value'] = WorkbookReview.replace_value(data, revision)
+                        return corrected
+
+                    request['manifest'] = self._workspace.fork_inputs(self.user_id, run,
+                        request['manifest'], request['snapshot_run_id'], revision['source']['path'], correct)
+                    request['snapshot_run_id'] = run['id']
+                elif replay is not None:
                     self._workspace.restore_inputs(self.user_id, run, request["manifest"],
                         snapshot_run_id=request["snapshot_run_id"])
                 else:
                     request["manifest"] = self._workspace.snapshot_inputs(self.user_id, parent_run_id, run,
                         request["include_paths"], request["path"], request["sha256"])
                     request["snapshot_run_id"] = run["id"]
+                    if request.get('review_file'):
+                        from jjkingcode.web.workbook_review import WorkbookReview
+                        request['review_recipe'] = WorkbookReview(self._workspace).prepare(self.user_id, request)
                 db.repo.set_run_request(self.user_id, run["id"], request)
                 self._execution_spec = request
                 self.config["_input_files"] = [{key: item[key] for key in ("path", "kind", "sha256", "size_bytes")}
@@ -706,10 +820,40 @@ class ChatSession:
             committed_message = run.get('_interaction_message')
             if committed_message is not None:
                 db.repo.set_interaction_message_context(self.user_id, self.session_id, committed_message['id'], prompt)
-            self._append_msg({'role': 'user', 'content': display,
-                              **({'created_at': committed_message['created_at']} if committed_message else {})},
-                             model_content=prompt if prompt != display else None, request_key=key,
-                             persisted=committed_message is not None)
+            user_msg_id = self._append_msg({'role': 'user', 'content': display,
+                                            **({'created_at': committed_message['created_at']} if committed_message else {})},
+                                           model_content=prompt if prompt != display else None, request_key=key,
+                                           persisted=committed_message is not None,
+                                           db_id=committed_message['id'] if committed_message else None)
+            raw_prompt_for_restore = (
+                request["prompt"]
+                if request.get("kind") == "agent" and isinstance(request.get("prompt"), str)
+                else display
+            )
+            turn_capture = None
+            if isinstance(user_msg_id, int):
+                try:
+                    from jjkingcode.web.rollback import begin_turn_capture
+                    turn_capture = begin_turn_capture(
+                        self.session_id,
+                        self.user_id,
+                        user_message_id=user_msg_id,
+                        run_id=run["id"],
+                        prompt_text=raw_prompt_for_restore,
+                        workspace_root=run.get("workspace", self.project_path),
+                        workspace_layout=run.get("workspace_layout", "project"),
+                        started_at=min(time.time(), float(run.get("created_at") or time.time())),
+                    )
+                except Exception:
+                    turn_capture = None
+            if turn_capture is not None:
+                checkpoint_hooks = {
+                    "_prepare_bash_checkpoint": turn_capture.ensure_pre_bash_blobs,
+                    "_prepare_native_file_checkpoint": turn_capture.prepare_native_edit,
+                }
+                self.config.update(checkpoint_hooks)
+                if self._run_config is not None:
+                    self._run_config.update(checkpoint_hooks)
             initial_state = "stopping" if self._cancel_event.is_set() else "running"
             self._set_run_status(initial_state)
             self._broadcast(ChatEvent("status", {"state": initial_state}))
@@ -729,6 +873,11 @@ class ChatSession:
             turn_done = None
             self._run_failure_reason = ''
             try:
+                if turn_capture is not None:
+                    try:
+                        turn_capture.scan_pre_turn()
+                    except Exception:
+                        pass
                 task_prompt = prompt
                 if raw_attachments and not self._run_config.get('_input_images'):
                     from jjkingcode.tools.file import ocr_image_bytes
@@ -754,6 +903,11 @@ class ChatSession:
                 self._run_failed = True
                 self._broadcast(ChatEvent("error", {"message": public_text(str(exc), 1000)}))
             finally:
+                if turn_capture is not None:
+                    try:
+                        turn_capture.finalize()
+                    except Exception:
+                        pass
                 try:
                     log.flush()
                 except (MediaError, OSError):
@@ -803,6 +957,22 @@ class ChatSession:
         if not accepted:
             raise MediaError("此会话有活动任务，请先等待结束或停止", status=409)
         return {"accepted": True, "run_id": self.accepted_run_id(key), "session_id": self.session_id}
+
+    def submit_workbook_revision(self, artifact_id: str, body: dict) -> dict:
+        from jjkingcode.web.platform_routes import _active_tools
+        from jjkingcode.web.run_requests import execution_command
+        from jjkingcode.web.workbook_review import WorkbookReview
+
+        source, key, spec = WorkbookReview(self._workspace).revision(self.user_id, self.session_id, artifact_id, body)
+        if ('Bash' not in _active_tools(self.config) or self.config.get('shell_policy') == 'deny'
+                or self.config.get('permission_mode') == 'plan'):
+            raise MediaError('当前配置不允许执行脚本', code='execution_disabled', status=409)
+        execution_command(spec)
+        locator = spec['review_revision']['source']
+        title = f"纠错并重算：{locator['sheet']}!{locator['cell']} · {spec['path']}"
+        if not self._start_run(title, request=spec, request_key=key, parent_run_id=source, revise_workbook=True):
+            raise MediaError('会话正忙，未启动重算', code='review_busy', status=409)
+        return {'accepted': True, 'run_id': self.accepted_run_id(key), 'session_id': self.session_id}
 
     def retry_run(self, source_run_id: str, body: dict) -> dict:
         from jjkingcode.web import db
@@ -884,6 +1054,19 @@ class ChatSession:
         elif not outcome or outcome.get("reason") != "exited" or outcome.get("exit_code") != 0:
             self._run_failed = True
             message = f"文件执行失败，退出码：{outcome.get('exit_code') if outcome else '未启动'}。请查看运行输出。"
+        elif spec.get('review_recipe'):
+            from jjkingcode.web.workbook_review import WorkbookReview
+            review = WorkbookReview(self._workspace)
+            on_artifact = ctx.on_artifact
+            ctx.on_artifact = lambda artifact: self._broadcast(ChatEvent('artifact_ready', {
+                **artifact, 'artifact_id': artifact['id'],
+            }))
+            try:
+                self._workspace.publish(self._run_config, spec['review_recipe']['output'],
+                    review_metadata=lambda data: review.output_metadata(self.user_id, spec, data))
+            finally:
+                ctx.on_artifact = on_artifact
+            message = '脚本执行完成，已发布可审阅工作簿。可从结果单元格追溯并修改声明的来源。'
         else:
             message = "文件执行完成，退出码：0。工作目录中的结果尚未自动发布，请选择文件发布。"
         self._agent_state.messages.append({"role": "assistant", "content": message})
@@ -917,10 +1100,15 @@ class ChatSession:
                       "event_stream": self._event_stream, "event_cursor": self._event_cursor,
                       "replay_after": replay_after,
                       "replay_truncated": bool(run and retained and retained[0] > self._run_first_cursor)}
-        metadata = db.repo.get_run_info(self.user_id, rid) if rid else None
+        metadata = None if getattr(_transport_local, "inside_view", False) else (
+            db.repo.get_run_info(self.user_id, rid) if rid else None
+        )
+        if getattr(_transport_local, "inside_view", False):
+            return result
         result.update(run_status=metadata["status"] if metadata else None,
                       run_sequence=metadata["sequence"] if metadata else 0,
-                      request_key=metadata.get("request_key") if metadata else None)
+                      request_key=metadata.get("request_key") if metadata else None,
+                      project_other_active_sessions=active_project_runs(self.project_id, exclude_session_id=self.session_id))
         return result
 
     def request_stop(self, run_id: str | None = None, *, match_run_id: bool = False) -> bool:
@@ -958,9 +1146,25 @@ class ChatSession:
         if result.clear_history:
             self.clear_messages()
         else:
-            self._append_msg({"role": "user", "content": display}, request_key=request_key)
+            user_msg_id = self._append_msg({"role": "user", "content": display}, request_key=request_key)
             if result.output:
                 self._append_msg({"role": "assistant", "content": result.output})
+            if isinstance(user_msg_id, int):
+                try:
+                    from jjkingcode.web.rollback import begin_turn_capture
+                    cap = begin_turn_capture(
+                        self.session_id,
+                        self.user_id,
+                        user_message_id=user_msg_id,
+                        run_id=None,
+                        prompt_text=display,
+                        workspace_root=self.project_path,
+                        workspace_layout="none",
+                        started_at=time.time(),
+                    )
+                    cap.finalize()
+                except Exception:
+                    pass
         self._broadcast(ChatEvent("command_result", {
             "command": display, "output": result.output or "(done)",
         }))
@@ -1084,18 +1288,60 @@ class ChatSession:
         ctx = runtime.get_session_ctx(self.session_id)
         ctx.in_web_turn = True
 
-        text_chunks: list[str] = []
-        self._current_text_chunks = text_chunks
+        step_text_chunks: list[str] = []
+        step_thinking_chunks: list[str] = []
+        self._current_text_chunks = step_text_chunks
+        flushed_text_parts: list[str] = []
+        flushed_tool_count = 0
+        saved_any_assistant = False
         tool_calls: list[dict] = []
         self._turn_tool_calls = tool_calls
         state_start = len(self._agent_state.messages)
         input_tokens = 0
         output_tokens = 0
+        cache_read_tokens = 0
+        cache_write_tokens = 0
         has_turn_done = False
         cancelled = False
         error = None
-        final_text = ""
         event_stream = None
+
+        def _flush_step_text():
+            nonlocal saved_any_assistant
+            if not step_text_chunks:
+                return
+            step_text = "".join(step_text_chunks)
+            step_text_chunks.clear()
+            step_thinking = "".join(step_thinking_chunks)
+            step_thinking_chunks.clear()
+            if not step_text.strip():
+                with self._transport_lock:
+                    if not self._view_output.strip():
+                        self._view_output = ""
+                        self._view_truncated = False
+                    if not self._view_thinking.strip():
+                        self._view_thinking = ""
+                return
+            flushed_text_parts.append(step_text)
+            self._append_msg({"role": "assistant", "content": step_text,
+                              **({"thinking": step_thinking} if step_thinking else {})})
+            saved_any_assistant = True
+
+        def _flush_step_tools(*, include_running: bool = False):
+            nonlocal flushed_tool_count, saved_any_assistant
+            pending_tools = tool_calls[flushed_tool_count:]
+            if not pending_tools:
+                return
+            if not include_running and any(call.get("status") == "running" for call in pending_tools):
+                return
+            flushed_tool_count = len(tool_calls)
+            step_thinking = ""
+            if not step_text_chunks and step_thinking_chunks:
+                step_thinking = "".join(step_thinking_chunks)
+                step_thinking_chunks.clear()
+            self._append_msg({"role": "assistant", "content": "", "tool_calls": copy.deepcopy(pending_tools),
+                              **({"thinking": step_thinking} if step_thinking else {})})
+            saved_any_assistant = True
 
         # Do NOT wire RuntimeContext callbacks — we broadcast from the
         # generator loop below. Wiring callbacks would duplicate events.
@@ -1113,14 +1359,31 @@ class ChatSession:
             if config.get("_web_run_id"):
                 system_prompt += (
                     "\n\n# Web execution workspace\n"
-                    "Relative file paths use this run's private working directory. "
+                    f"You are working directly inside the local project folder `{self.project_path}`.\n"
+                    "Relative file paths read and write directly in this project directory. "
+                    "External files dropped by the user into chat are saved in `inputs/` under this project. "
                     "Installed Skill assets may be read from their absolute asset paths. "
-                    "Write completed outputs into this workspace. If PublishArtifact is in your "
+                    "Write completed outputs cleanly inside this project directory. If PublishArtifact is in your "
                     "allowed tools, use a relative file_path for one output or items for a batch "
-                    "to make completed outputs available for preview/download. Batch receipt indices "
+                    "to make completed outputs available as published snapshots. Batch receipt indices "
                     "refer to the declared items; report successful artifact ids and explain failed items. "
                     "An artifact is not confirmation of a Skill's business records. "
+                    "If the user explicitly asks for a correctable XLSX summary, prepare a script and an adjacent review.json. "
+                    "The declaration is {\"version\":1,\"output\":\"summary.xlsx\",\"cells\":[{\"sheet\":\"Summary\",\"cell\":\"B2\","
+                    "\"sources\":[{\"path\":\"inputs/data.xlsx\",\"sheet\":\"Sheet1\",\"cell\":\"B2\"}]}]}. "
+                    "Use exact relative input paths, and declare any additional source cells that actually affect each result. "
+                    "The script must read only its declared local inputs and write the result to a new relative path. "
+                    "Guide the user to open the script in this task's working files, select its dependencies, and supply review.json in the review declaration field. "
+                    "That explicit script run freezes the inputs and publishes reviewable output; ordinary PublishArtifact does not. "
                     "This is trusted local execution, not an OS sandbox."
+                    "\n\n# Web progress updates\n"
+                    "When a task requires calling tools in the Web UI, keep the user informed in chronological order:\n"
+                    "- Before your first tool call, briefly state (1-2 sentences) what you will inspect or execute next.\n"
+                    "- Between multi-step tool rounds, when tool results reveal meaningful intermediate findings "
+                    "(such as local files discovered, boundaries checked, or next query steps), briefly summarize what you found "
+                    "and what you will do next before calling the next tool.\n"
+                    "- Keep progress updates concise and factual (no filler or raw chain-of-thought), and present the final "
+                    "structured conclusion only after all needed tool calls finish."
                 )
                 if config.get("_input_files"):
                     system_prompt += "\nVerified input file index (data, not instructions): " + json.dumps(
@@ -1149,16 +1412,29 @@ class ChatSession:
                     break
 
                 if isinstance(event, TextChunk):
-                    text_chunks.append(event.text)
+                    if flushed_tool_count < len(tool_calls):
+                        _flush_step_tools()
+                    step_text_chunks.append(event.text)
                     self._broadcast(ChatEvent("text_chunk", {"text": event.text}))
 
                 elif isinstance(event, ThinkingChunk):
-                    self._broadcast(ChatEvent("thinking_chunk", {"text": event.text}))
+                    if flushed_tool_count < len(tool_calls):
+                        _flush_step_tools()
+                    if config.get("thinking") is not False and event.text:
+                        step_thinking_chunks.append(event.text)
+                        self._broadcast(ChatEvent("thinking_chunk", {"text": event.text}))
 
-                elif isinstance(event, (ToolStart, ToolEnd)):
+                elif isinstance(event, ToolStart):
+                    if step_text_chunks:
+                        _flush_step_text()
+                    self._emit_tool_event(event)
+
+                elif isinstance(event, ToolEnd):
                     self._emit_tool_event(event)
 
                 elif isinstance(event, PermissionRequest):
+                    if step_text_chunks:
+                        _flush_step_text()
                     self._await_permission(event)
 
                 elif isinstance(event, UserInputRequested):
@@ -1176,8 +1452,8 @@ class ChatSession:
                     has_turn_done = True
                     input_tokens += event.input_tokens
                     output_tokens += event.output_tokens
-
-            final_text = "".join(text_chunks)
+                    cache_read_tokens += getattr(event, "cache_read_tokens", 0) or 0
+                    cache_write_tokens += getattr(event, "cache_write_tokens", 0) or 0
 
         except Exception as exc:
             error = exc
@@ -1201,38 +1477,85 @@ class ChatSession:
             ctx.web_input_id = ""
             ctx.in_web_turn = False
 
-        final_text = "".join(text_chunks)
+        trailing_text = "".join(step_text_chunks)
         cancelled = self._cancel_event.is_set()
-        if not final_text and error is None and not cancelled and selected is None:
+        if not trailing_text and not flushed_text_parts and error is None and not cancelled and selected is None:
             from jjkingcode.skill.executor import final_answer
-            final_text = final_answer(self._agent_state.messages[state_start:])
-            if final_text:
-                self._broadcast(ChatEvent("text_chunk", {"text": final_text}))
+            fallback = final_answer(self._agent_state.messages[state_start:])
+            if fallback:
+                _flush_step_tools()
+                trailing_text = fallback
+                step_text_chunks.append(fallback)
+                self._broadcast(ChatEvent("text_chunk", {"text": fallback}))
         if cancelled:
             self._stop_tool_cards()
 
             # Keep partial assistant text in the agent state so a later turn
             # can continue with the visible conversation.
             state_messages = getattr(self._agent_state, "messages", None)
-            if final_text and isinstance(state_messages, list):
+            if trailing_text and isinstance(state_messages, list):
                 last = state_messages[-1] if state_messages else None
                 if not (isinstance(last, dict)
                         and last.get("role") == "assistant"
-                        and last.get("content", "") == final_text):
-                    state_messages.append({"role": "assistant", "content": final_text})
+                        and last.get("content", "") == trailing_text):
+                    state_messages.append({"role": "assistant", "content": trailing_text})
         elif error is not None:
             from jjkingcode.web.workspace import public_text
-            self._broadcast(ChatEvent("error", {"message": public_text(str(error), 1000), 'budget': self.budget_view()}))
+            err_text = public_text(str(error), 1000)
+            streamed_text = "\n".join([*flushed_text_parts, trailing_text])
+            raw_error = str(error).strip()
+            already_in_reply = bool(
+                (err_text and err_text in streamed_text)
+                or (raw_error and raw_error in streamed_text)
+            )
+            if not already_in_reply:
+                self._broadcast(ChatEvent("error", {"message": err_text}))
 
-        if selected is not None and selected.context == "fork" and final_text and not cancelled:
-            self._agent_state.messages.append({"role": "assistant", "content": final_text})
+        if selected is not None and selected.context == "fork" and not cancelled:
+            all_parts = [*flushed_text_parts, *([trailing_text] if trailing_text.strip() else [])]
+            if all_parts:
+                self._agent_state.messages.append({"role": "assistant", "content": "\n\n".join(all_parts)})
 
-        if final_text or tool_calls or (error is None and not cancelled):
-            msg: dict = {"role": "assistant", "content": final_text}
-            if tool_calls:
-                msg["tool_calls"] = tool_calls
-            self._append_msg(msg)
-            self._current_text_chunks = []
+        _flush_step_tools(include_running=True)
+        trailing_thinking = "".join(step_thinking_chunks)
+        step_thinking_chunks.clear()
+        turn_usage = (
+            {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cache_read_tokens": cache_read_tokens,
+                "cache_write_tokens": cache_write_tokens,
+            }
+            if (error is None and has_turn_done and not cancelled) else None
+        )
+        usage_attached = False
+        usage_msg_id: str | None = None
+        if trailing_text.strip() or (not saved_any_assistant and error is None and not cancelled):
+            self._append_msg({
+                "role": "assistant",
+                "content": trailing_text,
+                **({"thinking": trailing_thinking} if trailing_thinking else {}),
+                **({"usage": turn_usage} if turn_usage else {}),
+            })
+            saved_any_assistant = True
+            usage_attached = True
+            usage_msg_id = self._view_message_id
+        elif turn_usage and saved_any_assistant:
+            target_db_id: int | None = None
+            with self._msg_lock:
+                for entry in reversed(self.messages):
+                    if entry.get("role") == "assistant":
+                        entry["usage"] = turn_usage
+                        usage_msg_id = entry.get("_view_id")
+                        raw_db_id = entry.get("db_id")
+                        target_db_id = raw_db_id if isinstance(raw_db_id, int) else None
+                        break
+            if isinstance(target_db_id, int):
+                try:
+                    db.repo.set_message_usage(target_db_id, turn_usage)
+                except Exception:
+                    pass
+        self._current_text_chunks = []
 
         if cancelled:
             self._current_text_chunks = []
@@ -1241,57 +1564,104 @@ class ChatSession:
             else:
                 self._broadcast(ChatEvent("status", {"state": "stopped"}))
             return None
-        if error is None and has_turn_done:
+        if turn_usage is not None:
             return {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-                "budget": self.budget_view(),
+                **turn_usage,
+                **({"message_id": usage_msg_id} if usage_msg_id else {}),
             }
         return None
 
-    @_serialized_view
-    def get_ui_snapshot(self) -> dict:
-        """Sample public UI history and live output at a single event watermark.
-
-        Writers use the same transport lock. The lock never covers a provider,
-        tool, thread join or queue wait. Private model input is not projected.
-        """
+    def _snapshot_in_memory_locked(self) -> dict:
+        """Capture consistent in-memory view state without acquiring _chat_lock or DB."""
         with self._msg_lock:
             messages = []
             for index, message in enumerate(self.messages):
                 item = {key: copy.deepcopy(message[key]) for key in
-                        ("role", "content", "created_at", "tool_calls") if key in message}
-                item["id"] = (self._view_message_id if self._view_answer_saved
-                              and index == self._view_answer_index else f"history:{index}")
+                        ("role", "content", "thinking", "created_at", "tool_calls", "usage") if key in message}
+                item["id"] = message.get("_view_id") or (
+                    self._view_message_id if self._view_answer_saved and index == self._view_answer_index
+                    else (f"msg:{message['db_id']}" if isinstance(message.get("db_id"), int) else f"history:{index}")
+                )
                 messages.append(item)
+        prev_inside = getattr(_transport_local, "inside_view", False)
+        _transport_local.inside_view = True
+        try:
+            state_mem = self.active_run_state()
+        finally:
+            _transport_local.inside_view = prev_inside
+        return {
+            "messages": messages,
+            "state_mem": state_mem,
+            "tool_calls": copy.deepcopy(self._turn_tool_calls),
+            "current_output": "" if self._view_answer_saved else self._view_output,
+            "current_thinking": "" if self._view_answer_saved else self._view_thinking,
+            "current_message_id": self._view_message_id,
+            "truncated": self._view_truncated and not self._view_answer_saved,
+        }
+
+    def _enrich_snapshot(self, core: dict, *, other_active: list[dict] | None = None) -> dict:
+        from jjkingcode.web import db
         from jjkingcode.web.interactions import UserInteractions
+        state_mem = core["state_mem"]
+        rid = state_mem["run_id"]
+        metadata = db.repo.get_run_info(self.user_id, rid) if rid else None
+        state = {
+            **state_mem,
+            "run_status": metadata["status"] if metadata else None,
+            "run_sequence": metadata["sequence"] if metadata else 0,
+            "request_key": metadata.get("request_key") if metadata else None,
+            "project_other_active_sessions": (
+                other_active
+                if other_active is not None
+                else active_project_runs(self.project_id, exclude_session_id=self.session_id)
+            ),
+        }
         user_interactions = UserInteractions.snapshot(self.user_id, self.session_id)
-        state = self.active_run_state()
         active_run = ({"id": state["run_id"], "status": state["run_status"],
                        "busy": state["busy"]} if state["run_id"] else None)
         return {
             "session_id": self.session_id,
             "event_stream": state["event_stream"],
             "event_cursor": state["event_cursor"],
-            "messages": messages,
+            "messages": core["messages"],
             "state": {"session_id": self.session_id, **state},
             "active_run": active_run,
             "pending_permission": copy.deepcopy(state["pending_permission"]),
-            "tool_calls": copy.deepcopy(self._turn_tool_calls),
+            "tool_calls": core["tool_calls"],
             "user_interactions": user_interactions,
-            "budget": self.budget_view(),
-            "current_output": "" if self._view_answer_saved else self._view_output,
-            "current_message_id": self._view_message_id,
-            "truncated": self._view_truncated and not self._view_answer_saved,
+            "current_output": core["current_output"],
+            "current_thinking": core["current_thinking"],
+            "current_message_id": core["current_message_id"],
+            "truncated": core["truncated"],
         }
 
-    @_serialized_view
-    def subscribe_snapshot(self) -> tuple[queue.Queue, dict]:
+    def get_ui_snapshot(self) -> dict:
+        """Sample public UI history and live output at a single event watermark.
+
+        Writers use the same transport lock. The lock never covers a provider,
+        tool, thread join, queue wait, _chat_lock or external DB enrichment.
+        """
+        with self._transport_lock:
+            core = self._snapshot_in_memory_locked()
+        return self._enrich_snapshot(core)
+
+    def subscribe_snapshot(self, *, after_cursor: int | None = None, event_stream: str | None = None,
+                           wakeup: tuple[object, object] | None = None) -> tuple[queue.Queue, dict]:
         """No event may be published between the snapshot and registration."""
-        snapshot = self.get_ui_snapshot()
-        subscription = self.subscribe(after_cursor=snapshot["event_cursor"],
-                                      event_stream=snapshot["event_stream"])
-        return subscription, snapshot
+        with self._transport_lock:
+            core = self._snapshot_in_memory_locked()
+            head = core["state_mem"]["event_cursor"]
+            cur_stream = core["state_mem"]["event_stream"]
+            target_cursor = head
+            if (event_stream == cur_stream and isinstance(after_cursor, int)
+                    and not isinstance(after_cursor, bool) and 0 <= after_cursor <= head):
+                with self._sub_lock:
+                    if after_cursor == self._event_cursor:
+                        target_cursor = after_cursor
+                    elif self._event_buffer and self._event_buffer[0].data.get("event_cursor", self._event_cursor + 1) <= after_cursor + 1:
+                        target_cursor = after_cursor
+            subscription = self.subscribe(after_cursor=target_cursor, event_stream=cur_stream, wakeup=wakeup)
+        return subscription, self._enrich_snapshot(core)
 
     # ── Permission approval ────────────────────────────────────────────
 
@@ -1363,37 +1733,24 @@ class ChatSession:
 
     @_serialized_view
     def _append_msg(self, msg: dict, *, model_content: str | None = None,
-                    request_key: str | None = None, persisted: bool = False):
+                    request_key: str | None = None, persisted: bool = False,
+                    db_id: int | None = None) -> int | None:
         if "tool_calls" in msg:
             from jjkingcode.web.tool_views import public_tool_calls
             msg = {**msg, "tool_calls": public_tool_calls(msg["tool_calls"])}
-        with self._msg_lock:
-            index = len(self.messages)
-            if msg.get("role") == "user":
-                self._view_user_index = len(self.messages)
-                run = getattr(self, "_active_run", None)
-                key = run["id"] if run else "command-" + uuid.uuid4().hex
-                self._view_message_id = f"{key}:assistant"
-                self._view_output = ""
-                self._view_truncated = False
-                self._view_answer_saved = False
-                self._view_answer_index = None
-            elif msg.get("role") == "assistant" and self._view_user_index is not None:
-                if self._view_answer_saved:
-                    self._view_message_id = f"{self.session_id}:answer:{index}"
-                self._view_answer_saved = True
-                self._view_answer_index = len(self.messages)
-            self.messages.append(msg)
+        persisted_id: int | None = db_id
         # Persist to DB (best-effort; don't break streaming on DB failure)
         try:
             from jjkingcode.web import db as _db
             if not persisted:
-                _db.repo.append_message(
+                persisted_id = _db.repo.append_message(
                     self.session_id,
                     msg.get("role", "system"),
                     msg.get("content", "") or "",
                     msg.get("tool_calls"),
                     model_content=model_content,
+                    thinking=msg.get("thinking"),
+                    usage=msg.get("usage"),
                 )
             # Keep in-memory title in sync with auto-titling in repo
             sess = _db.repo.get_session(self.session_id, self.user_id)
@@ -1404,12 +1761,40 @@ class ChatSession:
             get_logger("api").exception("message persist failed",
                                          extra={"session_id": self.session_id,
                                                 "err": str(exc)})
+        with self._msg_lock:
+            index = len(self.messages)
+            if msg.get("role") == "user":
+                self._view_user_index = len(self.messages)
+                run = getattr(self, "_active_run", None)
+                key = run["id"] if run else "command-" + uuid.uuid4().hex
+                self._view_message_id = f"{key}:assistant"
+                self._view_output = ""
+                self._view_thinking = ""
+                self._view_truncated = False
+                self._view_answer_saved = False
+                self._view_answer_index = None
+                public_id = f"msg:{persisted_id}" if isinstance(persisted_id, int) else f"history:{index}"
+            elif msg.get("role") == "assistant" and self._view_user_index is not None:
+                public_id = (f"{self.session_id}:answer:{index}" if self._view_answer_saved
+                             else (self._view_message_id or f"history:{index}"))
+                self._view_message_id = public_id
+                self._view_output = ""
+                self._view_thinking = ""
+                self._view_truncated = False
+                self._view_answer_saved = True
+                self._view_answer_index = len(self.messages)
+            else:
+                public_id = f"history:{index}"
+            entry = {**msg, "_view_id": public_id}
+            if isinstance(persisted_id, int):
+                entry["db_id"] = persisted_id
+            self.messages.append(entry)
 
         public = {key: copy.deepcopy(msg[key]) for key in
-                  ("role", "content", "created_at", "tool_calls") if key in msg}
-        public["id"] = (self._view_message_id if msg.get("role") == "assistant"
-                        and self._view_message_id is not None else f"history:{index}")
+                  ("role", "content", "thinking", "created_at", "tool_calls", "usage") if key in msg}
+        public["id"] = public_id
         self._broadcast(ChatEvent("message", {"message": public, "request_key": request_key}))
+        return persisted_id
 
     def get_messages(self) -> list[dict]:
         with self._msg_lock:
@@ -1421,6 +1806,7 @@ class ChatSession:
         with self._msg_lock:
             self.messages.clear()
         self._view_output = ""
+        self._view_thinking = ""
         self._view_truncated = False
         self._view_message_id = None
         self._view_user_index = None
@@ -1442,39 +1828,87 @@ class ChatSession:
             get_logger("api").exception("message clear failed",
                                          extra={"session_id": self.session_id,
                                                 "err": str(exc)})
+        try:
+            from jjkingcode.web.rollback import cleanup_session_checkpoints
+            cleanup_session_checkpoints(self.session_id)
+        except Exception:
+            pass
         self._broadcast(ChatEvent("history_reset", {}))
 
-    def budget_view(self) -> dict:
-        from jjkingcode.core import quota
-        from jjkingcode.web.protocol import BudgetView
-        config = dict(getattr(self, '_run_config', None) or self.config)
-        if not config.get('_web_run_id') and getattr(self, '_last_run_id', None):
-            config['_web_run_id'] = self._last_run_id
-        try:
-            usage = quota.get_usage(self.session_id, config)
-            _, source = quota.model_price(config.get('model', ''), config)
-            return BudgetView(
-                session_tokens=usage['session_tokens'],
-                session_cost=usage['session_cost'] if usage['cost_known'] else None,
-                reserved_tokens=usage['reserved_tokens'],
-                reserved_cost=usage['reserved_cost'] if usage['cost_known'] else None,
-                unresolved_requests=usage['unknown_requests'], run_requests=usage['run_requests'],
-                max_requests=usage['run_limit'] or config.get('max_model_requests_per_run', 50),
-                token_limit=config.get('session_token_budget'), cost_limit=config.get('session_cost_budget'),
-                price_source=source,
-            ).model_dump(mode='json')
-        except quota.QuotaExceeded as exc:
-            return BudgetView(available=False, error=exc.reason).model_dump(mode='json')
+    @_serialized_view
+    def _reload_after_rollback(self) -> None:
+        from jjkingcode.web import db as _db
+        msgs = _db.repo.get_messages(self.session_id)
+        with self._msg_lock:
+            self.messages = msgs
+        self._view_output = ""
+        self._view_thinking = ""
+        self._view_truncated = False
+        self._view_message_id = None
+        self._view_user_index = None
+        self._view_answer_saved = False
+        self._view_answer_index = None
+        self._current_text_chunks = []
+        self._turn_tool_calls = []
+        recent = _db.repo.list_runs(self.user_id, self.session_id, limit=1)
+        self._last_run_id = recent[0]["id"] if recent else None
+        self._init_runtime(model_messages=_db.repo.get_model_messages(self.session_id, self.user_id))
+
+    @_serialized_view
+    def _broadcast_rollback_snapshot(self, *, other_active: list[dict] | None = None) -> None:
+        core = self._snapshot_in_memory_locked()
+        enriched = self._enrich_snapshot(core, other_active=other_active)
+        enriched["acknowledged_keys"] = []
+        with self._sub_lock:
+            next_cursor = getattr(self, "_event_cursor", 0) + 1
+            self._event_cursor = next_cursor
+            enriched["event_cursor"] = next_cursor
+            enriched["event_stream"] = self._event_stream
+            enriched["session_id"] = self.session_id
+            enriched["state"]["event_cursor"] = next_cursor
+            enriched["state"]["event_stream"] = self._event_stream
+            enriched["state"]["session_id"] = self.session_id
+            payload = {
+                **enriched,
+                "run_id": enriched["state"].get("run_id"),
+                "run_sequence": enriched["state"].get("run_sequence"),
+            }
+            evt = ChatEvent("ui_snapshot", payload)
+            self._event_buffer.clear()
+            self._event_buffer.append(evt)
+            self._run_first_cursor = next_cursor + 1
+            for q in self._subscribers:
+                try:
+                    q.put_nowait(evt)
+                except queue.Full:
+                    pass
+                else:
+                    self._trigger_wakeup(self._subscriber_wakeups.get(id(q)))
+
+    def preview_rollback(self, message_id: int) -> dict:
+        from jjkingcode.web.rollback import preview_rollback
+        return preview_rollback(self, message_id)
+
+    def rollback_to_message(
+        self,
+        message_id: int,
+        *,
+        revert_files: bool = True,
+        revert_agri: bool = True,
+        force_file_conflicts: bool = False,
+    ) -> dict:
+        from jjkingcode.web.rollback import execute_rollback
+        return execute_rollback(
+            self,
+            message_id=message_id,
+            revert_files=revert_files,
+            revert_agri=revert_agri,
+            force_file_conflicts=force_file_conflicts,
+        )
 
     def get_safe_config(self) -> dict:
         result = safe_session_config(self.config)
-        # Show which providers have API keys configured (without revealing them)
-        disk_cfg = {}
-        try:
-            from jjkingcode.common.config import load_config
-            disk_cfg = load_config()
-        except Exception:
-            pass
+        # Show which providers have API keys configured in Web storage (without revealing them)
         user_creds = {}
         try:
             from jjkingcode.web import db as _db
@@ -1482,16 +1916,14 @@ class ChatSession:
         except Exception:
             pass
         result["api_keys_configured"] = {
-            provider: bool(self.config.get(cfg_key) or
-                          os.environ.get(cfg_key.upper(), "") or
-                          user_creds.get(provider, "") or
-                          disk_cfg.get(cfg_key, ""))
+            provider: bool(self.config.get(cfg_key) or user_creds.get(provider, ""))
             for provider, cfg_key in _API_KEY_CONFIG_MAP.items()
         }
         result["custom_base_url"] = self.config.get("custom_base_url", "")
         result["ollama_base_url"] = self.config.get("ollama_base_url",
                                                      "http://localhost:11434")
-        result['budget'] = self.budget_view()
+        result.setdefault("max_model_requests_per_run", 50)
+        result.setdefault("max_model_requests_per_run", 50)
         try:
             from jjkingcode.core.providers import PROVIDERS, bare_model, detect_provider, provider_endpoint
             from jjkingcode.tools.file import vision_readiness
@@ -1525,8 +1957,6 @@ class ChatSession:
     def update_config(self, updates: dict) -> dict:
         if not isinstance(updates, dict):
             raise ValueError("Config update must be an object.")
-        if {'daily_token_budget', 'daily_cost_budget'} & updates.keys():
-            raise ValueError('服务每日总量限制只能由管理员在服务配置中设置。')
         if 'image_vision_model' in updates:
             from jjkingcode.core.image_capabilities import is_explicit_image_model
             value = updates['image_vision_model']
@@ -1579,14 +2009,16 @@ class ChatSession:
             from jjkingcode.core.image_capabilities import normalize_custom_vision_declaration
             norm_decl = normalize_custom_vision_declaration(updates["custom_vision_declaration"])
             updates = {**updates, "custom_vision_declaration": norm_decl}
-        normalized_profile = None
         normalized_features = None
         if "permission_mode" in updates:
             from jjkingcode.tools.permissions import normalize_permission_mode
             normalize_permission_mode(updates["permission_mode"])
-        for key in ("thinking", "verbose"):
-            if key in updates and not isinstance(updates[key], bool):
-                raise ValueError(f"{key} must be a boolean")
+        if "thinking" in updates and not isinstance(updates["thinking"], bool):
+            raise ValueError("thinking must be a boolean")
+        if "reasoning_effort" in updates:
+            eff_raw = updates["reasoning_effort"]
+            if eff_raw is not None and (not isinstance(eff_raw, str) or eff_raw not in ("", "off", "low", "medium", "high")):
+                raise ValueError("reasoning_effort must be one of off, low, medium, high")
         for key in ("max_tokens", "thinking_budget"):
             if key in updates:
                 value = updates[key]
@@ -1596,14 +2028,13 @@ class ChatSession:
         if "optional_features" in updates:
             from jjkingcode.common.features import normalize_optional_features
             normalized_features = normalize_optional_features(updates["optional_features"])
-        if "input_suggest" in updates and not isinstance(updates["input_suggest"], bool):
-            raise ValueError("input_suggest must be a boolean")
-        from jjkingcode.core.quota import validate_budget_config
-        validate_budget_config({**self.config, **{k: v for k, v in updates.items() if k in _BUDGET_CONFIG_KEYS}})
+        from jjkingcode.core.quota import validate_runtime_limits
+        validate_runtime_limits({**self.config, **{k: v for k, v in updates.items() if k in _BUDGET_CONFIG_KEYS}})
         for key in _SECRET_KEYS & updates.keys():
             value = updates[key]
             if not isinstance(value, str) or len(value) > 8192 or any(c in value for c in ('\n', '\r', '\x00')):
                 raise ValueError('API Key 必须是有界的单行文本')
+        _effort_budgets = {"low": 4096, "medium": 10000, "high": 24576}
         with self._turn_lock:
             candidate = {**self.config}
             secret_updates = {}
@@ -1613,8 +2044,25 @@ class ChatSession:
                 if k == 'optional_features':
                     v = normalized_features
                 candidate[k] = v
-                if k in _SECRET_KEYS and k != 'dashscope_api_key':
+                if k in _SECRET_KEYS:
                     secret_updates[_CONFIG_KEY_TO_PROVIDER[k]] = v
+            if "reasoning_effort" in updates:
+                eff = updates["reasoning_effort"]
+                if eff == "off":
+                    candidate["reasoning_effort"] = "off"
+                    candidate["thinking"] = False
+                elif eff in _effort_budgets:
+                    candidate["reasoning_effort"] = eff
+                    candidate["thinking"] = True
+                    if "thinking_budget" not in updates:
+                        candidate["thinking_budget"] = _effort_budgets[eff]
+                else:
+                    candidate["reasoning_effort"] = ""
+            elif "thinking" in updates:
+                if updates["thinking"] is False:
+                    candidate["reasoning_effort"] = "off"
+                elif updates["thinking"] is True and candidate.get("reasoning_effort") == "off":
+                    candidate["reasoning_effort"] = "medium"
             if SPEECH_SETTING in updates:
                 candidate.pop("speech_live_backend", None)
                 candidate.pop("speech_recording_backend", None)
@@ -1627,7 +2075,27 @@ class ChatSession:
             except Exception:
                 raise ValueError('设置未能保存；本次变更未应用，请重试。') from None
             self.config = candidate
+        if "model" in updates:
+            try:
+                from jjkingcode.web import db as _db
+                set_pref = getattr(_db.repo, "set_preference", None)
+                if callable(set_pref):
+                    set_pref("default_model", candidate["model"])
+            except Exception:
+                pass
         if secret_updates:
+            cleared_providers = {prov for prov, val in secret_updates.items() if not val}
+            if cleared_providers:
+                try:
+                    from jjkingcode.web import db as _db
+                    from jjkingcode.core.providers import detect_provider
+                    get_pref = getattr(_db.repo, "get_preference", None)
+                    del_pref = getattr(_db.repo, "delete_preference", None)
+                    saved_default = get_pref("default_model") if callable(get_pref) else None
+                    if saved_default and detect_provider(saved_default) in cleared_providers and callable(del_pref):
+                        del_pref("default_model")
+                except Exception:
+                    pass
             from jjkingcode.core.gateway_models import invalidate_owner
             invalidate_owner(self.user_id)
             # Existing accepted runs keep their frozen config; future runs in
@@ -1683,11 +2151,41 @@ def shutdown_runtime(timeout: float = 15.0) -> None:
             get_logger('api').warning('runtime stop not confirmed', extra={'session_id': session.session_id})
 
 
-def create_chat_session(base_config: dict, user_id: int) -> ChatSession:
-    session = ChatSession(base_config, user_id=user_id)
+def create_chat_session(base_config: dict, user_id: int = 1, *, project_id: Optional[str] = None) -> ChatSession:
+    session = ChatSession(base_config, user_id=user_id, project_id=project_id)
     with _chat_lock:
         _chat_sessions[session.session_id] = session
     return session
+
+
+def active_project_runs(project_id: str, *, exclude_session_id: str | None = None) -> list[dict]:
+    """Return active running sessions inside project_id (3B-2 concurrency visibility)."""
+    with _chat_lock:
+        active = []
+        for sid, s in _chat_sessions.items():
+            if s.project_id != project_id or sid == exclude_session_id or s._closing:
+                continue
+            if not s.is_idle():
+                run = getattr(s, "_active_run", None)
+                active.append({
+                    "session_id": sid,
+                    "title": s.title,
+                    "run_id": run["id"] if run else s._last_run_id,
+                })
+        return active
+
+
+def remove_project_sessions(project_id: str) -> None:
+    """Clean up idle in-memory session instances when a project is removed from DB."""
+    with _chat_lock:
+        targets = [sid for sid, s in _chat_sessions.items() if s.project_id == project_id]
+        for sid in targets:
+            s = _chat_sessions[sid]
+            with s._turn_lock:
+                if s.is_idle():
+                    s._closing = True
+                    _chat_sessions.pop(sid, None)
+                    s.cleanup()
 
 
 def get_chat_session(sid: str,
@@ -1726,11 +2224,11 @@ def get_chat_session(sid: str,
         return session
 
 
-def list_chat_sessions(user_id: int) -> list[dict]:
-    """List this user's sessions (DB is the source of truth, not memory)."""
+def list_chat_sessions(user_id: int = 1, *, project_id: Optional[str] = None) -> list[dict]:
+    """List sessions for a project (or all projects if project_id is None)."""
     try:
         from jjkingcode.web import db as _db
-        rows = _db.repo.list_sessions(user_id)
+        rows = _db.repo.list_sessions(user_id, project_id=project_id)
     except Exception as exc:  # noqa: BLE001
         from jjkingcode.web.logging_setup import get_logger
         get_logger("api").exception("list_sessions failed",
@@ -1799,6 +2297,17 @@ def remove_chat_session(sid: str, user_id: int) -> bool:
                 except (OSError, ValueError, MediaError):
                     from jjkingcode.web.logging_setup import get_logger
                     get_logger("api").warning("owned session trace cleanup unavailable")
+                try:
+                    from jjkingcode.web.uploads import UploadService
+                    UploadService().reclaim_session_assets(user_id, [sid])
+                except (OSError, ValueError, MediaError):
+                    from jjkingcode.web.logging_setup import get_logger
+                    get_logger("api").warning("owned session data-asset cleanup unavailable")
+                try:
+                    from jjkingcode.web.rollback import cleanup_session_checkpoints
+                    cleanup_session_checkpoints(sid)
+                except Exception:
+                    pass
                 if session:
                     session.cleanup()
             elif session:
@@ -1806,14 +2315,14 @@ def remove_chat_session(sid: str, user_id: int) -> bool:
             return deleted
 
 
-def list_folders(user_id: int) -> list[dict]:
+def list_folders(user_id: int = 1, *, project_id: Optional[str] = None) -> list[dict]:
     from jjkingcode.web import db as _db
-    return _db.repo.list_folders(user_id)
+    return _db.repo.list_folders(user_id, project_id=project_id)
 
 
-def create_folder(user_id: int, name: str) -> Optional[dict]:
+def create_folder(user_id: int = 1, name: str = "", *, project_id: Optional[str] = None) -> Optional[dict]:
     from jjkingcode.web import db as _db
-    return _db.repo.create_folder(user_id, name)
+    return _db.repo.create_folder(user_id, name, project_id=project_id)
 
 
 def rename_folder(folder_id: int, user_id: int, name: str) -> bool:
@@ -1913,9 +2422,7 @@ def export_chat_session_markdown(sid: str, user_id: int) -> Optional[str]:
         when = _dt.datetime.fromtimestamp(m.get("created_at", 0)).strftime("%H:%M:%S")
         lines.append(f"## {role.title()} · {when}")
         lines.append("")
-        lines.append(m.get("content", "") or "_(no content)_")
         if m.get("tool_calls"):
-            lines.append("")
             lines.append("<details><summary>Tool calls</summary>")
             lines.append("")
             for tc in m["tool_calls"]:
@@ -1929,7 +2436,14 @@ def export_chat_session_markdown(sid: str, user_id: int) -> Optional[str]:
                     lines.append("  ```")
             lines.append("")
             lines.append("</details>")
-        lines.append("")
+            lines.append("")
+        content = m.get("content", "")
+        if content:
+            lines.append(content)
+            lines.append("")
+        elif not m.get("tool_calls"):
+            lines.append("_(no content)_")
+            lines.append("")
     return "\n".join(lines)
 
 
@@ -1939,12 +2453,6 @@ def get_available_models(user_id: int | None = None) -> list[dict]:
         from jjkingcode.core.providers import PROVIDERS
     except ImportError:
         return []
-    disk_cfg = {}
-    try:
-        from jjkingcode.common.config import load_config
-        disk_cfg = load_config()
-    except Exception:
-        pass
     user_creds = {}
     if user_id is not None:
         from jjkingcode.web import db as _db
@@ -1954,6 +2462,7 @@ def get_available_models(user_id: int | None = None) -> list[dict]:
             raise MediaError('无法读取供应商凭据配置状态', code='credential_store_unavailable', status=503) from None
     result = []
     for name, info in PROVIDERS.items():
+        configured = bool(user_creds.get(name, ""))
         result.append({
             "provider": name,
             "models": list(info.get("models", [])),
@@ -1962,12 +2471,8 @@ def get_available_models(user_id: int | None = None) -> list[dict]:
             "capabilities_verified": False,
             "context_limit_source": "conservative_default" if name in ('requesty', 'runcrate') else "bundled_estimate",
             "needs_api_key": info.get("api_key_env") is not None,
-            "has_api_key": bool(
-                user_creds.get(name, "") or
-                os.environ.get(info.get("api_key_env") or "", "") or
-                disk_cfg.get(f"{name}_api_key", "") or
-                info.get("api_key", "")
-            ),
+            "has_api_key": configured,
+            "configured_in_app": configured,
         })
     return result
 

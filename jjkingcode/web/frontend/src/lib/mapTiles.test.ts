@@ -17,10 +17,10 @@ beforeEach(() => { layers.length = 0; stop = undefined; });
 afterEach(() => { stop?.(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('bounded same-origin map tile queue', () => {
-  it('limits combined base/annotation requests to two and aborts on removal', async () => {
+  it('limits combined base/annotation requests to configured cap and aborts on removal', async () => {
     const signals: AbortSignal[] = [];
     vi.mocked(fetch).mockImplementation((_url, options) => { signals.push(options!.signal as AbortSignal); return new Promise(() => {}); });
-    stop = attachBasemap({} as LeafletMap, 's', selection(), vi.fn());
+    stop = attachBasemap({} as LeafletMap, 's', selection(), vi.fn(), { maxConcurrent: 2 });
     for (let index = 0; index < 8; index++) layers[index % layers.length].createTile(coords(index % 4), vi.fn());
     await Promise.resolve();
     expect(vi.mocked(fetch)).toHaveBeenCalledTimes(2);
@@ -31,7 +31,7 @@ describe('bounded same-origin map tile queue', () => {
   });
   it('pauses the full queue on a failed tile, reports once, and never swaps sources', async () => {
     vi.mocked(fetch).mockImplementation(async () => new Response(JSON.stringify({ error: '授权已过期' }), { status: 403, headers: { 'Content-Type': 'application/json' } }));
-    const error = vi.fn(); stop = attachBasemap({} as LeafletMap, 's', selection(), error);
+    const error = vi.fn(); stop = attachBasemap({} as LeafletMap, 's', selection(), error, { maxConcurrent: 2 });
     for (let index = 0; index < 8; index++) layers[0].createTile(coords(index % 4), vi.fn());
     for (let index = 0; index < 12; index++) await Promise.resolve();
     expect(error).toHaveBeenCalledTimes(1); expect(error).toHaveBeenCalledWith('授权已过期');

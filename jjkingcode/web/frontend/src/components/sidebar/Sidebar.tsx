@@ -1,29 +1,31 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  Plus, FolderPlus, MoreHorizontal, Search, LogOut, Settings, Sparkles, Activity, Files,
-  Package, Sprout, MapPin, PanelLeft, ChevronDown, ChevronRight, Folder, X,
-  Moon, Sun, RefreshCw
+  Plus, FolderPlus, FolderOpen, FolderCode, FolderInput, Download, MoreHorizontal, Search, Settings, Sparkles, Activity, Files,
+  Sprout, MapPin, PanelLeft, ChevronDown, ChevronRight, ChevronsUpDown, Check, Folder, ListChecks, X,
+  Moon, Sun, RefreshCw, ArrowLeft, Pencil, Trash2
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useSessionStore } from '@/store/useSessionStore';
+import { useProjectStore } from '@/store/useProjectStore';
 import { useChatStore } from '@/store/useChatStore';
-import { useAuthStore } from '@/store/useAuthStore';
+import { isBusy } from '@/store/chatReducer';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
+import type { DirectoryBrowseResult } from '@/types/project';
 import type { Capabilities, WorkbenchTab } from '@/types/workbench';
 import { apiRequest } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Badge } from '@/components/ui/badge';
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from '@/components/ui/dialog';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from '@/components/ui/alert-dialog';
 import { ErrorNotice, downloadBlob, statusNames } from '@/components/Feedback';
 
-type Edit = { kind: 'new-folder' } | { kind: 'folder'; id: number } | { kind: 'session'; id: string };
-type Removal = { kind: 'sessions'; ids: string[] } | { kind: 'folder'; id: number };
+type Edit = { kind: 'new-folder' } | { kind: 'folder'; id: number } | { kind: 'session'; id: string } | { kind: 'project'; id: string };
+type Removal = { kind: 'sessions'; ids: string[] } | { kind: 'folder'; id: number } | { kind: 'project'; id: string };
 
 function formatRelativeTime(timestamp?: number | null): string {
   if (!timestamp) return '';
@@ -39,11 +41,27 @@ function formatRelativeTime(timestamp?: number | null): string {
   return `${Math.floor(diffDay / 30)}mo`;
 }
 
+function RunningDotsSpinner() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      role="status"
+      aria-label="运行中"
+      className="size-3.5 shrink-0 animate-spin [animation-duration:1.3s] text-foreground/75"
+    >
+      <circle cx="5" cy="5" r="2" fill="currentColor" fillOpacity="1" />
+      <circle cx="11" cy="5" r="2" fill="currentColor" fillOpacity="0.25" />
+      <circle cx="11" cy="11" r="2" fill="currentColor" fillOpacity="0.55" />
+      <circle cx="5" cy="11" r="2" fill="currentColor" fillOpacity="0.8" />
+    </svg>
+  );
+}
+
 export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
   const meta = useSessionStore();
+  const projectStore = useProjectStore();
+  const activeProject = projectStore.projects.find((p) => p.id === projectStore.activeProjectId) ?? null;
   const active = useChatStore((state) => state.activeSessionId);
-  const user = useAuthStore((state) => state.user);
-  const uid = useChatStore((state) => state.userId);
   const workbench = useWorkbenchStore();
   const caps = useOwnedQuery<Capabilities>('/api/platform/capabilities' + (active ? `?session_id=${encodeURIComponent(active)}` : ''));
   const { connected, ready, runStatus, pendingPermission } = useChatStore(
@@ -58,6 +76,35 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
     })
   );
   const synchronise = useChatStore((state) => state.synchronise);
+  const runningState = useChatStore(
+    useShallow((state) => {
+      const busyIds: string[] = [];
+      const readyIdleIds: string[] = [];
+      for (const [sid, view] of Object.entries(state.sessions)) {
+        if (isBusy(view)) busyIds.push(sid);
+        else if (view.ready) readyIdleIds.push(sid);
+      }
+      const activeView = active ? state.sessions[active] : undefined;
+      const hasLiveProjectOthers = Boolean(activeView?.ready && activeView.state?.project_other_active_sessions !== undefined);
+      const otherIds = (activeView?.state?.project_other_active_sessions ?? []).map((item) => item.session_id);
+      return {
+        busyKey: busyIds.sort().join('\0'),
+        readyIdleKey: readyIdleIds.sort().join('\0'),
+        hasLiveProjectOthers,
+        otherKey: otherIds.sort().join('\0'),
+      };
+    })
+  );
+  const busySet = new Set(runningState.busyKey ? runningState.busyKey.split('\0') : []);
+  const readyIdleSet = new Set(runningState.readyIdleKey ? runningState.readyIdleKey.split('\0') : []);
+  const otherSet = new Set(runningState.otherKey ? runningState.otherKey.split('\0') : []);
+  const isSessionRunning = (item: (typeof meta.sessions)[number]) => {
+    if (busySet.has(item.id)) return true;
+    if (readyIdleSet.has(item.id)) return false;
+    if (otherSet.has(item.id)) return true;
+    if (runningState.hasLiveProjectOthers) return false;
+    return Boolean(item.busy);
+  };
   const [dark, setDark] = useState(() => document.documentElement.classList.contains('dark'));
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
@@ -71,6 +118,36 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
   const [expandedFolders, setExpandedFolders] = useState<Record<number, boolean>>({});
   const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(null);
   const [openMenuFolderId, setOpenMenuFolderId] = useState<number | null>(null);
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [projectPathInput, setProjectPathInput] = useState('');
+  const [projectNameInput, setProjectNameInput] = useState('');
+  const [createIfMissing, setCreateIfMissing] = useState(false);
+  const [browseResult, setBrowseResult] = useState<DirectoryBrowseResult | null>(null);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const [browseLoading, setBrowseLoading] = useState(false);
+
+  const loadBrowse = async (targetPath?: string) => {
+    setBrowseLoading(true);
+    setBrowseError(null);
+    try {
+      const res = await projectStore.browseDirectory(targetPath);
+      setBrowseResult(res);
+      setProjectPathInput(res.path);
+    } catch (cause) {
+      setBrowseError(cause instanceof Error ? cause.message : '无法打开目录。');
+    } finally {
+      setBrowseLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (projectPickerOpen) {
+      setProjectNameInput('');
+      setCreateIfMissing(false);
+      void loadBrowse(activeProject?.root_path);
+    }
+  }, [projectPickerOpen]);
 
   const isExpanded = (id: number) => expandedFolders[id] ?? true;
   const toggleFolder = (id: number) => setExpandedFolders((prev) => ({ ...prev, [id]: !isExpanded(id) }));
@@ -95,12 +172,11 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
     if (id && meta.sessions.some((item) => item.id === id)) void act(() => meta.moveSession(id, target));
   };
   const navigation = [
-    ['skills', Sparkles, '技能中心'],
-    ['runs', Activity, '任务中心'],
-    ['files', Files, '文件工作区'],
-    ['artifacts', Package, '结果工件'],
-    ['map', MapPin, '地图工作区'],
-    ['agri', Sprout, '记农事'],
+    ['files', Files, '文件'],
+    ['runs', Activity, '任务'],
+    ['map', MapPin, '地图'],
+    ['agri', Sprout, '农事'],
+    ['skills', Sparkles, '技能'],
   ] as const;
   const query = meta.searchQuery.trim().toLowerCase();
   const visible = query ? meta.sessions.filter((item) => item.title.toLowerCase().includes(query)) : meta.sessions;
@@ -116,17 +192,19 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
   const renderSessionRow = (item: (typeof meta.sessions)[number], inFolder = false) => {
     const isSelected = selected.includes(item.id);
     const isMenuOpen = openMenuSessionId === item.id;
+    const isRunning = isSessionRunning(item);
     return (
       <div
         key={item.id}
         data-session-id={item.id}
+        data-session-running={isRunning ? 'true' : undefined}
         aria-current={active === item.id ? 'page' : undefined}
-        className={`group relative flex items-center justify-between rounded-lg px-2.5 py-2 text-xs transition-colors cursor-pointer select-none ${
+        className={`group relative flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[13.5px] leading-snug transition-colors cursor-pointer select-none ${
           selectionMode && isSelected
-            ? 'bg-primary/10 text-primary font-medium'
+            ? 'bg-primary/15 text-primary font-medium'
             : (active === item.id || isMenuOpen)
-            ? 'bg-secondary font-medium'
-            : 'hover:bg-muted/60'
+            ? 'bg-secondary/95 font-medium text-foreground shadow-[inset_0_0_0_1px_rgba(31,29,26,0.06)] dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]'
+            : 'text-foreground/85 hover:bg-muted/75 hover:text-foreground'
         }`}
         onClick={() => {
           if (selectionMode) {
@@ -152,9 +230,9 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
             {item.title === 'New chat' ? `未命名对话（${item.id.slice(0, 6)}）` : item.title}
           </span>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <span className={`text-[10px] text-muted-foreground ${isMenuOpen ? 'hidden' : 'group-hover:hidden'}`}>
-            {formatRelativeTime(item.last_active || item.created_at)}
+        <div className="flex shrink-0 items-center gap-1" title={isRunning ? '正在运行' : undefined}>
+          <span className={`flex items-center text-[11px] text-muted-foreground/85 ${!selectionMode && isMenuOpen ? 'hidden' : !selectionMode ? 'group-hover:hidden' : ''}`}>
+            {isRunning ? <RunningDotsSpinner /> : formatRelativeTime(item.last_active || item.created_at)}
           </span>
           {!selectionMode && (
             <div className={`items-center ${isMenuOpen ? 'flex' : 'hidden group-hover:flex'}`} onClick={(e) => e.stopPropagation()}>
@@ -164,25 +242,30 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
                     size="icon-xs"
                     variant={isMenuOpen ? 'secondary' : 'ghost'}
                     className="h-5 w-5"
-                    aria-label={`${item.title}对话操作`}
+                    aria-label={`${item.title} 操作`}
                   >
                     <MoreHorizontal className="size-3" />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" side="bottom" sideOffset={4}>
+                <DropdownMenuContent align="end" side="bottom" sideOffset={4} className="w-40">
                   <DropdownMenuItem onSelect={() => { setName(item.title); setEdit({ kind: 'session', id: item.id }); }}>
-                    重命名对话
+                    <Pencil />
+                    重命名
                   </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => { setMove(item.id); setFolder(item.folder_id === null ? 'none' : String(item.folder_id)); }}>
-                    移动到文件夹
+                    <FolderInput />
+                    移到分组
                   </DropdownMenuItem>
                   <DropdownMenuItem asChild>
                     <a href={`/api/sessions/${encodeURIComponent(item.id)}/export`} download>
+                      <Download />
                       导出 Markdown
                     </a>
                   </DropdownMenuItem>
-                  <DropdownMenuItem onSelect={() => setRemoval({ kind: 'sessions', ids: [item.id] })}>
-                    删除对话
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem variant="destructive" onSelect={() => setRemoval({ kind: 'sessions', ids: [item.id] })}>
+                    <Trash2 />
+                    删除
                   </DropdownMenuItem>
                 </DropdownMenuContent>
               </DropdownMenu>
@@ -193,33 +276,151 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
     );
   };
 
-  return <aside id="sidebar" className="flex h-full min-w-0 flex-col bg-card" aria-label="对话与工作区导航">
-    <div className="flex h-12 shrink-0 items-center justify-between border-b px-3">
-      <div className="flex items-center gap-2 min-w-0">
-        <img src="/static/favicon.png" alt="jjkingcode" className="size-6 shrink-0 object-contain" />
-        <span className="text-base font-semibold tracking-tight truncate">jjkingcode</span>
+  return <aside id="sidebar" className="sidebar-panel flex h-full min-w-0 flex-col" aria-label="侧栏导航">
+    <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/60 px-3.5">
+      <div className="flex items-center gap-2.5 min-w-0">
+        <span className="moon size-9 shrink-0"><img src="/static/favicon.png" alt="jjkingcode" className="size-8 object-contain" /></span>
+        <div className="min-w-0 leading-tight">
+          <div className="font-serif text-[18px] font-bold tracking-wider truncate">jjkingcode</div>
+          <div className="mt-0.5 text-[11px] tracking-[0.16em] text-muted-foreground truncate">智农 AGENT</div>
+        </div>
       </div>
       <Button
         size="icon"
         variant="ghost"
-        className="h-8 w-8 shrink-0"
+        className="h-7 w-7 shrink-0"
         aria-label="收起侧栏"
-        title="收起会话侧栏"
+        title="收起侧栏"
         onClick={() => workbench.setSidebarOpen(false)}
       >
         <PanelLeft className="size-4" />
       </Button>
     </div>
-    <div className="space-y-3 border-b p-3">
-      <div className="flex items-center gap-2"><Button className="new-btn flex-1" disabled={pending} onClick={() => { void act(async () => { await meta.createSession(); onCloseMobile?.(); workbench.setMobileView('chat'); }); }}><Plus />新对话</Button>
-        <Button size="icon" variant="outline" aria-label="新建文件夹" onClick={() => { setName(''); setEdit({ kind: 'new-folder' }); }}><FolderPlus /></Button></div>
+    <div className="shrink-0 border-b border-border/60 px-3 py-2.5">
+      <DropdownMenu open={projectMenuOpen} onOpenChange={setProjectMenuOpen}>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label="切换当前项目"
+            className="h-auto w-full justify-between rounded-lg border border-border/65 bg-[#f8f5ee]/90 px-2.5 py-2 text-left transition-colors hover:border-border hover:bg-[#fbfaf6] dark:bg-muted/50 dark:hover:bg-muted/80"
+          >
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-seal/10 text-seal">
+                <FolderCode className="size-3.5" />
+              </span>
+              <div className="min-w-0">
+                <div className="truncate text-[13px] font-semibold leading-tight text-foreground">
+                  {activeProject?.name ?? '选择项目目录'}
+                </div>
+                <div className="mt-0.5 truncate text-[11px] font-mono text-muted-foreground/80" title={activeProject?.root_path ?? ''}>
+                  {activeProject?.root_path ?? '点击选择本地工作目录'}
+                </div>
+              </div>
+            </div>
+            <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground/70" />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="w-72">
+          <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">项目目录</div>
+          {projectStore.projects.map((proj) => {
+            const isActiveProj = proj.id === projectStore.activeProjectId;
+            return (
+              <div
+                key={proj.id}
+                className="group/proj flex items-center gap-1 rounded-md px-1 transition-colors hover:bg-secondary/80"
+              >
+                <DropdownMenuItem
+                  onSelect={() => projectStore.selectProject(proj.id)}
+                  className="min-w-0 flex-1 bg-transparent! focus:bg-transparent! px-1.5 py-1.5"
+                >
+                  <Check className={`size-3.5 shrink-0 ${isActiveProj ? 'text-seal opacity-100' : 'opacity-0'}`} />
+                  <div className="min-w-0 flex-1">
+                    <div className={`truncate text-[13px] ${isActiveProj ? 'font-semibold text-foreground' : 'text-foreground/90'}`}>
+                      {proj.name}
+                    </div>
+                    <div className="truncate text-[11px] font-mono text-muted-foreground/85">{proj.root_path}</div>
+                  </div>
+                  {proj.active_run_count > 0 && (
+                    <Badge variant="secondary" className="shrink-0 text-[10px]">{proj.active_run_count} 运行中</Badge>
+                  )}
+                </DropdownMenuItem>
+                <div className="flex shrink-0 items-center gap-0.5 pr-0.5 opacity-70 transition-opacity group-hover/proj:opacity-100 focus-within:opacity-100">
+                  <button
+                    type="button"
+                    aria-label={`重命名项目 ${proj.name}`}
+                    title="重命名项目"
+                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setProjectMenuOpen(false);
+                      setName(proj.name);
+                      setEdit({ kind: 'project', id: proj.id });
+                    }}
+                  >
+                    <Pencil className="size-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`移除项目 ${proj.name}`}
+                    title="移除项目"
+                    className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setProjectMenuOpen(false);
+                      setRemoval({ kind: 'project', id: proj.id });
+                    }}
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={() => setProjectPickerOpen(true)}>
+            <FolderOpen className="size-3.5 text-seal" />
+            打开目录…
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>
+    <nav className="grid shrink-0 grid-cols-2 gap-1 border-b border-border/60 p-2.5" aria-label="研究工作区">
+      {navigation.map(([tab, Icon, label]) => {
+        const isCurrent = workbench.isOpen && workbench.activeTab === tab;
+        return (
+          <Button
+            key={tab}
+            variant="ghost"
+            className={`h-9 justify-start gap-2 px-2.5 text-[14px] ${isCurrent ? 'bg-secondary font-medium text-foreground' : 'text-foreground/80 hover:text-foreground'}`}
+            data-platform-open={tab}
+            data-agri-open={tab === 'agri' ? 'records' : undefined}
+            onClick={() => {
+              onCloseMobile?.();
+              workbench.setActiveTab(tab);
+            }}
+          >
+            <Icon className={`size-4 shrink-0 ${isCurrent ? 'text-seal' : 'text-muted-foreground'}`} />
+            <span className="truncate">{label}</span>
+          </Button>
+        );
+      })}
+    </nav>
+    <div className="shrink-0 space-y-2 px-3 pt-3 pb-1.5">
+      <Button
+        className="new-btn seal-btn h-9 w-full rounded-lg text-[13px] font-medium tracking-wider"
+        disabled={pending}
+        onClick={() => { void act(async () => { await meta.createSession(); onCloseMobile?.(); workbench.setMobileView('chat'); }); }}
+      >
+        <Plus className="size-4" />新对话
+      </Button>
       <form
         role="search"
         onSubmit={(event) => event.preventDefault()}
         className="relative flex items-center"
         autoComplete="off"
       >
-        <Search className="pointer-events-none absolute left-2.5 size-4 text-muted-foreground" />
+        <Search className="pointer-events-none absolute left-2.5 size-3.5 text-muted-foreground" />
         <Input
           id="sess-search-input"
           type="search"
@@ -231,16 +432,16 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
           data-form-type="other"
           data-lpignore="true"
           data-1p-ignore="true"
-          aria-label="搜索历史对话"
-          placeholder="搜索历史对话"
-          className="pl-8 pr-8"
+          aria-label="搜索对话"
+          placeholder="搜索对话"
+          className="h-8 rounded-lg border-border/75 bg-[#f8f5ee]/85 pl-8 pr-8 text-[13px] focus-visible:border-foreground/40 dark:bg-muted/55"
           value={meta.searchQuery}
           onChange={(event) => meta.setSearchQuery(event.target.value)}
         />
         {meta.searchQuery && (
           <button
             type="button"
-            aria-label="清空搜索条件"
+            aria-label="清空搜索"
             title="清空搜索"
             onClick={() => meta.setSearchQuery('')}
             className="absolute right-2.5 p-0.5 text-muted-foreground hover:text-foreground cursor-pointer rounded transition-colors"
@@ -250,41 +451,65 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         )}
       </form>
     </div>
-    <nav className="grid shrink-0 grid-cols-2 gap-1 border-b p-2" aria-label="研究工作区">
-      {navigation.map(([tab, Icon, label]) => (
-        <Button
-          key={tab}
-          variant="ghost"
-          className="justify-start px-2 text-xs"
-          data-platform-open={tab}
-          data-agri-open={tab === 'agri' ? 'records' : undefined}
-          onClick={() => {
-            onCloseMobile?.();
-            workbench.setActiveTab(tab);
-          }}
-        >
-          <Icon className="size-3.5" />
-          {label}
-        </Button>
-      ))}
-    </nav>
-    <div className="flex items-center justify-between border-b px-3 py-2 text-xs">
+    <div className="flex shrink-0 items-center justify-between gap-1 px-3.5 pt-2 pb-1">
       <div className="flex items-center gap-1.5 font-medium text-foreground">
-        <span>全部会话</span>
-        <span className="text-[11px] text-muted-foreground">({meta.sessions.length})</span>
+        <span className="font-serif text-[14px] font-semibold tracking-wider text-foreground">全部对话</span>
+        <span className="text-xs text-muted-foreground">({meta.sessions.length})</span>
       </div>
-      <Button
-        size="sm"
-        variant={selectionMode ? 'secondary' : 'ghost'}
-        className="h-7 px-2 text-xs"
-        onClick={() => {
-          setSelectionMode(!selectionMode);
-          setSelected([]);
-        }}
-      >
-        {selectionMode ? '结束选择' : '选择对话'}
-      </Button>
+      <div className="flex shrink-0 items-center gap-0.5">
+        {!selectionMode ? (
+          <>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              className="h-7 w-7 text-muted-foreground hover:text-foreground"
+              aria-label="新建分组"
+              title="新建对话分组"
+              onClick={() => { setName(''); setEdit({ kind: 'new-folder' }); }}
+            >
+              <FolderPlus className="size-4" />
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              className="h-7 w-7 text-muted-foreground hover:text-foreground"
+              aria-label="批量管理"
+              title="批量管理对话"
+              onClick={() => { setSelectionMode(true); setSelected([]); }}
+            >
+              <ListChecks className="size-4" />
+            </Button>
+          </>
+        ) : (
+          <Button
+            size="xs"
+            variant="secondary"
+            className="h-6 px-2 text-xs"
+            onClick={() => { setSelectionMode(false); setSelected([]); }}
+          >
+            完成
+          </Button>
+        )}
+      </div>
     </div>
+    {selectionMode && (
+      <div className="mx-2.5 mb-1 flex shrink-0 flex-wrap items-center justify-between gap-1.5 rounded-lg border border-border/60 bg-secondary/60 px-2.5 py-1.5 text-xs">
+        <div className="flex items-center gap-1.5">
+          <Button size="xs" variant="outline" disabled={!visible.length} onClick={toggleSelectAll}>
+            {allSelected ? '全不选' : '全选'}
+          </Button>
+          <span className="text-muted-foreground">已选 {selected.length}</span>
+        </div>
+        <div className="flex items-center gap-1">
+          <Button size="xs" variant="outline" disabled={!selected.length || pending} onClick={() => { void act(exportSelected); }}>
+            导出
+          </Button>
+          <Button size="xs" variant="destructive" disabled={!selected.length || pending} onClick={() => setRemoval({ kind: 'sessions', ids: selected })}>
+            删除
+          </Button>
+        </div>
+      </div>
+    )}
     {(meta.error || error) && <div className="p-2"><ErrorNotice message={error ?? meta.error} /></div>}
     <div
       id="session-list"
@@ -299,10 +524,10 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         <div className="p-4 text-center text-xs text-muted-foreground space-y-2">
           <p>
             {meta.loading
-              ? '正在读取…'
+              ? '加载中…'
               : query
-              ? `未找到包含“${meta.searchQuery}”的会话`
-              : '暂无匹配会话'}
+              ? `未找到“${meta.searchQuery}”相关对话`
+              : '暂无对话'}
           </p>
           {query && (
             <Button
@@ -311,7 +536,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
               className="h-7 text-xs"
               onClick={() => meta.setSearchQuery('')}
             >
-              清除搜索条件
+              清除搜索
             </Button>
           )}
         </div>
@@ -327,7 +552,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
             return (
                     <div key={f.id} className="space-y-0.5">
                       <div
-                        className="group flex items-center justify-between rounded-md px-2 py-1.5 text-xs text-muted-foreground hover:bg-muted/60 transition-colors select-none cursor-pointer"
+                        className="group flex items-center justify-between rounded-md px-2.5 py-2 text-[14px] text-muted-foreground hover:bg-muted/70 transition-colors select-none cursor-pointer"
                         onClick={() => toggleFolder(f.id)}
                         onDragOver={(e) => {
                           e.preventDefault();
@@ -339,15 +564,15 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
                           drop(e, f.id);
                         }}
                       >
-                        <div className="flex min-w-0 items-center gap-1.5">
+                        <div className="flex min-w-0 items-center gap-2">
                           {expanded ? (
-                            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground" />
+                            <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
                           ) : (
-                            <ChevronRight className="size-3.5 shrink-0 text-muted-foreground" />
+                            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
                           )}
-                          <Folder className="size-3.5 shrink-0 text-amber-500 fill-amber-500/20" />
-                          <span className="truncate max-w-[130px] font-medium text-foreground">{f.name}</span>
-                          <span className="text-[10px] text-muted-foreground">({folderSessions.length})</span>
+                          <Folder className="size-4 shrink-0 text-muted-foreground fill-muted-foreground/20" />
+                          <span className="truncate max-w-[140px] font-medium text-foreground">{f.name}</span>
+                          <span className="text-xs text-muted-foreground">({folderSessions.length})</span>
                         </div>
                         <div
                           className={`flex items-center gap-0.5 transition-opacity ${
@@ -378,17 +603,20 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
                                 size="icon-xs"
                                 variant={isFolderMenuOpen ? 'secondary' : 'ghost'}
                                 className="h-5 w-5"
-                                aria-label={`${f.name}文件夹操作`}
+                                aria-label={`${f.name} 操作`}
                               >
                                 <MoreHorizontal className="size-3" />
                               </Button>
                             </DropdownMenuTrigger>
-                            <DropdownMenuContent align="end" side="bottom" sideOffset={4}>
+                            <DropdownMenuContent align="end" side="bottom" sideOffset={4} className="w-40">
                               <DropdownMenuItem onSelect={() => { setName(f.name); setEdit({ kind: 'folder', id: f.id }); }}>
-                                重命名文件夹
+                                <Pencil />
+                                重命名
                               </DropdownMenuItem>
-                              <DropdownMenuItem onSelect={() => setRemoval({ kind: 'folder', id: f.id })}>
-                                删除文件夹
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem variant="destructive" onSelect={() => setRemoval({ kind: 'folder', id: f.id })}>
+                                <Trash2 />
+                                删除分组
                               </DropdownMenuItem>
                             </DropdownMenuContent>
                           </DropdownMenu>
@@ -397,7 +625,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
                 {expanded && (
                   <div className="ml-3 pl-2 border-l border-border/40 space-y-0.5 my-0.5">
                     {folderSessions.length === 0 ? (
-                      <div className="px-2 py-1 text-[11px] text-muted-foreground/60 italic">空文件夹（可拖入会话）</div>
+                      <div className="px-2 py-1 text-xs text-muted-foreground/60 italic">空分组（可拖入对话）</div>
                     ) : (
                       folderSessions.map((session) => renderSessionRow(session, true))
                     )}
@@ -410,60 +638,127 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         </>
       )}
     </div>
-    {selectionMode && <div className="flex flex-wrap items-center gap-2 border-t p-2 text-xs">
-      <Button size="sm" variant="outline" disabled={!visible.length} onClick={toggleSelectAll}>{allSelected ? '全不选' : '全选'}</Button>
-      <span>已选 {selected.length}</span>
-      <Button size="sm" variant="outline" disabled={!selected.length || pending} onClick={() => { void act(exportSelected); }}>批量导出</Button>
-      <Button size="sm" variant="destructive" disabled={!selected.length || pending} onClick={() => setRemoval({ kind: 'sessions', ids: selected })}>批量删除</Button>
-    </div>}
-    <footer className="flex shrink-0 items-center justify-between gap-1.5 border-t px-2.5 py-2 text-xs text-muted-foreground">
+    <footer className="flex shrink-0 items-center justify-between gap-1.5 border-t border-border/60 px-3 py-2 text-xs text-muted-foreground">
       <div className="flex items-center gap-1.5 min-w-0">
-        <span className="truncate max-w-[70px] text-xs font-medium text-foreground/80" title={user?.username ?? `用户 ${uid}`}>
-          {user?.username ?? `用户 ${uid}`}
-        </span>
-        <Badge variant="outline" className="gap-1 px-1.5 py-0 text-[10px] font-normal shrink-0">
-          <span className={`size-1.5 rounded-full ${connected && ready ? 'bg-emerald-600' : 'bg-amber-600'}`} />
+        <Badge variant="outline" className="gap-1.5 bg-[#f8f5ee]/70 px-2 py-0.5 text-[11px] font-normal shrink-0 dark:bg-muted/50">
+          <span className={`size-2 rounded-full ${connected && ready ? 'bg-emerald-500' : 'bg-amber-500'}`} />
           {active ? (connected && ready ? statusNames[runStatus] ?? runStatus : '同步中') : '就绪'}
         </Badge>
         {pendingPermission && (
-          <Button size="xs" variant="destructive" className="h-5 px-1 text-[10px]" onClick={() => { onCloseMobile?.(); workbench.setMobileView('chat'); }}>
+          <Button size="xs" variant="destructive" className="h-6 px-1.5 text-xs" onClick={() => { onCloseMobile?.(); workbench.setMobileView('chat'); }}>
             待确认
           </Button>
         )}
       </div>
       <div className="flex items-center gap-0.5 shrink-0">
         {active && (
-          <Button variant="ghost" size="icon-xs" className="h-7 w-7" aria-label="同步会话状态" title="同步会话状态" onClick={() => { void synchronise(); }}>
+          <Button variant="ghost" size="icon-sm" className="h-7 w-7" aria-label="刷新状态" title="刷新状态" onClick={() => { void synchronise(); }}>
             <RefreshCw className="size-3.5" />
           </Button>
         )}
-        <Button variant="ghost" size="icon-xs" className="h-7 w-7" aria-label={dark ? '切换浅色主题' : '切换深色主题'} title={dark ? '切换浅色主题' : '切换深色主题'} onClick={() => {
+        <Button variant="ghost" size="icon-sm" className="h-7 w-7" aria-label={dark ? '切换浅色主题' : '切换深色主题'} title={dark ? '切换浅色主题' : '切换深色主题'} onClick={() => {
           const next = !dark; setDark(next); document.documentElement.classList.toggle('dark', next);
           try { localStorage.setItem('cc.theme', next ? 'dark' : 'light'); } catch { }
         }}>
           {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
         </Button>
-        <Button variant="ghost" size="icon-xs" className="h-7 w-7" aria-label="连接设置" title="连接设置" onClick={() => workbench.setSettingsOpen(true)}>
+        <Button variant="ghost" size="icon-sm" className="h-7 w-7" aria-label="设置" title="设置" onClick={() => workbench.setSettingsOpen(true)}>
           <Settings className="size-3.5" />
-        </Button>
-        <Button variant="ghost" size="icon-xs" className="h-7 w-7" aria-label="退出登录" title="退出登录" onClick={() => { void act(() => useAuthStore.getState().logout()); }}>
-          <LogOut className="size-3.5" />
         </Button>
       </div>
     </footer>
-    <Dialog open={edit !== null} onOpenChange={(open) => { if (!open) setEdit(null); }}><DialogContent><DialogHeader><DialogTitle>{edit?.kind === 'new-folder' ? '新建文件夹' : '重命名'}</DialogTitle></DialogHeader>
+    <Dialog open={projectPickerOpen} onOpenChange={setProjectPickerOpen}>
+      <DialogContent className="max-w-lg overflow-hidden">
+        <DialogHeader>
+          <DialogTitle>打开项目目录</DialogTitle>
+          <DialogDescription>选择或输入本地文件夹，对话可直接读写其中的文件。</DialogDescription>
+        </DialogHeader>
+        <form className="min-w-0 space-y-3" onSubmit={(event) => {
+          event.preventDefault();
+          if (!projectPathInput.trim()) return;
+          void act(async () => {
+            await projectStore.addProject(projectPathInput, projectNameInput, createIfMissing);
+            setProjectPickerOpen(false);
+          });
+        }}>
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium">目录路径</label>
+            <Input
+              aria-label="项目目录路径"
+              value={projectPathInput}
+              onChange={(e) => setProjectPathInput(e.target.value)}
+              placeholder="/path/to/project"
+              className="w-full font-mono text-xs"
+            />
+          </div>
+          {browseError && <ErrorNotice message={browseError} />}
+          {browseResult && (
+            <div className="min-w-0 space-y-1.5 rounded-lg border border-border/80 bg-card/60 p-2.5">
+              <div className="flex min-w-0 items-center justify-between gap-2 text-xs">
+                <span className="min-w-0 flex-1 truncate font-mono text-muted-foreground" title={browseResult.path}>
+                  {browseResult.path}
+                </span>
+                {browseLoading && <span className="shrink-0 text-[11px] text-muted-foreground">读取中…</span>}
+                {browseResult.parent && (
+                  <Button type="button" size="xs" variant="ghost" className="shrink-0" onClick={() => void loadBrowse(browseResult.parent!)}>
+                    <ArrowLeft className="mr-1 size-3" />
+                    上一级
+                  </Button>
+                )}
+              </div>
+              <div className="max-h-44 space-y-0.5 overflow-auto">
+                {browseResult.entries.map((entry) => (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    className="flex min-w-0 w-full items-center gap-2 rounded px-2 py-1 text-left text-xs hover:bg-muted/70"
+                    onClick={() => void loadBrowse(entry.path)}
+                  >
+                    <Folder className="size-3.5 shrink-0 text-amber-600" />
+                    <span className="truncate">{entry.name}</span>
+                  </button>
+                ))}
+                {browseResult.entries.length === 0 && (
+                  <div className="py-2 text-center text-xs text-muted-foreground">暂无子目录</div>
+                )}
+              </div>
+            </div>
+          )}
+          <div className="space-y-1.5">
+            <label className="text-xs font-medium">显示名称（选填）</label>
+            <Input
+              aria-label="项目显示名称"
+              value={projectNameInput}
+              onChange={(e) => setProjectNameInput(e.target.value)}
+              placeholder="默认使用文件夹名"
+              maxLength={120}
+            />
+          </div>
+          <label className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Checkbox checked={createIfMissing} onCheckedChange={(v) => setCreateIfMissing(v === true)} />
+            <span>目录不存在时自动创建</span>
+          </label>
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={() => setProjectPickerOpen(false)}>取消</Button>
+            <Button type="submit" disabled={pending || !projectPathInput.trim()}>打开项目</Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+    <Dialog open={edit !== null} onOpenChange={(open) => { if (!open) setEdit(null); }}><DialogContent><DialogHeader><DialogTitle>{edit?.kind === 'new-folder' ? '新建对话分组' : '重命名'}</DialogTitle></DialogHeader>
       <form className="space-y-4" onSubmit={(event) => { event.preventDefault(); void act(async () => {
         if (!edit || !name.trim()) return;
         if (edit.kind === 'new-folder') await meta.createFolder(name.trim());
         else if (edit.kind === 'folder') await meta.renameFolder(edit.id, name.trim());
+        else if (edit.kind === 'project') await projectStore.renameProject(edit.id, name.trim());
         else await meta.renameSession(edit.id, name.trim());
         setEdit(null);
-      }); }}><Input aria-label="名称" value={name} maxLength={edit?.kind === 'session' ? 200 : 120} onChange={(event) => setName(event.target.value)} autoFocus /><DialogFooter><Button type="submit" disabled={pending || !name.trim()}>保存名称</Button></DialogFooter></form>
+      }); }}><Input aria-label="名称" value={name} maxLength={edit?.kind === 'session' ? 200 : 120} onChange={(event) => setName(event.target.value)} autoFocus /><DialogFooter><Button type="submit" disabled={pending || !name.trim()}>保存</Button></DialogFooter></form>
     </DialogContent></Dialog>
-    <Dialog open={move !== null} onOpenChange={(open) => { if (!open) setMove(null); }}><DialogContent><DialogHeader><DialogTitle>移动会话</DialogTitle></DialogHeader>
-      <Select value={folder} onValueChange={setFolder}><SelectTrigger aria-label="目标文件夹"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="none">未分组</SelectItem>{meta.folders.map((item) => <SelectItem key={item.id} value={String(item.id)}>{item.name}</SelectItem>)}</SelectContent></Select>
+    <Dialog open={move !== null} onOpenChange={(open) => { if (!open) setMove(null); }}><DialogContent><DialogHeader><DialogTitle>移动对话</DialogTitle></DialogHeader>
+      <Select value={folder} onValueChange={setFolder}><SelectTrigger aria-label="目标分组"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="none">未分组</SelectItem>{meta.folders.map((item) => <SelectItem key={item.id} value={String(item.id)}>{item.name}</SelectItem>)}</SelectContent></Select>
       <DialogFooter><Button disabled={pending} onClick={() => { void act(async () => { if (move) await meta.moveSession(move, folder === 'none' ? null : Number(folder)); setMove(null); }); }}>移动</Button></DialogFooter>
     </DialogContent></Dialog>
-    <AlertDialog open={removal !== null} onOpenChange={(open) => { if (!open) setRemoval(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>确认删除？</AlertDialogTitle><AlertDialogDescription>{removal?.kind === 'folder' ? '删除分类不会删除其中的会话。' : '将删除所选对话历史及关联任务索引；忙碌会话会被服务端拒绝。已正式保存的农事记录不因此删除。'}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>取消</AlertDialogCancel><AlertDialogAction onClick={() => { const target = removal; setRemoval(null); if (target) void act(async () => { if (target.kind === 'folder') await meta.deleteFolder(target.id); else { await meta.batchDelete(target.ids); setSelected([]); } }); }}>确认删除</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
+    <AlertDialog open={removal !== null} onOpenChange={(open) => { if (!open) setRemoval(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{removal?.kind === 'project' ? '移除项目？' : '确认删除？'}</AlertDialogTitle><AlertDialogDescription>{removal?.kind === 'project' ? '仅从列表移除，不会删除磁盘上的文件，随时可重新打开。' : removal?.kind === 'folder' ? '删除分组不会删除其中的对话。' : '将删除所选对话与过程记录；正在运行中的对话无法删除。已保存的农事记录不受影响。'}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>取消</AlertDialogCancel><AlertDialogAction onClick={() => { const target = removal; setRemoval(null); if (target) void act(async () => { if (target.kind === 'folder') await meta.deleteFolder(target.id); else if (target.kind === 'project') await projectStore.removeProject(target.id); else { await meta.batchDelete(target.ids); setSelected([]); } }); }}>{removal?.kind === 'project' ? '移除' : '删除'}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
   </aside>;
 }

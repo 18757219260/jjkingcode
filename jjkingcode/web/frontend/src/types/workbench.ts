@@ -1,6 +1,8 @@
 import type { JsonValue, RunStatusData, PublishedArtifact } from '@/generated/protocol';
 
-export type WorkbenchTab = 'skills' | 'runs' | 'files' | 'artifacts' | 'agri' | 'map' | 'trajectory';
+export type WorkbenchTab = 'files' | 'runs' | 'map' | 'agri' | 'skills';
+export type FilesSection = 'project' | 'output' | 'input';
+export type RunsViewMode = 'list' | 'timeline';
 export type MobileView = 'sessions' | 'chat' | 'workbench';
 export interface SkillItem {
   name: string; description: string; source: string; context: string;

@@ -1,6 +1,7 @@
 """受限本地 PDF/XLSX 字节解析，供 Web 附件和文件工具复用。"""
 from __future__ import annotations
 
+from collections import defaultdict
 import base64
 import datetime as dt
 import importlib.util
@@ -23,6 +24,9 @@ MAX_SHEETS = 10
 MAX_ROWS = 10_000
 MAX_COLUMNS = 100
 MAX_CELLS = 100_000
+MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
+MAX_REVIEW_CELLS = 128
+MAX_CELL_LITERAL = 512
 PARSER_TIMEOUT = 20
 _parser_slots = threading.BoundedSemaphore(2)
 
@@ -187,19 +191,109 @@ def preview_document(filename: str, data: bytes, *, page: int = 1, sheet: str | 
     return _document_process(filename, data, mode="preview", page=page, sheet=sheet)
 
 
-def _document_process(filename: str, data: bytes, *, mode: str, page=1, sheet=None) -> dict:
+def _review_cell(address, cell):
+    from openpyxl.cell.cell import MergedCell
+
+    value = cell.value
+    editable = not isinstance(cell, MergedCell) and cell.data_type not in {'f', 'e'} and (
+        value is None or isinstance(value, (str, bool, int, float)))
+    if isinstance(value, (dt.date, dt.datetime, dt.time)):
+        value = value.isoformat()
+    elif cell.data_type == 'f':
+        value = '[公式未计算] ' + str(value)
+    elif value is not None and not isinstance(value, (str, bool, int, float)):
+        value = '[不支持的单元格类型]'
+    if isinstance(value, str) and len(value) > MAX_CELL_LITERAL:
+        value, editable = value[:MAX_CELL_LITERAL] + '…', False
+    return {**address, 'value': value, 'editable': editable}
+
+
+def _review_xlsx(data: bytes, cells: list[dict], *, change: dict | None = None) -> dict:
+    """Read addressed cells or rewrite one literal in a copy of a plain workbook."""
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import coordinate_to_tuple
+    _check_zip(data)
+    workbook = load_workbook(io.BytesIO(data), read_only=change is None, data_only=False, keep_links=False)
+    try:
+        if len(workbook.worksheets) > MAX_SHEETS:
+            raise MediaError("工作簿超出审阅范围", code="document_too_large", status=413)
+        if change is not None:
+            # openpyxl clears formula caches when rewriting a workbook. Refuse
+            # rather than changing other inputs that a script may depend on.
+            total = 0
+            for sheet in workbook.worksheets:
+                total += (sheet.max_row or 0) * (sheet.max_column or 0)
+                if sheet.max_row > MAX_ROWS or sheet.max_column > MAX_COLUMNS or total > MAX_CELLS:
+                    raise MediaError("工作簿超出审阅范围", code="document_too_large", status=413)
+                if any(item.data_type == 'f' for row in sheet.iter_rows() for item in row):
+                    raise MediaError("含公式的工作簿不能在线纠错；请提供纯数值或文本副本", code="review_formula_workbook", status=409)
+        sheets = set(workbook.sheetnames)
+        targets = defaultdict(dict)
+        for index, address in enumerate(cells):
+            name, location = address['sheet'], address['cell']
+            if name not in sheets:
+                raise MediaError("引用的工作表不存在", code="review_invalid_cell", status=409)
+            sheet = workbook[name]
+            row, col = coordinate_to_tuple(location)
+            if row > min(sheet.max_row or 0, MAX_ROWS) or col > min(sheet.max_column or 0, MAX_COLUMNS):
+                raise MediaError("引用单元格不在工作表数据范围内", code="review_invalid_cell", status=409)
+            targets[name].setdefault(row, {}).setdefault(col, []).append(index)
+        if change is None:
+            # A ReadOnlyWorksheet.cell() call would reparse the sheet XML for
+            # every requested coordinate. Read the covered range once per sheet.
+            result = [None] * len(cells)
+            for name, rows in targets.items():
+                first, last = min(rows), max(rows)
+                columns = {col for row in rows.values() for col in row}
+                left, right = min(columns), max(columns)
+                values = workbook[name].iter_rows(min_row=first, max_row=last, min_col=left, max_col=right)
+                for row, row_cells in enumerate(values, first):
+                    for col, positions in rows.get(row, {}).items():
+                        for index in positions:
+                            result[index] = _review_cell(cells[index], row_cells[col - left])
+            from openpyxl.cell.read_only import EMPTY_CELL
+
+            return {'cells': [value if value is not None else _review_cell(cells[index], EMPTY_CELL)
+                              for index, value in enumerate(result)]}
+        row, col = coordinate_to_tuple(cells[0]['cell'])
+        cell = workbook[cells[0]['sheet']].cell(row, col)
+        original = _review_cell(cells[0], cell)
+        if not original['editable']:
+            raise MediaError("此单元格不是可编辑的字面值", code="review_invalid_cell", status=409)
+        cell.value = change['value']
+        if isinstance(cell.value, str):
+            cell.data_type = 's'  # Never turn user text into an Excel formula or error.
+        output = io.BytesIO()
+        workbook.save(output)
+        if output.tell() > MAX_DOCUMENT_BYTES:
+            raise MediaError("修改后的工作簿超过8MB", code="document_too_large", status=413)
+        return {'cells': [original], 'data': base64.b64encode(output.getvalue()).decode('ascii')}
+    finally:
+        workbook.close()
+
+
+def workbook_review(data: bytes, cells: list[dict], *, change: dict | None = None) -> dict:
+    if not 1 <= len(cells) <= MAX_REVIEW_CELLS or change is not None and len(cells) != 1:
+        raise ValueError('Invalid workbook review address count')
+    result = _document_process('review.xlsx', data, mode='review', options={'cells': cells, 'change': change})
+    if change is not None:
+        result['data'] = base64.b64decode(result['data'], validate=True)
+    return result
+
+
+def _document_process(filename: str, data: bytes, *, mode: str, page=1, sheet=None, options=None) -> dict:
     suffix = Path(filename).suffix.lower()
     if suffix not in {".pdf", ".xlsx"}:
         raise MediaError("该附件不是PDF或XLSX", code="unsupported_document", status=415)
     if not available(suffix):
         raise MediaError("本地文档解析依赖尚未安装", code="document_not_ready", status=503)
-    if not data or len(data) > 8 * 1024 * 1024:
+    if not data or len(data) > MAX_DOCUMENT_BYTES:
         raise MediaError("文档内容为空或超过8MB", code="document_too_large", status=413)
     if not _parser_slots.acquire(blocking=False):
         raise MediaError("本地文档解析正在处理其他文件，请稍后重试", code="document_busy", status=503)
     try:
         payload = json.dumps({"suffix": suffix, "data": base64.b64encode(data).decode("ascii"),
-                              "mode": mode, "page": page, "sheet": sheet})
+                              "mode": mode, "page": page, "sheet": sheet, "options": options}, allow_nan=False)
         environment = {"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8",
                        "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
                        "JJKINGCODE_DISABLE_PLUGINS": "1", "PYTHON_DOTENV_DISABLED": "1",
@@ -211,7 +305,8 @@ def _document_process(filename: str, data: bytes, *, mode: str, page=1, sheet=No
             raise MediaError("本地文档解析超时，请拆分文件", code="document_timeout") from exc
     finally:
         _parser_slots.release()
-    if process.returncode or len(process.stdout) > 1024 * 1024:
+    output_limit = 12 * 1024 * 1024 if mode == 'review' and options['change'] is not None else 1024 * 1024
+    if process.returncode or len(process.stdout) > output_limit:
         raise MediaError("文档无效或解析资源超限", code="invalid_document")
     try:
         result = json.loads(process.stdout)
@@ -226,13 +321,18 @@ def _document_process(filename: str, data: bytes, *, mode: str, page=1, sheet=No
 
 def _worker() -> None:
     try:
-        import resource
-        resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
-        resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
+        except (ImportError, AttributeError, OSError, ValueError):
+            pass
         request = json.loads(sys.stdin.buffer.read(12 * 1024 * 1024 + 1))
         data = base64.b64decode(request["data"], validate=True)
         if request.get("mode") == "preview":
             result = _preview_pdf(data, request["page"]) if request["suffix"] == ".pdf" else _preview_xlsx(data, request.get("sheet"))
+        elif request.get("mode") == "review":
+            result = _review_xlsx(data, **request['options'])
         else:
             result = _pdf(data) if request["suffix"] == ".pdf" else _xlsx(data)
     except MediaError as exc:

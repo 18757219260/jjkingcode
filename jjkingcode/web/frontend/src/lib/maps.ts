@@ -1,16 +1,15 @@
-import Ajv2020 from 'ajv/dist/2020';
 import type { Feature, FeatureCollection, GeoJsonObject, Geometry } from 'geojson';
 import type { FileReference, MapPacketInfo, MapPacketRequest, MapPacketResponse, MapSnapshot } from '@/generated/protocol';
 import type { MapDraft } from '@/types/map';
 import responseSchema from '@/generated/map-packet.schema.json';
 import requestSchema from '@/generated/map-create.schema.json';
+import { compileLazy } from './ajv';
 import { drawingProperties } from './mapDrawing';
 
-const ajv = new Ajv2020({ strict: true });
-const validateResponse = ajv.compile<MapPacketResponse>(responseSchema);
-const validateRequest = ajv.compile<MapPacketRequest>(requestSchema);
+const validateResponse = compileLazy<MapPacketResponse>(responseSchema);
+const validateRequest = compileLazy<MapPacketRequest>(requestSchema);
 export function parseMapResponse(value: unknown): MapPacketResponse {
-  if (!validateResponse(value)) throw new Error('地图响应不符合当前协议，请刷新后重试。');
+  if (!validateResponse(value)) throw new Error('地图加载失败，请刷新重试。');
   return value;
 }
 export function parseMapInfo(value: unknown): MapPacketInfo {
@@ -20,7 +19,7 @@ export function parseMapInfo(value: unknown): MapPacketInfo {
 }
 export function parseMapCapabilities(value: unknown) {
   const result = parseMapResponse(value);
-  if (!('dependencies' in result)) throw new Error('地图能力响应不符合协议。');
+  if (!('dependencies' in result)) throw new Error('地图设置加载失败。');
   return result;
 }
 export function featureKey(layer: string, index: number) { return `${layer}:${index}`; }
@@ -38,39 +37,41 @@ export function selectedMapFeatures(draft: MapDraft): { data: FeatureCollection;
   if (draft.selection === 'viewport') return { data: { type: 'FeatureCollection', features: [] }, sources: [] };
   if (draft.selection === 'drawing') {
     const geometry = draft.view.geometry;
-    if (!geometry) throw new Error('请先完成绘制，或明确选择仅引用视口。');
+    if (!geometry) throw new Error('请先完成绘制，或选择引用当前视野。');
     return { data: { type: 'FeatureCollection', features: [{ type: 'Feature', properties: drawingProperties(draft.label, draft.view.geometryApproximate), geometry }] }, sources: [] };
   }
+  const selectedSet = new Set(draft.selected);
   const features: Feature[] = [], sources = new Map<string, FileReference>();
   for (const layer of draft.layers) {
     let used = false;
-    layer.data.features.forEach((feature, index) => { if (draft.selected.includes(featureKey(layer.id, index))) { features.push(feature); used = true; } });
+    layer.data.features.forEach((feature, index) => { if (selectedSet.has(featureKey(layer.id, index))) { features.push(feature); used = true; } });
     if (used) for (const reference of layer.sourceRefs) sources.set(`${reference.kind}:${reference.id}`, { ...reference });
   }
-  if (!features.length) throw new Error('请明确选择要引用的要素，不会默认发送全部图层。');
+  if (!features.length) throw new Error('请先在地图上选择要引用的区域或要素。');
   return { data: { type: 'FeatureCollection', features }, sources: [...sources.values()] };
 }
 export function mapSnapshot(draft: MapDraft): MapSnapshot {
   const { data, sources } = selectedMapFeatures(draft);
+  const selectedSet = new Set(draft.selected);
   const vertices = data.features.reduce((sum, feature) => sum + geometryVertices(feature.geometry), 0);
-  if (data.features.length > 50 || vertices > 4000) throw new Error('地图引用最多50要素/4000顶点，请减少选择；不会截断。');
+  if (data.features.length > 50 || vertices > 4000) throw new Error('单次最多引用 50 个要素或 4000 个顶点，请减少选择。');
   const center = draft.view.center ?? [0, 0];
   const location = draft.selection === 'viewport' && draft.location
     && Math.abs(center[0] - draft.location.latitude) < 1e-6 && Math.abs(center[1] - draft.location.longitude) < 1e-6 ? draft.location : null;
   const approximateDrawing = draft.selection === 'drawing' && !!draft.view.geometryApproximate;
   const approximateFeatures = draft.selection === 'features' && (draft.layers.some((layer) => layer.coordinateApproximate
-    && layer.data.features.some((_, index) => draft.selected.includes(featureKey(layer.id, index))))
+    && layer.data.features.some((_, index) => selectedSet.has(featureKey(layer.id, index))))
     || data.features.some((feature) => feature.properties?.origin === 'user_drawn' && feature.properties?.display_crs === 'GCJ02' && feature.properties?.approximate === true));
   const gcjDisplay = draft.basemap?.renderer === 'amap' || approximateDrawing || approximateFeatures;
   const snapshot: MapSnapshot = { kind: 'map-context', version: 1, crs: 'EPSG:4326', label: draft.label,
     viewport: { center: [center[1], center[0]], zoom: draft.view.zoom ?? 2, bounds: draft.view.bounds ?? null },
     basemap: draft.basemap?.provider ?? 'none', origin: { selection: draft.selection, display_crs: gcjDisplay ? 'GCJ02' : 'WGS84', approximate: gcjDisplay || !!location, accuracy_m: location?.accuracyM ?? null },
     features: data as unknown as MapSnapshot['features'], source_refs: sources };
-  if (new TextEncoder().encode(JSON.stringify(snapshot)).length > 64 * 1024) throw new Error('地图引用超过64KiB，请减少选择；不会截断。');
+  if (new TextEncoder().encode(JSON.stringify(snapshot)).length > 64 * 1024) throw new Error('选区数据超过 64 KB，请减少选择。');
   return structuredClone(snapshot);
 }
 export function validateMapCreate(value: unknown): asserts value is MapPacketRequest {
-  if (!validateRequest(value)) throw new Error('地图引用内容不符合协议，请核对有限坐标、范围和字段。');
+  if (!validateRequest(value)) throw new Error('选区数据格式无效，请重新选择或检查坐标。');
 }
 export function mapSummary(packet: MapPacketInfo): string {
   return `${packet.label}（${packet.feature_count ? `${packet.feature_count}个要素` : '仅视口'}，WGS84）`;

@@ -136,9 +136,9 @@ class UploadService:
     def public_asset(row):
         return DataAssetInfo.model_validate({key: value for key, value in row.items() if key != "user_id"})
 
-    def _committed(self, row):
+    def _committed(self, row, *, assets_by_id: dict[str, dict] | None = None):
         if row["kind"] == "data":
-            asset = db.repo.get_data_asset(row["user_id"], row["asset_id"])
+            asset = assets_by_id.get(row["asset_id"]) if assets_by_id is not None else db.repo.get_data_asset(row["user_id"], row["asset_id"])
             if asset and any(asset[key] != row[key] for key in ("session_id", "filename", "content_type", "size_bytes")):
                 raise MediaError("数据资产身份不一致", code="upload_conflict", status=409)
             if asset and row["sha256"] and asset["sha256"] != row["sha256"]:
@@ -154,6 +154,23 @@ class UploadService:
                 or attachment["size"] != row["size_bytes"]:
             raise MediaError("已提交附件身份不一致", code="upload_conflict", status=409)
         return attachment
+
+    def _build_reply(self, row, parts: list[dict], *, assets_by_id: dict[str, dict] | None = None):
+        visible = {key: row[key] for key in (
+            "id", "session_id", "kind", "filename", "content_type", "size_bytes", "expected_sha256", "sha256", "chunk_hashes",
+            "chunk_size", "chunk_count", "asset_id", "status", "created_at", "updated_at", "error")}
+        visible.update(parts=parts, expires_at=row["updated_at"] + UPLOAD_TTL,
+                       received_bytes=row["size_bytes"] if row["status"] == "completed" else sum(item["size_bytes"] for item in parts))
+        reply = UploadReply(intent=UploadInfo.model_validate(visible))
+        if row["status"] == "completed":
+            committed = self._committed(row, assets_by_id=assets_by_id)
+            if committed is None:
+                raise MediaError("已完成上传的记录不可用，请联系管理员核实", code="upload_result_unavailable", status=410)
+            if row["kind"] == "media":
+                reply.attachment = UploadedAttachment.model_validate(committed)
+            else:
+                reply.asset = self.public_asset(committed)
+        return reply
 
     def _reply(self, row, *, check_files=False):
         parts = db.repo.list_upload_parts(row["user_id"], row["id"])
@@ -175,21 +192,7 @@ class UploadService:
                 finally:
                     os.close(directory)
                 parts = present
-        visible = {key: row[key] for key in (
-            "id", "session_id", "kind", "filename", "content_type", "size_bytes", "expected_sha256", "sha256", "chunk_hashes",
-            "chunk_size", "chunk_count", "asset_id", "status", "created_at", "updated_at", "error")}
-        visible.update(parts=parts, expires_at=row["updated_at"] + UPLOAD_TTL,
-                       received_bytes=row["size_bytes"] if row["status"] == "completed" else sum(item["size_bytes"] for item in parts))
-        reply = UploadReply(intent=UploadInfo.model_validate(visible))
-        if row["status"] == "completed":
-            committed = self._committed(row)
-            if committed is None:
-                raise MediaError("已完成上传的记录不可用，请联系管理员核实", code="upload_result_unavailable", status=410)
-            if row["kind"] == "media":
-                reply.attachment = UploadedAttachment.model_validate(committed)
-            else:
-                reply.asset = self.public_asset(committed)
-        return reply
+        return self._build_reply(row, parts)
 
     def _cleanup(self, row):
         try:
@@ -241,38 +244,27 @@ class UploadService:
         fingerprint = digest(spec.model_dump(exclude={"request_key"}))
         self.reap()
         with self._lock(0, "quota"):
-            if spec.kind == "data" and spec.sha256:
-                existing = db.repo.find_data_asset_by_hash(uid, spec.session_id, spec.filename, spec.size_bytes, spec.sha256)
-                if existing:
-                    now = time.time()
-                    info = UploadInfo(
-                        id=uuid.uuid4().hex,
-                        session_id=spec.session_id,
-                        kind="data",
-                        filename=spec.filename,
-                        content_type=mime,
-                        size_bytes=spec.size_bytes,
-                        expected_sha256=spec.sha256,
-                        sha256=spec.sha256,
-                        chunk_hashes=spec.chunk_hashes,
-                        chunk_size=CHUNK_BYTES,
-                        chunk_count=math.ceil(spec.size_bytes / CHUNK_BYTES),
-                        asset_id=existing["id"],
-                        status="completed",
-                        created_at=existing.get("created_at", now),
-                        updated_at=now,
-                        error="",
-                        parts=[],
-                        expires_at=now + UPLOAD_TTL,
-                        received_bytes=spec.size_bytes,
-                    )
-                    return UploadReply(intent=info, asset=self.public_asset(existing))
-
             previous = db.repo.find_upload_request(uid, spec.request_key)
             if previous:
                 if previous["request_digest"] != fingerprint:
                     raise MediaError("该上传编号已用于不同文件", code="upload_conflict", status=409)
                 return self.status(uid, previous["id"])
+            if spec.kind == "data" and spec.sha256:
+                existing = db.repo.find_data_asset_by_hash(uid, spec.session_id, spec.filename, spec.size_bytes, spec.sha256)
+                if existing and existing["content_type"] == mime:
+                    values = {
+                        "id": uuid.uuid4().hex, "session_id": spec.session_id, "request_key": spec.request_key,
+                        "request_digest": fingerprint, "kind": "data", "filename": spec.filename,
+                        "content_type": mime, "size_bytes": spec.size_bytes, "expected_sha256": spec.sha256,
+                        "sha256": existing["sha256"], "chunk_hashes_json": json.dumps(spec.chunk_hashes),
+                        "chunk_size": CHUNK_BYTES, "chunk_count": math.ceil(spec.size_bytes / CHUNK_BYTES),
+                        "asset_id": existing["id"], "status": "completed", "error": "",
+                    }
+                    try:
+                        row = db.repo.create_upload_intent(uid, values)
+                    except ValueError as exc:
+                        raise MediaError(str(exc), code="upload_conflict", status=409) from exc
+                    return self._build_reply(row, [], assets_by_id={existing["id"]: existing})
             usage = db.repo.upload_usage(uid)
             if sum(item["count"] for item in usage.values()) >= ACTIVE_UPLOADS:
                 raise MediaError("最多同时保留4个活动上传，请先完成或取消其他任务", code="upload_quota", status=429)
@@ -313,7 +305,25 @@ class UploadService:
 
     def list(self, uid, sid=None):
         self.reap()
-        return [self.status(uid, row["id"]).intent for row in db.repo.list_upload_intents(uid, sid)]
+        rows = db.repo.list_upload_intents(uid, sid)
+        if not rows:
+            return []
+        terminal_ids = [row["id"] for row in rows if row["status"] not in _ACTIVE]
+        parts_map = db.repo.list_upload_parts_batch(uid, terminal_ids) if terminal_ids else {}
+        data_asset_ids = [
+            row["asset_id"] for row in rows
+            if row["status"] == "completed" and row["kind"] == "data"
+        ]
+        assets_map = db.repo.get_data_assets_batch(uid, data_asset_ids) if data_asset_ids else {}
+        intents = []
+        for row in rows:
+            if row["status"] in _ACTIVE:
+                intents.append(self.status(uid, row["id"]).intent)
+            else:
+                intents.append(
+                    self._build_reply(row, parts_map.get(row["id"], []), assets_by_id=assets_map).intent
+                )
+        return intents
 
     def put_part(self, uid, identifier, number, data: bytes, expected_sha256: str):
         with self._lock(uid, identifier):
@@ -471,6 +481,37 @@ class UploadService:
         if row is None:
             raise MediaError("资料文件不存在", code="data_asset_not_found", status=404)
         return self.public_asset(row)
+
+    def _unlink_asset_file(self, uid: int, row: dict) -> None:
+        try:
+            _, directory = self.workspace._directory(asset_parts(uid, row["session_id"], row["scope"]))
+        except (FileNotFoundError, MediaError):
+            return
+        try:
+            try:
+                os.unlink(asset_name(row["id"], row["filename"], row["scope"]), dir_fd=directory)
+            except FileNotFoundError:
+                pass
+        finally:
+            os.close(directory)
+
+    def delete_asset(self, uid: int, identifier: str) -> dict:
+        with self._lock(0, "quota"):
+            row = db.repo.get_data_asset(uid, identifier)
+            if row is None:
+                raise MediaError("资料文件不存在", code="data_asset_not_found", status=404)
+            self._unlink_asset_file(uid, row)
+            db.repo.delete_data_asset(uid, identifier)
+            return {"ok": True, "id": identifier}
+
+    def reclaim_session_assets(self, uid: int, session_ids: list[str]) -> int:
+        if not session_ids:
+            return 0
+        with self._lock(0, "quota"):
+            reclaimed = db.repo.reclaimable_session_assets(uid, session_ids)
+        for row in reclaimed:
+            self._unlink_asset_file(uid, row)
+        return len(reclaimed)
 
     def open_asset(self, uid, identifier):
         row = self.asset(uid, identifier)

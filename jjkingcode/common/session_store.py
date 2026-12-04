@@ -34,14 +34,24 @@ def _get_db_path() -> Path:
 
 def _get_conn() -> sqlite3.Connection:
     """Get a thread-local SQLite connection (one per thread, reused)."""
-    conn = getattr(_local, "conn", None)
     db_path = _get_db_path()
+    db_key = str(db_path)
+    conn = getattr(_local, "conn", None)
+    cached_path = getattr(_local, "db_path", None)
+    if conn is not None and cached_path != db_key:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        conn = None
+        _local.conn = None
     if conn is None:
-        conn = sqlite3.connect(str(db_path), timeout=10)
+        conn = sqlite3.connect(db_key, timeout=10)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
         conn.row_factory = sqlite3.Row
         _local.conn = conn
+        _local.db_path = db_key
         _init_tables(conn)
     return conn
 
@@ -153,7 +163,7 @@ def search_sessions(query: str, limit: int = 20) -> list[dict]:
     conn = _get_conn()
     # FTS5 query — tokenize words for broad matching
     words = query.split()
-    fts_query = " ".join(w.replace('"', '""') for w in words if w)
+    fts_query = " ".join('"' + w.replace('"', '""') + '"' for w in words if w)
     try:
         rows = conn.execute("""
             SELECT f.id, f.title,

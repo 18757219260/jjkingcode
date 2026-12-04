@@ -21,10 +21,10 @@ export const useReferenceStore = create<State>((set, get) => ({
   sessions: {}, error: null,
   add(sid, reference, filename, size) {
     const chat = useChatStore.getState();
-    if (chat.userId === null || chat.activeSessionId !== sid) { set({ error: '会话已变化，请重新选择引用。' }); return false; }
+    if (chat.userId === null || chat.activeSessionId !== sid) { set({ error: '对话已切换，请重新选择引用。' }); return false; }
     const key = referenceKey(reference), selection = get().sessions[sid] ?? {};
     if (!(key in selection) && Object.keys(selection).length >= 10) {
-      set({ error: '每条消息最多引用10个资料或工件，请先取消部分引用。' }); return false;
+      set({ error: '每条消息最多引用 10 个文件，请先取消部分引用。' }); return false;
     }
     set({ sessions: { ...get().sessions, [sid]: { ...selection, [key]: {
       reference: { ...reference }, filename, size, revision: ++revision,

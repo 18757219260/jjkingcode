@@ -83,6 +83,11 @@ class DaemonState:
         events.get_bus().publish("shutdown", {"reason": "graceful"})
         self.shutdown_event.set()
         self.permissions.stop()
+        try:
+            from . import runner_supervisor
+            runner_supervisor.stop_all(timeout_s=5.0)
+        except Exception:
+            pass
 
 
 # ── Request handler ──────────────────────────────────────────────────────────

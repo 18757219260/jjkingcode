@@ -2,15 +2,58 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import os
+import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 
 _DEFAULT_WEB_FETCH_MAX_BYTES = 512 * 1024
 _DEFAULT_WEB_MAX_SECONDS = 30
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def validate_public_url(url: str) -> str | None:
+    """Reject non-HTTP(S) schemes and private/loopback/link-local/metadata network targets."""
+    if not isinstance(url, str) or not url.strip():
+        return "Error: URL must be a non-empty string."
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return f"Error: only http:// and https:// URLs with a valid host are supported (got '{url}')."
+    if os.environ.get("JJKINGCODE_ALLOW_PRIVATE_WEB") == "1":
+        return None
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if host in {"localhost", "0.0.0.0"} or host.endswith((".localhost", ".local", ".internal")):
+        return f"Error: access to local/private host '{parsed.hostname}' is blocked by SSRF policy."
+    try:
+        ip = ipaddress.ip_address(host)
+        checked = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped else ip
+        if not checked.is_global or checked.is_multicast or checked.is_reserved:
+            return f"Error: access to non-public IP '{host}' is blocked by SSRF policy."
+        return None
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        # Offline/stubbed tests or transient DNS error; transport handles connectivity.
+        return None
+    for _fam, _kind, _proto, _canon, sockaddr in infos:
+        try:
+            resolved = ipaddress.ip_address(sockaddr[0])
+            if isinstance(resolved, ipaddress.IPv6Address) and resolved.ipv4_mapped:
+                resolved = resolved.ipv4_mapped
+            if resolved in _FAKE_IP_NET:
+                continue
+            if not resolved.is_global or resolved.is_multicast or resolved.is_reserved:
+                return f"Error: '{host}' resolved to non-public IP '{sockaddr[0]}', blocked by SSRF policy."
+        except ValueError:
+            return f"Error: '{host}' resolved to invalid IP, blocked by SSRF policy."
+    return None
 
 # HTML void elements emit no matching end tag (when written bare, e.g.
 # ``<img>``/``<br>`` as DuckDuckGo serves them), so depth counters that
@@ -203,6 +246,9 @@ def _stream_identity_bytes(httpx, url: str, *, params: dict | None,
     current_url = url
     current_params = params
     for redirect_count in range(6):
+        blocked = validate_public_url(current_url)
+        if blocked:
+            return None, True, {}, "utf-8", blocked
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, True, {}, "utf-8", "Error: web request exceeded its elapsed-time budget."
@@ -290,6 +336,9 @@ async def _stream_identity_bytes_async_impl(
         current_url = url
         current_params = params
         for redirect_count in range(6):
+            blocked = validate_public_url(current_url)
+            if blocked:
+                return None, True, {}, "utf-8", blocked
             request = client.build_request(
                 "GET", current_url, params=current_params,
             )

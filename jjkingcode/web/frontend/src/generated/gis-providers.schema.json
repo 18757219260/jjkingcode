@@ -46,7 +46,7 @@
           "type": "boolean"
         },
         "max_zoom": {
-          "maximum": 22,
+          "maximum": 26,
           "minimum": 0,
           "title": "Max Zoom",
           "type": "integer"

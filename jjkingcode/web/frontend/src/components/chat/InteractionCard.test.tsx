@@ -43,12 +43,12 @@ it('renders an optional card in the real chat and submits typed values without a
   fireEvent.change(screen.getByLabelText('开始日期'), { target: { value: '2026-11-01' } });
   fireEvent.change(screen.getByLabelText('检查数量'), { target: { value: '4' } });
   expect((screen.getByLabelText('生成报告') as HTMLInputElement).checked).toBe(false);
-  fireEvent.click(screen.getByRole('button', { name: '提交参数并继续' }));
-  await screen.findByText('参数已提交');
+  fireEvent.click(screen.getByRole('button', { name: '提交' }));
+  await screen.findByText('已提交');
   expect(submissions).toHaveLength(1);
   expect(submissions[0]).toMatchObject({ action: 'submit', version: 1, schema_sha256: 'a'.repeat(64), values: { date: '2026-11-01', count: 4, report: false } });
   expect(typeof submissions[0].request_key).toBe('string');
-  await waitFor(() => expect(screen.queryByRole('button', { name: '提交参数并继续' })).toBeNull());
+  await waitFor(() => expect(screen.queryByRole('button', { name: '提交' })).toBeNull());
 });
 
 it('submits a bounded multiselect as stable values in selection order', async () => {
@@ -73,7 +73,7 @@ it('submits a bounded multiselect as stable values in selection order', async ()
   expect((screen.getByLabelText('样例 B') as HTMLInputElement).checked).toBe(true);
   fireEvent.click(screen.getByLabelText('样例 B'));
   fireEvent.click(screen.getByRole('button', { name: '确认所选样例' }));
-  await screen.findByText('演示样例：请选择1至2个候选项。');
+  await screen.findByText('演示样例：请选择 1–2 项。');
   expect(submissions).toHaveLength(0);
   fireEvent.click(screen.getByLabelText('样例 B'));
   fireEvent.click(screen.getByLabelText('样例 A'));
@@ -82,7 +82,7 @@ it('submits a bounded multiselect as stable values in selection order', async ()
   expect((screen.getByLabelText('样例 C') as HTMLInputElement).disabled).toBe(false);
   fireEvent.click(screen.getByLabelText('样例 A'));
   fireEvent.click(screen.getByRole('button', { name: '确认所选样例' }));
-  await screen.findByText('参数已提交');
+  await screen.findByText('已提交');
   expect(submissions).toHaveLength(1);
   expect(submissions[0]).toMatchObject({ values: { samples: ['sample_b', 'sample_a'] } });
 });
@@ -105,15 +105,64 @@ it('keeps an unknown submission frozen and checks status before retrying its ori
   });
   render(<MessageList />);
   fireEvent.change(screen.getByLabelText('开始日期'), { target: { value: '2026-11-01' } });
-  fireEvent.click(screen.getByRole('button', { name: '提交参数并继续' }));
-  await screen.findByText('接收状态未知，填写内容已保留；请先核实，不要使用新编号重复提交。');
+  fireEvent.click(screen.getByRole('button', { name: '提交' }));
+  await screen.findByText('提交未确认，内容已保留，请重试。');
   expect((screen.getByLabelText('开始日期') as HTMLInputElement).value).toBe('2026-11-01');
-  expect((screen.getByRole('button', { name: '提交参数并继续' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.click(screen.getByRole('button', { name: '核实并用原编号重试' }));
-  await screen.findByText('参数已提交');
+  expect((screen.getByRole('button', { name: '提交' }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: '重试' }));
+  await screen.findByText('已提交');
   expect(submissions).toHaveLength(2);
   expect(submissions[1]).toEqual(submissions[0]);
-  expect(requests.slice(0, 3)).toEqual([
-    'POST /api/interactions/input-1/responses', 'GET /api/interactions/input-1', 'POST /api/interactions/input-1/responses',
-  ]);
+    expect(requests.slice(0, 3)).toEqual([
+      'POST /api/interactions/input-1/responses', 'GET /api/interactions/input-1', 'POST /api/interactions/input-1/responses',
+    ]);
+  });
+
+it('anchors a submitted interaction card after AskUserQuestion and displays submitted parameter labels and values', () => {
+  Element.prototype.scrollIntoView = vi.fn();
+  const submitted = {
+    ...interaction,
+    status: 'submitted' as const,
+    origin_run_id: 'run-ask',
+    created_at: 2,
+    values: { date: '2026-11-01', count: 4, report: true },
+  };
+  useChatStore.setState({
+    activeSessionId: 's',
+    sessions: {
+      s: {
+        ...emptySession(),
+        ready: true,
+        messages: [
+          { id: 'u-1', role: 'user', content: '查找 Sentinel-2', created_at: 1, tool_calls: [] },
+          {
+            id: 'a-ask', role: 'assistant', content: '', created_at: 2,
+            tool_calls: [{ name: 'AskUserQuestion', tool_call_id: 'tc-ask', run_id: 'run-ask', inputs: {}, status: 'done', result: '{"interaction_id":"input-1"}' }],
+          },
+          { id: 'u-submit', role: 'user', content: '已提交“检查参数”的参数（3项）。', created_at: 3, tool_calls: [] },
+          { id: 'a-final', role: 'assistant', content: '已按参数完成检索。', created_at: 4, tool_calls: [] },
+        ],
+        userInteractions: [submitted],
+      },
+    },
+  });
+
+  const { container } = render(<MessageList />);
+  const askEl = container.querySelector('[data-message-id="a-ask"]');
+  const cardEl = container.querySelector('[data-user-interaction="input-1"]');
+  const submitMsgEl = container.querySelector('[data-message-id="u-submit"]');
+  const finalEl = container.querySelector('[data-message-id="a-final"]');
+
+  expect(askEl).not.toBeNull();
+  expect(cardEl).not.toBeNull();
+  expect(submitMsgEl).not.toBeNull();
+  expect(finalEl).not.toBeNull();
+  expect(askEl!.compareDocumentPosition(cardEl!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(cardEl!.compareDocumentPosition(submitMsgEl!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(submitMsgEl!.compareDocumentPosition(finalEl!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  expect(screen.getByText('已提交')).toBeTruthy();
+  expect(screen.getByText('2026-11-01')).toBeTruthy();
+  expect(screen.getByText('4')).toBeTruthy();
+  expect(screen.getByText('是')).toBeTruthy();
 });

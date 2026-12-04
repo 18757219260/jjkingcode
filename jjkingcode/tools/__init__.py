@@ -21,15 +21,7 @@ from typing import Callable, Optional
 # ── Re-exports (backward compat) ──────────────────────────────────────────
 
 from jjkingcode.tools.security import _check_path_allowed, _is_safe_bash  # noqa: F401
-from . import file as file  # noqa: F401
-import sys as _sys
-
-files = file
-fs = file
-gis = file
-_sys.modules["jjkingcode.tools.files"] = file
-_sys.modules["jjkingcode.tools.fs"] = file
-_sys.modules["jjkingcode.tools.gis"] = file
+from . import file  # noqa: F401
 
 from jjkingcode.tools.file import (  # noqa: F401
     _read, _write, _edit, _glob, _summarize_large_file,
@@ -40,7 +32,7 @@ from jjkingcode.tools.shell import _bash, _grep, _kill_proc_tree, _has_rg  # noq
 
 from jjkingcode.tools.web import _webfetch, _websearch  # noqa: F401
 
-from jjkingcode.tools.notebook import _notebook_edit, _parse_cell_id  # noqa: F401
+from jjkingcode.tools.notebook import _notebook_edit, _notebook_edit_outcome, _parse_cell_id  # noqa: F401
 
 from jjkingcode.tools.diagnostics import (  # noqa: F401
     _get_diagnostics, _detect_language, _run_quietly,
@@ -78,7 +70,7 @@ TOOL_SCHEMAS = [
                 "offset":    {"type": "integer", "description": "Start line (0-indexed, forces raw line-numbered slice on .csv/.tsv/.geojson)"},
                 "pages":     {"type": "string", "description": "Page range for PDF files (e.g. '1-5', '3', '1,3,5-8')"},
                 "sheet":     {"type": "string", "description": "Sheet name or 1-based index for Excel files (.xlsx/.xls)"},
-                "mode":      {"type": "string", "description": "Inspection mode: 'auto'/'data'/'summary'/'both' for spreadsheets, 'both'/'ocr'/'visual' for images, or 'raw' for raw text slice"},
+                "mode":      {"type": "string", "description": "Inspection mode: 'auto'/'data'/'summary'/'both' for spreadsheets, 'summary' for structured data (.json/.yaml/.yml/.xml/.sql), 'both'/'ocr'/'visual' for images, or 'raw' for raw text slice"},
                 "language":  {"type": "string", "description": "OCR language for images (default: 'chi_sim+eng')"},
                 "max_rows":  {"type": "integer", "description": "Alias of limit for spreadsheet/table preview rows"},
                 "raster":    RASTER_OPTIONS_SCHEMA,
@@ -106,7 +98,7 @@ TOOL_SCHEMAS = [
     },
     {
         "name": "Write",
-        "description": "Write content to a file, creating parent directories as needed.",
+        "description": "Write UTF-8 text. New files are created directly; overwriting requires a fresh Read of the current version in this session.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -119,7 +111,7 @@ TOOL_SCHEMAS = [
     {
         "name": "Edit",
         "description": (
-            "Replace exact text in a file. old_string must match exactly (including whitespace). "
+            "Replace exact text in a UTF-8 file after a fresh Read. old_string must match exactly (including whitespace). "
             "If old_string appears multiple times, use replace_all=true or add more context."
         ),
         "input_schema": {
@@ -404,31 +396,37 @@ def _read_with_overflow_check(p: dict, c: dict = None) -> str:
     denied = _check_path_allowed(p["file_path"], cfg)
     if denied:
         return denied
+    from jjkingcode.tools.file import read_requires_fresh_preview
+    from jjkingcode.tools.file_state import canonical_path, remember_read
+
+    tracks_text = read_requires_fresh_preview(p, cfg)
     result = _read(
         **p,
         max_bytes=cfg.get("tool_read_max_bytes", 256 * 1024),
         scan_max_bytes=cfg.get("tool_read_scan_max_bytes", 2 * 1024 * 1024),
         max_output_chars=cfg.get("tool_read_max_output_chars", 50_000),
         config=cfg,
+        _capture_file_version=tracks_text,
     )
     if isinstance(result, ToolOutcome) and result.status != 'success':
+        if tracks_text and result.error_code == 'file_not_found':
+            remember_read(str(canonical_path(p['file_path'])), cfg, None)
         return result
-    # If caller explicitly forces raw read, bypass automatic summarizer redirect
-    if p.get("force"):
-        return result
-    # Skip redirect for already-small results (errors, empty, etc.)
-    if not result or len(result) < 8000:
-        return result
-    if _Path(p["file_path"]).suffix.lower() == ".geojson" and p.get("offset") is None and p.get("mode") != "raw":
-        return result  # Already bounded vector inspection, never a document summary.
-    if _Path(p["file_path"]).suffix.lower() in {
-        ".xlsx", ".xls", ".tif", ".tiff", ".geotiff", ".dem", ".shp", ".gpkg",
-        ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif",
-    }:
-        return result
-    from jjkingcode.tools.file import _maybe_redirect_to_summarize
-    redirect = _maybe_redirect_to_summarize(result, p["file_path"], cfg)
-    return redirect if redirect else result
+    # A redirect is advice, not a view of the target bytes. Only record a
+    # version when the native text preview is returned to the caller.
+    observation = result.meta.pop('_file_observation', None) if isinstance(result, ToolOutcome) else None
+    if not p.get('force') and p.get('mode') != 'raw' and not p.get('offset') and result and len(result) >= 8000:
+        if _Path(p['file_path']).suffix.lower() not in {
+            '.xlsx', '.xls', '.tif', '.tiff', '.geotiff', '.dem', '.shp', '.gpkg',
+            '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.geojson',
+        }:
+            from jjkingcode.tools.file import _maybe_redirect_to_summarize
+            redirect = _maybe_redirect_to_summarize(result, p['file_path'], cfg)
+            if redirect:
+                return redirect
+    if observation is not None:
+        remember_read(str(canonical_path(p['file_path'])), cfg, observation)
+    return result
 
 
 def _bash_with_config(p: dict, c: dict = None) -> str:
@@ -440,6 +438,7 @@ def _bash_with_config(p: dict, c: dict = None) -> str:
     mode = settings.get("mode", "trusted")
     if mode == "invalid":
         return ToolOutcome("Error: execution mode configuration is invalid; no command was started.", 'error', 'invalid_execution_mode')
+    prepare_bash = cfg.get("_prepare_bash_checkpoint")
     process_factory = terminate_process = None
     if mode == "bwrap":
         if not settings.get("configured"):
@@ -472,6 +471,7 @@ def _bash_with_config(p: dict, c: dict = None) -> str:
         on_exit=exited,
         redact_output=cfg.get("_redact_process_output"), process_factory=process_factory,
         terminate_process=terminate_process,
+        **({'before_start': prepare_bash} if callable(prepare_bash) else {}),
     )
     if process_outcome:
         success = (process_outcome.get('exit_code') == 0
@@ -507,15 +507,7 @@ def _guarded_mutation(func, params: dict, config: dict):
     denied = _check_path_allowed(path, config, read_only=False)
     if denied:
         return ToolOutcome(denied, 'denied', 'path_denied')
-    return func(**params)
-
-
-def _legacy_mutation_outcome(result: str):
-    # Opt-in for the notebook mutation handler's generated diagnostics only;
-    # never used for Read/Grep/Glob or arbitrary tool/JSON data.
-    if isinstance(result, ToolOutcome):
-        return result
-    return ToolOutcome(result, 'error' if result.startswith('Error:') else 'success')
+    return func(**params, config=config)
 
 
 # ── Register built-in tools with the plugin registry ─────────────────────
@@ -625,11 +617,12 @@ def _register_builtins() -> None:
         ToolDef(
             name="NotebookEdit",
             schema=_schemas["NotebookEdit"],
-            func=lambda p, c: _legacy_mutation_outcome(_notebook_edit(
+            func=lambda p, c: _notebook_edit_outcome(
                 p["notebook_path"], p.get("new_source", ""),
                 p.get("cell_id"), p.get("cell_type"),
                 p.get("edit_mode", "replace"),
-            )),
+                config=c,
+            ),
             read_only=False, concurrent_safe=False,
         ),
         ToolDef(
@@ -698,8 +691,6 @@ for _sub in ("browser", "artifacts"):
         pass
 
 # ── Plan mode tools (EnterPlanMode / ExitPlanMode) ────────────────────────
-
-from pathlib import Path as _Path
 
 
 def _enter_plan_mode(params: dict, config: dict) -> str:

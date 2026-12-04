@@ -60,8 +60,8 @@ def _agent_tool(params: dict, config: dict) -> str:
     system_prompt = config.get("_system_prompt", "You are a helpful assistant.")
     depth = config.get("_depth", 0)
 
-    # Strip transient execution keys but preserve session context (_session_id, _auto_approve_session, etc.)
-    _EXCLUDE_SUBAGENT_KEYS = {"_depth", "_system_prompt", "_cancel_check", "_active_tool_names", "_allowed_tools"}
+    # Preserve the parent's effective tool surface as an upper bound for spawn().
+    _EXCLUDE_SUBAGENT_KEYS = {"_depth", "_system_prompt", "_cancel_check"}
     eff_config = {k: v for k, v in config.items() if k not in _EXCLUDE_SUBAGENT_KEYS}
     if model_override:
         eff_config["model"] = model_override
@@ -95,7 +95,13 @@ def _agent_tool(params: dict, config: dict) -> str:
 
     if wait:
         mgr.wait(task.id, timeout=300)
-        result = task.result or f"(no output — status: {task.status})"
+        if task.status in ("pending", "running") and not task.result:
+            result = (
+                f"(timed out waiting for completion — status: {task.status}; "
+                f"Task ID: {task.id}. Use CheckAgentResult to poll.)"
+            )
+        else:
+            result = task.result or f"(no output — status: {task.status})"
         header = f"[Agent: {task.name}"
         if subagent_type:
             header += f" ({subagent_type})"
@@ -244,8 +250,9 @@ register_tool(ToolDef(
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Explicit tool allowlist for this sub-agent run (e.g. ['Read', 'AgriPreview']). "
-                        "Overrides the subagent_type defaults if provided."
+                        "Optional tool list for this sub-agent run (e.g. ['Read', 'AgriPreview']). "
+                        "Only narrows tools already allowed by the parent and the agent type. "
+                        "An empty list disables all tools."
                     ),
                 },
             },

@@ -252,4 +252,120 @@ describe('explicit, immutable map references', () => {
     store().removeLayer('s', layerId);
     expect(store().sessions.s.layers).toHaveLength(0);
   });
+
+  it('supports layer renaming, focusLayer, and 1:N agri plot geometry syncing and focusing', () => {
+    expect(store().addDrawing('s', { type: 'Polygon', coordinates: [[[118, 32], [118.001, 32], [118.001, 32.001], [118, 32.001], [118, 32]]] })).toBe(true);
+    const drawnId = store().sessions.s.layers[0].id;
+    expect(store().renameLayer('s', drawnId, '东1号试验田')).toBe(true);
+    expect(store().sessions.s.layers[0].label).toBe('东1号试验田');
+    expect(store().sessions.s.layers[0].data.features[0].properties?.name).toBe('东1号试验田');
+
+    store().setLayerVisible('s', drawnId, false);
+    expect(store().focusLayer('s', drawnId)).toBe(true);
+    expect(store().sessions.s.layers[0].visible).toBe(true);
+    expect(store().sessions.s.selected).toEqual([`${drawnId}:0`]);
+
+    // Sync two bound boundaries under one management zone
+    store().syncAgriPlotLayers('s', {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          id: 'g1',
+          geometry: { type: 'Polygon', coordinates: [[[118, 32], [118.001, 32], [118.001, 32.001], [118, 32.001], [118, 32]]] },
+          properties: { geometry_id: 'g1', plot_id: 'p1', plot_name: '核心分区', name: '东块', computed_area_mu: 10 },
+        },
+        {
+          type: 'Feature',
+          id: 'g2',
+          geometry: { type: 'Polygon', coordinates: [[[118.002, 32], [118.003, 32], [118.003, 32.001], [118.002, 32.001], [118.002, 32]]] },
+          properties: { geometry_id: 'g2', plot_id: 'p1', plot_name: '核心分区', name: '西块', computed_area_mu: 12 },
+        },
+      ],
+    });
+    const agriLayers = store().sessions.s.layers.filter((l) => l.id.startsWith('agri_geom_'));
+    expect(agriLayers).toHaveLength(2);
+    expect(agriLayers.map((l) => l.agriPlotName)).toEqual(['核心分区', '核心分区']);
+
+    // Focus single bound boundary vs whole management zone
+    expect(store().focusAgriPlot('s', 'p1', undefined, 'g2')).toBe(true);
+    expect(store().sessions.s.selected).toEqual(['agri_geom_g2:0']);
+
+    expect(store().focusAgriPlot('s', 'p1')).toBe(true);
+    expect(store().sessions.s.selected).toEqual(['agri_geom_g1:0', 'agri_geom_g2:0']);
+  });
+
+  it('detaches agri layers into plain draw layers on unbind without deleting geometry from map', () => {
+    const polyEast = { type: 'Polygon' as const, coordinates: [[[118, 32], [118.001, 32], [118.001, 32.001], [118, 32.001], [118, 32]]] };
+    const polyWest = { type: 'Polygon' as const, coordinates: [[[118.002, 32], [118.003, 32], [118.003, 32.001], [118.002, 32.001], [118.002, 32]]] };
+
+    store().syncAgriPlotLayers('s', {
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          id: 'g1',
+          geometry: polyEast,
+          properties: { geometry_id: 'g1', plot_id: 'p1', plot_name: '核心分区', name: '东块', computed_area_mu: 10 },
+        },
+        {
+          type: 'Feature',
+          id: 'g2',
+          geometry: polyWest,
+          properties: { geometry_id: 'g2', plot_id: 'p1', plot_name: '核心分区', name: '西块', computed_area_mu: 12 },
+        },
+      ],
+    });
+    store().selectOnlyFeature('s', 'agri_geom_g2:0');
+
+    // 1. Detach g2 -> converted to plain draw_* layer without origin: 'agri_plot', selection cleared
+    const added = store().detachAgriLayers('s', 'p1', 'g2', [{ id: 'g2', name: '西块', geometry: polyWest, approximate: false }]);
+    expect(added).toBe(1);
+    expect(store().sessions.s.selected).toEqual([]);
+    expect(store().sessions.s.layers.some((l) => l.id === 'agri_geom_g2')).toBe(false);
+    const detached = store().sessions.s.layers.find((l) => l.id.startsWith('draw_') && l.label === '西块');
+    expect(detached).toBeTruthy();
+    expect(detached!.data.features[0].geometry).toEqual(polyWest);
+    expect(detached!.data.features[0].properties?.origin).toBe('user_drawn');
+
+    // 2. Subsequent syncAgriPlotLayers with empty collection does NOT wipe out the detached draw_* layer
+    store().syncAgriPlotLayers('s', { type: 'FeatureCollection', features: [] });
+    expect(store().sessions.s.layers.some((l) => l.id === detached!.id)).toBe(true);
+
+    // 3. Even when agri_geom_* was never synced in session, backend unboundGeometries still preserves it
+    const polyFresh = { type: 'Polygon' as const, coordinates: [[[119, 32], [119.001, 32], [119.001, 32.001], [119, 32.001], [119, 32]]] };
+    expect(store().detachAgriLayers('s', 'p2', 'g_unsynced', [{ id: 'g_unsynced', name: '未同步田', geometry: polyFresh }])).toBe(1);
+    expect(store().sessions.s.layers.some((l) => l.label === '未同步田' && l.id.startsWith('draw_'))).toBe(true);
+
+    // 4. Does not create duplicate copy if a matching non-agri layer already exists on map
+    expect(store().detachAgriLayers('s', 'p2', 'g_unsynced', [{ id: 'g_unsynced', name: '未同步田', geometry: polyFresh }])).toBe(0);
+    expect(store().sessions.s.layers.filter((l) => l.label === '未同步田')).toHaveLength(1);
+  });
+
+  it('does not overwrite feature 0 name on multi-feature renameLayer and supports per-feature renameFeature', () => {
+    const poly1 = { type: 'Polygon' as const, coordinates: [[[120, 32], [120.0005, 32], [120.0005, 32.0005], [120, 32.0005], [120, 32]]] };
+    const poly2 = { type: 'Polygon' as const, coordinates: [[[120.001, 32], [120.0015, 32], [120.0015, 32.0005], [120.001, 32.0005], [120.001, 32]]] };
+    expect(store().addLayer('s', {
+      id: 'shp_1',
+      label: 'taixing_boundary.shp',
+      visible: true,
+      sourceRefs: [],
+      data: {
+        type: 'FeatureCollection',
+        features: [
+          { type: 'Feature', properties: { plot: 'V1T1D1' }, geometry: poly1 },
+          { type: 'Feature', properties: { plot: 'V1T1D2' }, geometry: poly2 },
+        ],
+      },
+    })).toBe(true);
+
+    expect(store().renameLayer('s', 'shp_1', '泰兴小区')).toBe(true);
+    expect(store().sessions.s.layers[0].label).toBe('泰兴小区');
+    expect(store().sessions.s.layers[0].data.features[0].properties?.name).toBeUndefined();
+
+    expect(store().renameFeature('s', 'shp_1:1', '东区对比田')).toBe(true);
+    expect(store().sessions.s.layers[0].label).toBe('泰兴小区');
+    expect(store().sessions.s.layers[0].data.features[0].properties?.name).toBeUndefined();
+    expect(store().sessions.s.layers[0].data.features[1].properties?.name).toBe('东区对比田');
+  });
 });

@@ -10,10 +10,11 @@ import uuid
 from jjkingcode.common.media import MediaError, MediaManager
 from jjkingcode.tools import documents, file
 from jjkingcode.voice.asr_backends import BACKENDS, LIVE_SETTING, LOCAL_BACKEND_ID, RECORDING_SETTING, mode_view, selected
+from jjkingcode.voice.streaming_asr import MAX_TEXT_CHARS
+from jjkingcode.voice.stt import MAX_AUDIO_FILE_BYTES
 
 
-MAX_BYTES = 8 * 1024 * 1024
-MAX_TEXT_CHARS = 32 * 1024
+MAX_BYTES = MAX_AUDIO_FILE_BYTES
 ALLOWED_TYPES = {
     ".txt": {"text/plain"}, ".log": {"text/plain"}, ".csv": {"text/csv", "application/vnd.ms-excel"},
     ".json": {"application/json"}, ".pdf": {"application/pdf"},
@@ -224,7 +225,7 @@ class AttachmentStore:
             raise MediaError("语音后端已变化，请重新确认。", code="speech_backend_changed", status=409)
         if backend.cloud and cloud_consent is not True:
             raise MediaError("请先确认向所选语音后端发送录音。", code="cloud_consent_required")
-        readiness = backend.public(scoped)
+        readiness = backend.public(scoped, mode="recording")
         if not readiness["configured"] and backend.cloud:
             raise MediaError("所选语音后端缺少连接配置。", code="cloud_not_configured", status=503)
         if not readiness["ready"] or backend.transcribe is None:
@@ -276,12 +277,43 @@ class AttachmentStore:
             db.commit()
         return self.metadata(uid, aid)
 
+    @staticmethod
+    def source_version(row):
+        # Attachment bytes are immutable through the Web interface. The reviewed
+        # text, processor metadata and segment coordinates are independently versioned.
+        from .run_requests import digest
+        metadata = row["metadata"]
+        return digest({"text": row["text"], "status": row["status"], "storage_name": row["storage_name"],
+                       "size": row["size"], "metadata": json.loads(metadata) if isinstance(metadata, str) else metadata})
+
+    @classmethod
+    def guard_sources(cls, db, uid, sid, expected):
+        for aid, version in expected.items():
+            row = db.execute("SELECT * FROM attachments WHERE id=? AND user_id=? AND session_id=?",
+                             (aid, uid, sid)).fetchone()
+            if row is None or cls.source_version(row) != version:
+                raise MediaError("附件校对版本已变化，请重新核对并生成新草稿。", code="attachment_changed",
+                                 status=409, details={"attachment_id": aid})
+
+    def review_audio(self, uid, sid, aid, version):
+        row = self._row(uid, aid)
+        if row["session_id"] != sid or not row["content_type"].startswith(("audio/", "video/")):
+            raise MediaError("此证据没有可播放的音轨", code="attachment_not_found", status=404)
+        if self.source_version(row) != version:
+            raise MediaError("附件校对版本已变化，请重新生成草稿。", code="attachment_changed", status=409)
+        return row["content_type"], self.media.read(row["storage_name"])
+
     def sources(self, uid, sid, identifiers):
-        sources, texts = [], []
+        sources, texts, _ = self.review_sources(uid, sid, identifiers)
+        return sources, texts
+
+    def review_sources(self, uid, sid, identifiers):
+        sources, texts, versions = [], [], {}
         for aid in dict.fromkeys(identifiers):
             row = self._row(uid, aid)
             if row["session_id"] != sid:
                 raise MediaError("附件不属于当前会话", code="attachment_not_found", status=404)
+            versions[aid] = self.source_version(row)
             metadata = row["metadata"]
             reviewed = row["status"] == "transcript_reviewed"
             suffix = Path(row["filename"]).suffix.lower()
@@ -306,7 +338,7 @@ class AttachmentStore:
                 texts.append(f'[{label}；不是原图]\n{text}')
             else:
                 texts.append(text)
-        return sources, texts
+        return sources, texts, versions
 
     @staticmethod
     def capabilities(config=None):

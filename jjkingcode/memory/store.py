@@ -10,9 +10,55 @@ overview of available memories.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
-from dataclasses import dataclass
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
+
+
+def _atomic_write_text(
+    path: Path,
+    content: str,
+    *,
+    preserve_mtime: tuple[int, int] | None = None,
+) -> None:
+    """Write UTF-8 text via temp file + fsync + os.replace so partial writes never corrupt state."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    try:
+        existing_mode = path.stat().st_mode & 0o777
+    except OSError:
+        existing_mode = None
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        if preserve_mtime is not None:
+            os.utime(tmp_path, ns=preserve_mtime)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 # ── Paths ──────────────────────────────────────────────────────────────────
@@ -35,9 +81,11 @@ MAX_INDEX_BYTES = 25_000
 
 
 def get_project_memory_dir(config: dict | None = None) -> Path:
-    """Return the project-local memory directory (relative to cwd or _worktree_cwd)."""
-    if config and config.get("_worktree_cwd"):
-        return Path(config["_worktree_cwd"]) / ".jjkingcode" / "memory"
+    """Return the project-local memory directory (relative to _worktree_cwd, _project_root, or cwd)."""
+    if config:
+        project_root = config.get("_worktree_cwd") or config.get("_project_root")
+        if project_root:
+            return Path(project_root) / ".jjkingcode" / "memory"
     return Path.cwd() / ".jjkingcode" / "memory"
 
 
@@ -49,8 +97,8 @@ def get_memory_dir(
     """Return the memory directory for the given scope.
 
     Args:
-        scope: "user" (global or user-isolated) or
-               "project" (.jjkingcode/memory relative to cwd)
+        scope: "user" (~/.jjkingcode/memory in local single-user mode, or user-isolated) or
+               "project" (.jjkingcode/memory relative to project root)
         user_id: Optional user identifier for multi-user isolation.
         config: Optional session config dict containing user_id, memory_dir, or _worktree_cwd.
     """
@@ -63,15 +111,22 @@ def get_memory_dir(
     if scope == "project":
         return get_project_memory_dir(config=config)
 
+    root = get_user_memory_root()
+    if config and (config.get("_single_user_local") or (
+        config.get("_command_surface") == "web" and user_id in (None, "", 1, "1", "local")
+    )):
+        return root
+
     uid = user_id
     if uid is None and config:
+        if config.get("_command_surface") == "web":
+            return root
         uid = (
             config.get("_authenticated_user_id")
             or config.get("user_id")
             or config.get("openid")
         )
 
-    root = get_user_memory_root()
     if uid is not None and str(uid).strip():
         return root / "users" / str(uid).strip()
 
@@ -80,7 +135,6 @@ def get_memory_dir(
 
 # ── Data model ─────────────────────────────────────────────────────────────
 
-from dataclasses import field
 
 
 @dataclass
@@ -155,6 +209,44 @@ _PREFERRED_FRONTMATTER_ORDER = (
 )
 
 
+def _safe_float(val, default: float = 1.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _format_fm_scalar(val) -> str:
+    s = str(val)
+    if any(ch in s for ch in ("\n", "\r", ":", "#", '"', "'")) or s != s.strip():
+        return json.dumps(s, ensure_ascii=False)
+    return s
+
+
+def _resolve_memory_path(mem_dir: Path, name: str, *, for_write: bool = False) -> Path | None:
+    """Resolve storage path for a memory name without overwriting slug collisions."""
+    slug = _slugify(name)
+    primary = mem_dir / f"{slug}.md"
+    alt = mem_dir / f"{slug}_{hashlib.md5(name.encode('utf-8')).hexdigest()[:8]}.md"
+
+    def _matches_name(path: Path) -> bool:
+        try:
+            meta, _ = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return False
+        return str(meta.get("name", path.stem)) == name
+
+    if primary.exists():
+        if _matches_name(primary):
+            return primary
+        if for_write or alt.exists():
+            return alt
+        return None
+    if alt.exists() and _matches_name(alt):
+        return alt
+    return primary if for_write else None
+
+
 def format_frontmatter(meta: dict, body: str = "") -> str:
     """Render metadata dict and body into markdown with standard YAML frontmatter, preserving custom keys."""
     lines = ["---"]
@@ -170,16 +262,16 @@ def format_frontmatter(meta: dict, body: str = "") -> str:
                         if fval != 1.0:
                             lines.append(f"confidence: {fval:.2f}")
                     except (ValueError, TypeError):
-                        lines.append(f"confidence: {v}")
+                        lines.append(f"confidence: {_format_fm_scalar(v)}")
                 elif k == "source" and str(v) == "user":
                     continue
                 else:
-                    lines.append(f"{k}: {v}")
+                    lines.append(f"{k}: {_format_fm_scalar(v)}")
 
     # Preserve domain metadata without dropping keys
     for k, v in meta.items():
         if k not in written and v is not None and str(v) != "":
-            lines.append(f"{k}: {v}")
+            lines.append(f"{k}: {_format_fm_scalar(v)}")
 
     lines.append("---")
     if body:
@@ -227,9 +319,9 @@ def save_memory(
     """
     mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
     mem_dir.mkdir(parents=True, exist_ok=True)
-    slug = _slugify(entry.name)
-    fp = mem_dir / f"{slug}.md"
-    fp.write_text(_format_entry_md(entry), encoding="utf-8")
+    fp = _resolve_memory_path(mem_dir, entry.name, for_write=True)
+    assert fp is not None
+    _atomic_write_text(fp, _format_entry_md(entry))
     entry.file_path = str(fp)
     entry.scope = scope
     _rewrite_index(scope, user_id=user_id, config=config)
@@ -246,9 +338,8 @@ def delete_memory(
     No error if not found.
     """
     mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
-    slug = _slugify(name)
-    fp = mem_dir / f"{slug}.md"
-    if fp.exists():
+    fp = _resolve_memory_path(mem_dir, name, for_write=False)
+    if fp is not None and fp.exists():
         fp.unlink()
     _rewrite_index(scope, user_id=user_id, config=config)
 
@@ -295,7 +386,7 @@ def load_entries(
             file_path=str(fp),
             created=meta.get("created", ""),
             scope=scope,
-            confidence=float(meta.get("confidence", 1.0)),
+            confidence=_safe_float(meta.get("confidence", 1.0)),
             source=meta.get("source", "user"),
             last_used_at=meta.get("last_used_at", ""),
             last_verified=meta.get("last_verified", "") or meta.get("created", ""),
@@ -376,7 +467,7 @@ def _rewrite_index(
         f"- [{e.name}]({Path(e.file_path).name}) — {e.description}"
         for e in entries
     ]
-    index_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    _atomic_write_text(index_path, "\n".join(lines) + ("\n" if lines else ""))
 
 
 def get_index_content(
@@ -404,9 +495,8 @@ def check_conflict(
     or None if no existing file or if the content is identical.
     """
     mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
-    slug = _slugify(entry.name)
-    fp = mem_dir / f"{slug}.md"
-    if not fp.exists():
+    fp = _resolve_memory_path(mem_dir, entry.name, for_write=False)
+    if fp is None or not fp.exists():
         return None
     try:
         meta, existing_content = parse_frontmatter(
@@ -418,7 +508,7 @@ def check_conflict(
         return None
     return {
         "existing_content": existing_content.strip(),
-        "existing_confidence": float(meta.get("confidence", 1.0)),
+        "existing_confidence": _safe_float(meta.get("confidence", 1.0)),
         "existing_created": meta.get("created", ""),
         "existing_source": meta.get("source", "user"),
     }
@@ -437,7 +527,6 @@ def touch_last_used(file_path: str) -> None:
     retrieved. Staleness is anchored to last_verified (see mark_verified).
     """
     from datetime import date
-    import os
     fp = Path(file_path)
     if not fp.exists():
         return
@@ -451,9 +540,8 @@ def touch_last_used(file_path: str) -> None:
         meta["last_used_at"] = today
         # Rebuild frontmatter with unified helper
         new_text = format_frontmatter(meta, body)
-        fp.write_text(new_text, encoding="utf-8")
         # A read must not look like a write: restore the original mtime.
-        os.utime(fp, (st.st_atime, st.st_mtime))
+        _atomic_write_text(fp, new_text, preserve_mtime=(st.st_atime_ns, st.st_mtime_ns))
     except Exception:
         pass
 
@@ -480,7 +568,7 @@ def mark_verified(file_path: str) -> bool:
         if meta.get("last_verified") == today:
             return True
         meta["last_verified"] = today
-        fp.write_text(format_frontmatter(meta, body), encoding="utf-8")
+        _atomic_write_text(fp, format_frontmatter(meta, body))
         return True
     except Exception:
         return False

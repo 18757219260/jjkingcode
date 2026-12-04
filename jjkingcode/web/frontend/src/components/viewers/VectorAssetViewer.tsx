@@ -4,7 +4,7 @@ import type { GisProviderInfo } from '@/generated/protocol';
 import type { MapPreviewState } from '@/types/preview';
 import { useChatStore } from '@/store/useChatStore';
 import { MapViewer } from '@/components/viewers/MapViewer';
-import { BasemapControls } from '@/components/workbench/BasemapControls';
+import { BasemapDropdown } from '@/components/workbench/BasemapDropdown';
 
 export function VectorAssetViewer({
   data,
@@ -19,12 +19,13 @@ export function VectorAssetViewer({
   const [basemap, setBasemap] = useState<GisProviderInfo | null>(null);
 
   return (
-    <section className="min-w-0 space-y-3" aria-label="矢量地图预览">
+    <section className="min-w-0 space-y-2" aria-label="矢量地图预览">
       {sessionId && (
-        <BasemapControls
+        <BasemapDropdown
           sid={sessionId}
           selected={basemap}
           onSelect={setBasemap}
+          align="left"
         />
       )}
       <MapViewer

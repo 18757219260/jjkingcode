@@ -26,7 +26,8 @@ def import_vector_assets(uid: int, request: VectorImportRequest) -> VectorImport
             raise MediaError("导入原件内容或版本已变化", code="input_version_conflict", status=409)
         files.append({"filename": metadata["filename"], "data": base64.b64encode(data).decode("ascii")})
     result = run_gis_worker({"mode": "import", "files": files, "crs": request.crs,
-                             "override_crs": request.override_crs, "encoding": request.encoding})
+                             "override_crs": request.override_crs, "encoding": request.encoding,
+                             **({"layer": request.layer} if request.layer else {})})
     stats = validate_geojson(result["data"])
     return VectorImportResult.model_validate({**result, "source_refs": [reference.model_dump() for reference, _ in selected],
         "feature_count": stats["feature_count"], "vertex_count": stats["vertex_count"]})

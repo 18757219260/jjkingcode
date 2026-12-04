@@ -40,7 +40,7 @@ export function useOwnedQuery<T>(path: string | null, options: { pollMs?: number
       } catch (error) {
         if (!controller.signal.aborted && ticket === epoch.current) {
           setResult((previous) => ({ ...previous, scope, loading: false,
-            error: error instanceof Error ? error.message : '读取失败。' }));
+            error: error instanceof Error ? error.message : '加载失败。' }));
         }
       } finally {
         if (!controller.signal.aborted && optionsRef.current.pollMs) timer = setTimeout(load, optionsRef.current.pollMs);

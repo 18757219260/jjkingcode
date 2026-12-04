@@ -8,14 +8,14 @@ SPEECH_CONFIG_KEYS = frozenset({
     'speech_recording_backend', 'speech_live_backend',
 })
 
-BUDGET_CONFIG_KEYS = frozenset({
-    'session_token_budget', 'session_cost_budget', 'max_model_requests_per_run',
-    'model_pricing', 'model_limits',
+MODEL_LIMIT_CONFIG_KEYS = frozenset({
+    'max_model_requests_per_run', 'model_limits',
 })
+BUDGET_CONFIG_KEYS = MODEL_LIMIT_CONFIG_KEYS
 SAFE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SPEECH_CONFIG_KEYS | frozenset({
-    'model', 'permission_mode', 'max_tokens', 'verbose', 'thinking',
-    'thinking_budget', 'max_tool_output', 'max_agent_depth',
-    'shell_policy', 'log_level', 'optional_features', 'input_suggest',
+    'model', 'permission_mode', 'max_tokens', 'thinking',
+    'thinking_budget', 'reasoning_effort', 'max_tool_output', 'max_agent_depth',
+    'shell_policy', 'log_level', 'optional_features',
     'ollama_base_url', 'always_allow', 'image_vision_model', 'custom_image_input',
     'custom_vision_declaration',
 })
@@ -23,10 +23,11 @@ SECRET_KEYS = frozenset({
     'anthropic_api_key', 'openai_api_key', 'gemini_api_key',
     'kimi_api_key', 'qwen_api_key', 'zhipu_api_key', 'dashscope_api_key',
     'deepseek_api_key', 'minimax_api_key', 'custom_api_key', 'requesty_api_key', 'runcrate_api_key',
+    'amap_key', 'amap_security_key', 'tianditu_key',
 })
 WRITABLE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SPEECH_CONFIG_KEYS | SECRET_KEYS | frozenset({
-    'model', 'permission_mode', 'verbose', 'thinking',
-    'thinking_budget', 'max_tokens', 'optional_features', 'input_suggest',
+    'model', 'permission_mode', 'thinking',
+    'thinking_budget', 'reasoning_effort', 'max_tokens', 'optional_features',
     'custom_base_url', 'ollama_base_url', 'image_vision_model', 'custom_image_input',
     'custom_vision_declaration',
 })
@@ -43,6 +44,9 @@ API_KEY_CONFIG_MAP = {
     'custom': 'custom_api_key',
     'requesty': 'requesty_api_key',
     'runcrate': 'runcrate_api_key',
+    'amap': 'amap_key',
+    'amap_security': 'amap_security_key',
+    'tianditu': 'tianditu_key',
 }
 CONFIG_KEY_TO_PROVIDER = {value: key for key, value in API_KEY_CONFIG_MAP.items()}
 
@@ -50,6 +54,12 @@ CONFIG_KEY_TO_PROVIDER = {value: key for key, value in API_KEY_CONFIG_MAP.items(
 def safe_session_config(config: dict) -> dict:
     """Return only persistable/public settings; never include provider secrets."""
     return {key: value for key, value in config.items() if key in SAFE_CONFIG_KEYS}
+
+
+def load_safe_project_config(project_root: str) -> dict:
+    """Load non-secret project-level overrides strictly bounded to SAFE_CONFIG_KEYS - SECRET_KEYS."""
+    from jjkingcode.common.config import load_project_config
+    return load_project_config(project_root, allowed_keys=SAFE_CONFIG_KEYS - SECRET_KEYS)
 
 
 def validate_command_updates(values: dict) -> None:

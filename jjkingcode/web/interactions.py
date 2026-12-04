@@ -118,8 +118,8 @@ class UserInteractions:
             title=form.title, schema_sha256=record['schema_sha256'], skill_name=skill.get('name'),
             source_sha256=(context.get('declaration_source') or {}).get('sha256'),
             created_at=record['created_at'], expires_at=record['expires_at'],
-            form=form if detail or record['status'] == 'pending' else None,
-            values=json.loads(record['values_json']) if detail and record['values_json'] else None,
+            form=form if detail or record['status'] in ('pending', 'submitted') else None,
+            values=json.loads(record['values_json']) if (detail or record['status'] == 'submitted') and record['values_json'] else None,
             response_run_id=record['response_run_id'], response_request_key=record['response_request_key'])
         return value.model_dump(mode='json')
 

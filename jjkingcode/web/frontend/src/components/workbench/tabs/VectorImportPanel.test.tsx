@@ -22,10 +22,10 @@ beforeEach(() => {
 });
 afterEach(() => { useChatStore.getState().bindUser(null); vi.restoreAllMocks(); });
 async function choose() {
-  fireEvent.click(screen.getByRole('button', { name: '选择矢量原件／配套文件' }));
+  fireEvent.click(screen.getByRole('button', { name: '从对话文件选择' }));
   fireEvent.click(screen.getByRole('button', { name: '选取测试原件' }));
-  fireEvent.click(screen.getByRole('button', { name: '完成选择（1个文件）' }));
-  await waitFor(() => expect(screen.getByRole('button', { name: '导入为地图图层' })).not.toBeNull());
+  fireEvent.click(screen.getByRole('button', { name: '确定（已选 1 个）' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: '导入图层' })).not.toBeNull());
 }
 
 describe('explicit vector import, separate from chat references', () => {
@@ -33,7 +33,7 @@ describe('explicit vector import, separate from chat references', () => {
     const call = vi.spyOn(api, 'apiRequest').mockResolvedValue(result());
     render(<VectorImportPanel sid="s" />); await choose();
     expect(call).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: '导入为地图图层' }));
+    fireEvent.click(screen.getByRole('button', { name: '导入图层' }));
     await waitFor(() => expect(useMapStore.getState().sessions.s.layers).toHaveLength(1));
     const draft = useMapStore.getState().sessions.s;
     expect(draft.selected).toEqual([]); expect(draft.reference).toBeNull(); expect(draft.pending).toBeNull();
@@ -47,32 +47,32 @@ describe('explicit vector import, separate from chat references', () => {
   it('retains the selection and reports missing dependencies instead of skipping checks', async () => {
     const call = vi.spyOn(api, 'apiRequest').mockRejectedValue(new Error('受限GIS解析依赖或运行环境尚未就绪'));
     render(<VectorImportPanel sid="s" />); await choose();
-    fireEvent.click(screen.getByRole('button', { name: '导入为地图图层' }));
+    fireEvent.click(screen.getByRole('button', { name: '导入图层' }));
     await screen.findByText('受限GIS解析依赖或运行环境尚未就绪');
     expect(useMapStore.getState().sessions.s.layers).toHaveLength(0);
-    expect(screen.getByText('point.geojson · 0.1 KiB')).not.toBeNull();
+    expect(screen.getByText('point.geojson · 0.1 KB')).not.toBeNull();
     expect(call).toHaveBeenCalledTimes(1);
   });
   it('refuses CRS overrides without an explicit EPSG', async () => {
     const call = vi.spyOn(api, 'apiRequest').mockResolvedValue(result());
     render(<VectorImportPanel sid="s" />); await choose();
     fireEvent.click(screen.getByRole('checkbox'));
-    fireEvent.click(screen.getByRole('button', { name: '导入为地图图层' }));
-    expect(await screen.findByText('请明确输入已知EPSG编号，例如EPSG:32650；覆盖时不能留空。')).not.toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '导入图层' }));
+    expect(await screen.findByText('请输入正确的 EPSG 编号，例如 EPSG:32650。')).not.toBeNull();
     expect(call).not.toHaveBeenCalled();
   });
   it('rejects mismatched source versions and does not add a layer', async () => {
     vi.spyOn(api, 'apiRequest').mockResolvedValue({ ...result(), source_refs: [{ ...reference, sha256: 'c'.repeat(64) }] });
     render(<VectorImportPanel sid="s" />); await choose();
-    fireEvent.click(screen.getByRole('button', { name: '导入为地图图层' }));
-    await screen.findByText('导入结果的来源或版本不一致。');
+    fireEvent.click(screen.getByRole('button', { name: '导入图层' }));
+    await screen.findByText('导入结果与所选文件不匹配，请重试。');
     expect(useMapStore.getState().sessions.s.layers).toHaveLength(0);
   });
   it('ignores late import results after identity changes', async () => {
     let resolve!: (value: unknown) => void;
     vi.spyOn(api, 'apiRequest').mockImplementation(() => new Promise((done) => { resolve = done; }));
     const view = render(<VectorImportPanel sid="s" />); await choose();
-    fireEvent.click(screen.getByRole('button', { name: '导入为地图图层' }));
+    fireEvent.click(screen.getByRole('button', { name: '导入图层' }));
     act(() => { useChatStore.getState().bindUser(2); });
     await act(async () => { resolve(result()); });
     expect(useMapStore.getState().sessions).toEqual({}); view.unmount();

@@ -44,18 +44,19 @@ def skill_fingerprint(skill: SkillDef) -> str:
 
 def skill_config(skill: SkillDef, config: dict) -> dict:
     """Apply a Skill's restrictions without widening its caller's tool surface."""
+    from jjkingcode.tools.registry import intersect_tool_limits
+
     result = {**config, "_skill_run": True,
               "_interaction_skill": {"name": skill.name, "sha256": skill_fingerprint(skill)}}
     if skill.model:
         result["model"] = skill.model
-    if skill.tools:
-        inherited = config.get("_allowed_tools")
-        if inherited is None:
-            result["_allowed_tools"] = list(skill.tools)
-        elif isinstance(inherited, (list, tuple, set, frozenset)) and all(isinstance(name, str) for name in inherited):
-            result["_allowed_tools"] = [name for name in skill.tools if name in inherited]
-        else:
-            result["_allowed_tools"] = []
+    allowed = intersect_tool_limits(
+        config.get("_allowed_tools"),
+        config.get("_active_tool_names"),
+        skill.tools or None,
+    )
+    if allowed is not None:
+        result["_allowed_tools"] = allowed
     return result
 
 

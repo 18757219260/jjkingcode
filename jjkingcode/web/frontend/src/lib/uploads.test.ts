@@ -56,7 +56,7 @@ describe('typed upload transport', () => {
     const pending = sendUploadChunk('a'.repeat(32), 0, new Blob(['1234']), 'd'.repeat(64), new AbortController().signal, vi.fn());
     const assertion = expect(pending).rejects.toMatchObject({ status: 409, code: 'upload_conflict' });
     XHR.all[0].reply(409, { error: '块冲突', code: 'upload_conflict' }); await assertion;
-    expect(() => parseUploadResponse({ intent: { status: 'completed' } })).toThrow('协议');
+    expect(() => parseUploadResponse({ intent: { status: 'completed' } })).toThrow('上传失败');
   });
   it('bounds JSON status requests and propagates cancellation', async () => {
     vi.useFakeTimers();

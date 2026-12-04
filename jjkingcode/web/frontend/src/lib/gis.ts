@@ -1,12 +1,12 @@
-import Ajv2020 from 'ajv/dist/2020';
 import type { GisProviderInfo, GisProviderList } from '@/generated/protocol';
 import schema from '@/generated/gis-providers.schema.json';
+import { compileLazy } from './ajv';
 
-const validate = new Ajv2020({ strict: true }).compile<GisProviderList>(schema);
+const validate = compileLazy<GisProviderList>(schema);
 export function parseGisProviders(value: unknown): GisProviderList {
   if (!validate(value) || value.providers.length < 6 || value.providers.some((item) => item.provider === 'none')
     || new Set(value.providers.map((item) => item.provider)).size !== value.providers.length) {
-    throw new Error('地图来源响应不符合当前协议。');
+    throw new Error('地图来源加载失败。');
   }
   return value;
 }

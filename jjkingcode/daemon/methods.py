@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Optional
 
@@ -83,7 +84,8 @@ def register(registry: RpcRegistry, store: permission.PermissionStore) -> None:
         }
 
     registry.register("echo.ping", echo_ping)
-    registry.register("permission.demo", permission_demo)
+    if os.environ.get("JJKINGCODE_DAEMON_DEMO") == "1":
+        registry.register("permission.demo", permission_demo)
     registry.register("permission.answer", permission_answer)
     registry.register("permission.refresh_timeout", permission_refresh_timeout)
     registry.register("permission.list", permission_list)

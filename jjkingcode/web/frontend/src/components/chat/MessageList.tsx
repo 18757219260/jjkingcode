@@ -1,15 +1,91 @@
-import { useEffect, useRef, useState } from 'react';
-import { useActiveChat } from '@/store/useChatStore';
-import { useWorkbenchStore } from '@/store/useWorkbenchStore';
+import { Fragment, memo, useEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
+import type { InteractionView } from '@/generated/protocol';
+import { parsePersistedMessageId, type RollbackOptions, type RollbackPreview } from '@/lib/rollback';
+import { useActiveChat, type ChatMessage as ChatMessageType } from '@/store/useChatStore';
+
+function useRafThrottled<T>(value: T): T {
+  const [shown, setShown] = useState(value);
+  const latest = useRef(value);
+  const raf = useRef<number | null>(null);
+  latest.current = value;
+  useEffect(() => {
+    if (!value) {
+      if (raf.current !== null) {
+        cancelAnimationFrame(raf.current);
+        raf.current = null;
+      }
+      setShown(value);
+      return;
+    }
+    if (typeof requestAnimationFrame !== 'function') {
+      setShown(value);
+      return;
+    }
+    if (raf.current !== null) return;
+    raf.current = requestAnimationFrame(() => {
+      raf.current = null;
+      setShown(latest.current);
+    });
+  }, [value]);
+  useEffect(() => () => {
+    if (raf.current !== null) cancelAnimationFrame(raf.current);
+  }, []);
+  return shown;
+}
+
+const StreamingAnswer = memo(function StreamingAnswer({
+  id, content, thinking, busy, continuation,
+}: { id: string; content: string; thinking: string; busy: boolean; continuation: boolean }) {
+  const displayContent = useRafThrottled(content);
+  const displayThinking = useRafThrottled(thinking);
+  if (!displayContent && !(busy && displayThinking)) return null;
+  return (
+    <ChatMessage
+      message={{ id, role: 'assistant', content: displayContent, thinking: displayThinking, created_at: null, tool_calls: [] }}
+      isStreaming={busy}
+      continuation={continuation}
+    />
+  );
+});
 import { ChatMessage } from './ChatMessage';
 import { ToolCallCard } from './ToolCallCard';
 import { ApprovalCard } from './ApprovalCard';
 import { InteractionCard } from './InteractionCard';
+import { RollbackDialog } from './RollbackDialog';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogAction, AlertDialogCancel } from '@/components/ui/alert-dialog';
 import { ErrorNotice, Loading } from '@/components/Feedback';
+
+function findInteractionAnchor(messages: ChatMessageType[], interaction: InteractionView): number | null {
+  let runMatch: number | null = null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const tools = messages[i].tool_calls;
+    if (!tools.length) continue;
+    for (const tool of tools) {
+      if (tool.name === 'AskUserQuestion' && tool.run_id === interaction.origin_run_id) {
+        if (tool.result.includes(interaction.interaction_id)) return i;
+        if (runMatch === null) runMatch = i;
+      }
+    }
+  }
+  if (runMatch !== null) return runMatch;
+  if (interaction.status === 'submitted') {
+    const prefix = `已提交“${interaction.title}”的参数`;
+    const userIndex = messages.findIndex((msg) => msg.role === 'user' && msg.content.startsWith(prefix));
+    if (userIndex > 0) return userIndex - 1;
+    if (userIndex === 0) return -1;
+  }
+  if (interaction.status !== 'pending') {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const ts = messages[i].created_at;
+      if (ts !== null && ts <= interaction.created_at) return i;
+    }
+  }
+  return null;
+}
 
 export function MessageList() {
   const chat = useActiveChat();
@@ -19,38 +95,126 @@ export function MessageList() {
   const [error, setError] = useState<string | null>(null);
   const [discard, setDiscard] = useState<string | null>(null);
   const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [rollbackTargetId, setRollbackTargetId] = useState<number | null>(null);
+  const [rollbackPreview, setRollbackPreview] = useState<RollbackPreview | null>(null);
+  const [rollbackLoading, setRollbackLoading] = useState(false);
+  const [rollbackSubmitting, setRollbackSubmitting] = useState(false);
+  const [rollbackError, setRollbackError] = useState<string | null>(null);
+  const rollbackRequestRef = useRef(0);
   useEffect(() => {
     if (nearBottom.current) bottom.current?.scrollIntoView({ block: 'end' });
-  }, [chat.messages, chat.streamingContent, chat.toolCalls, chat.pendingPermission, chat.userInteractions]);
+  }, [chat.messages, chat.streamingContent, chat.streamingThinking, chat.toolCalls, chat.pendingPermission, chat.userInteractions]);
   useEffect(() => {
     if (chat.pendingPermission) host.current?.querySelector('.approval-card')?.scrollIntoView({ block: 'nearest' });
   }, [chat.pendingPermission?.request_id]);
   const represented = new Set(chat.messages.flatMap((message) => message.tool_calls.map((tool) => tool.tool_call_id)));
   const liveTools = chat.toolCalls.filter((tool) => !represented.has(tool.tool_call_id));
+  const visibleNotices = chat.notices.slice(-3);
+  const noticeOffset = chat.notices.length - visibleNotices.length;
+  const anchoredBeforeFirst: InteractionView[] = [];
+  const anchoredByMessageIndex = new Map<number, InteractionView[]>();
+  const unanchoredInteractions: InteractionView[] = [];
+  for (const interaction of chat.userInteractions) {
+    const anchor = findInteractionAnchor(chat.messages, interaction);
+    if (anchor === -1) anchoredBeforeFirst.push(interaction);
+    else if (anchor !== null) {
+      const bucket = anchoredByMessageIndex.get(anchor);
+      if (bucket) bucket.push(interaction);
+      else anchoredByMessageIndex.set(anchor, [interaction]);
+    } else unanchoredInteractions.push(interaction);
+  }
+  const renderInteraction = (interaction: InteractionView) => (
+    <InteractionCard key={`${chat.activeSessionId}:${interaction.interaction_id}`}
+      interaction={interaction} reply={chat.interactionReplies[interaction.interaction_id]} busy={chat.busy || chat.submitting}
+      onChange={(name, value) => chat.setInteractionValue(interaction.interaction_id, name, value)}
+      onRespond={(action, values) => chat.respondInteraction(interaction.interaction_id, action, values)}
+      onCheck={() => chat.checkInteraction(interaction.interaction_id)} />
+  );
   const action = async (work: () => Promise<unknown>) => {
     setError(null);
     try { await work(); }
     catch (cause) { setError(cause instanceof Error ? cause.message : '操作失败。'); }
+  };
+  const openRollback = (message: ChatMessageType) => {
+    const id = parsePersistedMessageId(message.id);
+    if (id === null || chat.busy || chat.submitting) return;
+    const reqId = ++rollbackRequestRef.current;
+    setRollbackTargetId(id);
+    setRollbackPreview(null);
+    setRollbackError(null);
+    setRollbackLoading(true);
+    void chat.previewRollback(id)
+      .then((data) => {
+        if (rollbackRequestRef.current === reqId) setRollbackPreview(data);
+      })
+      .catch((cause) => {
+        if (rollbackRequestRef.current === reqId) {
+          setRollbackError(cause instanceof Error ? cause.message : '读取回滚影响失败，请重试。');
+        }
+      })
+      .finally(() => {
+        if (rollbackRequestRef.current === reqId) setRollbackLoading(false);
+      });
+  };
+  const confirmRollback = (options: RollbackOptions) => {
+    if (rollbackTargetId === null || rollbackSubmitting) return;
+    setRollbackSubmitting(true);
+    setRollbackError(null);
+    void chat.rollbackToMessage(rollbackTargetId, options)
+      .then(() => {
+        rollbackRequestRef.current++;
+        setRollbackTargetId(null);
+        setRollbackPreview(null);
+      })
+      .catch((cause) => {
+        setRollbackError(cause instanceof Error ? cause.message : '回滚失败，请重试。');
+      })
+      .finally(() => {
+        setRollbackSubmitting(false);
+      });
   };
   return <div id="messages" ref={host} className="min-h-0 flex-1 overflow-y-auto" aria-live="polite" onScroll={() => {
     const element = host.current;
     if (element) nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
   }}>
     <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-5 px-4 py-6 lg:px-6">
-      {!chat.messages.length && !chat.busy && !chat.submitting && <section className="my-auto space-y-3 py-10"><h1 className="text-2xl font-semibold tracking-tight">从一个研究任务开始</h1><p className="text-sm leading-relaxed text-muted-foreground">使用真实安装的 Skill，查看执行过程与已发布结果。可以先上传并校对文件，再引用到聊天；也可以直接描述任务或农事。</p><p className="text-xs leading-relaxed text-muted-foreground">未接入的算法不会伪装成可用能力。农事正式记录仍需核对预览并明确确认。</p></section>}
-      {chat.messages.map((message) => <ChatMessage key={message.id} message={message} />)}
+      {!chat.messages.length && !chat.busy && !chat.submitting && <section className="my-auto flex flex-col items-center py-8 text-center">
+        <span className="moon pointer-events-none mb-5 size-44 select-none" aria-hidden="true"><img src="/static/jj_hero.png" alt="" className="w-[88%] translate-y-[4%]" /></span>
+        <h1 className="font-serif text-3xl font-bold tracking-[0.12em]">今天想处理什么？</h1>
+        <div className="my-4 flex items-center gap-3" aria-hidden="true">
+          <span className="h-px w-12 bg-gradient-to-r from-transparent to-foreground/35" />
+          <span className="size-1.5 rotate-45 bg-seal/80" />
+          <span className="h-px w-12 bg-gradient-to-l from-transparent to-foreground/35" />
+        </div>
+      </section>}
+      {anchoredBeforeFirst.map(renderInteraction)}
+      {chat.messages.map((message, index) => (
+        <Fragment key={message.id}>
+          <ChatMessage
+            message={message}
+            continuation={message.role === 'assistant' && index > 0 && chat.messages[index - 1].role === 'assistant'}
+            canRollback={!chat.busy && !chat.submitting}
+            onRollback={message.role === 'user' ? openRollback : undefined}
+          />
+          {anchoredByMessageIndex.get(index)?.map(renderInteraction)}
+        </Fragment>
+      ))}
       {Object.entries(chat.outbox).map(([key, pending]) => <div key={key} className="space-y-2" data-request-key={key}>
         {!pending.echoed && <ChatMessage message={{ id: `pending:${key}`, role: 'user', content: pending.displayText, created_at: null, tool_calls: [] }} />}
-        {pending.delivery !== 'sending' && <Alert><AlertDescription className="space-y-2"><p>{pending.delivery === 'unknown' ? '发送接收状态未知；后台可能已经开始，不能盲目重复执行。' : '此发送未被接受，原始草稿已保留。'}</p><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={chat.busy} onClick={() => { void action(() => chat.retryPrompt(key)); }}>同步并使用原编号重试</Button><Button size="sm" variant="ghost" onClick={() => setDiscard(key)}>清理本地提示</Button></div></AlertDescription></Alert>}
+        {pending.delivery !== 'sending' && <Alert><AlertDescription className="space-y-2"><p>{pending.delivery === 'unknown' ? '发送结果未确认，可能已在处理。' : '发送失败，草稿已保留。'}</p><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={chat.busy} onClick={() => { void action(() => chat.retryPrompt(key)); }}>重试</Button><Button size="sm" variant="ghost" onClick={() => setDiscard(key)}>关闭提示</Button></div></AlertDescription></Alert>}
       </div>)}
-      {chat.streamingContent && <ChatMessage message={{ id: chat.streamingMessageId ?? 'live-answer', role: 'assistant', content: chat.streamingContent, thinking: chat.streamingThinking, created_at: null, tool_calls: [] }} isStreaming={chat.busy} />}
       {liveTools.map((tool) => <ToolCallCard key={tool.tool_call_id} tool={tool} />)}
+      {(chat.streamingContent || (chat.busy && chat.streamingThinking)) && (
+        <StreamingAnswer
+          id={chat.streamingMessageId ?? 'live-answer'}
+          content={chat.streamingContent}
+          thinking={chat.streamingThinking}
+          busy={chat.busy}
+          continuation={chat.messages.at(-1)?.role === 'assistant' || liveTools.length > 0}
+        />
+      )}
       {chat.pendingPermission && <ApprovalCard key={chat.pendingPermission.request_id} permission={chat.pendingPermission} onRespond={chat.respondPermission} />}
-      {chat.userInteractions.map((interaction) => <InteractionCard key={`${chat.activeSessionId}:${interaction.interaction_id}`}
-        interaction={interaction} reply={chat.interactionReplies[interaction.interaction_id]} busy={chat.busy || chat.submitting}
-        onChange={(name, value) => chat.setInteractionValue(interaction.interaction_id, name, value)}
-        onRespond={(action, values) => chat.respondInteraction(interaction.interaction_id, action, values)}
-        onCheck={() => chat.checkInteraction(interaction.interaction_id)} />)}
+      {unanchoredInteractions.map(renderInteraction)}
       {chat.interactions.map((interaction) => <section key={interaction.id} className="space-y-2 rounded-lg border bg-card p-3 opacity-100" aria-disabled={interaction.submitted}>
         {interaction.kind === 'menu' ? <><h3 className="text-sm font-semibold">{interaction.data.title}</h3><div className="grid gap-2">{interaction.data.items.map((item, index) => <Button key={`${item.cmd}:${index}`} variant="outline" className="h-auto min-h-10 justify-start whitespace-normal py-2 text-left" disabled={interaction.submitted || chat.busy || chat.submitting} onClick={() => { void action(async () => { await chat.sendPrompt(item.cmd); chat.dismissInteraction(interaction.id); }); }}><span>{item.label}<span className="block font-mono text-xs text-muted-foreground">{item.cmd}</span></span></Button>)}</div></> : <form className="space-y-2" onSubmit={(event) => { event.preventDefault(); void action(async () => {
           const value = answers[interaction.id]?.trim();
@@ -59,22 +223,42 @@ export function MessageList() {
           chat.dismissInteraction(interaction.id);
         }); }}><label className="grid gap-2 text-sm">{interaction.data.prompt}<Input value={answers[interaction.id] ?? ''} onChange={(event) => setAnswers((values) => ({ ...values, [interaction.id]: event.target.value }))} placeholder={interaction.data.placeholder} disabled={interaction.submitted} /></label><Button type="submit" disabled={interaction.submitted || chat.busy || !answers[interaction.id]?.trim()}>继续</Button></form>}
       </section>)}
-      {chat.notices.slice(-3).map((message, index) => <Alert key={`${index}:${message}`}><AlertDescription className="whitespace-pre-wrap break-words">{message}</AlertDescription></Alert>)}
-      {chat.budget && !chat.busy && (chat.budget.token_limit || chat.budget.cost_limit || chat.budget.unresolved_requests || chat.state?.run_status === 'failed') &&
-        <details className="space-y-2 text-xs text-muted-foreground">
-          <summary className="cursor-pointer">运行预算（仅 LLM，应用侧估算）</summary>
-          {chat.budget.available ? <>
-            <p>会话已计入 {chat.budget.session_tokens} Token，含预留 {chat.budget.reserved_tokens}；待核实／进行中请求 {chat.budget.unresolved_requests} 个。</p>
-            <p>估算费用 {chat.budget.session_cost === null ? '未知' : `$${chat.budget.session_cost.toFixed(6)}`}；本任务请求 {chat.budget.run_requests}/{chat.budget.max_requests} 次；会话限额 {chat.budget.token_limit || '不限'} Token / {chat.budget.cost_limit ? `$${chat.budget.cost_limit}` : '美元不限'}。</p>
-          </> : <p>{chat.budget.error}</p>}
-          <p>先核对已收到内容，调整额度后可在任务中使用原输入重试；这会开始新任务，不会清零累计用量。</p>
-          <Button size="sm" variant="outline" onClick={() => useWorkbenchStore.getState().setSettingsOpen(true)}>调整预算与连接</Button>
-        </details>}
+      {visibleNotices.map((message, index) => {
+        const realIndex = noticeOffset + index;
+        return (
+          <Alert key={`${realIndex}:${message}`} className="flex items-start justify-between gap-2">
+            <AlertDescription className="min-w-0 flex-1 whitespace-pre-wrap break-words">{message}</AlertDescription>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              onClick={() => chat.dismissNotice?.(realIndex)}
+              className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
+            >
+              <X className="size-3.5" />
+            </button>
+          </Alert>
+        );
+      })}
       <ErrorNotice message={error} />
-      {(chat.submitting || (chat.busy && !chat.streamingContent && !chat.pendingPermission && !liveTools.some((tool) => tool.status === 'running'))) && <div className="activity-indicator"><Loading text={chat.submitting ? '正在发送…' : '后台处理中…'} /></div>}
-      {chat.usage && !chat.busy && <p className="text-xs text-muted-foreground">输入 {chat.usage.input_tokens} · 输出 {chat.usage.output_tokens} 个词元</p>}
+      {(chat.submitting || (chat.busy && !chat.streamingContent && !chat.streamingThinking && !chat.pendingPermission && !liveTools.some((tool) => tool.status === 'running'))) && <div className="activity-indicator"><Loading text={chat.submitting ? '发送中…' : '处理中…'} /></div>}
       <div ref={bottom} />
     </div>
-    <AlertDialog open={discard !== null} onOpenChange={(open) => { if (!open) setDiscard(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>仅清理本地发送提示？</AlertDialogTitle><AlertDialogDescription>这不会取消后台任务。若接收状态未知，再次使用新编号发送可能重复执行；请先检查任务历史。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>返回检查</AlertDialogCancel><AlertDialogAction onClick={() => { if (discard) chat.discardPending(discard); setDiscard(null); }}>清理本地提示</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
+    <AlertDialog open={discard !== null} onOpenChange={(open) => { if (!open) setDiscard(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>关闭这条提示？</AlertDialogTitle><AlertDialogDescription>仅隐藏提示，不会停止正在运行的任务。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>返回</AlertDialogCancel><AlertDialogAction onClick={() => { if (discard) chat.discardPending(discard); setDiscard(null); }}>关闭提示</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
+    <RollbackDialog
+      open={rollbackTargetId !== null}
+      onOpenChange={(open) => {
+        if (!open && !rollbackSubmitting) {
+          rollbackRequestRef.current++;
+          setRollbackTargetId(null);
+          setRollbackPreview(null);
+          setRollbackError(null);
+        }
+      }}
+      preview={rollbackPreview}
+      loading={rollbackLoading}
+      submitting={rollbackSubmitting}
+      error={rollbackError}
+      onConfirm={confirmRollback}
+    />
   </div>;
 }

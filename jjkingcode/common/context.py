@@ -77,24 +77,25 @@ def _scan_for_threats(content: str, source: str) -> str | None:
     return None
 
 
-def get_git_info() -> str:
+def get_git_info(cwd: Path | str | None = None) -> str:
     """Return git branch/status summary if in a git repo. Cached for ~30s."""
     global _git_cache
-    cwd = str(Path.cwd())
+    target_dir = Path(cwd) if cwd else Path.cwd()
+    cwd_str = str(target_dir)
     now = time.monotonic()
     with _cache_lock:
-        if _git_cache is not None and _git_cache[1] == cwd and _git_cache[0] > now:
+        if _git_cache is not None and _git_cache[1] == cwd_str and _git_cache[0] > now:
             return _git_cache[2]
     try:
         branch = subprocess.check_output(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            stderr=subprocess.DEVNULL, text=True).strip()
+            cwd=cwd_str, stderr=subprocess.DEVNULL, text=True).strip()
         status = subprocess.check_output(
             ["git", "status", "--short"],
-            stderr=subprocess.DEVNULL, text=True).strip()
+            cwd=cwd_str, stderr=subprocess.DEVNULL, text=True).strip()
         log = subprocess.check_output(
             ["git", "log", "--oneline", "-5"],
-            stderr=subprocess.DEVNULL, text=True).strip()
+            cwd=cwd_str, stderr=subprocess.DEVNULL, text=True).strip()
         parts = [f"- Git branch: {branch}"]
         if status:
             lines = status.split('\n')[:10]
@@ -105,53 +106,66 @@ def get_git_info() -> str:
     except Exception:
         result = ""
     with _cache_lock:
-        _git_cache = (now + _GIT_CACHE_TTL, cwd, result)
+        _git_cache = (now + _GIT_CACHE_TTL, cwd_str, result)
     return result
 
 
-def get_claude_md() -> str:
-    """Load CLAUDE.md from cwd or parents, and ~/.claude/CLAUDE.md.
+def get_claude_md(cwd: Path | str | None = None) -> str:
+    """Load global & project AGENTS.md (with CLAUDE.md fallback) from cwd or parents.
 
+    Global precedence: ~/.jjkingcode/AGENTS.md -> ~/.claude/CLAUDE.md
+    Project precedence (per directory walking up): AGENTS.md -> CLAUDE.md
     Each file is scanned for prompt injection patterns before inclusion.
-    Cached for ~10s; the cache key is cwd so changing directories invalidates.
+    Cached for ~10s; the cache key is cwd so switching projects invalidates.
     """
     global _claude_md_cache
-    cwd = str(Path.cwd())
+    target_dir = Path(cwd) if cwd else Path.cwd()
+    cwd_str = str(target_dir)
     now = time.monotonic()
     with _cache_lock:
-        if _claude_md_cache is not None and _claude_md_cache[1] == cwd and _claude_md_cache[0] > now:
+        if _claude_md_cache is not None and _claude_md_cache[1] == cwd_str and _claude_md_cache[0] > now:
             return _claude_md_cache[2]
 
     content_parts = []
     warnings = []
 
-    # Global CLAUDE.md
-    global_md = Path.home() / ".claude" / "CLAUDE.md"
-    if global_md.exists():
-        try:
-            text = global_md.read_text()
-            threat = _scan_for_threats(text, f"Global CLAUDE.md ({global_md})")
-            if threat:
-                warnings.append(threat)
-            else:
-                content_parts.append(f"[Global CLAUDE.md]\n{text}")
-        except Exception:
-            pass
-
-    # Project CLAUDE.md (walk up from cwd)
-    p = Path.cwd()
-    for _ in range(10):
-        candidate = p / "CLAUDE.md"
-        if candidate.exists():
+    # Global instructions: ~/.jjkingcode/AGENTS.md (fallback ~/.claude/CLAUDE.md)
+    global_candidates = (
+        (Path.home() / ".jjkingcode" / "AGENTS.md", "Global AGENTS.md"),
+        (Path.home() / ".claude" / "CLAUDE.md", "Global CLAUDE.md"),
+    )
+    for global_md, label in global_candidates:
+        if global_md.exists():
             try:
-                text = candidate.read_text()
-                threat = _scan_for_threats(text, f"Project CLAUDE.md ({candidate})")
+                text = global_md.read_text(encoding="utf-8")
+                threat = _scan_for_threats(text, f"{label} ({global_md})")
                 if threat:
                     warnings.append(threat)
                 else:
-                    content_parts.append(f"[Project CLAUDE.md: {candidate}]\n{text}")
+                    content_parts.append(f"[{label}]\n{text}")
             except Exception:
                 pass
+            break
+
+    # Project instructions (walk up from target_dir): AGENTS.md (fallback CLAUDE.md)
+    p = target_dir
+    for _ in range(10):
+        found_here = False
+        for filename, label in (("AGENTS.md", "Project AGENTS.md"), ("CLAUDE.md", "Project CLAUDE.md")):
+            candidate = p / filename
+            if candidate.exists():
+                try:
+                    text = candidate.read_text(encoding="utf-8")
+                    threat = _scan_for_threats(text, f"{label} ({candidate})")
+                    if threat:
+                        warnings.append(threat)
+                    else:
+                        content_parts.append(f"[{label}: {candidate}]\n{text}")
+                except Exception:
+                    pass
+                found_here = True
+                break
+        if found_here:
             break
         parent = p.parent
         if parent == p:
@@ -167,10 +181,13 @@ def get_claude_md() -> str:
     if not content_parts:
         result = ""
     else:
-        result = "\n# Memory / CLAUDE.md\n" + "\n\n".join(content_parts) + "\n"
+        result = "\n# Memory / Instructions\n" + "\n\n".join(content_parts) + "\n"
     with _cache_lock:
-        _claude_md_cache = (now + _CLAUDE_MD_TTL, cwd, result)
+        _claude_md_cache = (now + _CLAUDE_MD_TTL, cwd_str, result)
     return result
+
+
+get_instructions_md = get_claude_md
 
 
 def get_platform_hints() -> str:
@@ -196,23 +213,25 @@ def get_platform_hints() -> str:
 
 
 def _render_env_block(config: dict | None = None) -> str:
-    """Render the per-run environment block (date / cwd / platform / git / CLAUDE.md).
+    """Render the per-run environment block (date / cwd / platform / git / instructions).
 
     This used to be the ``# Environment`` section at the bottom of the
     monolithic SYSTEM_PROMPT_TEMPLATE.  It now renders fresh every call
     so the base prompt can remain pure static text.
     """
     import platform as _plat
+    cfg = config or {}
+    working_dir = Path(cfg.get("_worktree_cwd") or cfg.get("_project_root") or Path.cwd())
     # Trailing \n on the Platform line is load-bearing: get_git_info()
     # returns content that starts with "- Git branch:" (no leading newline),
     # so without this \n it concatenates as "Platform: Linux- Git branch:".
     header = (
         "# Environment\n"
         f"- Current date: {datetime.now().strftime('%Y-%m-%d %A')}\n"
-        f"- Working directory: {Path.cwd()}\n"
+        f"- Working directory: {working_dir}\n"
         f"- Platform: {_plat.system()}\n"
     )
-    return header + get_platform_hints() + get_git_info() + get_claude_md()
+    return header + get_platform_hints() + get_git_info(working_dir) + get_claude_md(working_dir)
 
 
 def _render_plan_fragment(config: dict) -> str:
@@ -225,14 +244,14 @@ def _render_plan_fragment(config: dict) -> str:
 
 def _render_active_tool_surface(config: dict) -> str:
     """Describe exactly the tools executable this turn."""
-    from jjkingcode.tools.registry import get_profile_tool_names
+    from jjkingcode.tools.registry import get_active_tool_names
 
     disabled = config.get("disabled_tools") or ()
     if not isinstance(disabled, (list, tuple, set, frozenset)):
         disabled = ()
     names = config.get("_active_tool_names")
     if names is None:
-        names = get_profile_tool_names(disabled_tools=disabled)
+        names = get_active_tool_names(disabled_tools=disabled)
     visible = ", ".join(f"`{name}`" for name in sorted(names)) or "(none)"
     planning_hint = ""
     if {"EnterPlanMode", "ExitPlanMode"} <= set(names):

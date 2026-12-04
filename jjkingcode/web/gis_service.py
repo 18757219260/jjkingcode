@@ -3,7 +3,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 import hashlib
 import json
-import os
 import re
 import threading
 import time
@@ -18,21 +17,40 @@ from .gis_protocol import GisProviderConfig, GisProviderInfo, GisProviderList
 from .gis_providers import PROVIDERS, TILE_MAX_BYTES, provider_spec, tile_target, validate_contact
 from .map_search import MapSearchService
 
-GRANT_SECONDS = 3600
+GRANT_SECONDS = 86400
 
 
-def _env_credentials(provider: str) -> tuple[str, str]:
-    """Retrieve default credentials from environment variables for map provider."""
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return "", ""
+def _stored_map_key(provider_key: str) -> str:
+    try:
+        from . import db
+        if db._engine is None:
+            return ""
+        val = db.repo.get_credentials(1).get(provider_key, "")
+        return val.strip() if isinstance(val, str) else ""
+    except Exception:
+        return ""
+
+
+def _stored_map_credentials(provider: str) -> tuple[str, str]:
+    """Retrieve web-configured map credentials from local DB."""
     if provider.startswith("tianditu"):
-        key = os.environ.get("JJKINGCODE_TIANDITU_KEY") or os.environ.get("TIANDITU_KEY") or os.environ.get("TIANDITU_TK") or ""
-        return key.strip(), ""
+        return _stored_map_key("tianditu"), ""
     if provider.startswith("amap"):
-        key = os.environ.get("JJKINGCODE_AMAP_KEY") or os.environ.get("AMAP_KEY") or os.environ.get("AMAP_WEB_KEY") or ""
-        sec = os.environ.get("JJKINGCODE_AMAP_SECURITY_KEY") or os.environ.get("AMAP_SECURITY_KEY") or os.environ.get("AMAP_SECRET_KEY") or ""
-        return key.strip(), sec.strip()
+        return _stored_map_key("amap"), _stored_map_key("amap_security")
     return "", ""
+
+
+def _missing_key_message(provider: str, spec, *, has_key: bool, has_security_key: bool) -> str:
+    """Return a concise, user-facing prompt when required map credentials are missing."""
+    if spec.renderer == "amap":
+        if not has_key and not has_security_key:
+            return "请先在系统设置中配置高德地图 Key 和安全密钥"
+        if not has_key:
+            return "请先在系统设置中配置高德地图 Key"
+        return "请先在系统设置中配置高德安全密钥"
+    if provider.startswith("tianditu"):
+        return "请先在系统设置中配置天地图 Key"
+    return f"请先在系统设置中配置 {spec.title} Key"
 
 
 @dataclass(frozen=True)
@@ -51,35 +69,37 @@ class _Grant:
 
 
 class GisService:
-    def __init__(self, *, transport=None, cache=None, clock=time.time, monotonic=time.monotonic, sleeper=time.sleep, rate_interval=.2, search=None, amap_transport=None):
+    def __init__(self, *, transport=None, cache=None, clock=time.time, monotonic=time.monotonic, sleeper=time.sleep, rate_interval=0.01, max_concurrency=32, search=None, amap_transport=None):
         self.amap_transport = amap_transport or fetch_amap
         self.search = search if search is not None else MapSearchService(clock=clock, monotonic=monotonic)
         self.transport = transport or fetch_tile
         self.cache = cache or GisCache(clock=clock)
         self.clock, self.monotonic, self.sleep = clock, monotonic, sleeper
-        is_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-        self.rate_interval = rate_interval if is_test else 0.01
+        self.rate_interval = rate_interval
         self.lock = threading.RLock()
         self.grants = {}
+        self._disabled: set[tuple[int, str, str]] = set()
         self.next_request, self.cooldown = {}, {}
-        self.slots = threading.BoundedSemaphore(4 if is_test else 32)
+        self.slots = threading.BoundedSemaphore(max_concurrency)
         self.key_locks = {}
 
     def reap(self):
         self.search.reap()
         with self.lock:
             now = self.clock()
+            expired = {key for key, value in self.grants.items() if value.expires_at <= now}
             self.grants = {key: value for key, value in self.grants.items() if value.expires_at > now}
+            self._disabled.difference_update(expired)
 
     def _auto_grant(self, uid, sid, provider):
-        """Auto-create an active grant when credentials exist or in non-test mode."""
+        """Auto-create an active grant for key-free providers or when stored credentials exist."""
         index = (uid, sid, provider)
+        if index in self._disabled:
+            return None
         grant = self.grants.get(index)
         if grant and grant.expires_at > self.clock():
             return grant
-        if os.environ.get("PYTEST_CURRENT_TEST"):
-            return None
-        env_key, env_sec = _env_credentials(provider)
+        env_key, env_sec = _stored_map_credentials(provider)
         spec = provider_spec(provider)
         has_needed_credentials = (
             (not spec.requires_key) or
@@ -89,10 +109,11 @@ class GisService:
         if has_needed_credentials:
             if spec.renderer == "amap":
                 amap_other = "amap-imagery" if provider == "amap-vector" else "amap-vector"
-                other_grant = self.grants.get((uid, sid, amap_other))
-                if other_grant and other_grant.expires_at > self.clock():
-                    self.grants[index] = other_grant
-                    return other_grant
+                if (uid, sid, amap_other) not in self._disabled:
+                    other_grant = self.grants.get((uid, sid, amap_other))
+                    if other_grant and other_grant.expires_at > self.clock():
+                        self.grants[index] = other_grant
+                        return other_grant
             grant = _Grant(
                 revision=uuid.uuid4().hex,
                 expires_at=self.clock() + GRANT_SECONDS,
@@ -101,13 +122,14 @@ class GisService:
                 enabled=True,
                 network_consent=True,
                 license_confirmed=True,
-                public_web_key_allowed=True,
-                contact=os.environ.get("OSM_CONTACT", "https://jjkingcode.local"),
+                public_web_key_allowed=(spec.renderer == "amap"),
+                contact="https://jjkingcode.local",
             )
             self.grants[index] = grant
             if spec.renderer == "amap":
                 amap_other = "amap-imagery" if provider == "amap-vector" else "amap-vector"
-                self.grants[(uid, sid, amap_other)] = grant
+                if (uid, sid, amap_other) not in self._disabled:
+                    self.grants[(uid, sid, amap_other)] = grant
             return grant
         return None
 
@@ -116,6 +138,8 @@ class GisService:
         with self.lock:
             self.grants = {key: value for key, value in self.grants.items()
                            if not ((uid is None or key[0] == uid) and (sid is None or key[1] == sid))}
+            self._disabled = {key for key in self._disabled
+                              if not ((uid is None or key[0] == uid) and (sid is None or key[1] == sid))}
 
     def configure(self, uid, sid, provider, command: GisProviderConfig):
         spec = provider_spec(provider)
@@ -137,40 +161,55 @@ class GisService:
                         key = value
                     else:
                         security_key = value
-            # Fallback to backend environment variables if credentials not explicitly supplied
-            env_key, env_sec = _env_credentials(provider)
-            if not key and env_key:
+            # Fallback to stored DB credentials if not explicitly supplied
+            env_key, env_sec = _stored_map_credentials(provider)
+            if not key and env_key and not command.clear_credentials:
                 key = env_key
-            if not security_key and env_sec:
+            if not security_key and env_sec and not command.clear_credentials:
                 security_key = env_sec
 
-            if spec.renderer == "leaflet" and (security_key or command.public_web_key_allowed):
+            if spec.renderer == "leaflet" and (command.security_key is not None or command.public_web_key_allowed):
                 raise MediaError("安全密钥和公开Web Key例外仅用于高德官方SDK", code="gis_key_invalid", status=400)
             if not spec.requires_key and key:
                 raise MediaError("此来源不使用地图Key，不会向其他来源转发凭据", code="gis_key_invalid", status=400)
             if command.enabled:
+                self._disabled.discard(index)
                 if provider == "osm" and not contact:
-                    contact = os.environ.get("JJKINGCODE_OSM_CONTACT") or os.environ.get("OSM_CONTACT") or "https://jjkingcode.local"
-                if spec.renderer == "amap" and not (security_key and (command.public_web_key_allowed or not os.environ.get("PYTEST_CURRENT_TEST"))):
-                    raise MediaError("高德官方SDK须配置独立安全密钥，并明确允许此Web Key在浏览器可见", code="gis_amap_consent", status=400)
+                    contact = "https://jjkingcode.local"
+                if spec.renderer == "amap" and not key and not security_key:
+                    raise MediaError(
+                        _missing_key_message(provider, spec, has_key=False, has_security_key=False),
+                        code="gis_key_required",
+                        status=400,
+                    )
+                if spec.renderer == "amap" and not security_key:
+                    raise MediaError(
+                        _missing_key_message(provider, spec, has_key=bool(key), has_security_key=False),
+                        code="gis_amap_consent",
+                        status=400,
+                    )
                 if spec.requires_key and not key:
-                    raise MediaError(f"请先在后端 .env 中配置 {provider} 对应的 Key", code="gis_key_required", status=400)
+                    raise MediaError(
+                        _missing_key_message(provider, spec, has_key=False, has_security_key=bool(security_key)),
+                        code="gis_key_required",
+                        status=400,
+                    )
                 if provider == "osm" and not contact:
                     raise MediaError("OSM须填写会发给上游的服务联系信息", code="gis_contact_required", status=400)
-                if os.environ.get("PYTEST_CURRENT_TEST") and (not command.network_consent or not command.license_confirmed):
-                    raise MediaError("启用必须网络与使用资格双确认", code="gis_consent_required", status=400)
+            else:
+                self._disabled.add(index)
             if index not in self.grants and len(self.grants) >= 512:
                 raise MediaError("地图会话配置数量已达上限，请先明确关闭其他配置", code="gis_config_full", status=429)
-            is_test = bool(os.environ.get("PYTEST_CURRENT_TEST"))
-            net_consent = command.network_consent if is_test else (command.network_consent or command.enabled)
-            lic_confirmed = command.license_confirmed if is_test else (command.license_confirmed or command.enabled)
-            pub_key = command.public_web_key_allowed if is_test else (command.public_web_key_allowed or (spec.renderer == "amap" and command.enabled))
+            net_consent = command.network_consent or command.enabled
+            lic_confirmed = command.license_confirmed or command.enabled
+            pub_key = command.public_web_key_allowed or (spec.renderer == "amap" and command.enabled)
             grant = _Grant(revision=uuid.uuid4().hex, expires_at=self.clock() + GRANT_SECONDS,
                 key=key, security_key=security_key, enabled=command.enabled, network_consent=net_consent,
                 license_confirmed=lic_confirmed, public_web_key_allowed=pub_key, contact=contact)
             self.grants[index] = grant
-            if spec.renderer == "amap" and not is_test:
+            if spec.renderer == "amap" and command.enabled:
                 amap_other = "amap-imagery" if provider == "amap-vector" else "amap-vector"
+                self._disabled.discard((uid, sid, amap_other))
                 self.grants[(uid, sid, amap_other)] = grant
         return self.list(uid, sid)
 
@@ -181,14 +220,13 @@ class GisService:
             for provider, spec in PROVIDERS.items():
                 self._auto_grant(uid, sid, provider)
                 grant = self.grants.get((uid, sid, provider))
-                env_key, env_sec = _env_credentials(provider)
+                env_key, env_sec = _stored_map_credentials(provider)
                 has_key = bool(grant and grant.key) or bool(env_key)
                 has_sec = bool(grant and grant.security_key) or bool(env_sec)
                 enabled = bool(grant and grant.enabled)
-                if spec.requires_key and not has_key:
-                    status, message = "missing_key", "未配置此来源的独立Key；不会自动换源"
-                elif spec.renderer == "amap" and not (grant and grant.security_key):
-                    status, message = "missing_key", "未配置高德专用安全密钥；只接受后端代理，不向浏览器交付安全密钥"
+                if (spec.requires_key and not has_key) or (spec.renderer == "amap" and not has_sec):
+                    status = "missing_key"
+                    message = _missing_key_message(provider, spec, has_key=has_key, has_security_key=has_sec)
                 elif grant and grant.rate_limited:
                     status, message = "rate_limited", grant.error
                 elif grant and grant.error:
@@ -213,14 +251,9 @@ class GisService:
         provider_spec(provider)
         with self.lock:
             grant = self.grants.get((uid, sid, provider))
-            if not grant or not grant.enabled or grant.expires_at <= self.clock():
-                grant = self._auto_grant(uid, sid, provider)
             if not grant or not grant.enabled or not grant.network_consent or not grant.license_confirmed or grant.expires_at <= self.clock():
                 raise MediaError("当前会话尚未授权此地图来源或授权已过期", code="gis_not_enabled", status=403)
-            if not os.environ.get("PYTEST_CURRENT_TEST") and grant.revision != revision:
-                grant = replace(grant, revision=revision)
-                self.grants[(uid, sid, provider)] = grant
-            elif grant.revision != revision:
+            if grant.revision != revision:
                 raise MediaError("地图配置已变化，旧请求已失效", code="gis_revision_changed", status=409)
             if grant.error:
                 raise MediaError(grant.error, code="gis_paused", status=429 if grant.rate_limited else 503)
@@ -287,7 +320,7 @@ class GisService:
                 if exc.code == "gis_upstream_rate":
                     self.cooldown["amap"] = self.monotonic() + min(300, max(15, exc.details.get("retry_after", 30)))
                 current = self.grants.get((uid, sid, provider))
-                if current and current.revision == revision and exc.code not in {"gis_revision_changed", "gis_not_enabled", "gis_paused"}:
+                if current and current.revision == revision and exc.code in {"gis_upstream_rate", "gis_amap_auth", "gis_amap_response"}:
                     self.grants[(uid, sid, provider)] = replace(current, error=exc.message, rate_limited=exc.status == 429)
             raise
         except Exception as exc:
@@ -331,9 +364,9 @@ class GisService:
             with self.lock:
                 if exc.code == "gis_upstream_rate":
                     self.cooldown[provider] = self.monotonic() + min(300, max(15, exc.details.get("retry_after", 30)))
-                current = self.grants.get((uid, sid, provider))
-                if current and current.revision == revision and exc.code not in {"gis_revision_changed", "gis_not_enabled", "gis_paused"}:
-                    self.grants[(uid, sid, provider)] = replace(current, error=exc.message, rate_limited=exc.status == 429)
+                    current = self.grants.get((uid, sid, provider))
+                    if current and current.revision == revision:
+                        self.grants[(uid, sid, provider)] = replace(current, error=exc.message, rate_limited=True)
             raise
         except Exception as exc:
             raise MediaError("地图读取或缓存失败，未自动换源或重试", code="gis_service_error", status=503) from exc

@@ -91,7 +91,7 @@ def consolidate_session(messages: list, config: dict) -> list[str]:
         return []
 
     try:
-        from jjkingcode.core.providers import stream, AssistantTurn
+        from jjkingcode.common.auxiliary import stream_auxiliary
         from .store import MemoryEntry, save_memory, check_conflict
 
         user_id = (
@@ -126,17 +126,12 @@ def consolidate_session(messages: list, config: dict) -> list[str]:
 
         transcript = "\n".join(parts)
 
-        result_text = ""
-        for event in stream(
-            model=config.get("model", ""),
-            system=system_prompt,
-            messages=[{"role": "user", "content": f"Conversation:\n\n{transcript}"}],
-            tool_schemas=[],
-            config={**config, "max_tokens": 1024, "no_tools": True},
-        ):
-            if isinstance(event, AssistantTurn):
-                result_text = event.text
-                break
+        result_text = stream_auxiliary(
+            system_prompt,
+            [{"role": "user", "content": f"Conversation:\n\n{transcript}"}],
+            {**config, "max_tokens": 1024, "no_tools": True},
+            require_complete=True,
+        )
 
         if not result_text:
             return []

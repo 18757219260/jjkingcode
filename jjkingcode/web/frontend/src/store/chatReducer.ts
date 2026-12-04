@@ -1,7 +1,7 @@
 import type {
   ClientPromptCmd, MessageView, PendingPermission, RunStateData,
   RunStatusData, ServerEvent, ToolCallView, TurnDoneData,
-  InteractiveMenuData, InputRequestData, InteractionView, InteractionResponse, BudgetView,
+  InteractiveMenuData, InputRequestData, InteractionView, InteractionResponse,
 } from '@/generated/protocol';
 
 export type ChatMessage = MessageView & { thinking?: string };
@@ -57,7 +57,6 @@ export interface SessionView {
   runSequences: Record<string, number>;
   resourceVersion: number;
   usage: TurnDoneData | null;
-  budget: BudgetView | null;
 }
 
 export const terminalStatuses = new Set<RunStatus>([
@@ -71,7 +70,7 @@ export function emptySession(): SessionView {
     streamingThinking: '', toolCalls: [], pendingPermission: null,
     approvalSubmitting: null, stopSubmitting: false, activeSkill: null,
     draft: '', guideVisible: false, notices: [], interactions: [], userInteractions: [], interactionReplies: {}, outbox: {}, receipts: {}, terminalRuns: {},
-    runSequences: {}, resourceVersion: 0, usage: null, budget: null,
+    runSequences: {}, resourceVersion: 0, usage: null,
   };
 }
 
@@ -89,6 +88,7 @@ function stateFor(event: ServerEvent): RunStateData {
 }
 
 function notice(view: SessionView, message: string): SessionView {
+  if (!message || view.notices.at(-1) === message) return view;
   return { ...view, notices: [...view.notices, message].slice(-20) };
 }
 
@@ -102,15 +102,21 @@ function rememberTerminal(runs: Record<string, true>, id: string): Record<string
   return Object.fromEntries([...Object.entries(runs), [id, true] as const].slice(-200));
 }
 
-export function applyUserInteraction(view: SessionView, interaction: InteractionView): SessionView {
+export function applyUserInteraction(view: SessionView, interaction: InteractionView, allowReopen = false): SessionView {
   const previous = view.userInteractions.find((item) => item.interaction_id === interaction.interaction_id);
-  // An older pending projection must not reopen an already consumed card.
-  if (previous && previous.status !== 'pending' && interaction.status === 'pending') return view;
+  const reopened = previous && previous.status !== 'pending' && interaction.status === 'pending';
+  // Only an authoritative snapshot can reopen an already consumed card.
+  if (reopened && !allowReopen) return view;
+  const merged = {
+    ...interaction,
+    form: interaction.form ?? previous?.form ?? null,
+    values: reopened ? interaction.values : interaction.values ?? previous?.values ?? null,
+  };
   const userInteractions = [...view.userInteractions.filter((item) => item.interaction_id !== interaction.interaction_id),
-    { ...interaction, values: null }].sort((a, b) => a.created_at - b.created_at).slice(-20);
+    merged].sort((a, b) => a.created_at - b.created_at).slice(-20);
   const interactionReplies = { ...view.interactionReplies };
   const reply = interactionReplies[interaction.interaction_id];
-  if (interaction.status !== 'pending' && reply?.attempt?.request_key === interaction.response_request_key) {
+  if (reopened || (interaction.status !== 'pending' && reply?.attempt?.request_key === interaction.response_request_key)) {
     delete interactionReplies[interaction.interaction_id];
   }
   const retained = new Set(userInteractions.map((item) => item.interaction_id));
@@ -120,13 +126,12 @@ export function applyUserInteraction(view: SessionView, interaction: Interaction
 
 export function receiveEvent(previous: SessionView, event: ServerEvent): SessionView {
   if (event.type === 'ui_snapshot') {
-    if (event.event_cursor === null) throw new Error('Snapshot has no watermark');
+    if (event.event_cursor === null) throw new Error('消息状态异常，请刷新页面。');
     if (previous.ready && previous.eventStream === event.event_stream && event.event_cursor <= previous.eventCursor) {
       if (event.event_cursor < previous.eventCursor) return previous;
       const snapshot = event.data;
       const hasNewAck = snapshot.acknowledged_keys.some((key) => key in previous.outbox);
       if (!hasNewAck && JSON.stringify(snapshot.user_interactions) === JSON.stringify(previous.userInteractions)
-          && JSON.stringify(snapshot.budget ?? null) === JSON.stringify(previous.budget)
           && snapshot.state.run_status === previous.state?.run_status && snapshot.state.busy === previous.state?.busy && snapshot.state.run_id === previous.state?.run_id) {
         return previous;
       }
@@ -144,17 +149,18 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
     const rid = state.run_id;
     const declared = snapshot.user_interactions ?? [];
     const ids = new Set(declared.map((item) => item.interaction_id));
-    const restored = declared.reduce(applyUserInteraction, {
+    const authoritative = !previous.ready || previous.eventStream !== event.event_stream || event.event_cursor > previous.eventCursor;
+    const restored = declared.reduce((view, interaction) => applyUserInteraction(view, interaction, authoritative), {
       ...previous, userInteractions: previous.userInteractions.filter((item) => ids.has(item.interaction_id)),
       interactionReplies: Object.fromEntries(Object.entries(previous.interactionReplies).filter(([id]) => ids.has(id))),
     });
+    const rolledBack = previous.ready && snapshot.messages.length < previous.messages.length;
     return {
       ...restored, ready: true, error: null,
       eventStream: event.event_stream, eventCursor: event.event_cursor,
       messages: snapshot.messages, streamingContent: snapshot.current_output,
-      streamingMessageId: snapshot.current_message_id, streamingThinking: '',
+      streamingMessageId: snapshot.current_message_id, streamingThinking: snapshot.current_thinking ?? '',
       toolCalls: snapshot.tool_calls, pendingPermission: state.pending_permission,
-      budget: snapshot.budget ?? null,
       approvalSubmitting: state.pending_permission?.request_id === previous.approvalSubmitting
         ? previous.approvalSubmitting : null,
       state, stopSubmitting: false, outbox, activeSkill,
@@ -163,27 +169,34 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
       terminalRuns: rid && state.run_status && terminalStatuses.has(state.run_status)
         ? rememberTerminal(previous.terminalRuns, rid) : previous.terminalRuns,
       runSequences: rid ? { ...previous.runSequences, [rid]: state.run_sequence } : previous.runSequences,
+      resourceVersion: rolledBack ? previous.resourceVersion + 1 : previous.resourceVersion,
+      usage: rolledBack ? null : previous.usage,
       notices: snapshot.truncated
-        ? [...previous.notices, '部分实时输出超出保留窗口；请以最终历史和运行日志为准。'].slice(-20)
-        : previous.notices,
+        ? [...(rolledBack ? [] : previous.notices), '部分实时输出未保留，完整内容请看运行日志。'].slice(-20)
+        : (rolledBack ? [] : previous.notices),
     };
   }
-  if (!previous.ready) throw new Error('Incremental event arrived before snapshot');
+  if (!previous.ready) throw new Error('消息同步顺序异常，正在重连。');
   if (event.type === 'watermark') {
-    if (event.data.head_cursor > previous.eventCursor) throw new Error('Event stream has a gap');
+    if (event.data.head_cursor > previous.eventCursor) throw new Error('实时消息有遗漏，正在重新同步。');
     return previous;
   }
   let view = previous;
   if (event.event_cursor !== null) {
-    if (event.event_stream !== previous.eventStream) throw new Error('Runtime instance changed');
+    if (event.event_stream !== previous.eventStream) throw new Error('服务已重启，正在重新连接。');
     if (event.event_cursor <= previous.eventCursor) return previous;
-    if (event.event_cursor !== previous.eventCursor + 1) throw new Error('Event stream has a gap');
+    if (event.event_cursor !== previous.eventCursor + 1) throw new Error('实时消息有遗漏，正在重新同步。');
     view = { ...view, eventCursor: event.event_cursor };
   }
   const rid = event.run_id;
   if (rid && event.run_sequence !== null) {
     if (event.run_sequence < (view.runSequences[rid] ?? 0)) return view;
-    view = { ...view, runSequences: { ...view.runSequences, [rid]: event.run_sequence } };
+    const nextRunSeqs = { ...view.runSequences, [rid]: event.run_sequence };
+    const seqKeys = Object.keys(nextRunSeqs);
+    if (seqKeys.length > 64) {
+      for (const oldKey of seqKeys.slice(0, seqKeys.length - 64)) delete nextRunSeqs[oldKey];
+    }
+    view = { ...view, runSequences: nextRunSeqs };
   }
   const startsRun = rid && !view.terminalRuns[rid] && view.state?.run_id !== rid && (
     (event.type === 'message' && event.data.message.role === 'user') ||
@@ -192,7 +205,7 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
   if (startsRun) {
     view = {
       ...view, state: stateFor(event), toolCalls: [], pendingPermission: null,
-      streamingContent: '', streamingMessageId: null, streamingThinking: '', usage: null,
+      streamingContent: '', streamingMessageId: null, streamingThinking: '', notices: [], usage: null,
     };
   }
   switch (event.type) {
@@ -206,11 +219,20 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
       const key = event.data.request_key;
       if (key && outbox[key]) outbox[key] = { ...outbox[key], echoed: true };
       const answer = message.role === 'assistant';
+      const clearsLive = answer && message.id === view.streamingMessageId;
+      const resolvedThinking = answer ? (message.thinking || view.streamingThinking || '') : '';
+      const existing = view.messages.find((item) => item.id === message.id);
+      const resolvedUsage = message.usage ?? existing?.usage ?? null;
       return {
         ...view, outbox,
-        messages: upsert(view.messages, answer && view.streamingThinking
-          ? { ...message, thinking: view.streamingThinking } : message),
-        streamingContent: answer && message.id === view.streamingMessageId ? '' : view.streamingContent,
+        messages: upsert(view.messages, {
+          ...message,
+          ...(answer && resolvedThinking ? { thinking: resolvedThinking } : {}),
+          ...(resolvedUsage ? { usage: resolvedUsage } : {}),
+        }),
+        streamingContent: clearsLive ? '' : view.streamingContent,
+        streamingMessageId: clearsLive ? null : view.streamingMessageId,
+        streamingThinking: answer ? '' : view.streamingThinking,
       };
     }
     case 'text_chunk':
@@ -222,7 +244,8 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
         streamingContent: (view.streamingMessageId === event.data.message_id ? view.streamingContent : '') + event.data.text,
       };
     case 'thinking_chunk':
-      return { ...view, streamingThinking: event.data.text };
+      if (rid && view.terminalRuns[rid]) return view;
+      return { ...view, streamingThinking: (view.streamingThinking ?? '') + event.data.text };
     case 'tool_start': {
       const item: ToolCallView = { ...event.data, run_id: event.run_id, status: 'running', result: '' };
       return { ...view, toolCalls: [...view.toolCalls.filter((tool) => tool.tool_call_id !== item.tool_call_id), item] };
@@ -256,7 +279,7 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
       return view.pendingPermission?.request_id === event.data.request_id
         ? { ...view, pendingPermission: null, approvalSubmitting: null } : view;
     case 'run_status': {
-      if (!rid) throw new Error('Run status has no run identity');
+      if (!rid) throw new Error('任务状态异常，请刷新页面。');
       if (view.terminalRuns[rid]) return view;
       const done = terminalStatuses.has(event.data.state);
       const current = view.state ?? stateFor(event);
@@ -297,7 +320,7 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
         activeSkill: accepted && view.activeSkill === pending.command.skill_name ? null : view.activeSkill,
         guideVisible: accepted ? false : view.guideVisible,
         draft: !accepted && !view.draft ? pending.draft : view.draft,
-        notices: accepted ? view.notices : [...view.notices, '此会话已有活动任务，本条消息未重复执行。'].slice(-20),
+        notices: accepted ? view.notices : [...view.notices, '当前有任务正在运行，未重复发送。'].slice(-20),
       };
     }
     case 'action_result': {
@@ -308,15 +331,30 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
         stopSubmitting: event.data.action === 'stop' && !event.data.ok ? false : next.stopSubmitting,
       };
     }
-    case 'turn_done':
-      return { ...view, usage: event.data, budget: event.data.budget ?? view.budget, resourceVersion: view.resourceVersion + 1 };
+    case 'turn_done': {
+      const targetId = event.data.message_id ?? null;
+      let targetIndex = targetId ? view.messages.findIndex((item) => item.id === targetId) : -1;
+      if (targetIndex < 0) {
+        for (let i = view.messages.length - 1; i >= 0; i -= 1) {
+          const item = view.messages[i];
+          if (item.role === 'assistant' && !item.id.startsWith('command:')) {
+            if (!item.usage) targetIndex = i;
+            break;
+          }
+        }
+      }
+      const nextMessages = targetIndex >= 0
+        ? view.messages.map((item, idx) => (idx === targetIndex ? { ...item, usage: event.data } : item))
+        : view.messages;
+      return { ...view, messages: nextMessages, notices: [], usage: event.data, resourceVersion: view.resourceVersion + 1 };
+    }
     case 'artifact_ready':
     case 'process_exit':
       return { ...view, resourceVersion: view.resourceVersion + 1 };
     case 'run_warning':
       return notice(view, event.data.message);
     case 'error': {
-      const next = notice({ ...view, budget: event.data.budget ?? view.budget }, event.data.message);
+      const next = notice(view, event.data.message);
       const key = event.data.request_key;
       const pending = key ? next.outbox[key] : undefined;
       return pending && key ? {
@@ -330,13 +368,13 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
       return { ...view, resourceVersion: view.resourceVersion + 1,
         messages: alreadyShown ? view.messages : [...view.messages, {
           id: `command:${event.event_stream}:${event.event_cursor ?? event.ts}`,
-          role: 'system', content: event.data.output, created_at: event.ts, tool_calls: [],
+          role: 'system', content: event.data.output, created_at: event.ts, tool_calls: [], usage: null,
         }] };
     }
     case 'run_state':
       return view;
     case 'user_interaction':
-      if (event.data.interaction.session_id !== event.session_id) throw new Error('交互不属于当前会话。');
+      if (event.data.interaction.session_id !== event.session_id) throw new Error('表单不属于当前对话。');
       return applyUserInteraction(view, event.data.interaction);
     case 'interactive_menu':
       return { ...view, interactions: [...view.interactions, {

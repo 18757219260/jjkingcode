@@ -1,12 +1,16 @@
-import Ajv2020 from 'ajv/dist/2020';
 import schema from '@/generated/speech-event.schema.json';
 import type { SpeechEvent } from '@/generated/protocol';
+import { compileLazy } from './ajv';
 import { apiRequest } from './api';
 
 export const SPEECH_SETTING = 'speech_backend';
+export const SPEECH_SAMPLE_RATE = 16000;
+export const SPEECH_MAX_SECONDS = 900;
+export const SPEECH_MAX_SEGMENTS = 1024;
+export const SPEECH_MAX_TEXT_CHARS = 32768;
 export const speechModes = {
-  recording: { setting: 'speech_recording_backend', label: '录音转写后端' },
-  live: { setting: 'speech_live_backend', label: '实时语音后端' },
+  recording: { setting: 'speech_recording_backend', label: '录音转写服务' },
+  live: { setting: 'speech_live_backend', label: '实时语音服务' },
 } as const;
 export type SpeechMode = keyof typeof speechModes;
 
@@ -58,6 +62,7 @@ export type SpeechCapabilities = {
   selected?: string | null;
   backends?: SpeechBackend[];
   hotwords?: HotwordState;
+  cloud_consent_required?: boolean;
   recording?: { selected: string | null; backends: SpeechBackend[] };
   live?: { selected: string | null; backends: SpeechBackend[] };
 };
@@ -82,21 +87,21 @@ export async function readySpeechBackend(sid: string, mode: SpeechMode): Promise
   if (modeInfo && (modeInfo.backends?.length || modeInfo.selected !== undefined)) {
     const backend = modeInfo.backends.find((item) => item.id === modeInfo.selected);
     if (backend) {
-      if (!backend.ready) throw new Error(backend.reason || `${backend.label}未就绪，请检查连接配置或本地依赖。`);
+      if (!backend.ready) throw new Error(backend.reason || `${backend.label}未就绪，请检查设置。`);
       return backend;
     }
     if (mode === 'recording' && caps.selected) {
       const liveSelected = caps.backends?.find((item) => item.id === caps.selected);
       if (liveSelected && liveSelected.supports_file === false) {
         const local = localRecordingFallback(caps);
-        throw new RecordingUnavailable(`${liveSelected.label}仅支持实时麦克风，不支持录音文件转写。`, local);
+        throw new RecordingUnavailable(`${liveSelected.label}仅支持实时说话，不支持录音文件。`, local);
       }
     }
     throw new Error(`请先在设置中选择${speechModes[mode].label}。`);
   }
   const unified = caps.backends?.find((item) => item.id === caps.selected);
   if (!unified) throw new Error('请先在设置中选择语音引擎。');
-  if (!unified.ready) throw new Error(unified.reason || `${unified.label}未就绪，请检查连接配置或本地依赖。`);
+  if (!unified.ready) throw new Error(unified.reason || `${unified.label}未就绪，请检查设置。`);
   return unified;
 }
 
@@ -127,9 +132,9 @@ export async function deleteSpeechCredentials(sid: string, backendId: string): P
   );
 }
 
-const validate = new Ajv2020({ strict: true }).compile<SpeechEvent>(schema);
+const validate = compileLazy<SpeechEvent>(schema);
 
 export function parseSpeechEvent(raw: unknown): SpeechEvent {
-  if (!validate(raw)) throw new Error('实时语音事件不符合当前协议，已停止连接。');
+  if (!validate(raw)) throw new Error('语音连接异常，已停止。');
   return raw;
 }

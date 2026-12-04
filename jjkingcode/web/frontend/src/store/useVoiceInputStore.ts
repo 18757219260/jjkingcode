@@ -1,14 +1,21 @@
 import { create } from 'zustand';
 import type { SpeechClientMessage } from '@/generated/protocol';
 import { getCsrfToken } from '@/lib/api';
-import { parseSpeechEvent, readySpeechBackend } from '@/lib/speechProtocol';
+import {
+  SPEECH_MAX_SECONDS,
+  SPEECH_MAX_SEGMENTS,
+  SPEECH_MAX_TEXT_CHARS,
+  SPEECH_SAMPLE_RATE,
+  parseSpeechEvent,
+  readySpeechBackend,
+} from '@/lib/speechProtocol';
 import { openSpeechCapture } from '@/audio/liveCapture';
 import type { SpeechCapture } from '@/audio/liveCapture';
 import type { TextSnapshot } from './useMediaStore';
 import { useChatStore } from './useChatStore';
 
 type Phase = 'idle' | 'preparing' | 'connecting' | 'listening' | 'stopping' | 'error';
-const STARTUP_AUDIO_LIMIT = 10 * 16000 * 2; // Ten seconds of mono PCM16, memory only.
+const STARTUP_AUDIO_LIMIT = 10 * SPEECH_SAMPLE_RATE * 2; // Ten seconds of mono PCM16, memory only.
 const CATCH_UP_INTERVAL_MS = 50; // Pace the worklet's ~100 ms frames; don't flood the server queue.
 interface StartupAudio {
   frames: ArrayBuffer[];
@@ -77,7 +84,7 @@ function finish(take: Take, error?: string) {
   if (error) take.reject?.(new Error(error)); else take.resolve?.();
 }
 function send(take: Take, command: SpeechClientMessage) {
-  if (take.socket?.readyState !== WebSocket.OPEN) throw new Error('实时语音连接已断开，已填文字保留。');
+  if (take.socket?.readyState !== WebSocket.OPEN) throw new Error('语音连接已断开，已输入文字已保留。');
   take.socket.send(JSON.stringify(command));
 }
 
@@ -86,12 +93,12 @@ function sendFrame(take: Take, frame: ArrayBuffer): boolean {
   if (socket?.readyState === WebSocket.OPEN && socket.bufferedAmount <= 64000) {
     try { socket.send(frame); return true; } catch { /* The connection failed before it could enqueue the frame. */ }
   }
-  finish(take, '语音发送跟不上录入速度，已停止；已填文字保留。');
+  finish(take, '语音传输过慢已停止，已输入文字已保留。');
   return false;
 }
 function watchStop(take: Take) {
   clearTimeout(take.timer);
-  take.timer = setTimeout(() => finish(take, '语音停止超时，已填文字保留；请核对后重新发送。'), 12000);
+  take.timer = setTimeout(() => finish(take, '停止语音超时，已输入文字已保留，请检查后发送。'), 12000);
 }
 function stopWhenDrained(take: Take) {
   if (!current(take) || !take.speechId || take.stopInput !== 'flushed' || take.startupAudio?.frames.length) return;
@@ -99,7 +106,7 @@ function stopWhenDrained(take: Take) {
     send(take, { type: 'stop', speech_id: take.speechId });
     take.stopInput = 'sent';
     watchStop(take); // Finalization timeout starts after the buffered input was sent.
-  } catch (error) { finish(take, error instanceof Error ? error.message : '停止实时语音失败。'); }
+  } catch (error) { finish(take, error instanceof Error ? error.message : '停止语音失败。'); }
 }
 function drainStartupAudio(take: Take) {
   if (!current(take) || !take.speechId) return;
@@ -122,10 +129,10 @@ function drainStartupAudio(take: Take) {
 export const useVoiceInputStore = create<State>((set, get) => ({
   phase: 'idle', buffering: false, sessionId: null, error: null, transcript: '', replacement: null, canUndo: false, restore: null,
   async start(sid, before, confirmedBackend, confirmedTarget) {
-    if (active) throw new Error('请先停止当前实时语音。');
+    if (active) throw new Error('请先停止当前语音输入。');
     const state = useChatStore.getState();
-    if (state.activeSessionId !== sid || state.userId === null) throw new Error('请先选择当前登录会话。');
-    if (draft(sid) !== before.value) throw new Error('草稿已变化，请重新点击实时语音。');
+    if (state.activeSessionId !== sid || state.userId === null) throw new Error('请先打开一个对话。');
+    if (draft(sid) !== before.value) throw new Error('草稿已变化，请重新点击语音按钮。');
     const take: Take = { sid, identity: state.identityVersion, navigation: state.navigationVersion, before,
       expected: before.value, auto: true, speechId: null, capture: null, socket: null, captureAbort: new AbortController(),
       startupAudio: null, segments: new Map(), finals: new Set(), completion: null };
@@ -134,10 +141,10 @@ export const useVoiceInputStore = create<State>((set, get) => ({
     try {
       const backend = await readySpeechBackend(sid, 'live');
       if (!current(take)) return;
-      if (backend.id !== confirmedBackend) throw new Error('实时语音后端已变化，请重新确认。');
+      if (backend.id !== confirmedBackend) throw new Error('语音服务已变更，请重新确认。');
       const cloudConsent = backend.cloud;
       if (cloudConsent && (!confirmedTarget || backend.target_fingerprint !== confirmedTarget || backend.cloud_consent_granted !== true)) {
-        throw new Error('云端语音目标未确认或已变更，请重新点击麦克风确认。');
+        throw new Error('云端语音设置已变更，请重新点击麦克风确认。');
       }
       if (backend.cloud === false) take.startupAudio = { frames: [], bytes: 0 };
       const capture = await openSpeechCapture((frame) => {
@@ -147,7 +154,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
         const audio = take.startupAudio;
         if (audio && (!take.speechId || audio.frames.length)) {
           if (!frame.byteLength || audio.bytes + frame.byteLength > STARTUP_AUDIO_LIMIT) {
-            finish(take, '本地语音启动缓存已满，已停止收音；请重新点击麦克风。'); return;
+            finish(take, '本地语音缓存已满，已停止，请重新点击麦克风。'); return;
           }
           audio.frames.push(frame); audio.bytes += frame.byteLength;
           if (phase === 'connecting' && !get().buffering) set({ buffering: true });
@@ -161,44 +168,44 @@ export const useVoiceInputStore = create<State>((set, get) => ({
       const connection = new WebSocket(`${protocol}//${location.host}/ws/speech`);
       take.socket = connection;
       set({ phase: 'connecting' });
-      take.timer = setTimeout(() => finish(take, '实时语音连接超时，已填文字保留；未自动重试。'), 12000);
+      take.timer = setTimeout(() => finish(take, '语音连接超时，已输入文字已保留。'), 12000);
       connection.onopen = () => {
         if (!current(take)) { connection.close(); return; }
         try {
           send(take, { type: 'start', version: 1, session_id: sid, request_key: crypto.randomUUID(),
             csrf_token: getCsrfToken() ?? '', backend: backend.id, cloud_consent: cloudConsent,
             ...(cloudConsent ? { target_fingerprint: confirmedTarget } : {}),
-            sample_rate: 16000, channels: 1, format: 'pcm_s16le' });
-        } catch (error) { finish(take, error instanceof Error ? error.message : '实时语音连接失败。'); }
+            sample_rate: SPEECH_SAMPLE_RATE, channels: 1, format: 'pcm_s16le' });
+        } catch (error) { finish(take, error instanceof Error ? error.message : '无法连接语音服务。'); }
       };
       connection.onmessage = (message) => {
         if (!current(take)) return;
         try {
           const event = parseSpeechEvent(JSON.parse(message.data));
-          if (event.session_id !== sid || (take.speechId && event.speech_id !== take.speechId)) throw new Error('收到不属于本次录入的语音结果。');
+          if (event.session_id !== sid || (take.speechId && event.speech_id !== take.speechId)) throw new Error('语音结果与当前输入不匹配。');
           if (event.type === 'error') { finish(take, event.message); return; }
           if (event.type === 'ready') {
             const stopping = get().phase === 'stopping';
-            if (take.speechId || (!stopping && get().phase !== 'connecting')) throw new Error('实时语音就绪事件重复。');
+            if (take.speechId || (!stopping && get().phase !== 'connecting')) throw new Error('语音连接状态异常，请重试。');
             take.speechId = event.speech_id; clearTimeout(take.timer);
             if (stopping) {
               watchStop(take);
             } else {
               set({ phase: 'listening', buffering: false });
               if (!take.startupAudio) capture.start(); // Cloud does not capture until ready.
-              take.limit = setTimeout(() => { void get().stop().catch(() => {}); }, Math.min(event.max_seconds, 900) * 1000);
+              take.limit = setTimeout(() => { void get().stop().catch(() => {}); }, Math.min(event.max_seconds, SPEECH_MAX_SECONDS) * 1000);
             }
             drainStartupAudio(take);
           } else if (event.type === 'result') {
-            if (!take.speechId) throw new Error('语音尚未就绪却返回识别文本。');
+            if (!take.speechId) throw new Error('语音尚未就绪，请稍候。');
             if (take.finals.has(event.segment_id)) return;
             take.segments.set(event.segment_id, event.text);
             if (event.final) take.finals.add(event.segment_id);
             const text = recognized(take);
-            if (take.segments.size > 1024 || text.length > 32768) throw new Error('识别文字过长，请分段录入。');
+            if (take.segments.size > SPEECH_MAX_SEGMENTS || text.length > SPEECH_MAX_TEXT_CHARS) throw new Error('识别文字过长，请分段说。');
             if (take.auto && draft(sid) === take.expected) {
               const value = take.before.value.slice(0, take.before.start) + text + take.before.value.slice(take.before.end);
-              if (value.length > 32768) throw new Error('草稿文字过长，请分段发送。');
+              if (value.length > SPEECH_MAX_TEXT_CHARS) throw new Error('输入文字过长，请分段发送。');
               take.expected = value; write(value);
               const cursor = take.before.start + text.length;
               set({ transcript: text, canUndo: value !== take.before.value,
@@ -208,15 +215,15 @@ export const useVoiceInputStore = create<State>((set, get) => ({
               set({ transcript: text, replacement: text, canUndo: false });
             }
           } else if (event.type === 'end') {
-            finish(take, event.reason === 'failed' ? '实时语音未完整结束，已填文字保留，请核对后发送。' : undefined);
+            finish(take, event.reason === 'failed' ? '语音识别中断，已输入文字已保留，请检查。' : undefined);
           }
-        } catch (error) { finish(take, error instanceof Error ? error.message : '实时语音协议错误。'); }
+        } catch (error) { finish(take, error instanceof Error ? error.message : '语音数据异常，请重试。'); }
       };
-      connection.onerror = () => finish(take, '实时语音连接失败，已填文字保留，未自动重试。');
-      connection.onclose = () => finish(take, '实时语音连接意外断开，已填文字保留，未自动重试。');
+      connection.onerror = () => finish(take, '语音连接失败，已输入文字已保留。');
+      connection.onclose = () => finish(take, '语音连接断开，已输入文字已保留。');
       if (take.startupAudio) capture.start();
     } catch (error) {
-      if (current(take)) finish(take, error instanceof Error ? error.message : '无法开始实时语音。');
+      if (current(take)) finish(take, error instanceof Error ? error.message : '无法开启语音输入。');
     }
   },
   async stop() {
@@ -224,7 +231,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
     if (!take) return;
     if (take.completion) return take.completion;
     if (!take.speechId && !(take.startupAudio && take.capture && get().phase === 'connecting')) {
-      get().cancel(); throw new Error('语音尚未就绪，已取消，请核对草稿后发送。');
+      get().cancel(); throw new Error('语音尚未就绪，已取消。');
     }
     set({ phase: 'stopping', buffering: false });
     clearTimeout(take.limit);
@@ -238,7 +245,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
         take.stopInput = 'flushed';
         stopWhenDrained(take);
       }
-    } catch (error) { finish(take, error instanceof Error ? error.message : '停止实时语音失败。'); }
+    } catch (error) { finish(take, error instanceof Error ? error.message : '停止语音失败。'); }
     return take.completion;
   },
   cancel() {
@@ -248,7 +255,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
       try { send(take, { type: 'cancel', speech_id: take.speechId }); } catch { /* Close also cancels server-side ASR. */ }
     }
     dispose(take); active = null; last = take;
-    take.reject?.(new Error('实时语音已取消，请核对草稿后发送。'));
+    take.reject?.(new Error('语音已取消，已输入文字已保留。'));
     set({ phase: 'idle', buffering: false, canUndo: take.auto && draft(take.sid) === take.expected && take.expected !== take.before.value });
   },
   manualEdit() {
@@ -268,7 +275,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
     const text = get().replacement;
     if (!text || get().sessionId !== useChatStore.getState().activeSessionId) return;
     const value = before.value.slice(0, before.start) + text + before.value.slice(before.end);
-    if (value.length > 32768) { set({ error: '草稿文字过长，请分段发送。' }); return; }
+    if (value.length > SPEECH_MAX_TEXT_CHARS) { set({ error: '输入文字过长，请分段发送。' }); return; }
     get().cancel(); write(value);
     if (last) { last.before = before; last.expected = value; last.auto = true; }
     const cursor = before.start + text.length;

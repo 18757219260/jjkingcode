@@ -1,13 +1,22 @@
-"""SQLAlchemy ORM models for the JjKingCode web UI.
+"""SQLAlchemy ORM models for the JjKingCode local single-user Web UI (v2).
 
 Schema:
-    users           — login accounts (bcrypt password hash)
-    chat_sessions   — agent conversations (owned by a user)
-    messages        — turn-by-turn message history within a session
-    api_credentials — per-user provider API keys (stored opaquely; see notes)
-
-All timestamps are stored as Unix epoch seconds (Float) so the DB layer stays
-free of timezone gotchas; the UI converts to local time client-side.
+    schema_meta            — internal DB schema version marker
+    projects               — local workspace directories registered in workbench
+    folders                — project-scoped folders for grouping chat sessions
+    chat_sessions          — agent conversations belonging to a project
+    messages               — turn-by-turn message history within a session
+    web_runs               — observed native agent / script runs
+    web_user_interactions  — interactive AskUserQuestion records
+    web_run_events         — per-run structured event stream
+    web_artifacts          — published immutable output snapshots
+    web_artifact_resources — child assets of a viz artifact
+    api_credentials        — provider API keys encrypted at rest (global to local user)
+    web_upload_intents     — resumable upload sessions
+    web_upload_parts       — uploaded chunks
+    web_map_packets        — map AOI/viewport packets
+    web_data_assets        — uploaded/pinned immutable input assets
+    web_pending_approvals  — approval audit records
 """
 from __future__ import annotations
 
@@ -30,73 +39,69 @@ class Base(DeclarativeBase):
     pass
 
 
-class User(Base):
-    __tablename__ = "users"
+class SchemaMeta(Base):
+    __tablename__ = "schema_meta"
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    username: Mapped[str] = mapped_column(String(64), unique=True, index=True,
-                                          nullable=False)
-    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    is_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    created_at: Mapped[float] = mapped_column(Float, default=time.time,
-                                              nullable=False)
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
 
-    pending_approvals: Mapped[list["PendingApproval"]] = relationship(cascade="all, delete-orphan")
+
+class Project(Base):
+    """A registered local workspace folder."""
+    __tablename__ = "projects"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    root_path: Mapped[str] = mapped_column(Text, unique=True, nullable=False)
+    created_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False)
+    last_opened_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False, index=True)
+
+    folders: Mapped[list["Folder"]] = relationship(
+        back_populates="project", cascade="all, delete-orphan"
+    )
     sessions: Mapped[list["ChatSessionRow"]] = relationship(
-        back_populates="user", cascade="all, delete-orphan"
-    )
-    credentials: Mapped[list["ApiCredential"]] = relationship(
-        back_populates="user", cascade="all, delete-orphan"
-    )
-    runs: Mapped[list["WebRun"]] = relationship(
-        back_populates="user", cascade="all, delete-orphan"
+        back_populates="project", cascade="all, delete-orphan"
     )
 
 
 class Folder(Base):
-    """User-scoped folder for grouping chat sessions (flat hierarchy)."""
+    """Project-scoped folder for grouping chat sessions (flat hierarchy)."""
     __tablename__ = "folders"
     __table_args__ = (
-        UniqueConstraint("user_id", "name", name="uq_user_folder_name"),
+        UniqueConstraint("project_id", "name", name="uq_project_folder_name"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"),
         index=True, nullable=False,
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    created_at: Mapped[float] = mapped_column(Float, default=time.time,
-                                              nullable=False)
+    created_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False)
 
-    sessions: Mapped[list["ChatSessionRow"]] = relationship(
-        back_populates="folder"
-    )
+    project: Mapped["Project"] = relationship(back_populates="folders")
+    sessions: Mapped[list["ChatSessionRow"]] = relationship(back_populates="folder")
 
 
 class ChatSessionRow(Base):
-    """Persistent metadata for a chat session.
-
-    The runtime ChatSession (api.py) hydrates from this on demand and
-    writes back when messages or config change.
-    """
+    """Persistent metadata for a chat session belonging to a Project."""
     __tablename__ = "chat_sessions"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"),
-                                          index=True, nullable=False)
+    project_id: Mapped[str] = mapped_column(
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        index=True, nullable=False,
+    )
     title: Mapped[str] = mapped_column(String(200), default="New chat", nullable=False)
-    created_at: Mapped[float] = mapped_column(Float, default=time.time,
-                                              nullable=False)
-    last_active: Mapped[float] = mapped_column(Float, default=time.time,
-                                               nullable=False, index=True)
+    created_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False)
+    last_active: Mapped[float] = mapped_column(Float, default=time.time, nullable=False, index=True)
     config_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
     folder_id: Mapped[int | None] = mapped_column(
         ForeignKey("folders.id", ondelete="SET NULL"),
         nullable=True, index=True,
     )
 
-    user: Mapped[User] = relationship(back_populates="sessions")
+    project: Mapped["Project"] = relationship(back_populates="sessions")
     folder: Mapped["Folder | None"] = relationship(back_populates="sessions")
     messages: Mapped[list["Message"]] = relationship(
         back_populates="session",
@@ -109,6 +114,9 @@ class ChatSessionRow(Base):
     map_packets: Mapped[list["MapPacket"]] = relationship(cascade="all, delete-orphan")
     user_interactions: Mapped[list["UserInteraction"]] = relationship(cascade="all, delete-orphan")
     pending_approvals: Mapped[list["PendingApproval"]] = relationship(cascade="all, delete-orphan")
+    turn_checkpoints: Mapped[list["WebTurnCheckpoint"]] = relationship(
+        cascade="all, delete-orphan", order_by="WebTurnCheckpoint.id"
+    )
 
 
 class Message(Base):
@@ -121,10 +129,11 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(String(20), nullable=False)
     content: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    thinking: Mapped[str | None] = mapped_column(Text, nullable=True)
     model_content: Mapped[str | None] = mapped_column(Text, nullable=True)
     tool_calls_json: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[float] = mapped_column(Float, default=time.time,
-                                              nullable=False)
+    usage_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False)
 
     session: Mapped[ChatSessionRow] = relationship(back_populates="messages")
 
@@ -132,14 +141,15 @@ class Message(Base):
 class WebRun(Base):
     """An observed native Agent turn, not a second job scheduler."""
     __tablename__ = "web_runs"
-    __table_args__ = (Index("uq_web_run_request", "user_id", "session_id", "request_key", unique=True),)
+    __table_args__ = (Index("uq_web_run_request", "session_id", "request_key", unique=True),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id"), index=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True
+    )
     skill_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
     kind: Mapped[str] = mapped_column(String(24), default="agent", server_default="agent")
-    workspace_layout: Mapped[str] = mapped_column(String(16), default="legacy", server_default="legacy")
+    workspace_layout: Mapped[str] = mapped_column(String(16), default="project", server_default="project")
     parent_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     request_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     request_digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -153,7 +163,6 @@ class WebRun(Base):
     updated_at: Mapped[float] = mapped_column(Float, default=time.time)
     finished_at: Mapped[float | None] = mapped_column(Float, nullable=True)
 
-    user: Mapped["User"] = relationship(back_populates="runs")
     user_interactions: Mapped[list["UserInteraction"]] = relationship(cascade="all, delete-orphan")
     session: Mapped["ChatSessionRow"] = relationship(back_populates="runs")
     events: Mapped[list["RunEvent"]] = relationship(
@@ -165,12 +174,11 @@ class WebRun(Base):
 
 
 class UserInteraction(Base):
-    """Immutable input declaration and one owned, idempotent response."""
+    """Immutable input declaration and one idempotent response."""
     __tablename__ = "web_user_interactions"
     __table_args__ = (UniqueConstraint("origin_run_id", "tool_call_key", name="uq_interaction_call"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True)
     origin_run_id: Mapped[str] = mapped_column(ForeignKey("web_runs.id", ondelete="CASCADE"), index=True)
     tool_call_key: Mapped[str] = mapped_column(String(64))
@@ -194,7 +202,7 @@ class RunEvent(Base):
     __table_args__ = (UniqueConstraint("run_id", "sequence", name="uq_run_event_sequence"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("web_runs.id"), index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("web_runs.id", ondelete="CASCADE"), index=True)
     sequence: Mapped[int] = mapped_column(Integer)
     type: Mapped[str] = mapped_column(String(40))
     data_json: Mapped[str] = mapped_column(Text, default="{}")
@@ -207,13 +215,14 @@ class Artifact(Base):
     __tablename__ = "web_artifacts"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    run_id: Mapped[str] = mapped_column(ForeignKey("web_runs.id"), index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("web_runs.id", ondelete="CASCADE"), index=True)
     filename: Mapped[str] = mapped_column(String(240))
     content_type: Mapped[str] = mapped_column(String(160))
     kind: Mapped[str] = mapped_column(String(32), default="download")
     size_bytes: Mapped[int] = mapped_column(Integer)
     sha256: Mapped[str] = mapped_column(String(64))
     storage_name: Mapped[str] = mapped_column(String(100), unique=True)
+    scope_key: Mapped[str | None] = mapped_column(String(160), nullable=True, index=True)
     metadata_json: Mapped[str] = mapped_column(Text, default="{}")
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
 
@@ -236,35 +245,24 @@ class ArtifactResource(Base):
 
 
 class ApiCredential(Base):
-    """Per-user provider API key encrypted at rest via AES-256-GCM.
-
-    Encryption uses an HKDF-SHA256 key derived from `web_secret` and binds
-    `(user_id, provider)` as AAD (`enc:v1:` prefix); legacy plaintext rows are
-    read transparently. Still restrict web.db file mode to 0600 in db.py.
-    """
+    """Local provider API key encrypted at rest via AES-256-GCM."""
     __tablename__ = "api_credentials"
     __table_args__ = (
-        UniqueConstraint("user_id", "provider", name="uq_user_provider"),
+        UniqueConstraint("provider", name="uq_provider"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"),
-                                          nullable=False)
     provider: Mapped[str] = mapped_column(String(40), nullable=False)
     api_key: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[float] = mapped_column(Float, default=time.time,
-                                              nullable=False)
-
-    user: Mapped[User] = relationship(back_populates="credentials")
+    created_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False)
 
 
 class UploadIntent(Base):
     """A resumable transfer, not an attachment until finalization succeeds."""
     __tablename__ = "web_upload_intents"
-    __table_args__ = (UniqueConstraint("user_id", "request_key", name="uq_upload_request"),)
+    __table_args__ = (UniqueConstraint("request_key", name="uq_upload_request"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     session_id: Mapped[str] = mapped_column(String(160), index=True)
     request_key: Mapped[str] = mapped_column(String(128))
     request_digest: Mapped[str] = mapped_column(String(64))
@@ -277,7 +275,7 @@ class UploadIntent(Base):
     sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     chunk_size: Mapped[int] = mapped_column(Integer)
     chunk_count: Mapped[int] = mapped_column(Integer)
-    asset_id: Mapped[str] = mapped_column(String(36), unique=True)
+    asset_id: Mapped[str] = mapped_column(String(36), index=True)
     status: Mapped[str] = mapped_column(String(16), default="uploading", index=True)
     error: Mapped[str] = mapped_column(String(300), default="")
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
@@ -287,7 +285,7 @@ class UploadIntent(Base):
 class UploadPart(Base):
     __tablename__ = "web_upload_parts"
 
-    intent_id: Mapped[str] = mapped_column(ForeignKey("web_upload_intents.id"), primary_key=True)
+    intent_id: Mapped[str] = mapped_column(ForeignKey("web_upload_intents.id", ondelete="CASCADE"), primary_key=True)
     number: Mapped[int] = mapped_column(Integer, primary_key=True)
     size_bytes: Mapped[int] = mapped_column(Integer)
     sha256: Mapped[str] = mapped_column(String(64))
@@ -296,11 +294,10 @@ class UploadPart(Base):
 class MapPacket(Base):
     """An explicit map quote, indexed beside two immutable input assets."""
     __tablename__ = "web_map_packets"
-    __table_args__ = (UniqueConstraint("user_id", "session_id", "request_key", name="uq_map_packet_request"),)
+    __table_args__ = (UniqueConstraint("session_id", "request_key", name="uq_map_packet_request"),)
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id"), index=True)
+    session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True)
     request_key: Mapped[str] = mapped_column(String(128))
     sha256: Mapped[str] = mapped_column(String(64))
     aoi_asset_id: Mapped[str] = mapped_column(String(32))
@@ -313,11 +310,10 @@ class MapPacket(Base):
 
 
 class DataAsset(Base):
-    """An owned immutable upload/input; independent of farming attachments."""
+    """An immutable upload/input asset; independent of farming attachments."""
     __tablename__ = "web_data_assets"
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     session_id: Mapped[str] = mapped_column(String(160), index=True)
     filename: Mapped[str] = mapped_column(String(240))
     content_type: Mapped[str] = mapped_column(String(160))
@@ -333,13 +329,12 @@ class PendingApproval(Base):
     __tablename__ = "web_pending_approvals"
     __table_args__ = (
         UniqueConstraint("continuation_token", name="uq_pending_approval_token"),
-        Index("ix_pending_approvals_user_session", "user_id", "session_id", "status"),
+        Index("ix_pending_approvals_session", "session_id", "status"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     continuation_token: Mapped[str] = mapped_column(String(64), nullable=False)
     session_id: Mapped[str] = mapped_column(ForeignKey("chat_sessions.id", ondelete="CASCADE"), nullable=False)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     turn: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
@@ -361,3 +356,33 @@ class PendingApproval(Base):
     created_at: Mapped[float] = mapped_column(Float, default=time.time)
     expires_at: Mapped[float] = mapped_column(Float, nullable=False)
     decided_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class WebTurnCheckpoint(Base):
+    """Per-user-turn workspace and agri state checkpoint for rollback."""
+    __tablename__ = "web_turn_checkpoints"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_message_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    prompt_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    workspace_root: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    workspace_layout: Mapped[str] = mapped_column(String(16), default="project", nullable=False)
+    started_at: Mapped[float] = mapped_column(Float, nullable=False)
+    finished_at: Mapped[float | None] = mapped_column(Float, nullable=True)
+    file_changes_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    pre_draft_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    agri_record_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
+    scan_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class WebPreference(Base):
+    """Persistent Web UI preferences (e.g., last-selected default model)."""
+    __tablename__ = "web_preferences"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False)

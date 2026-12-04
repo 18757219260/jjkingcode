@@ -129,23 +129,11 @@ def readyz_payload(config: dict | None = None) -> dict:
 
 def metrics_payload(config: dict | None = None) -> dict:
     cfg = config if config is not None else _config
-    circuits = _circuit_states()
-    daily_tokens = daily_cost = None
-    try:
-        from jjkingcode.core.quota import get_usage
-        usage = get_usage('health', cfg or {})
-        daily_tokens = usage['daily_tokens']
-        daily_cost = None if usage['daily_unknown_cost_requests'] else usage['daily_cost']
-    except Exception:
-        pass
     return {
         "uptime_s":        uptime_seconds(),
         "model":           (cfg or {}).get("model", ""),
         "active_sessions": _active_sessions(),
-        "circuits":        circuits,
-        "daily_tokens":    daily_tokens,
-        "daily_cost_usd":  round(daily_cost, 6) if daily_cost is not None else None,
-        "quota_available": daily_tokens is not None,
+        "circuits":        _circuit_states(),
     }
 
 

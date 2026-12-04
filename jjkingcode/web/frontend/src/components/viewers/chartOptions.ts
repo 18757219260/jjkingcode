@@ -17,10 +17,11 @@ export function chartOption(spec: ChartSpec, preferences: ChartPreferences): ECh
   const scatter = spec.chart_type === 'scatter';
   const series = spec.series.map((item, index) => {
     const common = { name: item.name, symbolSize: 8,
-      itemStyle: { color: p.colors[index], borderColor: p.surface, borderWidth: spec.chart_type === 'bar' ? 0 : 2 },
+      itemStyle: { color: p.colors[index % p.colors.length], borderColor: p.surface, borderWidth: spec.chart_type === 'bar' ? 0 : 2 },
       emphasis: { focus: 'series' as const },
     };
-    if (scatter) return { ...common, type: 'scatter' as const, symbol: ['circle', 'diamond', 'triangle'][index],
+    const symbols = ['circle', 'diamond', 'triangle'] as const;
+    if (scatter) return { ...common, type: 'scatter' as const, symbol: symbols[index % symbols.length],
       data: item.values.map((value, position) => [Number(spec.x[position]), value]),
     };
     if (spec.chart_type === 'bar') return { ...common, type: 'bar' as const, barMaxWidth: 24, barGap: '30%',

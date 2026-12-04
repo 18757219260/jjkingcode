@@ -20,19 +20,19 @@ export function GatewayModels({ sid, provider, onSelect }: {
     setBusy(true); setError(null);
     try { await useConfigStore.getState().refreshGateway(sid, provider); }
     catch (cause) {
-      if (current === generation.current) setError(cause instanceof Error ? cause.message : '目录刷新失败。');
+      if (current === generation.current) setError(cause instanceof Error ? cause.message : '刷新失败。');
     } finally { if (current === generation.current) setBusy(false); }
   };
   const matches = catalogue?.models.filter((m) => m.id.toLowerCase().includes(query.toLowerCase())) ?? [];
   return <div className="space-y-2 rounded-md border p-3 text-xs">
-    <p className="text-muted-foreground">固定 HTTPS 网关；点击刷新才发送已保存的凭据查询目录。目录可达不代表推理成功；缺失能力显示未知，价格需另行确认。</p>
+    <p className="text-muted-foreground">点击下方按钮获取最新模型列表。</p>
     <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void refresh()}>
-      {busy ? '正在刷新…' : '刷新网关模型与能力'}
+      {busy ? '刷新中…' : '刷新模型列表'}
     </Button>
     <ErrorNotice message={error} />
     {catalogue && <>
-      <Input aria-label="筛选网关模型" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="筛选完整模型 ID" />
-      <p>目录 {catalogue.models.length} 个模型{catalogue.cached ? '（缓存，最多5分钟）' : ''}；匹配 {matches.length} 个，最多显示200个。</p>
+      <Input aria-label="筛选模型" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索模型名称" />
+      <p>共 {catalogue.models.length} 个模型{catalogue.cached ? '（5 分钟内缓存）' : ''}，匹配 {matches.length} 个（最多显示 200 个）。</p>
       <div className="max-h-52 space-y-1 overflow-auto">
         {matches.slice(0, 200).map((m) => <Button key={m.id} type="button" size="sm" variant="ghost"
           className="h-auto w-full justify-start whitespace-normal break-all text-left text-xs"

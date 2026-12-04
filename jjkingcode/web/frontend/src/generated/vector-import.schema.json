@@ -60,6 +60,20 @@
       "title": "Encoding",
       "type": "string"
     },
+    "layer": {
+      "anyOf": [
+        {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Layer"
+    },
     "override_crs": {
       "default": false,
       "title": "Override Crs",

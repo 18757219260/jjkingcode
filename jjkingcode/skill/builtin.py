@@ -1,7 +1,11 @@
 """Built-in skills that ship with jjkingcode."""
 from __future__ import annotations
 
-from .loader import SkillDef, register_builtin_skill
+from pathlib import Path
+
+from jjkingcode.domains import agri_structed
+
+from .loader import SkillDef, _parse_skill_file, register_builtin_skill
 
 # ── /commit ────────────────────────────────────────────────────────────────
 
@@ -95,6 +99,12 @@ def _register_builtins() -> None:
         context="inline",
         source="builtin",
     ))
+
+    agri_path = Path(agri_structed.__file__).resolve().with_name("SKILL.md")
+    agri_skill = _parse_skill_file(agri_path, source="builtin")
+    if agri_skill is None or agri_skill.name != "agri-structed":
+        raise RuntimeError(f"Missing or invalid built-in Skill: {agri_path}")
+    register_builtin_skill(agri_skill)
 
 
 _register_builtins()

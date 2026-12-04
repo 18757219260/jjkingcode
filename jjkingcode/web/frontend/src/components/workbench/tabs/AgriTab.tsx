@@ -1,89 +1,1615 @@
-import { useState } from 'react';
-import { RefreshCw, Sprout } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FileText,
+  Locate,
+  MapPin,
+  MessageSquarePlus,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Sprout,
+  Trash2,
+} from 'lucide-react';
+import type { Geometry } from 'geojson';
 import type { JsonValue } from '@/generated/protocol';
+import { apiRequest } from '@/lib/api';
+import { isAgriLayerId } from '@/lib/mapConstants';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
+import { useMapStore } from '@/store/useMapStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import { Button } from '@/components/ui/button';
-import { Select, SelectTrigger, SelectContent, SelectItem, SelectValue } from '@/components/ui/select';
+import { Input } from '@/components/ui/input';
 import { EmptyState, ErrorNotice, Loading, display } from '@/components/Feedback';
-
-interface Context {
-  plots: Array<{ id: string; name: string; area_mu: number | null }>;
-  seasons: Array<{ id: string; plot_id: string; label: string; crop_type: string; version: number }>;
-}
-interface RecordItem {
-  id: string; created_at: string; context?: Record<string, JsonValue>;
-  events?: Array<Record<string, JsonValue>>; field_meta?: Record<string, JsonValue>;
-}
-const cropNames: Record<string, string> = { rice: '水稻', wheat: '小麦', winter_wheat: '冬小麦', spring_wheat: '春小麦' };
-const eventNames: Record<string, string> = { fertilization: '施肥', irrigation: '灌排', protection: '植保', observation: '巡田', tillage: '整地', phenology: '生育期', harvest: '收获', cost: '费用', sale: '销售' };
-const stateNames: Record<string, string> = { unknown: '含未知项', unrecorded: '含未记录项', not_implemented: '含未实施项' };
-function object(value: JsonValue | undefined): Record<string, JsonValue> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, JsonValue> : {};
-}
-function measurementText(value: JsonValue | undefined): string {
-  const amount = object(value);
-  if (!Object.keys(amount).length) return display(value ?? '未记录');
-  const text = typeof amount.raw === 'string' ? amount.raw : `${display(amount.value)} ${display(amount.unit ?? '单位未知')}`;
-  const basis = amount.basis === 'per_mu' ? '每亩' : amount.basis === 'total' ? '总量' : '数量基准未知';
-  return `${text}（${basis}）`;
-}
-
-function eventStates(meta: Record<string, JsonValue>): Map<string, string[]> {
-  const states = new Map<string, Set<string>>();
-  Object.entries(meta).forEach(([path, value]) => {
-    const match = /^events\[("(?:[^"\\]|\\.)*")\](?:\.|$)/.exec(path);
-    if (!match) return;
-    let id: string;
-    try { id = JSON.parse(match[1]); } catch { return; }
-    const labels = states.get(id) ?? new Set<string>();
-    const label = stateNames[String(object(value).state)];
-    if (label) labels.add(label);
-    states.set(id, labels);
-  });
-  return new Map([...states].map(([id, labels]) => [id, [...labels]]));
-}
+import type { AgriContext, EventEntry, RecordItem } from './agri/agriTypes';
+import {
+  EVENT_NAMES,
+  buildQuantityPayload,
+  cropDisplayLabel,
+  cropOptionValue,
+  eventContentText,
+  eventQuantityObject,
+  eventStates,
+  extractAgronomicSnapshot,
+  formatShortTimestamp,
+  parseCropOption,
+  parseOptionalAreaMu,
+} from './agri/agriHelpers';
+import { AgriBoundaryDrawer } from './agri/AgriBoundaryDrawer';
+import { AgriEventForm } from './agri/AgriEventForm';
+import { AgriEventsLedger } from './agri/AgriEventsLedger';
 
 export function AgriTab() {
   const chat = useActiveChat();
-  const [plot, setPlot] = useState('all');
+  const agriDataVersion = useWorkbenchStore((state) => state.agriDataVersion);
+  const agriFocusPlotId = useWorkbenchStore((state) => state.agriFocusPlotId);
+  const bumpAgriDataVersion = useWorkbenchStore((state) => state.bumpAgriDataVersion);
+  const clearAgriFocusPlot = useWorkbenchStore((state) => state.clearAgriFocusPlot);
+
+  const [selectedPlotId, setSelectedPlotId] = useState<string | null>(null);
   const [season, setSeason] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [plotSearch, setPlotSearch] = useState('');
+  const [notesExpanded, setNotesExpanded] = useState(false);
   const [detail, setDetail] = useState<string | null>(null);
-  const context = useOwnedQuery<Context>('/api/agri/context', { watch: chat.resourceVersion });
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // Plot creating & editing state
+  const [creatingPlot, setCreatingPlot] = useState(false);
+  const [newPlotName, setNewPlotName] = useState('');
+  const [newPlotArea, setNewPlotArea] = useState('');
+  const [editingPlotId, setEditingPlotId] = useState<string | null>(null);
+  const [plotNameDraft, setPlotNameDraft] = useState('');
+  const [plotAreaDraft, setPlotAreaDraft] = useState('');
+  const [bindingPlotId, setBindingPlotId] = useState<string | null>(null);
+  const [selectedBindLayerIds, setSelectedBindLayerIds] = useState<string[]>([]);
+  const [bindApplyArea, setBindApplyArea] = useState(false);
+  const [editingGeomId, setEditingGeomId] = useState<string | null>(null);
+  const [geomNameDraft, setGeomNameDraft] = useState('');
+
+  // Season creating & editing state
+  const [addingSeasonPlotId, setAddingSeasonPlotId] = useState<string | null>(null);
+  const [newSeasonLabel, setNewSeasonLabel] = useState('');
+  const [newSeasonCrop, setNewSeasonCrop] = useState('rice');
+  const [editingSeasonId, setEditingSeasonId] = useState<string | null>(null);
+  const [seasonLabelDraft, setSeasonLabelDraft] = useState('');
+  const [seasonCropDraft, setSeasonCropDraft] = useState('rice');
+
+  // Inline event editing state
+  const [editingEventId, setEditingEventId] = useState<string | null>(null);
+  const [editDate, setEditDate] = useState('');
+  const [editContent, setEditContent] = useState('');
+  const [editQtyValue, setEditQtyValue] = useState('');
+  const [editQtyUnit, setEditQtyUnit] = useState('');
+  const [editQtyBasis, setEditQtyBasis] = useState<'per_mu' | 'total' | 'unknown'>('unknown');
+  const [editNotes, setEditNotes] = useState('');
+
+  // Add new event form state
+  const [adding, setAdding] = useState(false);
+  const [addPlotId, setAddPlotId] = useState('');
+  const [addNewPlotName, setAddNewPlotName] = useState('');
+  const [addNewPlotArea, setAddNewPlotArea] = useState('');
+  const [addSeasonId, setAddSeasonId] = useState('');
+  const [addNewSeasonLabel, setAddNewSeasonLabel] = useState('');
+  const [addNewSeasonCrop, setAddNewSeasonCrop] = useState('rice');
+  const [addCategory, setAddCategory] = useState('fertilization');
+  const [addDate, setAddDate] = useState('');
+  const [addContent, setAddContent] = useState('');
+  const [addQtyValue, setAddQtyValue] = useState('');
+  const [addQtyUnit, setAddQtyUnit] = useState('');
+  const [addQtyBasis, setAddQtyBasis] = useState<'per_mu' | 'total' | 'unknown'>('total');
+  const [addNotes, setAddNotes] = useState('');
+
+  const watchKey = `${chat.resourceVersion}:${agriDataVersion}`;
+  const context = useOwnedQuery<AgriContext>('/api/agri/context', { watch: watchKey });
   const params = new URLSearchParams();
-  if (plot !== 'all') params.set('plot_id', plot);
-  if (season !== 'all') params.set('season_id', season);
-  const records = useOwnedQuery<{ records: RecordItem[] }>(`/api/agri/records?${params}`, { watch: chat.resourceVersion });
-  const recordDetail = useOwnedQuery<Record<string, JsonValue>>(detail ? `/api/agri/records/${encodeURIComponent(detail)}` : null);
-  const events = new Map<string, { value: Record<string, JsonValue>; context: Record<string, JsonValue>; states: string[] }>();
-  [...(records.data?.records ?? [])].reverse().forEach((record) => {
-    const states = eventStates(record.field_meta ?? {});
-    (record.events ?? []).forEach((event) => {
-      if (typeof event.event_id !== 'string' || !event.event_id.trim()) return;
-      const id = event.event_id;
-      events.set(id, { value: event, context: record.context ?? {}, states: states.get(id) ?? events.get(id)?.states ?? [] });
-    });
-    states.forEach((labels, id) => {
-      const entry = events.get(id);
-      if (entry) entry.states = labels;
-    });
+  if (selectedPlotId) {
+    params.set('plot_id', selectedPlotId);
+    if (season !== 'all') params.set('season_id', season);
+  }
+  const records = useOwnedQuery<{ records: RecordItem[] }>(`/api/agri/records?${params}`, {
+    watch: watchKey,
   });
-  return <section className="space-y-4 p-4" aria-label="农事数据工作区">
-    <div className="flex items-center justify-between"><h2 className="font-semibold">农事记录与时间轴</h2><Button size="icon" variant="ghost" aria-label="刷新农事数据" onClick={() => { context.refresh(); records.refresh(); }}><RefreshCw /></Button></div>
-    <p className="text-xs leading-relaxed text-muted-foreground">这里展示已确认保存的记录，包括尚未明确地块或作季的待归属记录。上传、转写、校对、发布工件都不能代替确认保存；补充或纠错请在聊天中说明。</p>
-    <Button variant="outline" onClick={async () => { const sid = await chat.ensureSession(); if (useChatStore.getState().activeSessionId === sid) { chat.setGuide(true); useWorkbenchStore.getState().setMobileView('chat'); requestAnimationFrame(() => document.getElementById('prompt-input')?.focus()); } }}><Sprout />去聊天记农事</Button>
-    <ErrorNotice message={records.error ?? context.error ?? recordDetail.error} onRetry={records.refresh} />
-    <div className="grid gap-2 sm:grid-cols-2"><Select value={plot} onValueChange={(value) => { setPlot(value); setSeason('all'); }}><SelectTrigger aria-label="筛选地块"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">全部地块</SelectItem>{context.data?.plots.map((item) => <SelectItem key={item.id} value={item.id}>{item.name}</SelectItem>)}</SelectContent></Select>
-      <Select value={season} onValueChange={setSeason}><SelectTrigger aria-label="筛选作季"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">全部作季</SelectItem>{context.data?.seasons.filter((item) => plot === 'all' || item.plot_id === plot).map((item) => <SelectItem key={item.id} value={item.id}>{item.label}</SelectItem>)}</SelectContent></Select></div>
-    {records.loading && !records.data && <Loading />}
-    {records.data?.records.length === 0 && <EmptyState>尚无正式记录。请在聊天中描述农事，核对 Skill 预览并确认后再查看。</EmptyState>}
-    <details className="rounded-lg border p-3"><summary className="cursor-pointer text-sm font-medium">地块与作季</summary><div className="mt-2 space-y-2 text-xs">{context.data?.plots.map((item) => <p key={item.id}>{item.name} · 面积 {item.area_mu ?? '未记录'} 亩</p>)}{context.data?.seasons.map((item) => <p key={item.id}>{item.label} · {cropNames[item.crop_type] ?? item.crop_type} · 版本 {item.version}</p>)}</div></details>
-    {!!events.size && <div className="overflow-x-auto rounded-lg border"><table className="w-full text-xs"><caption className="p-2 text-left font-semibold">按实际操作日期，未知日期单列</caption><thead><tr className="bg-muted"><th className="p-2 text-left">日期／地块</th><th className="p-2 text-left">操作与内容</th><th className="p-2 text-left">用量／金额（保留原单位）</th></tr></thead><tbody>{[...events.entries()].sort(([, left], [, right]) => String(left.value.date ?? '9999').localeCompare(String(right.value.date ?? '9999'))).map(([id, entry]) => {
-      const event = entry.value;
-      const quantity = event.quantity ?? event.water_quantity ?? event.dosage ?? event.amount ?? event.reported_revenue ?? event.unit_price;
-      return <tr key={id} className="border-t"><td className="p-2 align-top">{display(event.date ?? event.date_raw ?? '日期未知')}<span className="mt-1 block text-muted-foreground">{display(entry.context.plot_name ?? '待归属地块')}／{display(entry.context.season_label ?? '待归属作季')}</span></td><td className="p-2 align-top">{eventNames[String(event.category)] ?? display(event.category)}<span className="block">{display(event.fertilizer_name ?? event.pesticide_name ?? event.operation ?? event.observation ?? event.stage ?? event.cost_category ?? event.notes)}</span>{entry.states.join(' · ')}</td><td className="p-2 align-top">{measurementText(quantity)}</td></tr>;
-    })}</tbody></table></div>}
-    {records.data?.records.map((record) => <article key={record.id} className="space-y-2 rounded-lg border bg-card p-3"><h3 className="text-sm font-semibold">{display(record.context?.plot_name ?? '农事档案')} · {display(record.context?.season_label)}</h3><p className="break-all text-xs text-muted-foreground">{record.created_at} · {record.id}</p><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={() => setDetail(detail === record.id ? null : record.id)}>查看详情</Button><Button asChild size="sm" variant="outline"><a href={`/api/agri/records/${encodeURIComponent(record.id)}/export`} download>导出标准 JSON</a></Button></div>{detail === record.id && <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-all rounded bg-muted p-2 font-mono text-xs">{recordDetail.data ? JSON.stringify(recordDetail.data, null, 2) : '正在读取…'}</pre>}</article>)}
-  </section>;
+  const recordDetail = useOwnedQuery<Record<string, JsonValue>>(
+    detail ? `/api/agri/records/${encodeURIComponent(detail)}` : null,
+  );
+
+  const activeSid = chat.activeSessionId;
+  const mapDraft = useMapStore((state) => (activeSid ? state.sessions[activeSid] : undefined));
+  const bindableMapLayers = (mapDraft?.layers ?? []).filter(
+    (layer) => !isAgriLayerId(layer.id) && layer.data.features.length > 0,
+  );
+
+  const resetSubForms = () => {
+    setSeason('all');
+    setCategoryFilter('all');
+    setNotesExpanded(false);
+    setCreatingPlot(false);
+    setAdding(false);
+    setEditingPlotId(null);
+    setBindingPlotId(null);
+    setSelectedBindLayerIds([]);
+    setEditingGeomId(null);
+    setAddingSeasonPlotId(null);
+    setEditingSeasonId(null);
+    setEditingEventId(null);
+    setDetail(null);
+    setActionError(null);
+  };
+
+  const enterPlot = (plotId: string) => {
+    resetSubForms();
+    setSelectedPlotId(plotId);
+  };
+
+  const leavePlot = () => {
+    resetSubForms();
+    setSelectedPlotId(null);
+  };
+
+  useEffect(() => {
+    if (agriFocusPlotId) {
+      enterPlot(agriFocusPlotId);
+      clearAgriFocusPlot();
+    }
+  }, [agriFocusPlotId, clearAgriFocusPlot]);
+
+  useEffect(() => {
+    if (selectedPlotId !== null && context.data && !context.data.plots.some((p) => p.id === selectedPlotId)) {
+      leavePlot();
+    }
+  }, [selectedPlotId, context.data]);
+
+  const events = useMemo(() => {
+    const map = new Map<string, EventEntry>();
+    [...(records.data?.records ?? [])].reverse().forEach((record) => {
+      const states = eventStates(record.field_meta ?? {});
+      (record.events ?? []).forEach((event) => {
+        if (typeof event.event_id !== 'string' || !event.event_id.trim()) return;
+        const id = event.event_id;
+        if (event.deleted === true) {
+          map.delete(id);
+          return;
+        }
+        map.set(id, {
+          value: event,
+          context: record.context ?? {},
+          states: states.get(id) ?? map.get(id)?.states ?? [],
+          recordId: record.id,
+          plotId: record.plot_id ?? null,
+          seasonId: record.season_id ?? null,
+        });
+      });
+      states.forEach((labels, id) => {
+        const entry = map.get(id);
+        if (entry) entry.states = labels;
+      });
+    });
+    return map;
+  }, [records.data?.records]);
+
+  const seasonVersion = (sid: string | null) =>
+    sid ? context.data?.seasons.find((s) => s.id === sid)?.version : undefined;
+
+  const refreshAll = () => {
+    context.refresh();
+    records.refresh();
+    if (detail) recordDetail.refresh();
+  };
+
+  const openAddForm = () => {
+    setActionError(null);
+    setCreatingPlot(false);
+    const plots = context.data?.plots ?? [];
+    const seasons = context.data?.seasons ?? [];
+    if (!plots.length) {
+      setAddPlotId('__new__');
+      setAddSeasonId('__new__');
+    } else {
+      const defaultPlot =
+        selectedPlotId && plots.some((p) => p.id === selectedPlotId) ? selectedPlotId : plots[0].id;
+      const matchingSeasons = seasons.filter((s) => s.plot_id === defaultPlot);
+      const defaultSeason =
+        season !== 'all' && matchingSeasons.some((s) => s.id === season)
+          ? season
+          : (matchingSeasons[0]?.id ?? '__new__');
+      setAddPlotId(defaultPlot);
+      setAddSeasonId(defaultSeason);
+    }
+    setAddNewPlotName('');
+    setAddNewPlotArea('');
+    setAddNewSeasonLabel('');
+    setAddNewSeasonCrop('rice');
+    setAddCategory('fertilization');
+    setAddDate('');
+    setAddContent('');
+    setAddQtyValue('');
+    setAddQtyUnit('');
+    setAddQtyBasis('total');
+    setAddNotes('');
+    setAdding(true);
+  };
+
+  const handleCreateEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    setActionError(null);
+    try {
+      let targetPlotId = addPlotId;
+      let targetSeasonId = addSeasonId;
+      let expected: number | undefined;
+
+      if (targetPlotId === '__new__') {
+        const cleanPlot = addNewPlotName.trim();
+        if (!cleanPlot) throw new Error('请输入新地块名称。');
+        const createdPlot = await apiRequest<{ id: string }>('/api/agri/plots', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: cleanPlot,
+            area_mu: parseOptionalAreaMu(addNewPlotArea),
+          }),
+        });
+        targetPlotId = createdPlot.id;
+        targetSeasonId = '__new__';
+      }
+
+      if (targetSeasonId === '__new__') {
+        const cleanSeason = addNewSeasonLabel.trim();
+        if (!cleanSeason) throw new Error('请输入新作季名称。');
+        const createdSeason = await apiRequest<{ id: string; version?: number }>('/api/agri/seasons', {
+          method: 'POST',
+          body: JSON.stringify({
+            plot_id: targetPlotId,
+            label: cleanSeason,
+            ...parseCropOption(addNewSeasonCrop),
+          }),
+        });
+        targetSeasonId = createdSeason.id;
+        expected = createdSeason.version ?? 1;
+      } else {
+        expected = seasonVersion(targetSeasonId);
+      }
+
+      if (!targetPlotId || !targetSeasonId) {
+        throw new Error('请选择或新建地块与作季。');
+      }
+
+      const body: Record<string, JsonValue> = {
+        plot_id: targetPlotId,
+        season_id: targetSeasonId,
+        category: addCategory,
+      };
+      if (expected !== undefined) body.expected_version = expected;
+      if (addDate.trim()) body.date = addDate.trim();
+      if (addContent.trim()) body.content = addContent.trim();
+      if (addNotes.trim()) body.notes = addNotes.trim();
+      const qtyPayload = buildQuantityPayload(addCategory, addQtyValue, addQtyUnit, addQtyBasis);
+      if (qtyPayload !== undefined) body.quantity = qtyPayload;
+
+      await apiRequest('/api/agri/events', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      setAdding(false);
+      setDetail(null);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '添加失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const startEditEvent = (id: string, event: Record<string, JsonValue>) => {
+    setActionError(null);
+    setEditingEventId(id);
+    setEditDate(typeof event.date === 'string' ? event.date : '');
+    setEditContent(eventContentText(event));
+    const qtyObj = eventQuantityObject(event);
+    setEditQtyValue(qtyObj.value !== undefined && qtyObj.value !== null ? String(qtyObj.value) : '');
+    setEditQtyUnit(typeof qtyObj.unit === 'string' ? qtyObj.unit : '');
+    const basis = qtyObj.basis;
+    setEditQtyBasis(basis === 'per_mu' || basis === 'total' ? basis : 'unknown');
+    setEditNotes(typeof event.notes === 'string' ? event.notes : '');
+  };
+
+  const handleSaveEvent = async (
+    recordId: string,
+    eventId: string,
+    seasonId: string | null,
+    category: string,
+  ) => {
+    setSaving(true);
+    setActionError(null);
+    try {
+      const body: Record<string, JsonValue> = {
+        date: editDate.trim() || null,
+        content: editContent.trim() || null,
+        notes: editNotes.trim() || null,
+      };
+      const expected = seasonVersion(seasonId);
+      if (expected !== undefined) body.expected_version = expected;
+      const qtyPayload = buildQuantityPayload(category, editQtyValue, editQtyUnit, editQtyBasis);
+      if (qtyPayload !== undefined) body.quantity = qtyPayload;
+
+      await apiRequest(`/api/agri/records/${encodeURIComponent(recordId)}/events/${encodeURIComponent(eventId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      });
+      setEditingEventId(null);
+      setDetail(null);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '保存失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteEvent = async (recordId: string, eventId: string, seasonId: string | null) => {
+    if (!window.confirm('确定删除这条记录？删除后无法恢复。')) return;
+    setSaving(true);
+    setActionError(null);
+    try {
+      const expected = seasonVersion(seasonId);
+      const qs = expected !== undefined ? `?expected_version=${encodeURIComponent(String(expected))}` : '';
+      await apiRequest(`/api/agri/records/${encodeURIComponent(recordId)}/events/${encodeURIComponent(eventId)}${qs}`, {
+        method: 'DELETE',
+      });
+      if (editingEventId === eventId) setEditingEventId(null);
+      setDetail(null);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '删除失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreatePlot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPlotName.trim()) {
+      setActionError('请输入地块名称。');
+      return;
+    }
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest('/api/agri/plots', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newPlotName.trim(),
+          area_mu: parseOptionalAreaMu(newPlotArea),
+        }),
+      });
+      setCreatingPlot(false);
+      setNewPlotName('');
+      setNewPlotArea('');
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '创建失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSavePlot = async (plotId: string) => {
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: plotNameDraft.trim(),
+          area_mu: parseOptionalAreaMu(plotAreaDraft),
+        }),
+      });
+      setEditingPlotId(null);
+      setDetail(null);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '保存失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCreateSeasonForPlot = async (e: React.FormEvent, targetPlotId: string) => {
+    e.preventDefault();
+    if (!targetPlotId || !newSeasonLabel.trim()) {
+      setActionError('请输入作季名称。');
+      return;
+    }
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest('/api/agri/seasons', {
+        method: 'POST',
+        body: JSON.stringify({
+          plot_id: targetPlotId,
+          label: newSeasonLabel.trim(),
+          ...parseCropOption(newSeasonCrop),
+        }),
+      });
+      setAddingSeasonPlotId(null);
+      setNewSeasonLabel('');
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '创建失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveSeason = async (seasonId: string) => {
+    if (!seasonLabelDraft.trim()) {
+      setActionError('作季名称不能为空。');
+      return;
+    }
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest(`/api/agri/seasons/${encodeURIComponent(seasonId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          label: seasonLabelDraft.trim(),
+          ...parseCropOption(seasonCropDraft),
+        }),
+      });
+      setEditingSeasonId(null);
+      setDetail(null);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '保存失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteSeason = async (seasonId: string, label: string) => {
+    const activeCount = [...events.values()].filter((entry) => entry.seasonId === seasonId).length;
+    const message = activeCount > 0
+      ? `确定删除作季「${label}」？该作季下的 ${activeCount} 条农事记录也会一并删除，删除后无法恢复。`
+      : `确定删除作季「${label}」？`;
+    if (!window.confirm(message)) return;
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest(`/api/agri/seasons/${encodeURIComponent(seasonId)}`, {
+        method: 'DELETE',
+      });
+      if (season === seasonId) {
+        setSeason('all');
+        setCategoryFilter('all');
+      }
+      if (editingSeasonId === seasonId) {
+        setEditingSeasonId(null);
+      }
+      setDetail(null);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '删除失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleLocatePlot = async (plotId: string, geometryId?: string) => {
+    setActionError(null);
+    try {
+      const sid = chat.activeSessionId ?? (await chat.ensureSession());
+      useMapStore.getState().ensure(sid);
+      const data = await apiRequest<{
+        plot_id: string;
+        name: string;
+        area_mu: number | null;
+        geometry: Geometry | null;
+        meta: Record<string, JsonValue> | null;
+        geometries?: Array<{ id: string; name: string; geometry: Geometry; meta: Record<string, JsonValue> }>;
+      }>(`/api/agri/plots/${encodeURIComponent(plotId)}/geometry`);
+      const targetEntry = geometryId
+        ? data.geometries?.find((g) => g.id === geometryId)
+        : data.geometries?.[0];
+      if (!targetEntry && !data.geometry) {
+        setActionError('该地块尚未关联边界，请先关联或绘制。');
+        return;
+      }
+      if (targetEntry) {
+        useMapStore.getState().focusAgriPlot(
+          sid,
+          plotId,
+          {
+            type: 'Feature',
+            id: targetEntry.id,
+            geometry: targetEntry.geometry,
+            properties: {
+              geometry_id: targetEntry.id,
+              plot_id: plotId,
+              plot_name: data.name,
+              name: targetEntry.name,
+              area_mu: data.area_mu,
+              ...(targetEntry.meta ?? {}),
+            },
+          },
+          targetEntry.id,
+        );
+      } else if (data.geometry) {
+        useMapStore.getState().focusAgriPlot(sid, plotId, {
+          type: 'Feature',
+          id: plotId,
+          geometry: data.geometry,
+          properties: { plot_id: plotId, plot_name: data.name, name: data.name, area_mu: data.area_mu, ...(data.meta ?? {}) },
+        });
+      }
+      useWorkbenchStore.getState().setActiveTab('map');
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '加载边界失败。');
+    }
+  };
+
+  const handleInspectMapLayer = (layerId: string) => {
+    if (!activeSid) return;
+    if (useMapStore.getState().focusLayer(activeSid, layerId)) {
+      useWorkbenchStore.getState().setActiveTab('map');
+    }
+  };
+
+  const handleGoDrawPlotBoundary = async (plotId: string, plotName: string) => {
+    setActionError(null);
+    try {
+      const sid = chat.activeSessionId ?? (await chat.ensureSession());
+      useMapStore.getState().ensure(sid);
+      useMapStore.getState().setPendingPlotBind(sid, { plotId, plotName });
+      setBindingPlotId(null);
+      setSelectedBindLayerIds([]);
+      useWorkbenchStore.getState().setActiveTab('map');
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '无法打开地图绘制。');
+    }
+  };
+
+  const handleBindSelectedLayers = async (plotId: string) => {
+    const layers = bindableMapLayers.filter(
+      (item) => selectedBindLayerIds.includes(item.id) && item.data.features[0]?.geometry,
+    );
+    if (layers.length === 0) {
+      setActionError('请至少选择一个图层。');
+      return;
+    }
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}/geometries`, {
+        method: 'POST',
+        body: JSON.stringify({
+          items: layers.map((layer) => ({
+            geometry: layer.data.features[0].geometry,
+            name: layer.label,
+            source: layer.id.startsWith('draw_') ? 'map_draw' : 'vector_import',
+            approximate: Boolean(layer.coordinateApproximate),
+          })),
+          apply_area_mu: bindApplyArea,
+        }),
+      });
+      if (activeSid) {
+        layers.forEach((layer) => {
+          if (layer.id.startsWith('draw_')) {
+            useMapStore.getState().removeLayer(activeSid, layer.id);
+          }
+        });
+      }
+      setBindingPlotId(null);
+      setSelectedBindLayerIds([]);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '关联失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveBoundGeomName = async (plotId: string, geometryId: string) => {
+    const clean = geomNameDraft.trim();
+    if (!clean) {
+      setActionError('边界名称不能为空。');
+      return;
+    }
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest(
+        `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(geometryId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ name: clean }),
+        },
+      );
+      setEditingGeomId(null);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '重命名失败。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUnbindGeometry = async (plotId: string, geometryId?: string) => {
+    if (!window.confirm('确定取消关联？取消后图形仍保留在地图上，农事记录不受影响。')) return;
+    setSaving(true);
+    setActionError(null);
+    try {
+      const targetUrl = geometryId
+        ? `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(geometryId)}`
+        : `/api/agri/plots/${encodeURIComponent(plotId)}/geometry`;
+      const res = await apiRequest<{
+        unbound_geometries?: Array<{
+          id?: string;
+          name?: string;
+          geometry?: Geometry;
+          meta?: { approximate?: boolean };
+        }>;
+      }>(targetUrl, { method: 'DELETE' });
+      const items = (res?.unbound_geometries ?? [])
+        .filter((g): g is { id?: string; name?: string; geometry: Geometry; meta?: { approximate?: boolean } } => Boolean(g.geometry))
+        .map((g) => ({
+          id: g.id,
+          name: g.name,
+          geometry: g.geometry,
+          approximate: Boolean(g.meta?.approximate),
+        }));
+      const sid = chat.activeSessionId;
+      if (sid && useMapStore.getState().ensure(sid)) {
+        useMapStore.getState().detachAgriLayers(sid, plotId, geometryId, items.length > 0 ? items : undefined);
+      }
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '取消关联失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const goToChatAgri = async () => {
+    const sid = await chat.ensureSession();
+    if (useChatStore.getState().activeSessionId === sid) {
+      chat.setGuide(true);
+      useWorkbenchStore.getState().setMobileView('chat');
+      requestAnimationFrame(() => document.getElementById('prompt-input')?.focus());
+    }
+  };
+
+  const existingPlots = context.data?.plots ?? [];
+  const existingSeasons = context.data?.seasons ?? [];
+  const allRecords = records.data?.records ?? [];
+
+  const switchToExistingPlot = () => {
+    if (!existingPlots.length) return;
+    const nextPlot =
+      selectedPlotId && existingPlots.some((p) => p.id === selectedPlotId)
+        ? selectedPlotId
+        : existingPlots[0].id;
+    const matching = existingSeasons.filter((s) => s.plot_id === nextPlot);
+    setAddPlotId(nextPlot);
+    setAddSeasonId(
+      season !== 'all' && matching.some((s) => s.id === season)
+        ? season
+        : (matching[0]?.id ?? '__new__'),
+    );
+  };
+
+  const handleAddPlotChange = (nextPlot: string) => {
+    setAddPlotId(nextPlot);
+    if (nextPlot === '__new__') {
+      setAddSeasonId('__new__');
+    } else {
+      const firstSeason = existingSeasons.find((s) => s.plot_id === nextPlot);
+      setAddSeasonId(firstSeason?.id ?? '__new__');
+    }
+  };
+
+  const plotIdSet = useMemo(() => new Set(existingPlots.map((p) => p.id)), [existingPlots]);
+
+  const eventCountByPlot = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const entry of events.values()) {
+      if (entry.plotId) {
+        counts.set(entry.plotId, (counts.get(entry.plotId) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [events]);
+
+  const snapshotByPlot = useMemo(() => {
+    const grouped = new Map<string, RecordItem[]>();
+    for (const rec of allRecords) {
+      if (rec.plot_id) {
+        const list = grouped.get(rec.plot_id) ?? [];
+        list.push(rec);
+        grouped.set(rec.plot_id, list);
+      }
+    }
+    const result = new Map<string, ReturnType<typeof extractAgronomicSnapshot>>();
+    grouped.forEach((recs, pid) => result.set(pid, extractAgronomicSnapshot(recs)));
+    return result;
+  }, [allRecords]);
+
+  const sortEventEntries = (list: Array<[string, EventEntry]>) =>
+    list.sort(([, left], [, right]) =>
+      String(left.value.date ?? '9999').localeCompare(String(right.value.date ?? '9999')),
+    );
+
+  const orphanEventEntries = sortEventEntries(
+    [...events.entries()].filter(([, entry]) => entry.plotId === null || !plotIdSet.has(entry.plotId)),
+  );
+
+  const activePlot = selectedPlotId
+    ? (existingPlots.find((p) => p.id === selectedPlotId) ?? null)
+    : null;
+
+  const detailEventEntries = activePlot
+    ? sortEventEntries(
+        [...events.entries()].filter(
+          ([, entry]) =>
+            (!entry.plotId || entry.plotId === activePlot.id) &&
+            (season === 'all' || entry.seasonId === season),
+        ),
+      )
+    : [];
+
+  const detailRecords = activePlot
+    ? allRecords.filter(
+        (record) =>
+          (!record.plot_id || record.plot_id === activePlot.id) &&
+          (season === 'all' || record.season_id === season),
+      )
+    : [];
+
+  const detailSnapshot = useMemo(
+    () => extractAgronomicSnapshot(detailRecords),
+    [detailRecords],
+  );
+
+  const addEventFormElement = adding && (
+    <AgriEventForm
+      saving={saving}
+      existingPlots={existingPlots}
+      existingSeasons={existingSeasons}
+      lockedPlotId={activePlot?.id ?? null}
+      addPlotId={addPlotId}
+      addNewPlotName={addNewPlotName}
+      addNewPlotArea={addNewPlotArea}
+      addSeasonId={addSeasonId}
+      addNewSeasonLabel={addNewSeasonLabel}
+      addNewSeasonCrop={addNewSeasonCrop}
+      addCategory={addCategory}
+      addDate={addDate}
+      addContent={addContent}
+      addQtyValue={addQtyValue}
+      addQtyUnit={addQtyUnit}
+      addQtyBasis={addQtyBasis}
+      addNotes={addNotes}
+      onChangePlotId={handleAddPlotChange}
+      onSwitchToExistingPlot={switchToExistingPlot}
+      onChangeNewPlotName={setAddNewPlotName}
+      onChangeNewPlotArea={setAddNewPlotArea}
+      onChangeSeasonId={setAddSeasonId}
+      onChangeNewSeasonLabel={setAddNewSeasonLabel}
+      onChangeNewSeasonCrop={setAddNewSeasonCrop}
+      onChangeCategory={setAddCategory}
+      onChangeDate={setAddDate}
+      onChangeContent={setAddContent}
+      onChangeQtyValue={setAddQtyValue}
+      onChangeQtyUnit={setAddQtyUnit}
+      onChangeQtyBasis={setAddQtyBasis}
+      onChangeNotes={setAddNotes}
+      onSubmit={(e) => void handleCreateEvent(e)}
+      onCancel={() => setAdding(false)}
+    />
+  );
+
+  // ==================== LEVEL 2: PLOT DETAIL VIEW ====================
+  if (activePlot) {
+    const plotGeoms = activePlot.geometries ?? [];
+    const geomCount = activePlot.geometry_count ?? (plotGeoms.length || (activePlot.has_geometry ? 1 : 0));
+    const plotSeasons = existingSeasons.filter((s) => s.plot_id === activePlot.id);
+    const isBinding = bindingPlotId === activePlot.id;
+    const isAddingSeason = addingSeasonPlotId === activePlot.id;
+
+    // Category summary & filtering
+    const categoryCounts = new Map<string, number>();
+    for (const [, entry] of detailEventEntries) {
+      const cat = String(entry.value.category ?? '');
+      if (cat) categoryCounts.set(cat, (categoryCounts.get(cat) ?? 0) + 1);
+    }
+    const filteredEvents =
+      categoryFilter === 'all'
+        ? detailEventEntries
+        : detailEventEntries.filter(([, entry]) => String(entry.value.category ?? '') === categoryFilter);
+
+    const dossierItems = [
+      detailSnapshot.variety ? { label: '品种 / 材料', value: detailSnapshot.variety } : null,
+      detailSnapshot.seasonRole || detailSnapshot.croppingSystem
+        ? {
+            label: '种植制度',
+            value: [detailSnapshot.croppingSystem, detailSnapshot.seasonRole].filter(Boolean).join(' · '),
+          }
+        : null,
+      detailSnapshot.plantingSummary ? { label: '建植方式', value: detailSnapshot.plantingSummary } : null,
+      detailSnapshot.spacingSummary ? { label: '栽插密度', value: detailSnapshot.spacingSummary } : null,
+      detailSnapshot.tillageSummary ? { label: '整地 / 前茬', value: detailSnapshot.tillageSummary } : null,
+      detailSnapshot.waterSummary ? { label: '水浆管理', value: detailSnapshot.waterSummary } : null,
+      detailSnapshot.soilSummary ? { label: '土壤理化', value: detailSnapshot.soilSummary } : null,
+    ].filter((item): item is { label: string; value: string } => Boolean(item));
+
+    const showSeasonSublabel = season === 'all' && plotSeasons.length > 1;
+
+    return (
+      <section className="space-y-4 p-4" aria-label="农事数据工作区">
+        {/* Top Bar */}
+        <div className="flex items-center justify-between gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8 gap-1.5 px-2 text-xs font-medium text-muted-foreground hover:text-foreground"
+            aria-label="返回地块列表"
+            onClick={leavePlot}
+          >
+            <ArrowLeft className="size-3.5" />
+            返回地块列表
+          </Button>
+          <div className="flex items-center gap-1">
+            {geomCount > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1 px-2.5 text-xs"
+                onClick={() => void handleLocatePlot(activePlot.id)}
+              >
+                <Locate className="size-3.5 text-emerald-700 dark:text-emerald-400" />
+                在地图查看
+              </Button>
+            )}
+            <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="刷新农事数据" onClick={refreshAll}>
+              <RefreshCw className="size-3.5" />
+            </Button>
+          </div>
+        </div>
+
+        <ErrorNotice message={actionError ?? records.error ?? context.error ?? recordDetail.error} onRetry={refreshAll} />
+
+        {/* Zone 1: Plot Identity & Spatial Boundaries (clean, focused ONLY on the plot itself) */}
+        <div
+          data-plot-card={activePlot.id}
+          className="space-y-3 rounded-xl border border-border/80 bg-background/70 p-3.5 text-xs"
+        >
+          {editingPlotId === activePlot.id ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                aria-label="地块名称"
+                className="h-8 w-44 text-xs"
+                value={plotNameDraft}
+                onChange={(e) => setPlotNameDraft(e.target.value)}
+              />
+              <Input
+                type="number"
+                step="any"
+                min="0"
+                aria-label="地块面积"
+                placeholder="面积(亩)"
+                className="h-8 w-24 text-xs"
+                value={plotAreaDraft}
+                onChange={(e) => setPlotAreaDraft(e.target.value)}
+              />
+              <Button size="sm" className="h-8 px-3 text-xs" disabled={saving} onClick={() => void handleSavePlot(activePlot.id)}>
+                保存
+              </Button>
+              <Button size="sm" variant="ghost" className="h-8 px-2.5 text-xs" disabled={saving} onClick={() => setEditingPlotId(null)}>
+                取消
+              </Button>
+            </div>
+          ) : (
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <h2 className="font-serif text-base font-bold text-foreground">{activePlot.name}</h2>
+                  <span className="text-xs font-medium tabular-nums text-muted-foreground">
+                    {activePlot.area_mu !== null ? `${activePlot.area_mu} 亩` : '面积未记录'}
+                  </span>
+                </div>
+                {detailSnapshot.location && (
+                  <p className="flex items-center gap-1 text-xs text-muted-foreground">
+                    <MapPin className="size-3 shrink-0" />
+                    <span>{detailSnapshot.location}</span>
+                  </p>
+                )}
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+                aria-label={`编辑地块 ${activePlot.name}`}
+                onClick={() => {
+                  setActionError(null);
+                  setEditingPlotId(activePlot.id);
+                  setPlotNameDraft(activePlot.name);
+                  setPlotAreaDraft(activePlot.area_mu !== null ? String(activePlot.area_mu) : '');
+                }}
+              >
+                <Pencil className="mr-1 size-3" />
+                编辑
+              </Button>
+            </div>
+          )}
+
+          <AgriBoundaryDrawer
+            plot={activePlot}
+            saving={saving}
+            bindableMapLayers={bindableMapLayers}
+            isBinding={isBinding}
+            selectedBindLayerIds={selectedBindLayerIds}
+            bindApplyArea={bindApplyArea}
+            editingGeomId={editingGeomId}
+            geomNameDraft={geomNameDraft}
+            onToggleBinding={() => {
+              setActionError(null);
+              if (isBinding) {
+                setBindingPlotId(null);
+                setSelectedBindLayerIds([]);
+              } else {
+                setBindingPlotId(activePlot.id);
+                setSelectedBindLayerIds(bindableMapLayers.length === 1 ? [bindableMapLayers[0].id] : []);
+                setBindApplyArea(activePlot.area_mu === null);
+              }
+            }}
+            onCloseBinding={() => {
+              setBindingPlotId(null);
+              setSelectedBindLayerIds([]);
+            }}
+            onToggleSelectBindLayer={(layerId, checked) => {
+              setSelectedBindLayerIds((prev) =>
+                checked ? [...new Set([...prev, layerId])] : prev.filter((id) => id !== layerId),
+              );
+            }}
+            onSetBindApplyArea={setBindApplyArea}
+            onBindSelectedLayers={() => void handleBindSelectedLayers(activePlot.id)}
+            onGoDrawBoundary={() => void handleGoDrawPlotBoundary(activePlot.id, activePlot.name)}
+            onLocateBoundary={(gid) => void handleLocatePlot(activePlot.id, gid)}
+            onInspectMapLayer={handleInspectMapLayer}
+            onStartEditGeom={(gid, name) => {
+              setActionError(null);
+              setEditingGeomId(gid);
+              setGeomNameDraft(name);
+            }}
+            onChangeGeomNameDraft={setGeomNameDraft}
+            onSaveGeomName={(gid) => void handleSaveBoundGeomName(activePlot.id, gid)}
+            onCancelEditGeom={() => setEditingGeomId(null)}
+            onUnbindGeometry={(gid) => void handleUnbindGeometry(activePlot.id, gid)}
+          />
+        </div>
+
+        {/* Zone 2: Season Selector + Agronomic Dossier + Trial Notes */}
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <button
+              type="button"
+              onClick={() => {
+                setSeason('all');
+                setCategoryFilter('all');
+              }}
+              className={`rounded-full border px-2.5 py-1 text-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 ${
+                season === 'all'
+                  ? 'border-primary bg-primary font-medium text-primary-foreground'
+                  : 'border-border bg-background/80 text-foreground hover:bg-muted/60'
+              }`}
+            >
+              全部作季
+            </button>
+            {plotSeasons.map((s) => (
+              <div
+                key={s.id}
+                className={`inline-flex items-center rounded-full border transition-colors ${
+                  season === s.id
+                    ? 'border-primary bg-primary/10 font-medium text-foreground'
+                    : 'border-border bg-background/80 text-foreground hover:bg-muted/60'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSeason(s.id);
+                    setCategoryFilter('all');
+                  }}
+                  className="rounded-l-full px-2.5 py-1 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                >
+                  {s.label} · {cropDisplayLabel(s.crop_type, s.wheat_type)}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`编辑作季 ${s.label}`}
+                  onClick={() => {
+                    setActionError(null);
+                    setEditingSeasonId(s.id);
+                    setSeasonLabelDraft(s.label);
+                    setSeasonCropDraft(cropOptionValue(s.crop_type, s.wheat_type));
+                  }}
+                  className="rounded-full p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                >
+                  <Pencil className="size-3" />
+                </button>
+                <button
+                  type="button"
+                  aria-label={`删除作季 ${s.label}`}
+                  title="删除作季"
+                  disabled={saving}
+                  onClick={() => void handleDeleteSeason(s.id, s.label)}
+                  className="mr-1 rounded-full p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
+                >
+                  <Trash2 className="size-3" />
+                </button>
+              </div>
+            ))}
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-7 rounded-full px-2 text-xs text-muted-foreground hover:text-foreground"
+              disabled={saving}
+              aria-label={`新增作季 ${activePlot.name}`}
+              onClick={() => {
+                setActionError(null);
+                setAddingSeasonPlotId(isAddingSeason ? null : activePlot.id);
+                setNewSeasonLabel('');
+                setNewSeasonCrop('rice');
+              }}
+            >
+              <Plus className="mr-0.5 size-3" />
+              新增作季
+            </Button>
+          </div>
+
+          {editingSeasonId && plotSeasons.some((s) => s.id === editingSeasonId) && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/25 p-2.5 text-xs">
+              <Input
+                aria-label="编辑作季名称"
+                className="h-7 w-40 text-xs"
+                value={seasonLabelDraft}
+                onChange={(e) => setSeasonLabelDraft(e.target.value)}
+              />
+              <select
+                aria-label="编辑作季作物"
+                className="h-7 rounded-md border border-input bg-background px-2 text-xs"
+                value={seasonCropDraft}
+                onChange={(e) => setSeasonCropDraft(e.target.value)}
+              >
+                <option value="">未指定</option>
+                <option value="rice">水稻</option>
+                <option value="wheat">小麦</option>
+                <option value="winter_wheat">冬小麦</option>
+                <option value="spring_wheat">春小麦</option>
+              </select>
+              <Button size="sm" className="h-7 px-2.5 text-xs" disabled={saving} onClick={() => void handleSaveSeason(editingSeasonId)}>
+                保存
+              </Button>
+              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={saving} onClick={() => setEditingSeasonId(null)}>
+                取消
+              </Button>
+            </div>
+          )}
+
+          {isAddingSeason && (
+            <form
+              onSubmit={(e) => void handleCreateSeasonForPlot(e, activePlot.id)}
+              className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-muted/25 p-2.5 text-xs"
+            >
+              <label className="grid gap-1">
+                <span className="text-muted-foreground">作季名称</span>
+                <Input
+                  aria-label="独立新建作季名称"
+                  className="h-7 w-40 text-xs"
+                  placeholder="例如：2026 早稻季"
+                  value={newSeasonLabel}
+                  onChange={(e) => setNewSeasonLabel(e.target.value)}
+                />
+              </label>
+              <label className="grid gap-1">
+                <span className="text-muted-foreground">作物</span>
+                <select
+                  aria-label="独立新建作季作物"
+                  className="h-7 rounded-md border border-input bg-background px-2 text-xs"
+                  value={newSeasonCrop}
+                  onChange={(e) => setNewSeasonCrop(e.target.value)}
+                >
+                  <option value="rice">水稻</option>
+                  <option value="wheat">小麦</option>
+                  <option value="winter_wheat">冬小麦</option>
+                  <option value="spring_wheat">春小麦</option>
+                </select>
+              </label>
+              <Button type="submit" size="sm" className="h-7 px-2.5 text-xs" disabled={saving}>保存作季</Button>
+              <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setAddingSeasonPlotId(null)}>取消</Button>
+            </form>
+          )}
+
+          {/* Agronomic Dossier Card — surfaces REAL structured cultivation info from DB */}
+          {dossierItems.length > 0 && (
+            <div
+              aria-label="种植概况"
+              className="grid gap-x-4 gap-y-2 rounded-xl border border-border/75 bg-background/55 p-3 text-xs sm:grid-cols-2"
+            >
+              {dossierItems.map((item) => (
+                <div key={item.label} className="min-w-0">
+                  <span className="text-[11px] text-muted-foreground">{item.label}</span>
+                  <div className="mt-0.5 font-medium text-foreground">{item.value}</div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Field / Trial Notes Collapsible Card */}
+          {detailSnapshot.notes.length > 0 && (
+            <div className="rounded-xl border border-border/75 bg-background/55 text-xs">
+              <button
+                type="button"
+                onClick={() => setNotesExpanded((prev) => !prev)}
+                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/40"
+              >
+                <span className="flex items-center gap-1.5 font-medium text-foreground">
+                  <FileText className="size-3.5 text-muted-foreground" />
+                  田间备注与试验设计（{detailSnapshot.notes.length} 条）
+                </span>
+                <ChevronDown
+                  className={`size-3.5 text-muted-foreground transition-transform ${notesExpanded ? 'rotate-180' : ''}`}
+                />
+              </button>
+              {notesExpanded && (
+                <ul className="space-y-1.5 border-t border-border/60 px-3 py-2.5 leading-relaxed text-foreground/90">
+                  {detailSnapshot.notes.map((note, idx) => (
+                    <li key={idx} className="flex items-start gap-2">
+                      <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-seal" />
+                      <span>{note}</span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Zone 3: Farm Operations Ledger — with its actions RIGHT HERE where they belong */}
+        <div className="space-y-2.5 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3 className="font-serif text-sm font-bold text-foreground">
+                农事操作记录
+              </h3>
+              <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+                {detailEventEntries.length} 条
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                className="seal-btn h-7 gap-1 px-2.5 text-xs"
+                onClick={() => void goToChatAgri()}
+              >
+                <MessageSquarePlus className="size-3.5" />
+                去聊天记农事
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1 px-2.5 text-xs"
+                onClick={openAddForm}
+                disabled={saving}
+              >
+                <Plus className="size-3.5" />
+                手动新增农事
+              </Button>
+            </div>
+          </div>
+
+          {addEventFormElement}
+
+          {/* Category filter pills — only appear when multiple categories exist */}
+          {categoryCounts.size > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs" role="group" aria-label="按操作类别筛选">
+              <button
+                type="button"
+                onClick={() => setCategoryFilter('all')}
+                className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                  categoryFilter === 'all'
+                    ? 'bg-primary font-medium text-primary-foreground'
+                    : 'bg-muted/70 text-muted-foreground hover:text-foreground'
+                }`}
+              >
+                全部 ({detailEventEntries.length})
+              </button>
+              {[...categoryCounts.entries()].map(([cat, count]) => (
+                <button
+                  key={cat}
+                  type="button"
+                  onClick={() => setCategoryFilter(cat)}
+                  className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                    categoryFilter === cat
+                      ? 'bg-primary font-medium text-primary-foreground'
+                      : 'bg-muted/70 text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {EVENT_NAMES[cat] ?? cat} ({count})
+                </button>
+              ))}
+            </div>
+          )}
+
+          {records.loading && !records.data && <Loading />}
+
+          {filteredEvents.length > 0 ? (
+            <AgriEventsLedger
+              entries={filteredEvents}
+              showPlotName={false}
+              showSeasonSublabel={showSeasonSublabel}
+              saving={saving}
+              editingEventId={editingEventId}
+              editDate={editDate}
+              editContent={editContent}
+              editQtyValue={editQtyValue}
+              editQtyUnit={editQtyUnit}
+              editQtyBasis={editQtyBasis}
+              editNotes={editNotes}
+              onChangeEditDate={setEditDate}
+              onChangeEditContent={setEditContent}
+              onChangeEditQtyValue={setEditQtyValue}
+              onChangeEditQtyUnit={setEditQtyUnit}
+              onChangeEditQtyBasis={setEditQtyBasis}
+              onChangeEditNotes={setEditNotes}
+              onStartEdit={startEditEvent}
+              onSaveEdit={(rid, eid, sid, cat) => void handleSaveEvent(rid, eid, sid, cat)}
+              onCancelEdit={() => setEditingEventId(null)}
+              onDeleteEvent={(rid, eid, sid) => void handleDeleteEvent(rid, eid, sid)}
+            />
+          ) : (
+            !records.loading && (
+              <EmptyState>
+                {detailEventEntries.length > 0
+                  ? '该筛选类别下暂无农事记录。'
+                  : '暂无记录，可在对话中口述，或点击上方「手动新增农事」。'}
+              </EmptyState>
+            )
+          )}
+        </div>
+
+        {/* Zone 4: Subtle Raw Archive & JSON Export Footer */}
+        {detailRecords.length > 0 && (
+          <details className="rounded-xl border border-border/70 bg-background/40 px-3 py-2 text-xs">
+            <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
+              原始档案与 JSON 导出（{detailRecords.length} 份）
+            </summary>
+            <div className="mt-2.5 space-y-2">
+              {detailRecords.map((record) => (
+                <article key={record.id} className="space-y-2 rounded-lg border border-border/70 bg-card p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-medium text-foreground">
+                        {display(record.context?.season_label ?? '农事档案')}
+                      </div>
+                      <div className="text-[11px] tabular-nums text-muted-foreground">
+                        记录于 {formatShortTimestamp(record.created_at)}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => setDetail(detail === record.id ? null : record.id)}
+                      >
+                        {detail === record.id ? '收起 JSON' : '查看详情'}
+                      </Button>
+                      <Button asChild size="sm" variant="outline" className="h-7 gap-1 px-2 text-xs">
+                        <a href={`/api/agri/records/${encodeURIComponent(record.id)}/export`} download>
+                          <Download className="size-3" />
+                          导出 JSON
+                        </a>
+                      </Button>
+                    </div>
+                  </div>
+                  {detail === record.id && (
+                    <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-2.5 font-mono text-[11px]">
+                      {recordDetail.data ? JSON.stringify(recordDetail.data, null, 2) : '加载中…'}
+                    </pre>
+                  )}
+                </article>
+              ))}
+            </div>
+          </details>
+        )}
+      </section>
+    );
+  }
+
+  // ==================== LEVEL 1: PLOTS OVERVIEW ====================
+  const totalAreaMu = existingPlots.reduce((sum, p) => sum + (p.area_mu ?? 0), 0);
+  const totalEventsCount = events.size;
+  const normalizedQuery = plotSearch.trim().toLowerCase();
+  const visiblePlots = normalizedQuery
+    ? existingPlots.filter((p) => {
+        const snap = snapshotByPlot.get(p.id);
+        return (
+          p.name.toLowerCase().includes(normalizedQuery) ||
+          (snap?.location?.toLowerCase().includes(normalizedQuery) ?? false) ||
+          (snap?.variety?.toLowerCase().includes(normalizedQuery) ?? false)
+        );
+      })
+    : existingPlots;
+
+  return (
+    <section className="space-y-4 p-4" aria-label="农事数据工作区">
+      {/* Header with calm summary metrics */}
+      <div className="flex items-start justify-between gap-2">
+        <div>
+          <h2 className="font-serif text-base font-bold tracking-wide text-foreground">农事台账</h2>
+          {existingPlots.length > 0 && (
+            <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">
+              {existingPlots.length} 块农田
+              {totalAreaMu > 0 ? ` · 共 ${Number(totalAreaMu.toFixed(2))} 亩` : ''}
+              {` · ${totalEventsCount} 条农事记录`}
+            </p>
+          )}
+        </div>
+        <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="刷新农事数据" onClick={refreshAll}>
+          <RefreshCw className="size-3.5" />
+        </Button>
+      </div>
+
+      {/* Clear Action Hierarchy: Primary AI Entry + Secondary Manual Actions */}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" className="seal-btn h-8 gap-1.5 px-3 text-xs" onClick={() => void goToChatAgri()}>
+          <Sprout className="size-3.5" />
+          去聊天记农事
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-8 gap-1 px-2.5 text-xs"
+          disabled={saving}
+          onClick={() => {
+            setActionError(null);
+            setAdding(false);
+            setCreatingPlot((prev) => !prev);
+          }}
+        >
+          <Plus className="size-3.5" />
+          新建地块
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-8 gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground"
+          onClick={openAddForm}
+          disabled={saving}
+        >
+          <Plus className="size-3.5" />
+          手动新增农事
+        </Button>
+      </div>
+
+      <ErrorNotice message={actionError ?? records.error ?? context.error ?? recordDetail.error} onRetry={refreshAll} />
+
+      {creatingPlot && (
+        <form
+          onSubmit={(e) => void handleCreatePlot(e)}
+          className="flex flex-wrap items-end gap-2 rounded-xl border border-border bg-background/85 p-3 text-xs shadow-xs"
+        >
+          <label className="grid min-w-0 flex-1 gap-1">
+            <span className="text-muted-foreground">地块名称</span>
+            <Input
+              aria-label="独立新建地块名称"
+              className="h-8 text-xs"
+              placeholder="例如：试验田东区"
+              value={newPlotName}
+              onChange={(e) => setNewPlotName(e.target.value)}
+            />
+          </label>
+          <label className="grid w-28 gap-1">
+            <span className="text-muted-foreground">面积（亩，选填）</span>
+            <Input
+              type="number"
+              step="any"
+              min="0"
+              aria-label="独立新建地块面积"
+              className="h-8 text-xs"
+              placeholder="如 10.5"
+              value={newPlotArea}
+              onChange={(e) => setNewPlotArea(e.target.value)}
+            />
+          </label>
+          <Button type="submit" size="sm" className="h-8 px-3 text-xs" disabled={saving}>
+            保存地块
+          </Button>
+          <Button type="button" size="sm" variant="ghost" className="h-8 px-2 text-xs" onClick={() => setCreatingPlot(false)}>
+            取消
+          </Button>
+        </form>
+      )}
+
+      {addEventFormElement}
+
+      {existingPlots.length >= 4 && (
+        <div className="relative">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            type="search"
+            aria-label="搜索地块"
+            placeholder="按地块名称、位置或品种筛选…"
+            className="h-8 pl-8 text-xs"
+            value={plotSearch}
+            onChange={(e) => setPlotSearch(e.target.value)}
+          />
+        </div>
+      )}
+
+      {(context.loading && !context.data) || (records.loading && !records.data) ? <Loading /> : null}
+
+      {/* Rich, Scannable Plot Cards */}
+      {visiblePlots.length > 0 && (
+        <div className="space-y-2.5">
+          {visiblePlots.map((item) => {
+            const plotGeoms = item.geometries ?? [];
+            const geomCount = item.geometry_count ?? (plotGeoms.length || (item.has_geometry ? 1 : 0));
+            const totalMu = item.total_computed_area_mu ?? item.computed_area_mu;
+            const plotSeasons = existingSeasons.filter((s) => s.plot_id === item.id);
+            const eventCount = eventCountByPlot.get(item.id) ?? 0;
+            const snap = snapshotByPlot.get(item.id);
+            const latestSeason = plotSeasons[plotSeasons.length - 1];
+            const seasonSummary =
+              plotSeasons.length === 0
+                ? '暂无作季'
+                : plotSeasons.length === 1
+                  ? `${plotSeasons[0].label}（${cropDisplayLabel(plotSeasons[0].crop_type, plotSeasons[0].wheat_type)}）`
+                  : `${plotSeasons.length} 个作季 · 最新：${latestSeason.label}`;
+
+            return (
+              <div
+                key={item.id}
+                data-plot-card={item.id}
+                className="group relative rounded-xl border border-border/80 bg-background/70 transition-all hover:border-foreground/30 hover:bg-background hover:shadow-xs"
+              >
+                <button
+                  type="button"
+                  aria-label={`进入地块 ${item.name}`}
+                  onClick={() => enterPlot(item.id)}
+                  className="w-full space-y-2 p-3.5 text-left"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <span className="font-serif text-[15px] font-bold text-foreground">
+                          {item.name}
+                        </span>
+                        <span className="text-xs tabular-nums text-muted-foreground">
+                          {item.area_mu !== null ? `${item.area_mu} 亩` : '面积未记录'}
+                        </span>
+                      </div>
+                      {(snap?.location || snap?.plantingSummary) && (
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground">
+                          {snap.location && (
+                            <span className="inline-flex items-center gap-1">
+                              <MapPin className="size-3 shrink-0" />
+                              {snap.location}
+                            </span>
+                          )}
+                          {snap.plantingSummary && (
+                            <span>{snap.plantingSummary}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {geomCount > 0 ? (
+                        <span className="rounded-full bg-emerald-600/10 px-2 py-0.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-400">
+                          已关联 {geomCount} 块边界{totalMu ? ` · ${totalMu} 亩` : ''}
+                        </span>
+                      ) : (
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                          未画边界
+                        </span>
+                      )}
+                      <ChevronRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2 text-xs text-muted-foreground">
+                    <span>{seasonSummary}</span>
+                    <span className="font-medium tabular-nums text-foreground/80">
+                      {eventCount} 条农事
+                    </span>
+                  </div>
+                </button>
+
+                {geomCount > 0 && (
+                  <div className="flex justify-end border-t border-border/40 px-3 py-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 gap-1 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/10 hover:text-emerald-800 dark:text-emerald-400"
+                      aria-label={`在地图定位 ${item.name}`}
+                      onClick={() => void handleLocatePlot(item.id)}
+                    >
+                      <Locate className="size-3" />
+                      在地图定位
+                    </Button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {existingPlots.length > 0 && visiblePlots.length === 0 && (
+        <EmptyState>未找到匹配「{plotSearch}」的地块。</EmptyState>
+      )}
+
+      {existingPlots.length === 0 && orphanEventEntries.length === 0 && !context.loading && !records.loading && (
+        <EmptyState>
+          暂无地块与记录。可在左侧对话中描述农事，或点击「新建地块」添加。
+        </EmptyState>
+      )}
+
+      {orphanEventEntries.length > 0 && (
+        <div className="space-y-2 pt-1">
+          <h3 className="text-xs font-semibold text-muted-foreground">
+            未关联地块的农事记录（{orphanEventEntries.length} 条）
+          </h3>
+          <AgriEventsLedger
+            entries={orphanEventEntries}
+            showPlotName={true}
+            showSeasonSublabel={false}
+            saving={saving}
+            editingEventId={editingEventId}
+            editDate={editDate}
+            editContent={editContent}
+            editQtyValue={editQtyValue}
+            editQtyUnit={editQtyUnit}
+            editQtyBasis={editQtyBasis}
+            editNotes={editNotes}
+            onChangeEditDate={setEditDate}
+            onChangeEditContent={setEditContent}
+            onChangeEditQtyValue={setEditQtyValue}
+            onChangeEditQtyUnit={setEditQtyUnit}
+            onChangeEditQtyBasis={setEditQtyBasis}
+            onChangeEditNotes={setEditNotes}
+            onStartEdit={startEditEvent}
+            onSaveEdit={(rid, eid, sid, cat) => void handleSaveEvent(rid, eid, sid, cat)}
+            onCancelEdit={() => setEditingEventId(null)}
+            onDeleteEvent={(rid, eid, sid) => void handleDeleteEvent(rid, eid, sid)}
+          />
+        </div>
+      )}
+    </section>
+  );
 }

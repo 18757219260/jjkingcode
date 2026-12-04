@@ -13,23 +13,53 @@ import gzip
 import hashlib
 import hmac
 import json
-import multiprocessing as mp
 import os
 from pathlib import Path
 import queue
 import re
 import struct
-import threading
 import time
 import urllib.parse
 import uuid
+import zlib
 
 from jjkingcode.common.media import MediaError
 from .pcm import SAMPLE_RATE
 from .stt import _audio_file_to_pcm, _pcm_to_wav
-from .streaming_asr import MAX_AUDIO_BYTES, MAX_SEGMENTS, SpeechFailure, _worker_main
+from .streaming_asr import (
+    MAX_AUDIO_BYTES,
+    MAX_SEGMENT_CHARS,
+    MAX_SEGMENTS,
+    MAX_TEXT_CHARS,
+    SpeechFailure,
+    StreamingRecognizer,
+    _worker_main,
+)
 
-MAX_TEXT_CHARS = 32 * 1024
+# ── Single-source vendor endpoints & defaults ────────────────────────────
+DEFAULT_DASHSCOPE_MODEL = "qwen-audio-3.1-asr-flash-streaming"
+DEFAULT_DASHSCOPE_REGION = "cn-beijing"
+DASHSCOPE_REGION_ENV = "JJKINGCODE_DASHSCOPE_REGION"
+DEFAULT_VOLCENGINE_RESOURCE_ID = "volc.bigasr.sauc.duration"
+VOLCENGINE_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+IFLYTEK_RTASR_WS_URL = "wss://rtasr.xfyun.cn/v1/ws"
+IFLYTEK_LLM_WS_URL = "wss://office-api-ast-dx.iflyaisol.com/ast/communicate/v1"
+DEFAULT_BAIDU_MODEL = "qianfan-asr-v1"
+BAIDU_OAUTH_URL = "https://aip.baidubce.com/oauth/2.0/token"
+BAIDU_WS_URL = "wss://aip.baidubce.com/ws/2.0/speech/publiccloudspeech/v1/asr"
+BAIDU_REST_URL = "https://aip.baidubce.com/rest/2.0/speech/publiccloudspeech/v1/asr/topspeed"
+DEFAULT_DEEPGRAM_MODEL = "nova-3"
+DEFAULT_DEEPGRAM_LANGUAGE = "multi"
+DEEPGRAM_HOST = "api.deepgram.com"
+DEFAULT_OPENAI_LIVE_MODEL = "gpt-live-transcribe"
+DEFAULT_OPENAI_FILE_MODEL = "gpt-transcribe"
+OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime?intent=transcription"
+OPENAI_REST_URL = "https://api.openai.com/v1/audio/transcriptions"
+DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-3.5-transcribe-live"
+GEMINI_LIVE_HOST = "generativelanguage.googleapis.com"
+MAX_VOLC_DECOMPRESSED_BYTES = 2 * 1024 * 1024
+
+_DNS_LABEL_RE = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 
 
 # ── Pure helpers & resampler ──────────────────────────────────────────────
@@ -39,10 +69,23 @@ def resample_pcm16_16k_to_24k(pcm: bytes) -> bytes:
     n_in = len(pcm) // 2
     if n_in <= 0:
         return b""
-    samples = struct.unpack(f"<{n_in}h", pcm[: n_in * 2])
     n_out = (n_in * 3) // 2
     if n_out <= 0:
         return b""
+    try:
+        import numpy as np
+    except ImportError:
+        np = None  # type: ignore[assignment]
+    if np is not None:
+        samples = np.frombuffer(pcm, dtype="<i2", count=n_in).astype(np.float64)
+        j = np.arange(n_out, dtype=np.float64)
+        pos = (j * 2.0) / 3.0
+        idx = pos.astype(np.intp)
+        frac = pos - idx
+        s0 = samples[idx]
+        s1 = samples[np.minimum(idx + 1, n_in - 1)]
+        return np.clip(np.rint(s0 + (s1 - s0) * frac), -32768, 32767).astype("<i2").tobytes()
+    samples = struct.unpack(f"<{n_in}h", pcm[: n_in * 2])
     out = []
     for j in range(n_out):
         pos = (j * 2.0) / 3.0
@@ -69,12 +112,15 @@ def _normalize_credentials(credentials: dict | str | None) -> dict[str, str]:
 
 # ── 1. DashScope Inference WS ─────────────────────────────────────────────
 
-def build_dashscope_url(workspace_id: str = "") -> str:
+def build_dashscope_url(workspace_id: str = "", *, region: str = "") -> str:
     workspace = workspace_id.strip()
-    # Only one DNS label may vary. The scheme, host suffix and path are fixed.
-    if workspace and not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", workspace):
+    # Only single DNS labels may vary. The scheme, host suffix and path are fixed.
+    if workspace and not _DNS_LABEL_RE.fullmatch(workspace):
         raise ValueError("DashScope Workspace ID 必须是长度不超过 63 的单个 DNS 标签。")
-    host = f"{workspace.lower()}.cn-beijing.maas.aliyuncs.com" if workspace else "dashscope.aliyuncs.com"
+    reg = (region or os.environ.get(DASHSCOPE_REGION_ENV, "") or DEFAULT_DASHSCOPE_REGION).strip().lower()
+    if not _DNS_LABEL_RE.fullmatch(reg):
+        raise ValueError("DashScope Region 必须是有效的地域标签。")
+    host = f"{workspace.lower()}.{reg}.maas.aliyuncs.com" if workspace else "dashscope.aliyuncs.com"
     return f"wss://{host}/api-ws/v1/inference"
 
 
@@ -88,7 +134,7 @@ def build_dashscope_headers(credentials: dict[str, str]) -> dict[str, str]:
 
 def build_dashscope_run_task(
     task_id: str,
-    model: str = "qwen-audio-3.1-asr-flash-streaming",
+    model: str = DEFAULT_DASHSCOPE_MODEL,
     keyterms: list[str] | None = None,
     vocabulary_id: str = "",
 ) -> dict:
@@ -103,7 +149,7 @@ def build_dashscope_run_task(
         "task_group": "audio",
         "task": "asr",
         "function": "recognition",
-        "model": model or "qwen-audio-3.1-asr-flash-streaming",
+        "model": model or DEFAULT_DASHSCOPE_MODEL,
         "parameters": params,
         "input": {},
     }
@@ -158,7 +204,7 @@ def build_volcengine_headers(credentials: dict[str, str], req_id: str | None = N
     headers = {
         "X-Api-App-Key": credentials["app_id"],
         "X-Api-Access-Key": credentials["access_key"],
-        "X-Api-Resource-Id": credentials.get("resource_id") or "volc.bigasr.sauc.duration",
+        "X-Api-Resource-Id": credentials.get("resource_id") or DEFAULT_VOLCENGINE_RESOURCE_ID,
         "X-Api-Request-Id": req_id or str(uuid.uuid4()),
         "X-Api-Sequence": "-1",
     }
@@ -190,6 +236,8 @@ def decode_volc_frame(raw: bytes) -> tuple[int, int, dict | bytes]:
     if len(raw) < 8:
         raise ValueError("Volcengine frame too short")
     hdr_bytes = (raw[0] & 0x0F) * 4
+    if hdr_bytes < 4 or len(raw) < hdr_bytes:
+        raise ValueError("Volcengine frame header truncated")
     msg_type = (raw[1] >> 4) & 0x0F
     flags = raw[1] & 0x0F
     ser = (raw[2] >> 4) & 0x0F
@@ -198,19 +246,24 @@ def decode_volc_frame(raw: bytes) -> tuple[int, int, dict | bytes]:
     if msg_type == 0xF:
         # 4B error code + 4B size
         offset += 4
-        size = struct.unpack_from(">I", raw, offset)[0]
-        offset += 4
-    elif msg_type == 0x9:
-        if flags in (0x1, 0x3):
-            offset += 4  # sequence number
-        size = struct.unpack_from(">I", raw, offset)[0]
-        offset += 4
-    else:
-        size = struct.unpack_from(">I", raw, offset)[0]
-        offset += 4
+    elif msg_type == 0x9 and flags in (0x1, 0x3):
+        offset += 4  # sequence number
+    if len(raw) < offset + 4:
+        raise ValueError("Volcengine frame header missing payload length")
+    size = struct.unpack_from(">I", raw, offset)[0]
+    offset += 4
+    if size > MAX_VOLC_DECOMPRESSED_BYTES or len(raw) < offset + size:
+        raise ValueError("Volcengine frame body truncated or oversized")
     body = raw[offset : offset + size]
     if comp == 0x1:
-        body = gzip.decompress(body)
+        decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = decomp.decompress(body, MAX_VOLC_DECOMPRESSED_BYTES + 1)
+        if len(out) > MAX_VOLC_DECOMPRESSED_BYTES or decomp.unconsumed_tail:
+            raise ValueError("Volcengine compressed payload exceeds size limit")
+        tail = decomp.flush()
+        if len(out) + len(tail) > MAX_VOLC_DECOMPRESSED_BYTES:
+            raise ValueError("Volcengine compressed payload exceeds size limit")
+        body = out + tail
     if ser == 0x1:
         return msg_type, flags, json.loads(body.decode("utf-8"))
     return msg_type, flags, body
@@ -279,7 +332,7 @@ def build_iflytek_rtasr_url(app_id: str, api_key: str, *, ts: int | None = None)
     signa = base64.b64encode(
         hmac.new(api_key.encode("utf-8"), md5_hex.encode("utf-8"), hashlib.sha1).digest()
     ).decode("ascii")
-    return "wss://rtasr.xfyun.cn/v1/ws?" + urllib.parse.urlencode({
+    return f"{IFLYTEK_RTASR_WS_URL}?" + urllib.parse.urlencode({
         "appid": app_id,
         "ts": ts_str,
         "signa": signa,
@@ -354,7 +407,7 @@ def build_iflytek_llm_url(
         hmac.new(access_key_secret.encode("utf-8"), base_str.encode("utf-8"), hashlib.sha1).digest()
     ).decode("ascii")
     params["signature"] = sig
-    return "wss://office-api-ast-dx.iflyaisol.com/ast/communicate/v1?" + urllib.parse.urlencode(sorted(params.items()))
+    return f"{IFLYTEK_LLM_WS_URL}?" + urllib.parse.urlencode(sorted(params.items()))
 
 
 def parse_iflytek_llm_message(msg: dict, state: dict) -> list[dict]:
@@ -393,6 +446,16 @@ def parse_iflytek_llm_message(msg: dict, state: dict) -> list[dict]:
 
 # ── 4. Baidu Speech (Qianfan LLM WS + Topspeed REST) ──────────────────────
 
+def _parse_json_response(resp, provider_label: str) -> dict:
+    try:
+        body = resp.json()
+    except (ValueError, TypeError) as exc:
+        raise MediaError(f"{provider_label} 语音返回格式无效；原附件已保留。", code="invalid_cloud_output", status=502) from exc
+    if not isinstance(body, dict):
+        raise MediaError(f"{provider_label} 语音返回格式无效；原附件已保留。", code="invalid_cloud_output", status=502)
+    return body
+
+
 def baidu_auth(credentials: dict[str, str]) -> dict:
     if credentials.get("api_key"):
         return {
@@ -406,13 +469,13 @@ def baidu_auth(credentials: dict[str, str]) -> dict:
         raise SpeechFailure("not_configured")
     import httpx
     resp = httpx.post(
-        "https://aip.baidubce.com/oauth/2.0/token",
+        BAIDU_OAUTH_URL,
         params={"grant_type": "client_credentials", "client_id": cid, "client_secret": csec},
         timeout=10.0,
     )
     if resp.status_code != 200:
         raise SpeechFailure("provider_error")
-    token = (resp.json() or {}).get("access_token", "")
+    token = (_parse_json_response(resp, "百度") or {}).get("access_token", "")
     if not token:
         raise SpeechFailure("provider_error")
     return {"mode": "token", "access_token": token, "headers": {}}
@@ -422,11 +485,11 @@ def build_baidu_ws_url(sn: str, access_token: str = "") -> str:
     params = {"sn": sn}
     if access_token:
         params["access_token"] = access_token
-    return "wss://aip.baidubce.com/ws/2.0/speech/publiccloudspeech/v1/asr?" + urllib.parse.urlencode(params)
+    return f"{BAIDU_WS_URL}?" + urllib.parse.urlencode(params)
 
 
 def build_baidu_start_frame() -> dict:
-    return {"type": "START", "data": {"model": "qianfan-asr-v1", "format": "pcm", "sample": 16000}}
+    return {"type": "START", "data": {"model": DEFAULT_BAIDU_MODEL, "format": "pcm", "sample": 16000}}
 
 
 def parse_baidu_message(msg: dict, state: dict) -> list[dict]:
@@ -456,11 +519,20 @@ def transcribe_baidu_file(filename: str, data: bytes, config: dict, credentials:
     del config
     pcm = _audio_file_to_pcm(data, Path(filename).suffix)
     wav = _pcm_to_wav(pcm)
-    auth_info = baidu_auth(credentials)
+    try:
+        auth_info = baidu_auth(credentials)
+    except SpeechFailure as exc:
+        if exc.code == "not_configured":
+            raise MediaError("百度语音凭据未配置完整。", code="cloud_not_configured", status=503) from exc
+        raise MediaError("百度语音授权失败，请核对凭据。", code="cloud_auth_failed", status=503) from exc
+    except MediaError:
+        raise
+    except Exception as exc:
+        raise MediaError("百度语音授权请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
     import httpx
     params = {"access_token": auth_info["access_token"]} if auth_info["access_token"] else {}
     payload = {
-        "model": "qianfan-asr-v1",
+        "model": DEFAULT_BAIDU_MODEL,
         "format": "wav",
         "rate": SAMPLE_RATE,
         "channel": 1,
@@ -469,7 +541,7 @@ def transcribe_baidu_file(filename: str, data: bytes, config: dict, credentials:
     }
     try:
         resp = httpx.post(
-            "https://aip.baidubce.com/rest/2.0/speech/publiccloudspeech/v1/asr/topspeed",
+            BAIDU_REST_URL,
             params=params,
             headers=auth_info["headers"],
             json=payload,
@@ -477,9 +549,13 @@ def transcribe_baidu_file(filename: str, data: bytes, config: dict, credentials:
         )
     except Exception as exc:
         raise MediaError("百度语音转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
+    if resp.status_code in (401, 403):
+        raise MediaError("百度语音授权失败，请核对凭据。", code="cloud_auth_failed", status=503)
+    if resp.status_code == 429:
+        raise MediaError("百度语音频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
     if resp.status_code != 200:
         raise MediaError("百度语音转写服务返回错误，请核对凭据或额度。", code="cloud_unavailable", status=503)
-    body = resp.json()
+    body = _parse_json_response(resp, "百度")
     if body.get("err_no") not in (None, 0):
         raise MediaError("百度语音识别失败，请核对参数与权限。", code="cloud_unavailable", status=503)
     res = body.get("result")
@@ -492,7 +568,7 @@ def transcribe_baidu_file(filename: str, data: bytes, config: dict, credentials:
         "text": text,
         "segments": [{"raw": text}],
         "processor": "cloud_asr",
-        "model": "qianfan-asr-v1",
+        "model": DEFAULT_BAIDU_MODEL,
         "complete": True,
         "status": "transcribed_unreviewed",
     }
@@ -501,21 +577,21 @@ def transcribe_baidu_file(filename: str, data: bytes, config: dict, credentials:
 # ── 5. Deepgram (Nova-3 / Flux WS + REST) ─────────────────────────────────
 
 def build_deepgram_url(
-    model: str = "nova-3",
-    language: str = "multi",
+    model: str = DEFAULT_DEEPGRAM_MODEL,
+    language: str = DEFAULT_DEEPGRAM_LANGUAGE,
     keyterms: list[str] | None = None,
     *,
     live: bool = True,
 ) -> str:
-    m = (model or "nova-3").strip()
+    m = (model or DEFAULT_DEEPGRAM_MODEL).strip()
     pairs: list[tuple[str, str]] = [
         ("model", m),
-        ("language", (language or "multi").strip()),
+        ("language", (language or DEFAULT_DEEPGRAM_LANGUAGE).strip()),
     ]
     if live:
         pairs.extend([
             ("encoding", "linear16"),
-            ("sample_rate", "16000"),
+            ("sample_rate", str(SAMPLE_RATE)),
             ("channels", "1"),
             ("interim_results", "true"),
             ("endpointing", "300"),
@@ -530,7 +606,7 @@ def build_deepgram_url(
         for term in terms:
             pairs.append(("keyterm", term))
     scheme = "wss" if live else "https"
-    return f"{scheme}://api.deepgram.com/v1/listen?" + urllib.parse.urlencode(pairs)
+    return f"{scheme}://{DEEPGRAM_HOST}/v1/listen?" + urllib.parse.urlencode(pairs)
 
 
 def parse_deepgram_message(msg: dict, state: dict) -> list[dict]:
@@ -566,8 +642,9 @@ def transcribe_deepgram_file(
     del config
     pcm = _audio_file_to_pcm(data, Path(filename).suffix)
     wav = _pcm_to_wav(pcm)
-    model = credentials.get("model") or "nova-3"
-    url = build_deepgram_url(model=model, keyterms=keyterms, live=False)
+    model = credentials.get("model") or DEFAULT_DEEPGRAM_MODEL
+    language = credentials.get("language") or DEFAULT_DEEPGRAM_LANGUAGE
+    url = build_deepgram_url(model=model, language=language, keyterms=keyterms, live=False)
     import httpx
     try:
         resp = httpx.post(
@@ -587,7 +664,7 @@ def transcribe_deepgram_file(
         raise MediaError("Deepgram 频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
     if resp.status_code != 200:
         raise MediaError("Deepgram 语音转写失败；原附件已保留。", code="cloud_unavailable", status=503)
-    body = resp.json() or {}
+    body = _parse_json_response(resp, "Deepgram")
     channels = (body.get("results") or {}).get("channels") or []
     alts = channels[0].get("alternatives") if channels else []
     text = (alts[0].get("transcript") or "").strip() if alts else ""
@@ -608,10 +685,10 @@ def transcribe_deepgram_file(
 # ── 6. OpenAI Realtime & Transcriptions REST ──────────────────────────────
 
 def build_openai_session_update(
-    model: str = "gpt-live-transcribe",
+    model: str = DEFAULT_OPENAI_LIVE_MODEL,
     keyterms: list[str] | None = None,
 ) -> dict:
-    m = (model or "gpt-live-transcribe").strip()
+    m = (model or DEFAULT_OPENAI_LIVE_MODEL).strip()
     tx: dict = {"model": m, "delay": "low"}
     terms = [t for t in (keyterms or [])[:100] if t and not any(c in t for c in ("<", ">", "\r", "\n"))]
     if terms:
@@ -620,7 +697,7 @@ def build_openai_session_update(
         "format": {"type": "audio/pcm", "rate": 24000},
         "transcription": tx,
     }
-    if m == "gpt-transcribe":
+    if m == DEFAULT_OPENAI_FILE_MODEL:
         input_cfg["turn_detection"] = {"type": "server_vad"}
     return {
         "type": "session.update",
@@ -646,13 +723,24 @@ def parse_openai_event(msg: dict, state: dict) -> list[dict]:
         delta = msg.get("delta", "")
         if not isinstance(delta, str) or not delta:
             return []
+        if state.get("ipc_delta"):
+            buf_len = state.get("buf_len", 0) + len(delta)
+            if buf_len > MAX_SEGMENT_CHARS:
+                return [{"type": "error", "code": "backpressure"}]
+            state["buf_len"] = buf_len
+            return [{"type": "result_delta", "segment_id": state.get("seg", 0), "delta": delta, "final": False}]
         state["buf"] = state.get("buf", "") + delta
         return [{"type": "result", "segment_id": state.get("seg", 0), "text": state["buf"], "final": False}]
     if etype == "conversation.item.input_audio_transcription.completed":
         transcript = msg.get("transcript")
+        seg_id = state.get("seg", 0)
+        if state.get("ipc_delta"):
+            state["buf_len"] = 0
+            text = transcript if isinstance(transcript, str) else ""
+            state["seg"] = seg_id + 1
+            return [{"type": "result", "segment_id": seg_id, "text": text, "final": True}]
         text = transcript if isinstance(transcript, str) and transcript else state.get("buf", "")
         state["buf"] = ""
-        seg_id = state.get("seg", 0)
         if not text:
             return []
         state["seg"] = seg_id + 1
@@ -670,7 +758,7 @@ def transcribe_openai_file(
     del config
     pcm = _audio_file_to_pcm(data, Path(filename).suffix)
     wav = _pcm_to_wav(pcm)
-    model = credentials.get("file_model") or "gpt-transcribe"
+    model = credentials.get("file_model") or DEFAULT_OPENAI_FILE_MODEL
     import httpx
     form_data: list[tuple[str, str]] = [("model", model)]
     terms = [t for t in (keyterms or [])[:100] if t and not any(c in t for c in ("<", ">", "\r", "\n"))]
@@ -682,7 +770,7 @@ def transcribe_openai_file(
             form_data.append(("keywords", term))
     try:
         resp = httpx.post(
-            "https://api.openai.com/v1/audio/transcriptions",
+            OPENAI_REST_URL,
             headers={"Authorization": f"Bearer {credentials['api_key']}"},
             files={"file": ("audio.wav", wav, "audio/wav")},
             data=form_data,
@@ -696,7 +784,7 @@ def transcribe_openai_file(
         raise MediaError("OpenAI 频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
     if resp.status_code != 200:
         raise MediaError("OpenAI 语音转写失败；原附件已保留。", code="cloud_unavailable", status=503)
-    text = (resp.json() or {}).get("text", "").strip()
+    text = (_parse_json_response(resp, "OpenAI").get("text") or "").strip()
     if not text:
         raise MediaError("云端识别未返回文字，请手工整理。", code="empty_recognition")
     if len(text) > MAX_TEXT_CHARS:
@@ -715,17 +803,17 @@ def transcribe_openai_file(
 
 def build_gemini_live_url(api_key: str) -> str:
     return (
-        "wss://generativelanguage.googleapis.com/ws/"
+        f"wss://{GEMINI_LIVE_HOST}/ws/"
         "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?"
         + urllib.parse.urlencode({"key": api_key})
     )
 
 
 def build_gemini_setup(
-    model: str = "models/gemini-3.5-transcribe-live",
+    model: str = DEFAULT_GEMINI_LIVE_MODEL,
     keyterms: list[str] | None = None,
 ) -> dict:
-    m = (model or "models/gemini-3.5-transcribe-live").strip()
+    m = (model or DEFAULT_GEMINI_LIVE_MODEL).strip()
     if not m.startswith("models/"):
         m = f"models/{m}"
     tx_cfg: dict = {}
@@ -767,6 +855,17 @@ def parse_gemini_message(msg: dict, state: dict) -> list[dict]:
 
 # ── Subprocess WebSocket Driver ───────────────────────────────────────────
 
+def _emit_ws_event(ev: dict, events_q, overflow) -> None:
+    if ev.get("type") == "result" and len(ev.get("text", "")) > MAX_SEGMENT_CHARS:
+        overflow.set()
+        return
+    try:
+        events_q.put_nowait(ev)
+    except queue.Full:
+        if ev.get("type") != "result" or ev.get("final"):
+            overflow.set()
+
+
 async def _run_ws_session(
     backend_id: str,
     credentials: dict[str, str],
@@ -778,16 +877,9 @@ async def _run_ws_session(
     import websockets.asyncio.client as ws_client
 
     def emit(ev: dict) -> None:
-        if ev.get("type") == "result" and len(ev.get("text", "")) > 8192:
-            overflow.set()
-            return
-        try:
-            events_q.put_nowait(ev)
-        except queue.Full:
-            if ev.get("type") != "result" or ev.get("final"):
-                overflow.set()
+        _emit_ws_event(ev, events_q, overflow)
 
-    state: dict = {"seg": 0, "done": set(), "buf": ""}
+    state: dict = {"seg": 0, "done": set(), "buf": "", "buf_len": 0, "ipc_delta": backend_id == "openai_asr"}
     headers: dict[str, str] = {}
     task_id = uuid.uuid4().hex
     wait_for_ready = True
@@ -801,7 +893,7 @@ async def _run_ws_session(
         url = build_dashscope_url(credentials.get("workspace_id", ""))
         headers = build_dashscope_headers(credentials)
     elif backend_id == "volcengine":
-        url = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
+        url = VOLCENGINE_WS_URL
         headers = build_volcengine_headers(credentials, req_id=task_id)
         wait_for_ready = False
     elif backend_id == "iflytek_rtasr":
@@ -819,15 +911,15 @@ async def _run_ws_session(
         wait_for_ready = False
     elif backend_id == "deepgram":
         url = build_deepgram_url(
-            model=model_opt or "nova-3",
-            language=credentials.get("language") or "multi",
+            model=model_opt or DEFAULT_DEEPGRAM_MODEL,
+            language=credentials.get("language") or DEFAULT_DEEPGRAM_LANGUAGE,
             keyterms=keyterms,
             live=True,
         )
         headers = {"Authorization": f"Token {credentials['api_key']}"}
         wait_for_ready = False
     elif backend_id == "openai_asr":
-        url = "wss://api.openai.com/v1/realtime?intent=transcription"
+        url = OPENAI_REALTIME_URL
         headers = {"Authorization": f"Bearer {credentials['api_key']}"}
     elif backend_id == "gemini_live":
         url = build_gemini_live_url(credentials["api_key"])
@@ -835,23 +927,19 @@ async def _run_ws_session(
         emit({"type": "error", "code": "not_supported"})
         return
 
-    connect = ws_client.connect
-    if backend_id == "dashscope":
-        class DashScopeConnect(ws_client.connect):
-            def process_redirect(self, exc: Exception) -> Exception:
-                # Refuse redirects before a second handshake can reuse the Key.
-                return exc
-
-        connect = DashScopeConnect
+    class _NoRedirectConnect(ws_client.connect):
+        def process_redirect(self, exc: Exception) -> Exception:
+            # Refuse redirects so a second handshake cannot forward vendor credentials.
+            return exc
 
     terminal_sent = False
-    async with connect(url, additional_headers=headers or None, open_timeout=10) as ws:
+    async with _NoRedirectConnect(url, additional_headers=headers or None, open_timeout=10) as ws:
         credentials.clear()
         headers.clear()
         if backend_id == "dashscope":
             await ws.send(json.dumps(build_dashscope_run_task(
                 task_id,
-                model=model_opt or "qwen-audio-3.1-asr-flash-streaming",
+                model=model_opt or DEFAULT_DASHSCOPE_MODEL,
                 keyterms=keyterms,
                 vocabulary_id=vocab_opt,
             )))
@@ -861,12 +949,12 @@ async def _run_ws_session(
             await ws.send(json.dumps(build_baidu_start_frame()))
         elif backend_id == "openai_asr":
             await ws.send(json.dumps(build_openai_session_update(
-                model=live_model_opt or "gpt-live-transcribe",
+                model=live_model_opt or DEFAULT_OPENAI_LIVE_MODEL,
                 keyterms=keyterms,
             )))
         elif backend_id == "gemini_live":
             await ws.send(json.dumps(build_gemini_setup(
-                model=model_opt or "models/gemini-3.5-transcribe-live",
+                model=model_opt or DEFAULT_GEMINI_LIVE_MODEL,
                 keyterms=keyterms,
             )))
 
@@ -916,8 +1004,10 @@ async def _run_ws_session(
                 try:
                     frame = audio_q.get_nowait()
                 except queue.Empty:
-                    await asyncio.sleep(0.01)
-                    continue
+                    try:
+                        frame = await asyncio.to_thread(audio_q.get, timeout=0.1)
+                    except queue.Empty:
+                        continue
                 if frame is None:
                     break
                 sent += len(frame)
@@ -960,11 +1050,24 @@ async def _run_ws_session(
 
         rx_task = asyncio.create_task(receiver())
         tx_task = asyncio.create_task(sender())
-        await tx_task
         try:
-            await asyncio.wait_for(rx_task, timeout=5.0)
-        except asyncio.TimeoutError:
-            rx_task.cancel()
+            done, _ = await asyncio.wait({rx_task, tx_task}, return_when=asyncio.FIRST_COMPLETED)
+            if tx_task in done:
+                await tx_task
+                try:
+                    await asyncio.wait_for(rx_task, timeout=5.0)
+                except asyncio.TimeoutError:
+                    rx_task.cancel()
+                    await asyncio.gather(rx_task, return_exceptions=True)
+            else:
+                tx_task.cancel()
+                await asyncio.gather(tx_task, return_exceptions=True)
+                await rx_task
+        finally:
+            for task in (rx_task, tx_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(rx_task, tx_task, return_exceptions=True)
         if not terminal_sent:
             emit({"type": "end"})
 
@@ -980,25 +1083,44 @@ def _ws_child_entry(secret, audio_q, events_q, overflow) -> None:
         payload = None
         asyncio.run(_run_ws_session(backend_id, credentials, keyterms, audio_q, events_q, overflow))
     except ImportError:
-        events_q.put({"type": "error", "code": "not_supported"})
+        _emit_ws_event({"type": "error", "code": "not_supported"}, events_q, overflow)
     except SpeechFailure as exc:
-        events_q.put({"type": "error", "code": exc.code})
+        _emit_ws_event({"type": "error", "code": exc.code}, events_q, overflow)
     except Exception:
-        events_q.put({"type": "error", "code": "provider_error"})
+        _emit_ws_event({"type": "error", "code": "provider_error"}, events_q, overflow)
 
 
-class CloudWebSocketWorker:
+class CloudWebSocketWorker(StreamingRecognizer):
     """Killable spawn-subprocess WS streaming worker for all cloud ASR vendors."""
 
     def __init__(self, backend_id: str):
+        super().__init__(target=_ws_child_entry)
         self.backend_id = backend_id
-        self._context = mp.get_context("spawn")
-        self._audio = self._context.Queue(maxsize=32)
-        self._events = self._context.Queue(maxsize=64)
-        self._overflow = self._context.Event()
-        self._process = None
-        self._closed = False
-        self._close_lock = threading.Lock()
+        self._delta_bufs: dict[int, str] = {}
+
+    def poll(self) -> dict | None:
+        while True:
+            ev = super().poll()
+            if ev is None:
+                return None
+            etype = ev.get("type")
+            if etype == "result_delta":
+                seg = ev["segment_id"]
+                text = self._delta_bufs.get(seg, "") + ev["delta"]
+                self._delta_bufs[seg] = text
+                return {"type": "result", "segment_id": seg, "text": text, "final": False}
+            if etype == "result" and ev.get("final"):
+                seg = ev["segment_id"]
+                buffered = self._delta_bufs.pop(seg, "")
+                text = ev.get("text") or buffered
+                if not text:
+                    continue
+                return {"type": "result", "segment_id": seg, "text": text, "final": True}
+            return ev
+
+    def _close(self):
+        self._delta_bufs.clear()
+        super()._close()
 
     def start(self, credentials: dict | str, *, keyterms: list[str] | None = None, config: dict | None = None) -> None:
         del config
@@ -1007,60 +1129,4 @@ class CloudWebSocketWorker:
             "credentials": _normalize_credentials(credentials),
             "keyterms": list(keyterms or []),
         }, ensure_ascii=False)
-        reader, writer = self._context.Pipe(duplex=False)
-        self._process = self._context.Process(
-            target=_worker_main,
-            args=(_ws_child_entry, reader, self._audio, self._events, self._overflow),
-            daemon=True,
-        )
-        try:
-            self._process.start()
-            reader.close()
-            writer.send(payload)
-        finally:
-            reader.close()
-            writer.close()
-
-    def send_audio(self, data: bytes) -> None:
-        try:
-            self._audio.put_nowait(data)
-        except queue.Full as exc:
-            raise SpeechFailure("backpressure") from exc
-
-    def finish(self) -> None:
-        try:
-            self._audio.put_nowait(None)
-        except queue.Full as exc:
-            raise SpeechFailure("backpressure") from exc
-
-    def poll(self) -> dict | None:
-        if self._overflow.is_set():
-            raise SpeechFailure("backpressure")
-        try:
-            return self._events.get_nowait()
-        except queue.Empty:
-            return None
-
-    def is_alive(self) -> bool:
-        return bool(not self._closed and self._process and self._process.is_alive())
-
-    def close(self) -> None:
-        with self._close_lock:
-            if self._closed:
-                return
-            process = self._process
-            if process is not None and process.pid is not None:
-                process.join(timeout=0.2)
-                if process.is_alive():
-                    process.terminate()
-                    process.join(timeout=1.0)
-                if process.is_alive():
-                    process.kill()
-                    process.join(timeout=1.0)
-                if process.is_alive():
-                    raise SpeechFailure("service_unavailable")
-                process.close()
-            self._closed = True
-            for channel in (self._audio, self._events):
-                channel.cancel_join_thread()
-                channel.close()
+        super().start(payload)

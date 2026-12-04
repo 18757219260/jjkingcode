@@ -9,7 +9,7 @@ from pathlib import Path
 # ── Global agricultural keyterms ──────────────────────────────────────────
 # High-frequency agricultural terms (Jiangsu, Zhejiang, Anhui, Shanghai rice/wheat production)
 # Maintained fallback vocabulary; current farming terminology and mappings live
-# in agri_structed/references/schema_and_mapping.md.
+# in jjkingcode/domains/agri_structed/references/schema_and_mapping.md.
 
 AGRI_KEYTERMS: list[str] = [
     # 肥料与养分
@@ -110,6 +110,10 @@ KEYTERM_PACKS: dict[str, dict] = {
     "coding": {"label": "编程开发", "terms": GLOBAL_KEYTERMS},
 }
 
+SKILL_KEYTERM_PACKS: dict[str, str] = {
+    "agri-structed": "agri",
+}
+
 
 # ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -153,15 +157,6 @@ def _project_root() -> Path | None:
     except Exception:
         pass
     return Path.cwd()
-
-
-def _is_agri_project(root: Path | None = None) -> bool:
-    """Detect whether current workspace or repository is an agricultural project."""
-    target = root or _project_root() or Path.cwd()
-    name = target.name.lower()
-    if "agri" in name or "crop" in name or "farm" in name:
-        return True
-    return any((p / 'agri_structed').is_dir() for p in (target, target.parent))
 
 
 def _recent_py_files(root: Path, limit: int = 20) -> list[Path]:
@@ -360,8 +355,9 @@ def resolve_speech_keyterms(
     else:
         selected_packs = ["agri"]
 
-    if active_skill == "agri-structed" and "agri" not in selected_packs:
-        selected_packs = ["agri", *selected_packs]
+    skill_pack = SKILL_KEYTERM_PACKS.get(active_skill or "")
+    if skill_pack and raw_packs != [] and skill_pack not in selected_packs:
+        selected_packs = [skill_pack, *selected_packs]
 
     for pack_id in selected_packs:
         collected.extend(KEYTERM_PACKS[pack_id]["terms"])

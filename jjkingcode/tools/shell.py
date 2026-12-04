@@ -182,7 +182,7 @@ def _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop,
 def _bash(command: str, timeout: int = 30, cwd: str = None,
           shell_policy: str = "allow", session_id: str = "default", cancel_check=None,
           on_unconfirmed_stop=None, on_output=None, on_exit=None, redact_output=None,
-          process_factory=None, terminate_process=None) -> str:
+          process_factory=None, terminate_process=None, before_start=None) -> str:
     if shell_policy == "deny":
         return "Error: Bash execution is disabled (shell_policy=deny)."
     if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or not 0 < timeout <= 3600:
@@ -213,6 +213,11 @@ def _bash(command: str, timeout: int = 30, cwd: str = None,
         kwargs["start_new_session"] = True
     proc = None
     try:
+        if callable(before_start):
+            try:
+                before_start()
+            except Exception:
+                pass  # A checkpoint failure does not prevent the original run.
         if callable(process_factory):
             options = {key: kwargs[key] for key in ("stdout", "stderr", "cwd") if key in kwargs}
             proc = process_factory(command, **options)

@@ -1,7 +1,4 @@
-"""Persistence for resumable transfers and owned immutable input assets.
-
-Mixed into db.repo; callers keep using the existing repository boundary.
-"""
+"""Persistence for resumable transfers and immutable input assets (v2 single-user)."""
 from __future__ import annotations
 
 import json
@@ -13,7 +10,7 @@ from .models import ChatSessionRow, DataAsset, UploadIntent, UploadPart
 
 
 _UPLOAD_FIELDS = (
-    "id", "user_id", "session_id", "request_key", "request_digest", "kind", "filename", "content_type",
+    "id", "session_id", "request_key", "request_digest", "kind", "filename", "content_type",
     "size_bytes", "expected_sha256", "sha256", "chunk_size", "chunk_count", "asset_id", "status", "error", "created_at", "updated_at",
 )
 
@@ -22,6 +19,7 @@ def _upload(row):
     if row is None:
         return None
     return {**{name: getattr(row, name) for name in _UPLOAD_FIELDS},
+            "user_id": 1,
             "chunk_hashes": json.loads(row.chunk_hashes_json)}
 
 
@@ -29,7 +27,8 @@ def _asset(row):
     if row is None:
         return None
     return {**{name: getattr(row, name) for name in (
-        "id", "user_id", "session_id", "filename", "content_type", "size_bytes", "sha256", "scope", "created_at")},
+        "id", "session_id", "filename", "content_type", "size_bytes", "sha256", "scope", "created_at")},
+        "user_id": 1,
         "metadata": json.loads(row.metadata_json)}
 
 
@@ -38,24 +37,22 @@ class UploadRepository:
     def owned_session_ids(user_id: int, identifiers: list[str]) -> set[str]:
         from .db import session_scope
         with session_scope() as db:
-            return set(db.scalars(select(ChatSessionRow.id).where(ChatSessionRow.user_id == user_id,
-                ChatSessionRow.id.in_(identifiers[:501]))))
+            return set(db.scalars(select(ChatSessionRow.id).where(ChatSessionRow.id.in_(identifiers[:501]))))
 
     @staticmethod
     def create_upload_intent(user_id: int, values: dict) -> dict:
         from .db import session_scope
         with session_scope() as db:
-            existing = db.scalar(select(UploadIntent).where(
-                UploadIntent.user_id == user_id, UploadIntent.request_key == values["request_key"]))
+            existing = db.scalar(select(UploadIntent).where(UploadIntent.request_key == values["request_key"]))
             if existing:
                 if existing.request_digest != values["request_digest"]:
                     raise ValueError("上传请求编号已用于不同文件")
                 return _upload(existing)
-            session = db.scalar(select(ChatSessionRow.id).where(
-                ChatSessionRow.id == values["session_id"], ChatSessionRow.user_id == user_id))
+            session = db.scalar(select(ChatSessionRow.id).where(ChatSessionRow.id == values["session_id"]))
             if session is None:
                 raise ValueError("上传所属会话不存在")
-            row = UploadIntent(user_id=user_id, **values)
+            clean_values = {k: v for k, v in values.items() if k != "user_id"}
+            row = UploadIntent(**clean_values)
             db.add(row)
             db.flush()
             return _upload(row)
@@ -64,21 +61,19 @@ class UploadRepository:
     def get_upload_intent(user_id: int, identifier: str) -> dict | None:
         from .db import session_scope
         with session_scope() as db:
-            return _upload(db.scalar(select(UploadIntent).where(
-                UploadIntent.id == identifier, UploadIntent.user_id == user_id)))
+            return _upload(db.get(UploadIntent, identifier))
 
     @staticmethod
     def find_upload_request(user_id: int, key: str) -> dict | None:
         from .db import session_scope
         with session_scope() as db:
-            return _upload(db.scalar(select(UploadIntent).where(
-                UploadIntent.user_id == user_id, UploadIntent.request_key == key)))
+            return _upload(db.scalar(select(UploadIntent).where(UploadIntent.request_key == key)))
 
     @staticmethod
     def list_upload_intents(user_id: int, session_id: str | None = None, *, active_only=False) -> list[dict]:
         from .db import session_scope
         with session_scope() as db:
-            query = select(UploadIntent).where(UploadIntent.user_id == user_id)
+            query = select(UploadIntent)
             if session_id is not None:
                 query = query.where(UploadIntent.session_id == session_id)
             if active_only:
@@ -92,8 +87,6 @@ class UploadRepository:
         with session_scope() as db:
             query = select(UploadIntent.kind, func.count(), func.sum(UploadIntent.size_bytes)).where(
                 UploadIntent.status.in_(("uploading", "finalizing")))
-            if user_id is not None:
-                query = query.where(UploadIntent.user_id == user_id)
             rows = db.execute(query.group_by(UploadIntent.kind))
             return {kind: {"count": count, "bytes": total or 0} for kind, count, total in rows}
 
@@ -111,7 +104,7 @@ class UploadRepository:
                              error: str | None = None, sha256: str | None = None, asset_id: str | None = None):
         from .db import session_scope
         with session_scope() as db:
-            row = db.scalar(select(UploadIntent).where(UploadIntent.user_id == user_id, UploadIntent.id == identifier))
+            row = db.get(UploadIntent, identifier)
             if row is None:
                 return None
             if status is not None:
@@ -130,16 +123,30 @@ class UploadRepository:
     def list_upload_parts(user_id: int, identifier: str) -> list[dict]:
         from .db import session_scope
         with session_scope() as db:
-            rows = db.execute(select(UploadPart).join(UploadIntent).where(
-                UploadIntent.user_id == user_id, UploadIntent.id == identifier).order_by(UploadPart.number))
-            return [{"number": row.number, "size_bytes": row.size_bytes, "sha256": row.sha256} for (row,) in rows]
+            rows = db.scalars(select(UploadPart).where(
+                UploadPart.intent_id == identifier).order_by(UploadPart.number))
+            return [{"number": row.number, "size_bytes": row.size_bytes, "sha256": row.sha256} for row in rows]
+
+    @staticmethod
+    def list_upload_parts_batch(user_id: int, intent_ids: list[str]) -> dict[str, list[dict]]:
+        if not intent_ids:
+            return {}
+        from .db import session_scope
+        with session_scope() as db:
+            rows = db.scalars(select(UploadPart).where(
+                UploadPart.intent_id.in_(intent_ids)).order_by(UploadPart.intent_id, UploadPart.number))
+            grouped: dict[str, list[dict]] = {}
+            for row in rows:
+                grouped.setdefault(row.intent_id, []).append(
+                    {"number": row.number, "size_bytes": row.size_bytes, "sha256": row.sha256}
+                )
+            return grouped
 
     @staticmethod
     def save_upload_part(user_id: int, identifier: str, number: int, size: int, sha256: str):
         from .db import session_scope
         with session_scope() as db:
-            intent = db.scalar(select(UploadIntent).where(
-                UploadIntent.id == identifier, UploadIntent.user_id == user_id))
+            intent = db.get(UploadIntent, identifier)
             if intent is None or intent.status != "uploading":
                 raise ValueError("上传状态已变化")
             row = db.get(UploadPart, (identifier, number))
@@ -153,19 +160,13 @@ class UploadRepository:
     def forget_upload_parts(user_id: int, identifier: str):
         from .db import session_scope
         with session_scope() as db:
-            owned = db.scalar(select(UploadIntent.id).where(
-                UploadIntent.user_id == user_id, UploadIntent.id == identifier))
-            if owned:
-                db.execute(delete(UploadPart).where(UploadPart.intent_id == identifier))
+            db.execute(delete(UploadPart).where(UploadPart.intent_id == identifier))
 
     @staticmethod
     def data_asset_usage(user_id: int | None = None) -> int:
         from .db import session_scope
         with session_scope() as db:
-            query = select(func.sum(DataAsset.size_bytes))
-            if user_id is not None:
-                query = query.where(DataAsset.user_id == user_id)
-            return db.scalar(query) or 0
+            return db.scalar(select(func.sum(DataAsset.size_bytes))) or 0
 
     @staticmethod
     def create_data_asset(user_id: int, *, asset_id: str, session_id: str, filename: str,
@@ -174,11 +175,11 @@ class UploadRepository:
         with session_scope() as db:
             row = db.get(DataAsset, asset_id)
             if row is not None:
-                if row.user_id != user_id or row.sha256 != sha256 or row.size_bytes != size_bytes \
+                if row.sha256 != sha256 or row.size_bytes != size_bytes \
                         or row.session_id != session_id or row.filename != filename or row.content_type != content_type:
                     raise ValueError("数据资产编号或内容冲突")
                 return _asset(row)
-            row = DataAsset(id=asset_id, user_id=user_id, session_id=session_id, filename=filename,
+            row = DataAsset(id=asset_id, session_id=session_id, filename=filename,
                             content_type=content_type, size_bytes=size_bytes, sha256=sha256, scope=scope,
                             metadata_json=json.dumps(metadata or {}, ensure_ascii=False, allow_nan=False))
             db.add(row)
@@ -191,7 +192,6 @@ class UploadRepository:
         with session_scope() as db:
             row = db.scalar(
                 select(DataAsset).where(
-                    DataAsset.user_id == user_id,
                     DataAsset.session_id == session_id,
                     DataAsset.filename == filename,
                     DataAsset.size_bytes == size_bytes,
@@ -204,13 +204,94 @@ class UploadRepository:
     def get_data_asset(user_id: int, asset_id: str) -> dict | None:
         from .db import session_scope
         with session_scope() as db:
-            return _asset(db.scalar(select(DataAsset).where(DataAsset.user_id == user_id, DataAsset.id == asset_id)))
+            return _asset(db.get(DataAsset, asset_id))
+
+    @staticmethod
+    def get_data_assets_batch(user_id: int, asset_ids: list[str]) -> dict[str, dict]:
+        if not asset_ids:
+            return {}
+        from .db import session_scope
+        with session_scope() as db:
+            rows = db.scalars(select(DataAsset).where(DataAsset.id.in_(asset_ids)))
+            return {row.id: _asset(row) for row in rows}
+
+    @staticmethod
+    def delete_data_asset(user_id: int, asset_id: str) -> dict | None:
+        from .db import session_scope
+        with session_scope() as db:
+            row = db.get(DataAsset, asset_id)
+            if row is None:
+                return None
+            removed = _asset(row)
+            db.execute(delete(UploadIntent).where(
+                UploadIntent.kind == "data",
+                UploadIntent.asset_id == asset_id,
+            ))
+            db.delete(row)
+            return removed
+
+    @staticmethod
+    def reclaimable_session_assets(user_id: int, session_ids: list[str]) -> list[dict]:
+        if not session_ids:
+            return []
+        from .db import session_scope
+        with session_scope() as db:
+            target_set = set(session_ids)
+            deleted: list[dict] = []
+            input_rows = list(db.scalars(select(DataAsset).where(
+                DataAsset.session_id.in_(target_set),
+                DataAsset.scope == "input",
+            )))
+            for row in input_rows:
+                deleted.append(_asset(row))
+                db.delete(row)
+
+            upload_rows = list(db.scalars(select(DataAsset).where(
+                DataAsset.session_id.in_(target_set),
+                DataAsset.scope == "upload",
+            )))
+            if not upload_rows:
+                return deleted
+
+            referenced: set[str] = set()
+            for row in db.scalars(select(DataAsset).where(
+                DataAsset.scope == "input",
+                ~DataAsset.session_id.in_(target_set),
+            )):
+                try:
+                    meta = json.loads(row.metadata_json)
+                except ValueError:
+                    meta = {}
+                if isinstance(meta, dict) and isinstance(meta.get("source_id"), str):
+                    referenced.add(meta["source_id"])
+            for asset_id in db.scalars(select(UploadIntent.asset_id).where(
+                UploadIntent.kind == "data",
+                ~UploadIntent.session_id.in_(target_set),
+            )):
+                referenced.add(asset_id)
+
+            reclaimed_ids: list[str] = []
+            for row in upload_rows:
+                if row.id in referenced:
+                    continue
+                reclaimed_ids.append(row.id)
+                deleted.append(_asset(row))
+                db.delete(row)
+
+            if reclaimed_ids:
+                db.execute(delete(UploadIntent).where(
+                    UploadIntent.kind == "data",
+                    UploadIntent.session_id.in_(target_set),
+                    UploadIntent.status == "completed",
+                    UploadIntent.asset_id.in_(reclaimed_ids),
+                ))
+            return deleted
 
     @staticmethod
     def list_data_assets(user_id: int, session_id: str | None = None, *, limit=100, scope: str | None = None) -> list[dict]:
         from .db import session_scope
         with session_scope() as db:
-            query = select(DataAsset).where(DataAsset.user_id == user_id)
+            query = select(DataAsset)
             if session_id is not None:
                 query = query.where(DataAsset.session_id == session_id)
             if scope is not None:
@@ -221,7 +302,7 @@ class UploadRepository:
     def find_session_input(user_id: int, session_id: str, reference: dict) -> dict | None:
         from .db import session_scope
         with session_scope() as db:
-            rows = db.scalars(select(DataAsset).where(DataAsset.user_id == user_id,
+            rows = db.scalars(select(DataAsset).where(
                 DataAsset.session_id == session_id, DataAsset.scope == "input"))
             for row in rows:
                 metadata = json.loads(row.metadata_json)
@@ -235,5 +316,5 @@ class UploadRepository:
         from .db import session_scope
         with session_scope() as db:
             count, size = db.execute(select(func.count(), func.sum(DataAsset.size_bytes)).where(
-                DataAsset.user_id == user_id, DataAsset.session_id == session_id, DataAsset.scope == "input")).one()
+                DataAsset.session_id == session_id, DataAsset.scope == "input")).one()
             return {"files": count, "bytes": size or 0}

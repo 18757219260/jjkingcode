@@ -10,7 +10,7 @@ import { ErrorNotice, Loading, display } from '@/components/Feedback';
 import { ChartViewer } from './ChartViewer';
 import { MapViewer } from './MapViewer';
 import { RasterInfoPanel } from './RasterInfoPanel';
-import { BasemapControls } from '@/components/workbench/BasemapControls';
+import { BasemapDropdown } from '@/components/workbench/BasemapDropdown';
 import { useChatStore } from '@/store/useChatStore';
 
 type Preview = Extract<PreviewResponse, { kind: 'viz' }>;
@@ -35,19 +35,17 @@ function sourceKey(source: Exclude<VectorLayer['source'], { type: 'inline' | 'fi
 export function VizViewer({ preview, view, onChange }: { preview: Preview; view: PreviewViewState; onChange: (value: Partial<PreviewViewState>) => void }) {
   const document = preview.data;
   return <section className="min-w-0 space-y-3" aria-label="声明式可视化">
-    {preview.bundle_sha256 && <p className="break-all font-mono text-[10px] text-muted-foreground">依赖包 SHA-256：{preview.bundle_sha256}</p>}
     {document.kind === 'viz.chart' ? <ChartViewer artifactId={preview.asset.id} spec={document.payload}
       initialState={view.chart} onStateChange={(chart) => onChange({ chart })}
       tablePage={view.chartTablePage} onTablePageChange={(chartTablePage) => onChange({ chartTablePage })} />
       : <VizMap document={document} preview={preview} view={view} onChange={onChange} />}
     {preview.asset.source === 'artifact' && <Button size="sm" variant="outline" asChild><a href={`/api/artifacts/${encodeURIComponent(preview.asset.id)}/manifest`} download="manifest.json">下载依赖清单</a></Button>}
-    {!!preview.resources.length && <details className="space-y-2 rounded-lg border p-3 text-xs"><summary>不可变依赖资源（{preview.resources.length}）</summary>
-      <p className="my-2 text-muted-foreground">原.viz下载只包含原声明；依赖清单和资源分别下载。以下不是工作目录中的可变文件。</p>
+    {!!preview.resources.length && <details className="space-y-2 rounded-lg border p-3 text-xs"><summary>关联资源（{preview.resources.length}）</summary>
       {preview.resources.map((resource) => <div key={resource.asset_id} className="space-y-1 border-t py-2">
         <a className="break-all underline" href={preview.asset.source === 'artifact'
           ? `/api/artifacts/${encodeURIComponent(preview.asset.id)}/resources/${encodeURIComponent(resource.asset_id)}/download?sha256=${resource.sha256}`
           : `/api/artifacts/${encodeURIComponent(resource.asset_id)}/download`} download>{resource.filename}</a>
-        <p className="break-all font-mono text-[10px]">{resource.size_bytes} B · {resource.sha256}</p>
+        <p className="text-xs text-muted-foreground">{resource.size_bytes} B</p>
       </div>)}
     </details>}
   </section>;
@@ -74,17 +72,17 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
     const load = async () => {
       const unique = new Map<string, Exclude<VectorLayer['source'], { type: 'inline' | 'file' }>>();
       for (const source of wanted) {
-        if (source.type === 'file') throw new Error('预览仍含可变文件路径，请先重新发布为不可变结果。');
+        if (source.type === 'file') throw new Error('预览包含未保存路径，请先发布为结果。');
         unique.set(sourceKey(source), source);
       }
       const values = await Promise.all([...unique].map(async ([key, source]) => {
         const local = source.type === 'resource';
         const resource = preview.resources.find((item) => item.asset_id === source.asset_id && item.sha256 === source.sha256);
-        if (!resource) throw new Error('资源身份或版本不在当前依赖清单中。');
+        if (!resource) throw new Error('关联资源未找到。');
         const url = local ? `/api/artifacts/${encodeURIComponent(preview.asset.id)}/resources/${encodeURIComponent(source.asset_id)}/preview?sha256=${source.sha256}`
           : `/api/artifacts/${encodeURIComponent(source.asset_id)}/preview?sha256=${source.sha256}`;
         const response = parsePreview(await apiRequest<unknown>(url, { signal: controller.signal }));
-        if (response.kind !== 'geojson' || response.asset.id !== source.asset_id || response.asset.sha256 !== source.sha256) throw new Error('矢量资源响应的身份、类型或版本不一致。');
+        if (response.kind !== 'geojson' || response.asset.id !== source.asset_id || response.asset.sha256 !== source.sha256) throw new Error('关联矢量资源加载失败，请重试。');
         return [key, response.data as unknown as GeoJsonObject] as const;
       }));
       if (!controller.signal.aborted) setLoaded({ scope, items: new Map(values) });
@@ -176,7 +174,7 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
     !visibleRasters.every((r) => r.id in rasterBounds);
   const loading = (wanted.length > 0 && loaded.scope !== scope) || rastersWaiting;
   const rasterLayers = useMemo(() => ordered.flatMap((layer, index) => {
-    if (layer.type !== 'raster' || !settings.visible[layer.id] || layer.source.type === 'file' || basemap?.renderer === 'amap') return [];
+    if (layer.type !== 'raster' || !settings.visible[layer.id] || layer.source.type === 'file') return [];
     const source = layer.source;
     const base = source.type === 'resource'
       ? `/api/artifacts/${encodeURIComponent(preview.asset.id)}/resources/${encodeURIComponent(source.asset_id)}`
@@ -190,8 +188,8 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
       params.set('mode', 'fixed'); params.set('display', JSON.stringify(layer.rendering));
     } else { params.set('mode', 'rgb'); params.set('bands', layer.rendering.bands.join(',')); }
     return [{ id: layer.id, url: `${base}/raster-tiles/{z}/{x}/{y}.png?${params}`, opacity: settings.opacity[layer.id], zIndex: 250 + index * 5 }];
-  }), [ordered, settings.visible, settings.opacity, preview.asset.id, basemap?.renderer]);
-  const pointLayer = basemap?.renderer === 'amap' ? undefined : [...ordered].reverse().find((layer) =>
+  }), [ordered, settings.visible, settings.opacity, preview.asset.id]);
+  const pointLayer = [...ordered].reverse().find((layer) =>
     layer.type === 'raster' && settings.visible[layer.id] && layer.source.type !== 'file');
   const pointRequest = useRef<AbortController | null>(null);
   const [pointInfo, setPointInfo] = useState<RasterPointInfo | null>(null);
@@ -212,7 +210,7 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
     const params = new URLSearchParams({ sha256: source.sha256, longitude: String(longitude), latitude: String(latitude) });
     void apiRequest<unknown>(`${base}?${params}`, { signal: controller.signal }).then(parseRasterPoint).then((value) => {
       if (value.asset_id !== source.asset_id || value.sha256 !== source.sha256 || value.longitude !== longitude || value.latitude !== latitude)
-        throw new Error('像元查询响应的资产版本或坐标不匹配，已拒绝显示。');
+        throw new Error('查询结果与当前文件不匹配，请重试。');
       if (!controller.signal.aborted) setPointInfo(value);
     }).catch((error) => {
       if (!controller.signal.aborted) setPointError(error instanceof Error ? error.message : '像元查询失败。');
@@ -233,13 +231,9 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
   };
   return <div className="min-w-0 space-y-3">
     {mapSpec.title && <h3 className="break-all text-sm font-semibold">{mapSpec.title}</h3>}
-    {mapSpec.basemap.provider !== 'none' && <>
-      <p role="status" className="rounded border p-2 text-xs">文件声明底图 {mapSpec.basemap.provider}；未明确授权前不发网络请求，也不自动换源。</p>
-      {sid && <BasemapControls sid={sid} selected={basemap} onSelect={setBasemap} preferred={mapSpec.basemap.provider} />}
-    </>}
+    {mapSpec.basemap.provider !== 'none' && sid && <BasemapDropdown sid={sid} selected={basemap} onSelect={setBasemap} preferred={mapSpec.basemap.provider} align="left" />}
     <section className="space-y-2 rounded border p-3 text-xs" aria-label="可视化图层">
-      <p className="text-muted-foreground">矢量始终叠加在栅格上方；同类图层按列表顺序绘制，后项覆盖前项。设置仅影响当前预览，不修改发布文件。</p>
-      {ordered.map((layer, index) => <div key={layer.id} data-viz-layer={layer.id} className="space-y-2 border-t py-2">
+      {ordered.map((layer, index) => <div key={layer.id} data-viz-layer={layer.id} className="space-y-2 border-t first:border-t-0 py-2">
         <div className="flex flex-wrap items-center gap-2">
           <label className="flex min-w-0 flex-1 items-center gap-2"><input type="checkbox" checked={settings.visible[layer.id]} disabled={layer.type === 'xyz' || layer.type === 'wms'} aria-label={`显示图层：${layer.title || layer.id}`}
             onChange={(event) => setSettings((current) => ({ ...current, visible: { ...current.visible, [layer.id]: event.target.checked } }))} />{layer.type === 'vector' && <span aria-hidden="true" className="h-0.5 w-4 shrink-0" style={{ backgroundColor: layer.style.color }} />}<span className="break-all">{layer.title || layer.id} · {layer.type}</span></label>
@@ -249,36 +243,33 @@ function VizMap({ document, preview, view, onChange }: { document: MapDocument; 
         <label className="flex flex-wrap items-center gap-2">透明度<input type="range" min="0" max="1" step="0.05" disabled={layer.type === 'xyz' || layer.type === 'wms'} value={settings.opacity[layer.id]} aria-label={`图层不透明度：${layer.id}`}
           onChange={(event) => setSettings((current) => ({ ...current, opacity: { ...current.opacity, [layer.id]: Number(event.target.value) } }))} /><span>{Math.round(settings.opacity[layer.id] * 100)}%</span></label>
         {layer.type === 'raster' && <>
-          <p role="status" className="text-muted-foreground">地图瓦片使用 EPSG:3857，像元查询读取源文件原值和 scale/offset 换算值，不应用显示掩膜。{layer.rendering.mode === 'fixed'
-            ? `固定显示 · ${layer.rendering.bands.length === 3 ? 'RGB' : '灰度'}波段：${layer.rendering.bands.join('/')}；范围：${layer.rendering.range.join('–')}；Gamma：${layer.rendering.gamma ?? 1}；${layer.rendering.calibration === 'none' ? '原始值' : '文件 scale/offset'}；${layer.rendering.mask ? `质量掩膜波段：${layer.rendering.mask.band}` : '未指定质量掩膜'}`
+          <p role="status" className="text-muted-foreground">{layer.rendering.mode === 'fixed'
+            ? `${layer.rendering.bands.length === 3 ? 'RGB' : '单波段'} ${layer.rendering.bands.join('/')} · 范围 ${layer.rendering.range.join('–')}`
             : layer.rendering.mode === 'rgb'
-              ? `兼容模式：RGB 整数满量程；波段：${layer.rendering.bands.join('/')}` : `单波段：${layer.rendering.band}；range=${layer.rendering.range.join('–')}；palette=${layer.rendering.palette}；单位：${layer.rendering.unit || '以文件元数据为准'}`}</p>
-          {basemap?.renderer === 'amap' && <p role="status" className="text-muted-foreground">当前高德SDK适配器不叠加栅格瓦片；切换到Leaflet底图或关闭高德来源后查看。</p>}
+              ? `RGB 波段 ${layer.rendering.bands.join('/')}` : `波段 ${layer.rendering.band} · 范围 ${layer.rendering.range.join('–')} · 色带 ${layer.rendering.palette}`}</p>
+          {basemap?.renderer === 'amap' && <p role="status" className="text-muted-foreground">当前使用高德底图，栅格图层已自动对齐显示。</p>}
           {layer.source.type !== 'file' && <RasterInfoPanel source={{ kind: layer.source.type, assetId: layer.source.asset_id,
             sha256: layer.source.sha256, ...(layer.source.type === 'resource' ? { parentId: preview.asset.id } : {}) }}
             onInfo={(info) => handleRasterInfo(layer.id, info)}
             onError={() => handleRasterError(layer.id)} />}
         </>}
-        {(layer.type === 'xyz' || layer.type === 'wms') && <p role="status" className="text-muted-foreground">可信provider {layer.provider_id} 尚未接入；不会从声明拼接URL或发送外部请求。</p>}
+        {(layer.type === 'xyz' || layer.type === 'wms') && <p role="status" className="text-muted-foreground">图层服务 {layer.provider_id} 尚未接入。</p>}
       </div>)}
     </section>
-    {basemap?.renderer === 'amap' && ordered.some((layer) => layer.type === 'raster' && settings.visible[layer.id]) &&
-      <p role="status" className="text-xs text-muted-foreground">高德SDK适配器暂不支持栅格瓦片叠加；当前仅Leaflet renderer支持。</p>}
-    {pointLayer && <p role="status" className="text-xs text-muted-foreground">点击地图查询最上方可见栅格“{pointLayer.title || pointLayer.id}”的真实像元值；坐标按WGS84转换，不从显示颜色估算。</p>}
+    {pointLayer && <p role="status" className="text-xs text-muted-foreground">点击地图可查询“{pointLayer.title || pointLayer.id}”像元值。</p>}
     <ErrorNotice message={pointError} />
     {pointInfo && <section className="space-y-2 rounded border p-3 text-xs" aria-label="栅格像元查询结果">
       <h3 className="font-semibold">栅格像元查询 · {pointInfo.filename}</h3>
       {pointInfo.inside ? <>
-        <p>WGS84 {pointInfo.longitude}, {pointInfo.latitude} · 像元列 {pointInfo.column}，行 {pointInfo.row} · {pointInfo.crs}</p>
+        <p>WGS84 {pointInfo.longitude}, {pointInfo.latitude} · 列 {pointInfo.column}，行 {pointInfo.row} · {pointInfo.crs}</p>
         <div className="overflow-x-auto"><table className="w-full text-left"><thead><tr><th>波段</th><th>原值</th><th>物理值</th><th>单位</th></tr></thead><tbody>
           {pointInfo.bands.map((band) => <tr key={band.band} className="border-t"><td>{band.band}</td><td>{band.is_nodata ? 'NoData' : display(band.raw_value)}</td>
             <td>{band.is_nodata ? '—' : display(band.physical_value)}</td><td>{band.unit || '—'}</td></tr>)}
         </tbody></table></div>
-      </> : <p role="status">该坐标位于栅格范围之外，没有像元值。</p>}
-      <p className="break-all font-mono text-[10px] text-muted-foreground">SHA-256 {pointInfo.sha256}</p>
+      </> : <p role="status">该坐标位于栅格范围之外。</p>}
     </section>}
     <ErrorNotice message={loaded.scope === scope ? loaded.error : undefined} onRetry={() => { setLoaded({ scope: '', items: new Map() }); setRevision((value) => value + 1); }} />
-    {loading ? <Loading text="读取并核对不可变地图资源…" /> : !loaded.error && <MapViewer readOnly geoJson={collection} sessionId={sid ?? undefined} basemap={basemap}
+    {loading ? <Loading text="加载地图…" /> : !loaded.error && <MapViewer readOnly geoJson={collection} sessionId={sid ?? undefined} basemap={basemap}
       initialState={initialMap} onStateChange={(map) => change.current({ map })} initialBounds={initialBounds}
       fitData={mapSpec.options.fit_bounds} showScale={mapSpec.options.show_scale} showProperties={mapSpec.options.show_properties}
       featureStyle={featureStyle} popupFields={popupFields} featureKey={featureKey} rasterLayers={rasterLayers} onRasterClick={queryRasterPoint} />}

@@ -42,10 +42,7 @@ if TYPE_CHECKING:
 
 
 _BUDGET_KEYS = (
-    "session_token_budget",
-    "session_cost_budget",
-    "daily_token_budget",
-    "daily_cost_budget",
+    "max_model_requests_per_run",
 )
 
 

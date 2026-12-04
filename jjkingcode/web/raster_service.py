@@ -2,15 +2,19 @@
 from __future__ import annotations
 
 import base64
+from collections import OrderedDict
 import hashlib
 import json
 import math
 from pathlib import Path
+import threading
+import time
 
 from pydantic import ValidationError
 
 from jjkingcode.common.media import MediaError
 from . import db
+from .gis_constants import MAX_MAP_ZOOM, MAX_TILE_PNG_BYTES, RASTER_SUFFIXES
 from .gis_runtime import gis_dependencies, run_raster_worker
 from .raster_cache import RasterCache
 from .raster_protocol import RasterInfo, RasterPointInfo
@@ -20,9 +24,14 @@ from .workspace import Workspace
 
 
 class RasterService:
+    _PROJECT_ROOT_TTL_S = 5.0
+
     def __init__(self, workspace: Workspace | None = None, cache: RasterCache | None = None):
         self.workspace = workspace or Workspace()
         self.cache = cache or RasterCache()
+        self._hash_lock = threading.Lock()
+        self._project_hashes: OrderedDict[tuple[str, str, int, int, int, int], str] = OrderedDict()
+        self._project_roots: OrderedDict[str, tuple[float, Path]] = OrderedDict()
 
     def close(self):
         self.cache.close()
@@ -61,7 +70,7 @@ class RasterService:
     @staticmethod
     def _is_raster(kind, metadata):
         if kind == "data":
-            valid = Path(metadata["filename"]).suffix.lower() in {".tif", ".tiff"}
+            valid = Path(metadata["filename"]).suffix.lower() in RASTER_SUFFIXES
         else:
             valid = metadata["kind"] == "raster"
         if not valid:
@@ -134,28 +143,42 @@ class RasterService:
             return {"mode": mode, "bands": values}
         raise MediaError("栅格渲染模式无效", code="invalid_raster_render", status=400)
 
-    def tile(self, uid, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None):
-        if type(z) is not int or type(x) is not int or type(y) is not int or not 0 <= z <= 22 or not 0 <= x < 2 ** z or not 0 <= y < 2 ** z:
+    @staticmethod
+    def _validate_tile_coords(z: int, x: int, y: int) -> None:
+        if type(z) is not int or type(x) is not int or type(y) is not int or not 0 <= z <= MAX_MAP_ZOOM or not 0 <= x < 2 ** z or not 0 <= y < 2 ** z:
             raise MediaError("瓦片坐标超出XYZ范围", code="invalid_raster_tile", status=400)
+
+    @staticmethod
+    def _decode_tile_png(result: dict) -> bytes:
+        try:
+            image = base64.b64decode(result["png"], validate=True)
+        except (KeyError, ValueError) as exc:
+            raise MediaError("栅格瓦片响应无效", code="invalid_raster", status=422) from exc
+        if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > MAX_TILE_PNG_BYTES:
+            raise MediaError("栅格瓦片响应类型或大小无效", code="invalid_raster", status=422)
+        return image
+
+    def tile(self, uid, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None, datum="wgs84"):
+        self._validate_tile_coords(z, x, y)
+        if datum not in {"wgs84", "gcj02"}:
+            raise MediaError("瓦片坐标系基准无效", code="invalid_raster_render", status=400)
         rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display)
         metadata = self._metadata(uid, kind, asset_id, parent_id)
         self._version(metadata, sha256)
         self._is_raster(kind, metadata)
         self._require_rasterio()
         identity = self._identity(uid, kind, asset_id, parent_id, metadata)
-        tile_key = hashlib.sha256(json.dumps([identity, z, x, y, rendering], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        tile_key = hashlib.sha256(json.dumps([identity, z, x, y, rendering, datum], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
         cached = self.cache.tile(tile_key)
         if cached is not None:
             return cached
+        payload = {"mode": "tile", "z": z, "x": x, "y": y, "rendering": rendering}
+        if datum != "wgs84":
+            payload["datum"] = datum
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
                                opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256)) as path:
-            result = run_raster_worker(path, {"mode": "tile", "z": z, "x": x, "y": y, "rendering": rendering})
-        try:
-            image = base64.b64decode(result["png"], validate=True)
-        except (KeyError, ValueError) as exc:
-            raise MediaError("栅格瓦片响应无效", code="invalid_raster", status=422) from exc
-        if not image.startswith(b"\x89PNG\r\n\x1a\n") or len(image) > 512 * 1024:
-            raise MediaError("栅格瓦片响应类型或大小无效", code="invalid_raster", status=422)
+            result = run_raster_worker(path, payload)
+        image = self._decode_tile_png(result)
         self.cache.save_tile(tile_key, image)
         return image
 
@@ -171,6 +194,101 @@ class RasterService:
         try:
             return RasterPointInfo.model_validate({
                 **result, "asset_id": asset_id, "filename": metadata["filename"], "sha256": sha256,
+                "longitude": longitude, "latitude": latitude,
+            }).model_dump(mode="json")
+        except ValidationError as exc:
+            raise MediaError("栅格像元响应超出支持范围", code="invalid_raster", status=422) from exc
+
+    def _project_root(self, project_id: str) -> Path:
+        from .project_files import ProjectFiles
+        now = time.monotonic()
+        with self._hash_lock:
+            cached = self._project_roots.get(project_id)
+            if cached is not None:
+                ts, cached_root = cached
+                if now - ts <= self._PROJECT_ROOT_TTL_S and cached_root.is_dir():
+                    self._project_roots.move_to_end(project_id)
+                    return cached_root
+                self._project_roots.pop(project_id, None)
+        _, root = ProjectFiles._project_root(project_id)
+        with self._hash_lock:
+            self._project_roots[project_id] = (time.monotonic(), root)
+            if len(self._project_roots) > 64:
+                self._project_roots.popitem(last=False)
+        return root
+
+    def _project_stat_and_fingerprint(self, project_id: str, rel_path: str):
+        from .project_files import ProjectFiles
+        root = self._project_root(project_id)
+        meta = ProjectFiles.stat_raw_in_root(root, rel_path)
+        self._is_raster("data", meta)
+        fp = (
+            project_id,
+            meta["path"],
+            meta["st_dev"],
+            meta["st_ino"],
+            meta["size_bytes"],
+            meta["st_mtime_ns"],
+        )
+        return meta, fp
+
+    def _resolve_project_sha(self, project_id: str, meta: dict, fp: tuple[str, str, int, int, int, int]) -> str:
+        from .project_files import ProjectFiles
+        with self._hash_lock:
+            cached = self._project_hashes.get(fp)
+            if cached is not None:
+                self._project_hashes.move_to_end(fp)
+                return cached
+        sha256 = ProjectFiles.raster_version_digest(project_id, meta)
+        with self._hash_lock:
+            self._project_hashes[fp] = sha256
+            if len(self._project_hashes) > 256:
+                self._project_hashes.popitem(last=False)
+        return sha256
+
+    def project_info(self, project_id: str, rel_path: str) -> dict:
+        self._require_rasterio()
+        meta, fp = self._project_stat_and_fingerprint(project_id, rel_path)
+        sha256 = self._resolve_project_sha(project_id, meta, fp)
+        # Read validated local project GeoTIFFs in-place (zero-copy) so multi-GB rasters open immediately.
+        result = run_raster_worker(meta["target"], {"mode": "info"})
+        try:
+            return RasterInfo.model_validate({
+                **result, "asset_id": project_id, "filename": meta["filename"], "sha256": sha256,
+            }).model_dump(mode="json")
+        except ValidationError as exc:
+            raise MediaError("GeoTIFF元数据超出支持范围", code="invalid_raster", status=422) from exc
+
+    def project_tile(self, project_id: str, rel_path: str, z: int, x: int, y: int, *,
+                     mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None, datum="wgs84") -> bytes:
+        self._validate_tile_coords(z, x, y)
+        if datum not in {"wgs84", "gcj02"}:
+            raise MediaError("瓦片坐标系基准无效", code="invalid_raster_render", status=400)
+        rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display)
+        self._require_rasterio()
+        meta, fp = self._project_stat_and_fingerprint(project_id, rel_path)
+        stat_tile_key = hashlib.sha256(
+            json.dumps(["project_stat", list(fp), z, x, y, rendering, datum], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+        cached = self.cache.tile(stat_tile_key)
+        if cached is not None:
+            return cached
+        payload = {"mode": "tile", "z": z, "x": x, "y": y, "rendering": rendering}
+        if datum != "wgs84":
+            payload["datum"] = datum
+        result = run_raster_worker(meta["target"], payload)
+        image = self._decode_tile_png(result)
+        self.cache.save_tile(stat_tile_key, image)
+        return image
+
+    def project_point(self, project_id: str, rel_path: str, longitude: float, latitude: float) -> dict:
+        self._require_rasterio()
+        meta, fp = self._project_stat_and_fingerprint(project_id, rel_path)
+        sha256 = self._resolve_project_sha(project_id, meta, fp)
+        result = run_raster_worker(meta["target"], {"mode": "point", "longitude": longitude, "latitude": latitude})
+        try:
+            return RasterPointInfo.model_validate({
+                **result, "asset_id": project_id, "filename": meta["filename"], "sha256": sha256,
                 "longitude": longitude, "latitude": latitude,
             }).model_dump(mode="json")
         except ValidationError as exc:

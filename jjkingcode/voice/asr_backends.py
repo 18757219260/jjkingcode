@@ -14,6 +14,7 @@ from jjkingcode.common.media import MediaError
 
 from . import qwen_asr, stt, ws_adapters, xasr
 from .keyterms import resolve_speech_keyterms
+from .streaming_asr import MAX_TEXT_CHARS
 
 SPEECH_SETTING = "speech_backend"
 RECORDING_SETTING = "speech_recording_backend"
@@ -37,9 +38,9 @@ class SpeechBackend:
     label: str
     cloud: bool
     probe: Callable[[dict], dict]
+    recording_probe: Callable[[dict], dict] | None = None
     transcribe: Callable[[str, bytes, dict], dict] | None = None
     live_factory: Callable | None = None
-    key: Callable[[dict], str] | None = None
     supports_live: bool = True
     supports_file: bool = False
     supports_partial: bool = False
@@ -115,31 +116,32 @@ class SpeechBackend:
                 host = urlsplit(ws_adapters.build_dashscope_url(creds.get("workspace_id", ""))).hostname
             except ValueError:
                 return "DashScope Workspace ID 无效", ""
-            model = creds.get("model") or "qwen-audio-3.1-asr-flash-streaming"
+            model = creds.get("model") or ws_adapters.DEFAULT_DASHSCOPE_MODEL
             endpoint = f"{host} · {model}"
             vid = creds.get("vocabulary_id", "").strip()
             if vid:
                 endpoint += f" · vid:{vid}"
         elif self.id == "volcengine":
-            res = creds.get("resource_id") or "volc.bigasr.sauc.duration"
-            endpoint = f"openspeech.bytedance.com/api/v3/sauc/bigmodel_async · {res}"
+            res = creds.get("resource_id") or ws_adapters.DEFAULT_VOLCENGINE_RESOURCE_ID
+            endpoint = f"{ws_adapters.VOLCENGINE_WS_URL.removeprefix('wss://')} · {res}"
         elif self.id == "iflytek_rtasr":
-            endpoint = "rtasr.xfyun.cn/v1/ws"
+            endpoint = ws_adapters.IFLYTEK_RTASR_WS_URL.removeprefix("wss://")
         elif self.id == "iflytek_llm":
-            endpoint = "office-api-ast-dx.iflyaisol.com/ast/communicate/v1"
+            endpoint = ws_adapters.IFLYTEK_LLM_WS_URL.removeprefix("wss://")
         elif self.id == "baidu_llm":
-            endpoint = "aip.baidubce.com/ws/2.0/speech/publiccloudspeech/v1/asr · qianfan-asr-v1"
+            endpoint = f"{ws_adapters.BAIDU_WS_URL.removeprefix('wss://')} · {ws_adapters.DEFAULT_BAIDU_MODEL}"
         elif self.id == "deepgram":
-            model = creds.get("model") or "nova-3"
-            lang = creds.get("language") or "multi"
-            endpoint = f"api.deepgram.com/v1/listen · {model} · {lang}"
+            model = creds.get("model") or ws_adapters.DEFAULT_DEEPGRAM_MODEL
+            lang = creds.get("language") or ws_adapters.DEFAULT_DEEPGRAM_LANGUAGE
+            endpoint = f"{ws_adapters.DEEPGRAM_HOST}/v1/listen · {model} · {lang}"
         elif self.id == "openai_asr":
-            lm = creds.get("live_model") or "gpt-live-transcribe"
-            fm = creds.get("file_model") or "gpt-transcribe"
-            endpoint = f"api.openai.com/v1/realtime · {lm} / {fm}"
+            lm = creds.get("live_model") or ws_adapters.DEFAULT_OPENAI_LIVE_MODEL
+            fm = creds.get("file_model") or ws_adapters.DEFAULT_OPENAI_FILE_MODEL
+            base = ws_adapters.OPENAI_REALTIME_URL.split("?", 1)[0].removeprefix("wss://")
+            endpoint = f"{base} · {lm} / {fm}"
         elif self.id == "gemini_live":
-            model = creds.get("model") or "models/gemini-3.5-transcribe-live"
-            endpoint = f"generativelanguage.googleapis.com · {model}"
+            model = creds.get("model") or ws_adapters.DEFAULT_GEMINI_LIVE_MODEL
+            endpoint = f"{ws_adapters.GEMINI_LIVE_HOST} · {model}"
         else:
             endpoint = self.id
         # Hash structured routing fields, not the display string alone. Never
@@ -148,8 +150,9 @@ class SpeechBackend:
         payload = json.dumps([self.id, endpoint, routing], sort_keys=True, ensure_ascii=True)
         return endpoint, f"{self.id}|{hashlib.sha256(payload.encode('ascii')).hexdigest()}"
 
-    def public(self, config: dict) -> dict:
-        status = self.probe(config)
+    def public(self, config: dict, *, mode: str = "live") -> dict:
+        status = (self.recording_probe(config) if mode == "recording" and self.recording_probe is not None
+                  else self.probe(config))
         creds, reused = self.resolve_credentials(config)
         reuse_enabled = self._reuse_allowed(config)
         endpoint_display, fingerprint = self.target_info(config)
@@ -208,7 +211,7 @@ def _local_transcribe(filename: str, data: bytes, _config: dict) -> dict:
     text = "\n".join(segment["raw"] for segment in segments)
     if not text:
         raise MediaError("录音没有可转写的文字。", code="empty_recognition", status=400)
-    if len(text) > qwen_asr.MAX_TEXT_CHARS:
+    if len(text) > MAX_TEXT_CHARS:
         raise MediaError("转写文字超过上限，请拆分录音。", code="recognition_too_large", status=413)
     return {"text": text, "segments": segments, "processor": "local_asr",
             "model": "xasr", "complete": True, "status": "transcribed_unreviewed"}
@@ -226,7 +229,15 @@ def _dashscope_probe(config: dict) -> dict:
     r = qwen_asr.readiness(config)
     creds, _ = BACKENDS["dashscope"].resolve_credentials(config)
     configured = bool(r.get("configured") or creds.get("api_key"))
-    sdk = bool(r.get("sdk") or _has_websockets())
+    sdk = _has_websockets()
+    return {"configured": configured, "sdk": sdk, "available": configured and sdk}
+
+
+def _dashscope_file_probe(config: dict) -> dict:
+    r = qwen_asr.readiness(config)
+    creds, _ = BACKENDS["dashscope"].resolve_credentials(config)
+    configured = bool(r.get("configured") or creds.get("api_key"))
+    sdk = bool(r.get("sdk"))
     return {"configured": configured, "sdk": sdk, "available": configured and sdk}
 
 
@@ -235,6 +246,10 @@ def _dashscope_file(filename: str, data: bytes, config: dict) -> dict:
     scoped = dict(config or {})
     if creds.get("api_key"):
         scoped["dashscope_api_key"] = creds["api_key"]
+    if creds.get("model"):
+        scoped["dashscope_model"] = creds["model"]
+    if creds.get("vocabulary_id"):
+        scoped["dashscope_vocabulary_id"] = creds["vocabulary_id"]
     return qwen_asr.transcribe(filename, data, scoped)
 
 
@@ -279,9 +294,9 @@ BACKENDS: dict[str, SpeechBackend] = {
         label="阿里云 DashScope",
         cloud=True,
         probe=_dashscope_probe,
+        recording_probe=_dashscope_file_probe,
         transcribe=_dashscope_file,
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("dashscope"),
-        key=lambda cfg: BACKENDS["dashscope"].resolve_credentials(cfg)[0].get("api_key", ""),
         supports_live=True,
         supports_file=True,
         supports_partial=True,
@@ -291,7 +306,7 @@ BACKENDS: dict[str, SpeechBackend] = {
         credential_fields=(
             CredentialField("api_key", "DashScope API Key", secret=True, required=True, placeholder="sk-..."),
             CredentialField("workspace_id", "Workspace ID（可选）", secret=False, required=False, placeholder="新百炼端点可选"),
-            CredentialField("model", "实时模型 ID", secret=False, required=False, default="qwen-audio-3.1-asr-flash-streaming"),
+            CredentialField("model", "实时模型 ID", secret=False, required=False, default=ws_adapters.DEFAULT_DASHSCOPE_MODEL),
             CredentialField("vocabulary_id", "预建热词表 ID（可选）", secret=False, required=False),
         ),
     ),
@@ -301,7 +316,6 @@ BACKENDS: dict[str, SpeechBackend] = {
         cloud=True,
         probe=lambda cfg: _ws_probe("volcengine", cfg),
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("volcengine"),
-        key=lambda cfg: BACKENDS["volcengine"].resolve_credentials(cfg)[0].get("access_key", ""),
         supports_live=True,
         supports_file=False,
         supports_partial=True,
@@ -310,7 +324,7 @@ BACKENDS: dict[str, SpeechBackend] = {
         credential_fields=(
             CredentialField("app_id", "App Key (X-Api-App-Key)", secret=False, required=True),
             CredentialField("access_key", "Access Key (X-Api-Access-Key)", secret=True, required=True),
-            CredentialField("resource_id", "Resource ID", secret=False, required=False, default="volc.bigasr.sauc.duration"),
+            CredentialField("resource_id", "Resource ID", secret=False, required=False, default=ws_adapters.DEFAULT_VOLCENGINE_RESOURCE_ID),
         ),
     ),
     "iflytek_rtasr": SpeechBackend(
@@ -319,7 +333,6 @@ BACKENDS: dict[str, SpeechBackend] = {
         cloud=True,
         probe=lambda cfg: _ws_probe("iflytek_rtasr", cfg),
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("iflytek_rtasr"),
-        key=lambda cfg: BACKENDS["iflytek_rtasr"].resolve_credentials(cfg)[0].get("api_key", ""),
         supports_live=True,
         supports_file=False,
         supports_partial=True,
@@ -336,7 +349,6 @@ BACKENDS: dict[str, SpeechBackend] = {
         cloud=True,
         probe=lambda cfg: _ws_probe("iflytek_llm", cfg),
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("iflytek_llm"),
-        key=lambda cfg: BACKENDS["iflytek_llm"].resolve_credentials(cfg)[0].get("access_key_secret", ""),
         supports_live=True,
         supports_file=False,
         supports_partial=True,
@@ -355,10 +367,6 @@ BACKENDS: dict[str, SpeechBackend] = {
         probe=_baidu_probe,
         transcribe=_baidu_file,
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("baidu_llm"),
-        key=lambda cfg: (
-            BACKENDS["baidu_llm"].resolve_credentials(cfg)[0].get("api_key")
-            or BACKENDS["baidu_llm"].resolve_credentials(cfg)[0].get("client_secret", "")
-        ),
         supports_live=True,
         supports_file=True,
         supports_partial=True,
@@ -377,7 +385,6 @@ BACKENDS: dict[str, SpeechBackend] = {
         probe=lambda cfg: _ws_probe("deepgram", cfg),
         transcribe=_deepgram_file,
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("deepgram"),
-        key=lambda cfg: BACKENDS["deepgram"].resolve_credentials(cfg)[0].get("api_key", ""),
         supports_live=True,
         supports_file=True,
         supports_partial=True,
@@ -385,8 +392,8 @@ BACKENDS: dict[str, SpeechBackend] = {
         hotword_limit=100,
         credential_fields=(
             CredentialField("api_key", "Deepgram API Key", secret=True, required=True),
-            CredentialField("model", "模型", secret=False, required=False, default="nova-3"),
-            CredentialField("language", "语言", secret=False, required=False, default="multi"),
+            CredentialField("model", "模型", secret=False, required=False, default=ws_adapters.DEFAULT_DEEPGRAM_MODEL),
+            CredentialField("language", "语言", secret=False, required=False, default=ws_adapters.DEFAULT_DEEPGRAM_LANGUAGE),
         ),
     ),
     "openai_asr": SpeechBackend(
@@ -396,7 +403,6 @@ BACKENDS: dict[str, SpeechBackend] = {
         probe=lambda cfg: _ws_probe("openai_asr", cfg),
         transcribe=_openai_file,
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("openai_asr"),
-        key=lambda cfg: BACKENDS["openai_asr"].resolve_credentials(cfg)[0].get("api_key", ""),
         supports_live=True,
         supports_file=True,
         supports_partial=True,
@@ -405,8 +411,8 @@ BACKENDS: dict[str, SpeechBackend] = {
         reuse_llm_provider="openai",
         credential_fields=(
             CredentialField("api_key", "OpenAI API Key", secret=True, required=True),
-            CredentialField("live_model", "实时模型", secret=False, required=False, default="gpt-live-transcribe"),
-            CredentialField("file_model", "文件模型", secret=False, required=False, default="gpt-transcribe"),
+            CredentialField("live_model", "实时模型", secret=False, required=False, default=ws_adapters.DEFAULT_OPENAI_LIVE_MODEL),
+            CredentialField("file_model", "文件模型", secret=False, required=False, default=ws_adapters.DEFAULT_OPENAI_FILE_MODEL),
         ),
     ),
     "gemini_live": SpeechBackend(
@@ -415,7 +421,6 @@ BACKENDS: dict[str, SpeechBackend] = {
         cloud=True,
         probe=lambda cfg: _ws_probe("gemini_live", cfg),
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("gemini_live"),
-        key=lambda cfg: BACKENDS["gemini_live"].resolve_credentials(cfg)[0].get("api_key", ""),
         supports_live=True,
         supports_file=False,
         supports_partial=True,
@@ -424,7 +429,7 @@ BACKENDS: dict[str, SpeechBackend] = {
         reuse_llm_provider="gemini",
         credential_fields=(
             CredentialField("api_key", "Gemini API Key", secret=True, required=True),
-            CredentialField("model", "Live 模型", secret=False, required=False, default="models/gemini-3.5-transcribe-live"),
+            CredentialField("model", "Live 模型", secret=False, required=False, default=ws_adapters.DEFAULT_GEMINI_LIVE_MODEL),
         ),
     ),
 }
@@ -491,7 +496,8 @@ def validate_updates(updates: dict) -> None:
 
 def mode_view(config: dict, setting: str) -> dict:
     active = selected(config, setting)
+    mode = "recording" if setting == RECORDING_SETTING else "live"
     return {
         "selected": active.id if active else None,
-        "backends": [item.public(config) for item in choices(setting)],
+        "backends": [item.public(config, mode=mode) for item in choices(setting)],
     }

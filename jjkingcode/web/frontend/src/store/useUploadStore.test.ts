@@ -5,8 +5,10 @@ import { chunkHash, sendUploadChunk, uploadRequest } from '@/lib/uploads';
 import { uploadIntent, uploadLimits, uploadReply } from '@/test/uploadFixtures';
 import { useChatStore } from './useChatStore';
 import { emptySession } from './chatReducer';
+import { useMapStore } from './useMapStore';
 import { useMediaStore } from './useMediaStore';
 import { useUploadStore } from './useUploadStore';
+import * as api from '@/lib/api';
 
 vi.mock('@/lib/uploads', () => ({ uploadRequest: vi.fn(), chunkHash: vi.fn(), sendUploadChunk: vi.fn() }));
 const remote = new Map<string, UploadInfo>();
@@ -134,7 +136,7 @@ describe('bounded resumable upload queue', () => {
     const intent = uploadIntent({ chunk_hashes: hashes, received_bytes: 4, parts: [{ number: 0, size_bytes: 4, sha256: hashes[0] }] });
     remote.set(intent.id, intent); await useUploadStore.getState().load('s');
     useUploadStore.getState().reselect(current().id, file('fixture.wav', '1234DIFF9'));
-    await vi.waitFor(() => expect(current().error).toContain('指纹'));
+    await vi.waitFor(() => expect(current().error).toContain('原文件不一致'));
     expect(sendUploadChunk).not.toHaveBeenCalled();
     expect(useMediaStore.getState().sessions.s).toBeUndefined();
     useUploadStore.getState().reselect(current().id, original); await settled();
@@ -186,7 +188,63 @@ describe('bounded resumable upload queue', () => {
   it('rejects an overfull batch without silently discarding selected files', () => {
     useUploadStore.getState().enqueue(Array.from({ length: 11 }, () => file()), 's');
     expect(useUploadStore.getState().items).toEqual([]);
-    expect(useUploadStore.getState().error).toContain('10项');
+    expect(useUploadStore.getState().error).toContain('10 项');
     expect(uploadRequest).not.toHaveBeenCalled();
+  });
+
+  it('groups multi-selected SHP companion files into one map import request', async () => {
+    useMapStore.getState().ensure('s');
+    const apiSpy = vi.spyOn(api, 'apiRequest').mockResolvedValue({
+      format: 'shapefile',
+      source_crs: 'EPSG:32650',
+      target_crs: 'EPSG:4326',
+      crs_source: 'file_or_format',
+      transformed: true,
+      topology_checked: true,
+      feature_count: 1,
+      vertex_count: 1,
+      warnings: [],
+      source_refs: [{ kind: 'data', id: 'a'.repeat(32), sha256: 'b'.repeat(64) }],
+      data: {
+        type: 'FeatureCollection',
+        features: [{ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [120.14, 32.25] } }],
+      },
+    });
+    useUploadStore.getState().enqueue([
+      file('taixing.shp', '1234'),
+      file('taixing.shx', '1234'),
+      file('taixing.dbf', '1234'),
+      file('taixing.prj', '1234'),
+    ], 's', 'data', 'map');
+
+    await vi.waitFor(() => {
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/map-imports/s',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+    expect(apiSpy).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(String(apiSpy.mock.calls[0][1]?.body));
+    expect(body.sources).toHaveLength(4);
+    await vi.waitFor(() => {
+      expect(useMapStore.getState().sessions.s.layers).toHaveLength(1);
+      expect(useMapStore.getState().sessions.s.layers[0].label).toBe('taixing.shp');
+    });
+    apiSpy.mockRestore();
+  });
+
+  it('surfaces clear error messages in map store for incomplete SHP or invalid JSON', async () => {
+    useMapStore.getState().ensure('s');
+    useUploadStore.getState().enqueue([file('taixing.shp', '1234')], 's', 'data', 'map');
+    expect(useMapStore.getState().sessions.s.error).toContain('缺少配套文件');
+    await settled();
+
+    const apiSpy = vi.spyOn(api, 'apiRequest').mockRejectedValue(new Error('不支持或无效的几何类型'));
+    useUploadStore.getState().enqueue([file('metadata.json', '{"foo":1}')], 's', 'data', 'map');
+    await vi.waitFor(() => {
+      expect(useMapStore.getState().sessions.s.error).toContain('metadata.json');
+      expect(useMapStore.getState().sessions.s.error).toContain('GeoJSON');
+    });
+    apiSpy.mockRestore();
   });
 });

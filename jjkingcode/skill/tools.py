@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from jjkingcode.tools.registry import ToolDef, register_tool
-from .loader import find_skill, load_skills, build_skill_prompt
+from .loader import load_skills, build_skill_prompt
 from .executor import skill_config, final_answer as _final_answer
 
 
@@ -171,16 +171,18 @@ def _skill_tool(params: dict, config: dict) -> str:
             f"{_USAGE_EXAMPLE}"
         )
 
-    # Look up by name first, then by trigger
-    skill = None
-    for s in load_skills():
-        if s.name == skill_name:
-            skill = s
-            break
+    # Look up by name first, then by trigger on one snapshot
+    project_root = config.get("_worktree_cwd") or config.get("_project_root")
+    skills = load_skills(project_root=project_root)
+    skill = next((s for s in skills if s.name == skill_name), None)
+    if skill is None and skill_name:
+        first_word = skill_name.split()[0]
+        for s in skills:
+            if any(first_word == trig or trig.startswith(first_word + " ") for trig in s.triggers):
+                skill = s
+                break
     if skill is None:
-        skill = find_skill(skill_name)
-    if skill is None:
-        names = [s.name for s in load_skills()]
+        names = [s.name for s in skills]
         return f"Error: skill '{skill_name}' not found. Available: {', '.join(names)}"
 
     message = build_skill_prompt(skill, args)
@@ -213,10 +215,18 @@ def _skill_tool(params: dict, config: dict) -> str:
             if isinstance(event, _agent.QuotaPause):
                 raise QuotaExceeded(event.reason, key=event.key, scope=event.scope, unit=event.unit, limit=event.limit)
             if isinstance(event, _agent.RunFailure):
-                return ToolOutcome(event.reason, 'error', event.category)
+                partial = "".join(streamed).strip()
+                msg = f"{partial}\n\n[Failed: {event.reason}]" if partial else event.reason
+                return ToolOutcome(msg, 'error', event.category)
             if isinstance(event, TextChunk):
                 streamed.append(event.text)
-            elif nested_handler and isinstance(event, (_agent.PermissionRequest, _agent.ToolStart, _agent.ToolEnd)):
+            elif isinstance(event, _agent.PermissionRequest):
+                if nested_handler:
+                    nested_handler(event)
+                else:
+                    event.granted = False
+                    event.denial_reason = "No interactive approval channel available for nested skill execution"
+            elif nested_handler and isinstance(event, (_agent.ToolStart, _agent.ToolEnd)):
                 nested_handler(event)
     except QuotaExceeded:
         raise
@@ -237,7 +247,8 @@ def _skill_tool(params: dict, config: dict) -> str:
 
 
 def _skill_list_tool(params: dict, config: dict) -> str:
-    skills = load_skills()
+    project_root = (config or {}).get("_worktree_cwd") or (config or {}).get("_project_root")
+    skills = load_skills(project_root=project_root)
     if not skills:
         return "No skills available."
     lines = ["Available skills:\n"]

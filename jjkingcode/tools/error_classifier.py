@@ -75,16 +75,15 @@ _PATTERNS: list[tuple[ErrorCategory, re.Pattern]] = [
 
 _HINTS = {
     ErrorCategory.AUTH:
-        "Check your API key: /config or set the appropriate env var "
-        "(ANTHROPIC_API_KEY, OPENAI_API_KEY, etc.)",
+        "API 密钥鉴权失败：请检查设置中的 API 密钥是否正确、未过期且与当前服务商匹配。",
     ErrorCategory.BILLING:
-        "Insufficient API credits. Check your billing at your provider's dashboard.",
+        "账户余额或配额不足：请检查对应服务商控制台的余额与计费状态。",
     ErrorCategory.RATE_LIMIT:
         "Rate limited by the API. Will retry with backoff.",
     ErrorCategory.CONTEXT_OVERFLOW:
         "Context window exceeded. Compacting conversation and retrying.",
     ErrorCategory.MODEL_NOT_FOUND:
-        "Model not found. Check available models with /model",
+        "模型不可用或不存在：请检查模型 ID 是否正确，或切换其他可用模型。",
     ErrorCategory.OVERLOADED:
         "API server is overloaded. Will retry with backoff.",
     ErrorCategory.TIMEOUT:
@@ -97,6 +96,17 @@ _HINTS = {
     ErrorCategory.UNKNOWN:
         "An unexpected error occurred.",
 }
+
+
+def _sanitize_detail(raw: str, limit: int = 160) -> str:
+    text = " ".join((raw or "").split())
+    if not text:
+        return ""
+    text = re.sub(r"\bsk-[A-Za-z0-9_-]{6,}\b", "[hidden]", text)
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._-]{6,}", "Bearer [hidden]", text)
+    if len(text) > limit:
+        return text[:limit].rstrip() + "..."
+    return text
 
 
 def classify(exc: Exception) -> ClassifiedError:
@@ -182,7 +192,16 @@ def classify(exc: Exception) -> ClassifiedError:
 
     hint = _HINTS.get(cat, _HINTS[ErrorCategory.UNKNOWN])
     if isinstance(exc, ProviderConfigurationError):
-        hint = '供应商配置不完整或无效；请检查所选网关的 API Key、端点和完整模型 ID。'
+        hint = _sanitize_detail(str(exc), limit=240) or '供应商配置不完整或无效；请检查 API 密钥、端点和完整模型 ID。'
+    elif cat == ErrorCategory.AUTH:
+        detail = _sanitize_detail(provider_message or (err_str if status is None else ""))
+        status_label = f"（HTTP {status}）" if status is not None else ""
+        if detail and status_label:
+            hint = f"API 密钥鉴权失败{status_label}：上游服务拒绝了当前密钥，请检查密钥是否正确或与当前服务商匹配（{detail}）。"
+        elif status_label:
+            hint = f"API 密钥鉴权失败{status_label}：请检查设置中的 API 密钥是否正确、未过期且与当前服务商匹配。"
+        elif detail:
+            hint = f"API 密钥鉴权失败：{detail}"
     if cat == ErrorCategory.CONNECTION and ("ollama" in err_str.lower()
             or "localhost" in err_str.lower() or "11434" in err_str):
         hint = "Cannot connect to Ollama. Is it running? Start with: ollama serve"

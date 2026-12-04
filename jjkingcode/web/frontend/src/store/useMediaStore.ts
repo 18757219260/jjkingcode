@@ -77,7 +77,7 @@ function unselect(sid: string, aid: string) {
 function select(sid: string, aid: string) {
   patch(sid, (value) => Object.keys(value.selected).length < 5 || aid in value.selected
     ? { ...value, selected: { ...value.selected, [aid]: ++selectionRevision } }
-    : { ...value, error: '每条消息最多引用5个附件。' });
+    : { ...value, error: '每条消息最多引用 5 个附件。' });
 }
 function cancelRecording() {
   const active = recording;
@@ -96,7 +96,7 @@ function mimeFor(file: File): string {
     pdf: 'application/pdf', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webm: 'audio/webm', ogg: 'audio/ogg',
     wav: 'audio/wav', mp3: 'audio/mpeg', m4a: 'audio/mp4', mp4: 'video/mp4' };
-  if (!known[suffix]) throw new Error('不支持此附件类型。');
+  if (!known[suffix]) throw new Error('不支持该附件格式。');
   return file.type.split(';')[0] || known[suffix];
 }
 
@@ -130,7 +130,7 @@ export const useMediaStore = create<State>((set, get) => ({
   },
   async upload(file, sid) {
     const identity = useChatStore.getState().identityVersion;
-    if (!file.size || file.size > 8 * 1024 * 1024) throw new Error('单个附件须为非空且不超过8 MiB。');
+    if (!file.size || file.size > 8 * 1024 * 1024) throw new Error('附件不能为空且不能超过 8 MB。');
     const contentType = mimeFor(file);
     const controller = new AbortController(); controllers.add(controller);
     patch(sid, (value) => ({ ...value, uploading: value.uploading + 1, error: null }));
@@ -161,7 +161,7 @@ export const useMediaStore = create<State>((set, get) => ({
     const info = value.attachments.find((item) => item.id === aid);
     const editor = value.editors[aid];
     if (!info || !referenceReady(info) || (editor && (editor.processing || editor.saving || editor.draft !== editor.saved))) {
-      patch(sid, (state) => ({ ...state, error: '请先提取或校对并保存文字，再引用已保存版本。' }));
+      patch(sid, (state) => ({ ...state, error: '请先提取或编辑保存文字后再引用。' }));
       return;
     }
     select(sid, aid);
@@ -189,7 +189,7 @@ export const useMediaStore = create<State>((set, get) => ({
       const editor = media(sid).editors[aid];
       if (editor.draft === editor.saved && referenceReady(result.attachment)) select(sid, aid);
     } catch (cause) {
-      if (identity === useChatStore.getState().identityVersion) patch(sid, (value) => ({ ...value, error: cause instanceof Error ? cause.message : '校对保存失败。' }));
+      if (identity === useChatStore.getState().identityVersion) patch(sid, (value) => ({ ...value, error: cause instanceof Error ? cause.message : '保存失败。' }));
     } finally {
       if (identity === useChatStore.getState().identityVersion) edit(sid, aid, (value) => ({ ...value, saving: false }));
     }
@@ -218,7 +218,7 @@ export const useMediaStore = create<State>((set, get) => ({
           : { replacement: recognizedText }),
       }));
     } catch (cause) {
-      if (identity === useChatStore.getState().identityVersion) patch(sid, (value) => ({ ...value, error: cause instanceof Error ? cause.message : '处理失败，原附件已保留。' }));
+      if (identity === useChatStore.getState().identityVersion) patch(sid, (value) => ({ ...value, error: cause instanceof Error ? cause.message : '处理失败，原文件已保留。' }));
     } finally {
       if (identity === useChatStore.getState().identityVersion) edit(sid, aid, (value) => ({ ...value, processing: false }));
     }
@@ -241,7 +241,7 @@ export const useMediaStore = create<State>((set, get) => ({
   },
   async startRecording(sid) {
     if (recording) return;
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') throw new Error('浏览器不支持安全录音，请上传音频文件。');
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') throw new Error('当前浏览器不支持录音，请上传音频文件。');
     const identity = useChatStore.getState().identityVersion;
     const navigation = useChatStore.getState().navigationVersion;
     const release = claimMicrophone();
@@ -264,7 +264,7 @@ export const useMediaStore = create<State>((set, get) => ({
       active.bytes += event.data.size;
       if (active.bytes > 7 * 1024 * 1024) {
         active.cancelled = true;
-        patch(sid, (value) => ({ ...value, error: '录音超过7 MiB，未上传；请分段录制。' }));
+        patch(sid, (value) => ({ ...value, error: '录音超过 7 MB，未上传，请分段录制。' }));
         if (recorder.state !== 'inactive') recorder.stop();
       } else active.chunks.push(event.data);
     };
@@ -282,7 +282,7 @@ export const useMediaStore = create<State>((set, get) => ({
         void import('./useUploadStore').then(({ useUploadStore }) => {
           if (identity === useChatStore.getState().identityVersion) useUploadStore.getState().enqueue([file], sid, 'media');
         }).catch(() => {
-          if (identity === useChatStore.getState().identityVersion) patch(sid, (value) => ({ ...value, error: '录音未能加入上传队列，请重新录制或上传音频文件。' }));
+          if (identity === useChatStore.getState().identityVersion) patch(sid, (value) => ({ ...value, error: '录音无法加入上传列表，请重试。' }));
         });
       }
     };

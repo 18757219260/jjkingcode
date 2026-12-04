@@ -8,6 +8,7 @@ import { emptySession } from '@/store/chatReducer';
 import { useReferenceStore } from '@/store/useReferenceStore';
 import { useMediaStore } from '@/store/useMediaStore';
 import { useVoiceInputStore } from '@/store/useVoiceInputStore';
+import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 
 const reference: FileReference = { kind: 'data', id: 'file-1', sha256: 'a'.repeat(64) };
 const originalSend = useChatStore.getState().sendPrompt;
@@ -15,6 +16,7 @@ beforeEach(() => {
   useChatStore.getState().bindUser(null); useChatStore.getState().bindUser(1);
   useChatStore.setState({ activeSessionId: 's', sessions: { s: emptySession() } });
   useReferenceStore.getState().reset(); useMediaStore.getState().reset(); useVoiceInputStore.getState().reset();
+  useWorkbenchStore.getState().reset();
 });
 afterEach(() => { useChatStore.setState({ sendPrompt: originalSend }); useChatStore.getState().bindUser(null); });
 
@@ -32,8 +34,8 @@ describe('explicit file reference composer', () => {
     useReferenceStore.getState().add('s', reference, '<img src=x onerror=bad>.csv', 50);
     render(<FileReferences sid="s" />);
     expect(screen.getByText('<img src=x onerror=bad>.csv')).toBeTruthy();
-    expect(document.querySelector('[aria-label="本轮资料文件引用"] img')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '取消引用文件：<img src=x onerror=bad>.csv' }));
+    expect(document.querySelector('[aria-label="已引用文件"] img')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '取消引用：<img src=x onerror=bad>.csv' }));
     expect(useReferenceStore.getState().sessions.s).toEqual({});
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -45,5 +47,14 @@ describe('explicit file reference composer', () => {
     await screen.findByText('版本已变化，请核对');
     expect(useChatStore.getState().sessions.s.draft).toBe('原始任务');
     expect(Object.values(useReferenceStore.getState().sessions.s)).toHaveLength(1);
+  });
+  it('opens the unified file workbench directly when clicking 选择已有文件', () => {
+    render(<ChatInputArea />);
+    fireEvent.click(screen.getByRole('button', { name: '选择已有文件' }));
+    const wb = useWorkbenchStore.getState();
+    expect(wb.isOpen).toBe(true);
+    expect(wb.activeTab).toBe('files');
+    expect(wb.filesSection).toBe('input');
+    expect(wb.filesBrowserOpen).toBe(false);
   });
 });

@@ -38,6 +38,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -251,7 +252,20 @@ _handles: dict[str, RunnerHandle] = {}
 _handles_lock = threading.Lock()
 
 
+_RUNNER_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _is_valid_runner_name(name: object) -> bool:
+    return (
+        isinstance(name, str)
+        and name not in {".", ".."}
+        and bool(_RUNNER_NAME_RE.fullmatch(name))
+    )
+
+
 def get(name: str) -> Optional[RunnerHandle]:
+    if not _is_valid_runner_name(name):
+        return None
     with _handles_lock:
         h = _handles.get(name)
         if h and not h.is_alive() and h.status not in {"crashed", "stopped"}:
@@ -337,8 +351,11 @@ def start(
             Not exposed over RPC.
 
     Raises:
+        ValueError if runner name is invalid.
         RuntimeError on handshake failure or if F-4 is disabled.
     """
+    if not _is_valid_runner_name(name):
+        raise ValueError(f"invalid runner name: {name!r}")
     if sys.platform.startswith("win"):
         raise RuntimeError("F-4 supervisor is POSIX-only in this skeleton")
 
@@ -465,7 +482,6 @@ def _reader_loop(handle: RunnerHandle) -> None:
     """Pump IPC messages from the runner. Auto-approves permission
     requests (matches today's default). On EOF, classify as graceful
     exit if proc.returncode == 0, else crash."""
-    log_path = _LOG_DIR / handle.name / "log.jsonl"
     bus = _get_event_bus()
 
     try:
@@ -503,7 +519,7 @@ def _reader_loop(handle: RunnerHandle) -> None:
                         pass
                     # Persist BEFORE the bus broadcast so any subscriber that
                     # immediately queries the DB sees the row.
-                    _persist_iteration_jsonl(log_path, msg)
+                    # Note: _PipeAgentRunner._persist_record already writes log.jsonl.
                     _db_insert_iteration(handle, msg)
                     if bus is not None:
                         try:
@@ -842,6 +858,8 @@ def stop(name: str, *, timeout_s: float = 5.0) -> bool:
     A respawn that was scheduled because the runner crashed earlier must
     not fire after the user explicitly asked for shutdown.
     """
+    if not _is_valid_runner_name(name):
+        return False
     handle = get(name)
     if handle is None:
         return False
@@ -936,6 +954,8 @@ def resume(name: str, budget_overrides: Optional[dict] = None) -> bool:
     A runner that wasn't paused will silently absorb the frame on the
     control-loop side — so spurious resumes are safe.
     """
+    if not _is_valid_runner_name(name):
+        return False
     handle = get(name)
     if handle is None:
         return False

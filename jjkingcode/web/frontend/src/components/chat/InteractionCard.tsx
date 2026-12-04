@@ -15,7 +15,25 @@ type Props = {
   onCheck: () => Promise<void>;
 };
 
-const labels = { submitted: '参数已提交', cancelled: '已取消填写', expired: '此交互已过期', superseded: '此交互已由新任务取代' };
+const labels = { submitted: '已提交', cancelled: '已取消', expired: '已过期', superseded: '已失效' };
+
+function formatSubmittedEntries(interaction: InteractionView): Array<{ label: string; display: string }> {
+  const values = interaction.values;
+  if (!values || typeof values !== 'object') return [];
+  const formatVal = (raw: unknown, options?: Array<{ label: string; value: string }>) => {
+    if (typeof raw === 'boolean') return raw ? '是' : '否';
+    if (Array.isArray(raw)) {
+      return raw.length ? raw.map((v) => options?.find((o) => o.value === v)?.label ?? String(v)).join('、') : '无';
+    }
+    return options?.find((o) => o.value === String(raw))?.label ?? String(raw);
+  };
+  if (interaction.form?.fields?.length) {
+    return interaction.form.fields
+      .filter((field) => Object.hasOwn(values, field.name))
+      .map((field) => ({ label: field.label, display: formatVal(values[field.name], field.options) }));
+  }
+  return Object.entries(values).map(([k, v]) => ({ label: k, display: formatVal(v) }));
+}
 
 function fieldValue(field: NonNullable<InteractionView['form']>['fields'][number], draft: InputDraft) {
   if (Object.hasOwn(draft, field.name)) return draft[field.name];
@@ -33,7 +51,7 @@ function typedValues(form: NonNullable<InteractionView['form']>, draft: InputDra
       const maximum = field.max_selected ?? field.options.length;
       if (!Array.isArray(raw) || raw.some((value) => typeof value !== 'string' || !field.options.some((option) => option.value === value))
           || new Set(raw).size !== raw.length || raw.length < minimum || raw.length > maximum) {
-        throw new Error(`${field.label}：请选择${minimum}至${maximum}个候选项。`);
+        throw new Error(`${field.label}：请选择 ${minimum}–${maximum} 项。`);
       }
       values[field.name] = [...raw];
       continue;
@@ -41,22 +59,22 @@ function typedValues(form: NonNullable<InteractionView['form']>, draft: InputDra
     if (field.type === 'checkbox') { values[field.name] = raw === true; continue; }
     const text = String(raw);
     if (!text && !field.required) continue;
-    if (field.required && !text.trim()) throw new Error(`${field.label}：请填写必填项。`);
+    if (field.required && !text.trim()) throw new Error(`${field.label}：不能为空。`);
     if (field.type === 'number') {
       const number = Number(text);
       if (!text.trim() || !Number.isFinite(number) || (field.integer && !Number.isInteger(number))
           || (field.minimum !== null && number < field.minimum) || (field.maximum !== null && number > field.maximum)) {
-        throw new Error(`${field.label}：请填写符合范围的${field.integer ? '整数' : '数值'}。`);
+        throw new Error(`${field.label}：请输入有效${field.integer ? '整数' : '数字'}。`);
       }
       values[field.name] = number;
     } else {
       if (field.type === 'date' && (!/^\d{4}-\d{2}-\d{2}$/.test(text) || !Number.isFinite(Date.parse(text))
-          || new Date(text).toISOString().slice(0, 10) !== text)) throw new Error(`${field.label}：日期无效。`);
+          || new Date(text).toISOString().slice(0, 10) !== text)) throw new Error(`${field.label}：日期格式不对。`);
       if ((field.type === 'radio' || field.type === 'select') && !field.allow_custom && !field.options.some((option) => option.value === text)) {
-        throw new Error(`${field.label}：请选择一个选项。`);
+        throw new Error(`${field.label}：请选择一项。`);
       }
       if ((field.min_length !== null && text.length < field.min_length) || (field.max_length !== null && text.length > field.max_length)) {
-        throw new Error(`${field.label}：文本长度不符合要求。`);
+        throw new Error(`${field.label}：字数超出范围。`);
       }
       values[field.name] = text;
     }
@@ -65,7 +83,7 @@ function typedValues(form: NonNullable<InteractionView['form']>, draft: InputDra
     const start = values[rule.start], end = values[rule.end];
     if (typeof start === 'string' && typeof end === 'string'
         && (start > end || (rule.max_days !== null && (Date.parse(end) - Date.parse(start)) / 86400000 > rule.max_days))) {
-      throw new Error('日期顺序或跨度不符合要求。');
+      throw new Error('开始与结束日期不合要求。');
     }
   }
   return values;
@@ -90,10 +108,21 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
   const disabled = busy || expired || reply?.delivery === 'submitting' || unknown;
   const draft = reply?.values ?? {};
   const form = interaction.form;
+  const submittedEntries = interaction.status === 'submitted' ? formatSubmittedEntries(interaction) : [];
   return <section className="space-y-3 rounded-lg border bg-card p-3" data-user-interaction={interaction.interaction_id}>
     <h3 className="text-sm font-semibold">{interaction.title}</h3>
     <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">{interaction.question}</p>
-    {interaction.status !== 'pending' ? <p role="status" className="text-sm">{labels[interaction.status]}</p> : expired ? <p role="status" className="text-sm">此交互已过期，请重新发起任务。</p> : form ? <form className="space-y-3" onSubmit={(event) => {
+    {interaction.status !== 'pending' ? <div className="space-y-2">
+      <p role="status" className="text-sm">{labels[interaction.status]}</p>
+      {submittedEntries.length > 0 && (
+        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 rounded-md border bg-muted/30 p-2.5 text-xs">
+          {submittedEntries.map((entry) => <div key={entry.label} className="contents">
+            <dt className="text-muted-foreground">{entry.label}</dt>
+            <dd className="break-words font-medium">{entry.display}</dd>
+          </div>)}
+        </dl>
+      )}
+    </div> : expired ? <p role="status" className="text-sm">表单已过期，请重新发起。</p> : form ? <form className="space-y-3" onSubmit={(event) => {
       event.preventDefault();
       if (!disabled) void work(async () => onRespond('submit', typedValues(form, draft)));
     }}>
@@ -139,14 +168,14 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
         })}
       </fieldset>
       <div className="flex flex-wrap gap-2">
-        <Button type="submit" disabled={disabled}>{reply?.delivery === 'submitting' ? '正在提交…' : form.submit_label ?? '提交参数并继续'}</Button>
-        <Button type="button" variant="outline" disabled={disabled} onClick={() => { void work(() => onRespond('cancel')); }}>取消填写</Button>
+        <Button type="submit" disabled={disabled}>{reply?.delivery === 'submitting' ? '提交中…' : form.submit_label ?? '提交'}</Button>
+        <Button type="button" variant="outline" disabled={disabled} onClick={() => { void work(() => onRespond('cancel')); }}>取消</Button>
       </div>
-      {unknown && <div className="space-y-2 text-sm"><p>接收状态未知，填写内容已保留；请先核实，不要使用新编号重复提交。</p><div className="flex flex-wrap gap-2">
-        <Button type="button" variant="outline" onClick={() => { void work(onCheck); }}>核实接收状态</Button>
-        <Button type="button" variant="outline" disabled={busy} onClick={() => { void work(() => onRespond(reply.attempt?.action ?? 'submit')); }}>核实并用原编号重试</Button>
+      {unknown && <div className="space-y-2 text-sm"><p>提交未确认，内容已保留，请重试。</p><div className="flex flex-wrap gap-2">
+        <Button type="button" variant="outline" onClick={() => { void work(onCheck); }}>检查状态</Button>
+        <Button type="button" variant="outline" disabled={busy} onClick={() => { void work(() => onRespond(reply.attempt?.action ?? 'submit')); }}>重试</Button>
       </div></div>}
-    </form> : <p className="text-sm">声明不可用，请核实交互状态。</p>}
+    </form> : <p className="text-sm">表单已失效，请刷新页面。</p>}
     <ErrorNotice message={error ?? (pending ? reply?.error ?? null : null)} />
   </section>;
 }

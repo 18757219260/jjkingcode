@@ -440,11 +440,26 @@ def _quote(name):
     return '"' + name.replace('"', '""') + '"'
 
 
-def _gpkg_geometry(blob, srs_id, remaining, budget=None):
-    if blob is None:
-        result = _sample_summary()
+def _shapely_observation(geometry, remaining, budget=None, *, empty_flag=None):
+    import shapely
+    result = _sample_summary()
+    if geometry is None:
         result["null_geometries"] = 1
         return result
+    result["observed_types"] = {geometry.geom_type: 1}
+    result["empty_geometries"] = int(geometry.is_empty)
+    if empty_flag is not None and bool(empty_flag) != bool(geometry.is_empty):
+        raise ValueError("GeoPackage empty flag conflicts with WKB")
+    if int(shapely.get_num_coordinates(geometry)) > remaining:
+        raise VectorError("sampled geometry exceeds vertex budget; lower vector.limit", "vector_budget_exceeded")
+    for point in shapely.get_coordinates(geometry):
+        _point(result, point.tolist(), remaining, dimensions="XYZ" if geometry.has_z else "XY (M not inspected)", budget=budget)
+    return result
+
+
+def _gpkg_geometry(blob, srs_id, remaining, budget=None):
+    if blob is None:
+        return _shapely_observation(None, remaining, budget)
     if not isinstance(blob, bytes) or len(blob) < 8 or blob[:2] != b"GP" or blob[2] != 0:
         raise ValueError("invalid GeoPackage geometry header")
     flags = blob[3]
@@ -461,16 +476,7 @@ def _gpkg_geometry(blob, srs_id, remaining, budget=None):
     geometry = shapely.from_wkb(blob[offset:])
     if geometry is None:
         raise ValueError("missing WKB geometry")
-    result = _sample_summary()
-    result["observed_types"] = {geometry.geom_type: 1}
-    result["empty_geometries"] = int(geometry.is_empty)
-    if bool(flags & 16) != bool(geometry.is_empty):
-        raise ValueError("GeoPackage empty flag conflicts with WKB")
-    if int(shapely.get_num_coordinates(geometry)) > remaining:
-        raise VectorError("GeoPackage sample exceeds vertex budget; lower vector.limit", "vector_budget_exceeded")
-    for point in shapely.get_coordinates(geometry):
-        _point(result, point.tolist(), remaining, dimensions="XYZ" if geometry.has_z else "XY (M not inspected)", budget=budget)
-    return result
+    return _shapely_observation(geometry, remaining, budget, empty_flag=bool(flags & 16))
 
 
 def _gpkg(path, opts, data, check):
@@ -599,8 +605,116 @@ def _gpkg(path, opts, data, check):
         data["warnings"].append("GeoPackage geometry parsing uses Shapely; topology and M ordinates are not validated. SQL samples are not random or spatially representative.")
 
 
+def _gdb(path, opts, data, check):
+    if "encoding" in opts:
+        raise VectorError("vector.encoding applies only to SHP DBF", "invalid_vector_options")
+    for index, entry in enumerate(path.iterdir()):
+        if index >= 4096:
+            raise VectorError("FileGDB directory exceeds internal file budget", "vector_budget_exceeded")
+        if entry.is_symlink():
+            raise VectorError("symlinks inside FileGDB directory are not permitted", "path_denied")
+        if check:
+            denied = check(entry)
+            if denied:
+                raise VectorError(str(denied), "path_denied")
+    import pyogrio
+    import pyogrio.raw
+    import shapely
+
+    raw_layers = pyogrio.list_layers(path)
+    layers = [
+        {"name": str(name), "type": "features" if geom is not None else "table",
+         **({"geometry_type": str(geom)} if geom is not None else {})}
+        for name, geom in raw_layers[:_LAYERS]
+    ]
+    data["layers"] = layers
+    if len(raw_layers) > _LAYERS:
+        data["warnings"].append(f"Layer listing truncated to {_LAYERS}; choose an exact vector.layer name.")
+
+    selected = opts.get("layer")
+    if selected is not None:
+        if not any(item["name"] == selected for item in layers):
+            raise VectorError(f"unknown or ambiguous layer {selected!r}", "invalid_vector_options")
+    else:
+        candidates = [item for item in layers if item["type"] == "features"]
+        if len(candidates) != 1 or len(raw_layers) > _LAYERS:
+            data["selection_required"] = bool(candidates) or len(raw_layers) > _LAYERS
+            data["warnings"].append("Select vector.layer explicitly; no first-layer default." if data["selection_required"] else "No feature layers found in FileGDB.")
+            return
+        selected = candidates[0]["name"]
+
+    info = pyogrio.read_info(path, layer=selected)
+    raw_bounds = info.get("total_bounds")
+    bbox = [float(v) for v in raw_bounds] if raw_bounds is not None else None
+    data.update(selected_layer=selected, bounds=_bounds(bbox, "FileGDB declared layer extent"))
+    data["crs"] = _crs(info.get("crs"), "OpenFileGDB layer metadata", data["warnings"])
+    data["declared_geometry"] = {
+        "type": info.get("geometry_type"),
+        "column": info.get("geometry_name") or "SHAPE",
+    }
+    raw_fields_val = info.get("fields")
+    raw_fields = list(raw_fields_val) if raw_fields_val is not None else []
+    ogr_types_val = info.get("ogr_types")
+    ogr_types = list(ogr_types_val) if ogr_types_val is not None else []
+    fields = [
+        {"name": str(name), "type": ogr_types[i] if i < len(ogr_types) else "unknown", "source": "OpenFileGDB schema"}
+        for i, name in enumerate(raw_fields)
+    ]
+    chosen = _select_fields(fields, opts, data)
+    feat_count = info.get("features")
+    if opts["view"] == "metadata":
+        data["total_features"] = {
+            "value": int(feat_count) if isinstance(feat_count, int) and feat_count >= 0 else None,
+            "exact": isinstance(feat_count, int) and feat_count >= 0,
+            "source": "OpenFileGDB layer metadata",
+        }
+        return
+
+    _, _, wkbs, col_arrays = pyogrio.raw.read(
+        path, layer=selected, columns=chosen or [], max_features=opts["limit"] + 1, read_geometry=True,
+    )
+    row_count = len(wkbs)
+    more = row_count > opts["limit"]
+    sample_n = min(row_count, opts["limit"])
+    vertex_budget = [_VERTICES]
+    sample_bytes = 0
+    for i in range(sample_n):
+        attrs = {}
+        for j, key in enumerate(chosen):
+            val = col_arrays[j][i] if j < len(col_arrays) else None
+            if hasattr(val, "item"):
+                val = val.item()
+            if isinstance(val, float) and math.isnan(val):
+                val = None
+            attrs[key] = _cell(val)
+        data["sample"].append({"sample_index": i, "attributes": attrs})
+        raw_wkb = wkbs[i]
+        if raw_wkb is not None and len(raw_wkb) > _FEATURE_BYTES:
+            raise VectorError("FileGDB geometry exceeds 1 MiB per-feature budget", "vector_budget_exceeded")
+        sample_bytes += len(raw_wkb) if raw_wkb is not None else 0
+        if sample_bytes > _JSON_BYTES:
+            raise VectorError("FileGDB sampled geometry exceeds 8 MiB cumulative budget; lower vector.limit", "vector_budget_exceeded")
+        try:
+            geom = shapely.from_wkb(bytes(raw_wkb)) if raw_wkb is not None else None
+            _merge(data["geometry_sample"], _shapely_observation(geom, vertex_budget[0], vertex_budget))
+        except (VectorError, ImportError):
+            raise
+        except Exception as exc:
+            summary = data["geometry_sample"]
+            summary["features_checked"] += 1
+            summary["invalid_geometries"] += 1
+            if summary["invalid_geometries"] <= 3:
+                data["warnings"].append(f"Sample feature {i}: {type(exc).__name__}: {str(exc)[:200]}; geometry excluded from sampled bounds.")
+    data["total_features"] = {
+        "value": int(feat_count) if isinstance(feat_count, int) and feat_count >= 0 else (sample_n if not more else None),
+        "exact": isinstance(feat_count, int) and feat_count >= 0 or not more,
+        "lower_bound": sample_n,
+        "source": "OpenFileGDB layer metadata / bounded row read",
+    }
+
+
 def _report(path, data, cap, error=None):
-    titles = {".shp": "Shapefile Vector", ".geojson": "GeoJSON Vector", ".gpkg": "GeoPackage Dataset"}
+    titles = {".shp": "Shapefile Vector", ".geojson": "GeoJSON Vector", ".gpkg": "GeoPackage Dataset", ".gdb": "FileGDB Dataset"}
     lines = [f"{titles.get(path.suffix.lower(), 'Vector')}: {path.name}",
              "Read-only inspection: source CRS/coordinates retained; no reprojection, geometry repair or area calculation."]
     if error:
@@ -644,12 +758,15 @@ def inspect_vector(path: Path | str, *, options: dict | None = None, limit: int 
             denied = check_path(p)
             if denied:
                 raise VectorError(str(denied), "path_denied")
-        if not p.is_file():
+        if p.suffix.lower() == ".gdb":
+            if not p.is_dir():
+                raise VectorError(f"not a FileGDB directory: {p}", "file_not_found")
+        elif not p.is_file():
             raise VectorError(f"not a regular file: {p}", "file_not_found")
-        readers = {".shp": _shapefile, ".geojson": _geojson, ".gpkg": _gpkg}
+        readers = {".shp": _shapefile, ".geojson": _geojson, ".gpkg": _gpkg, ".gdb": _gdb}
         reader = readers.get(p.suffix.lower())
         if reader is None:
-            raise VectorError("supported inspection formats are SHP, GeoPackage and GeoJSON; use a dedicated driver for other formats", "unsupported_vector_format")
+            raise VectorError("supported inspection formats are SHP, GeoPackage, FileGDB and GeoJSON; use a dedicated driver for other formats", "unsupported_vector_format")
         reader(p, opts, data, check_path)
         return VectorInspection(_report(p, data, cap), data)
     except VectorError as exc:

@@ -8,16 +8,15 @@ import base64
 import codecs
 import csv
 import difflib
+import hashlib
 import io
-import json
 import os
-import time
-import uuid
+import stat
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from jjkingcode.core import runtime
+import jjkingcode.tools.file_state as file_state
 from jjkingcode.tools.documents import extract_document  # noqa: F401
 from jjkingcode.tools.registry import ToolOutcome
 
@@ -39,7 +38,7 @@ _SUMMARIZE_MIN_CHUNK_TOKENS = 2000
 
 # First layer: formats handled directly by dedicated internal readers
 _RASTER_EXTS = frozenset({".tif", ".tiff", ".geotiff", ".dem"})
-_VECTOR_EXTS = frozenset({".shp", ".gpkg", ".geojson"})
+_VECTOR_EXTS = frozenset({".shp", ".gpkg", ".geojson", ".gdb"})
 _SPREADSHEET_EXTS = frozenset({".xlsx", ".xls", ".csv", ".tsv"})
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
 
@@ -67,12 +66,6 @@ _TEXT_CHARS = bytearray({7, 8, 9, 10, 12, 13, 27} | set(range(0x20, 0x100)) - {0
 
 
 # ── File System & Diff Helpers ────────────────────────────────────────────
-
-def _read_preserving_newlines(p: Path) -> str:
-    """Read a text file without newline translation."""
-    with p.open(encoding="utf-8", errors="replace", newline="") as f:
-        return f.read()
-
 
 def generate_unified_diff(old: str, new: str, filename: str, context_lines: int = 3) -> str:
     old_lines = old.splitlines(keepends=True)
@@ -104,7 +97,7 @@ def _actionable_binary_error(p: Path, /, **_) -> ToolOutcome:
     elif ext in (".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar"):
         hint = f"Use `Bash` with `unzip -l \"{p}\"` or `tar -tvf \"{p}\"` to list archive contents."
     elif ext in (".parquet", ".feather", ".npy", ".npz"):
-        hint = f"Use `Bash` to run a one-line Python script (pandas/pyarrow/numpy) to inspect schema and shapes."
+        hint = "Use `Bash` to run a one-line Python script (pandas/pyarrow/numpy) to inspect schema and shapes."
     elif ext in (".nc", ".hdf", ".h5"):
         hint = f"Use `Bash` with `ncdump -h \"{p}\"` or Python (`xarray`/`h5py`/`netCDF4`) to inspect dimensions and variables."
     elif ext in (".shx", ".dbf"):
@@ -131,15 +124,6 @@ def _is_binary_bytes(chunk: bytes) -> bool:
     decoded = codecs.getincrementaldecoder("utf-8")("replace").decode(chunk, final=False)
     bad_utf8 = decoded.count("\ufffd")
     return ((non_text + bad_utf8 * 2) / len(chunk)) > 0.30
-
-
-def _is_binary_file(path: Path, sample_size: int = 1024) -> bool:
-    """Detect binary data by checking the first sample_size bytes."""
-    try:
-        with Path(path).open("rb") as f:
-            return _is_binary_bytes(f.read(sample_size))
-    except Exception:
-        return False
 
 
 # ── Bounded Line-Numbered Text Slicer ─────────────────────────────────────
@@ -233,6 +217,7 @@ def _read_text_slice(
     scan_max_bytes: int = _DEFAULT_READ_SCAN_MAX_BYTES,
     max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS,
     force: bool = False,
+    _capture_file_version: bool = False,
     **_,
 ) -> str | ToolOutcome:
     """Execute 1KB probe and stream line-numbered text slice in a single file handle."""
@@ -252,8 +237,22 @@ def _read_text_slice(
         scan_budget_hit = False
         output_budget_hit = False
 
-        file_size = p.stat().st_size
-        with p.open("rb") as handle:
+        info = p.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return ToolOutcome('Error: Read requires a regular file.', 'error', 'unsupported_file_type')
+        file_size = info.st_size
+        observed = None
+        preview_hash = hashlib.sha256() if _capture_file_version else None
+        preview_start = preview_length = 0
+        flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0)
+        stream = os.fdopen(os.open(p, flags), 'rb') if _capture_file_version else p.open('rb')
+        with stream as handle:
+            if preview_hash is not None:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    return ToolOutcome('Error: Read requires a regular file.', 'error', 'unsupported_file_type')
+                stamp = file_state.FileStamp.from_stat(info)
+                file_size = stamp.size
             if not force and file_size > 0:
                 if _is_binary_bytes(handle.read(1024)):
                     return _actionable_binary_error(p)
@@ -292,6 +291,7 @@ def _read_text_slice(
                     break
 
                 source_remaining = byte_limit - source_bytes
+                raw_start = handle.tell() if preview_hash is not None else 0
                 raw, ended, eof, consumed, capture_hit, scan_hit = _read_logical_line(
                     handle, max(1, source_remaining), scan_limit - scanned_bytes,
                 )
@@ -299,8 +299,14 @@ def _read_text_slice(
                 if not raw and eof:
                     break
 
+                if preview_hash is not None and raw:
+                    if preview_length == 0:
+                        preview_start = raw_start
+                    preview_hash.update(raw)
+                    preview_length += len(raw)
                 text = raw.decode(
-                    "utf-8", errors="ignore" if capture_hit or scan_hit else "replace",
+                    "utf-8-sig" if raw_start == 0 and _capture_file_version else "utf-8",
+                    errors="ignore" if capture_hit or scan_hit else "replace",
                 )
                 formatted = prefix + text
                 formatted_len = len(formatted)
@@ -330,27 +336,39 @@ def _read_text_slice(
                         scan_budget_hit = True
                     break
 
+            if preview_hash is not None:
+                if file_state.FileStamp.from_stat(os.fstat(handle.fileno())) != stamp:
+                    return ToolOutcome('File changed while being read. Re-read it before editing.',
+                                       'error', 'file_version_conflict')
+                if rendered or file_size == 0:
+                    observed = file_state.ReadObservation(stamp, preview_start, preview_length, preview_hash.digest())
+
+        def finish(text):
+            if observed is None:
+                return text
+            return ToolOutcome(text, meta={'_file_observation': observed})
+
         if scan_budget_hit:
             marker = (
                 f"[... Read stopped after scanning {scan_limit:,} bytes; "
                 "use a smaller offset or a narrower file ...]\n"
             )
-            return _with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit)
+            return finish(_with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit))
         elif source_budget_hit:
             marker = (
                 f"[... Read stopped after {byte_limit:,} source bytes; use "
                 "offset and limit to request another line range ...]\n"
             )
-            return _with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit)
+            return finish(_with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit))
         elif output_budget_hit:
             marker = (
                 f"[... Read output capped at {output_limit:,} characters to "
                 "keep memory and model context bounded ...]\n"
             )
-            return _with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit)
+            return finish(_with_stop_marker(rendered, "\n" + marker if rendered else marker, output_limit))
         if not rendered:
-            return "(empty file)"
-        return "".join(rendered)
+            return finish("(empty file)")
+        return finish("".join(rendered))
     except Exception as e:
         return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
 
@@ -370,19 +388,24 @@ def inspect_geotiff(
     if result.error:
         return ToolOutcome(result.report, "error", result.error)
     if result.png is not None and config is not None:
+        from jjkingcode.tools.registry import _pending_images_lock
         try:
             b64 = base64.b64encode(result.png).decode("ascii")
             ctx = runtime.get_ctx(config)
-            ctx.pending_images.append(b64)
-            ctx.pending_image = b64
+            with _pending_images_lock:
+                ctx.pending_images.append(b64)
+                ctx.pending_image = b64
         except Exception as exc:
             return ToolOutcome(
                 f"{result.report}\nPreview attachment failed: {type(exc).__name__}: {exc}",
                 "error", "raster_attachment_error",
             )
-        return result.report + (
-            "\n[Multimodal Vision Context: Raster preview attached with the recipe above. "
-            "Do not infer physical meaning from display colors alone.]"
+        return ToolOutcome(
+            result.report + (
+                "\n[Multimodal Vision Context: Raster preview attached with the recipe above. "
+                "Do not infer physical meaning from display colors alone.]"
+            ),
+            meta={"_attached_images": [b64]},
         )
     return result.report
 
@@ -402,10 +425,6 @@ def inspect_shapefile(
         status = "denied" if result.error == "path_denied" else "error"
         return ToolOutcome(result.report, status, result.error)
     return result.report
-
-
-def _inspect_gpkg(path: Path, limit: int) -> str:
-    return inspect_shapefile(path, limit=limit)
 
 
 def _inspect_geojson(path: Path, limit: int) -> str:
@@ -780,8 +799,7 @@ def understand_image(data: bytes, config: dict) -> dict:
     instruction = ("提取图片可直接看见的文字、数字、单位和画面信息。模糊处标记不清楚；"
                    "不推断日期、地点、品种或确定诊断。只返回待人工校对的描述。")
     messages = [{"role": "user", "content": instruction, "images": [base64.b64encode(png).decode("ascii")]}]
-    scoped = {**config, "model": model, "no_tools": True, "max_tokens": min(config.get("max_tokens") or 2048, 2048),
-              "_budget_run_id": config.get("_budget_run_id") or uuid.uuid4().hex}
+    scoped = {**config, "model": model, "no_tools": True, "max_tokens": min(config.get("max_tokens") or 2048, 2048)}
     final = None
     try:
         for event in providers.stream(model=model, system="描述原图，避免推测。", messages=messages,
@@ -1152,7 +1170,7 @@ def _summarize_chunk_via_llm(
     chunk_idx: int = 0,
     total_chunks: int = 0,
 ) -> str:
-    from jjkingcode.core.providers import stream, TextChunk
+    from jjkingcode.common.auxiliary import stream_auxiliary
 
     focus_clause = f" Focus on: {focus}." if focus else ""
 
@@ -1198,7 +1216,6 @@ def _summarize_chunk_via_llm(
             f"Markdown headings.\n\n{text}"
         )
 
-    out: list[str] = []
     try:
         output_cap = int(config.get(
             "summarize_chunk_max_output_chars", _DEFAULT_SUMMARIZE_CHUNK_OUTPUT_CHARS,
@@ -1206,24 +1223,22 @@ def _summarize_chunk_via_llm(
     except (TypeError, ValueError):
         output_cap = _DEFAULT_SUMMARIZE_CHUNK_OUTPUT_CHARS
     output_cap = max(500, output_cap)
-    output_chars = 0
     internal = {**config, "no_tools": True}
     try:
-        for ev in stream(config["model"], sys_msg, [{"role": "user", "content": user_msg}], [], internal):
-            if isinstance(ev, TextChunk):
-                remaining = output_cap - output_chars
-                if remaining <= 0:
-                    break
-                out.append(ev.text[:remaining])
-                output_chars += min(len(ev.text), remaining)
-                if len(ev.text) > remaining:
-                    break
+        out = stream_auxiliary(
+            sys_msg,
+            [{"role": "user", "content": user_msg}],
+            internal,
+            require_complete=False,
+            max_chars=output_cap,
+            raise_on_error=True,
+        )
     except Exception as e:
         from jjkingcode.core.quota import QuotaExceeded
         if isinstance(e, (QuotaExceeded, InterruptedError)):
             raise
         return f"[chunk-summarize error: {type(e).__name__}]"
-    return "".join(out).strip() or "[chunk-summarize: empty response]"
+    return out.strip() or "[chunk-summarize: empty response]"
 
 
 def _is_failed_chunk(summary_text: str | None) -> bool:
@@ -1231,12 +1246,10 @@ def _is_failed_chunk(summary_text: str | None) -> bool:
 
 
 def _plan_chunks(content: str, model_ctx: int) -> list[str]:
-    cjk_heavy = _is_cjk_heavy(content)
     n_tokens = _estimate_text_tokens(content)
     chunk_token_budget = max(_SUMMARIZE_MIN_CHUNK_TOKENS, model_ctx - _SUMMARIZE_RESERVED_TOKENS)
     if n_tokens <= chunk_token_budget:
         return [content]
-    chars_per_token = 1.0 if cjk_heavy else _TOKENS_PER_CHAR
     n_chunks = (n_tokens // chunk_token_budget) + 1
     overlap_chars = 200
     base_size = (len(content) + (n_chunks - 1) * overlap_chars) // n_chunks
@@ -1380,6 +1393,120 @@ _READ_ROUTERS = {
     ".pdf": _route_pdf,
 }
 _TEXT_OVERRIDE_EXTS = {".csv", ".tsv", ".geojson"}
+_STRUCTURED_SUMMARY_EXTS = frozenset({".json", ".yaml", ".yml", ".xml", ".sql"})
+_GLOB_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__"})
+
+
+def _route_structured_summary(
+    p: Path, /, *, max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS, **_
+) -> str | ToolOutcome:
+    """Summarize structured text datasets (.json, .yaml, .yml, .xml, .sql)."""
+    import json
+    import re
+    import xml.etree.ElementTree as ET
+
+    try:
+        info = p.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return ToolOutcome("Error: Read requires a regular file.", "error", "unsupported_file_type")
+        file_size = info.st_size
+        sample_limit = _DEFAULT_READ_SCAN_MAX_BYTES
+        with p.open("rb") as f:
+            raw = f.read(sample_limit)
+        if _is_binary_bytes(raw[:1024]):
+            return _actionable_binary_error(p)
+        truncated = file_size > sample_limit
+        text = raw.decode("utf-8-sig", errors="replace")
+        line_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+        ext = p.suffix.lower()
+        parts = [f"Structured Summary: {p.name} ({ext}, {file_size:,} bytes, {'~' if truncated else ''}{line_count:,} lines{' (sampled first 2 MiB)' if truncated else ''})"]
+
+        if ext == ".json" and not truncated:
+            try:
+                data = json.loads(text)
+                if isinstance(data, dict):
+                    parts.append(f"Root type: object ({len(data)} top-level keys)")
+                    key_lines = [f"  - {k}: {type(v).__name__}" for k, v in list(data.items())[:30]]
+                    if key_lines:
+                        parts.append("Top-level keys:\n" + "\n".join(key_lines))
+                elif isinstance(data, list):
+                    elem_types = {}
+                    sample_keys = set()
+                    for item in data[:200]:
+                        tname = type(item).__name__
+                        elem_types[tname] = elem_types.get(tname, 0) + 1
+                        if isinstance(item, dict):
+                            sample_keys.update(item.keys())
+                    parts.append(f"Root type: array ({len(data)} elements; sampled element types: {elem_types})")
+                    if sample_keys:
+                        parts.append("Sample object keys: " + ", ".join(sorted(sample_keys)[:30]))
+                else:
+                    parts.append(f"Root type: {type(data).__name__}")
+            except Exception:
+                pass
+        elif ext in (".yaml", ".yml") and not truncated:
+            try:
+                import yaml
+                data = yaml.safe_load(text)
+                if isinstance(data, dict):
+                    parts.append(f"Root type: mapping ({len(data)} top-level keys: {', '.join(map(str, list(data.keys())[:30]))})")
+                elif isinstance(data, list):
+                    parts.append(f"Root type: sequence ({len(data)} items)")
+                elif data is not None:
+                    parts.append(f"Root type: {type(data).__name__}")
+            except Exception:
+                pass
+        elif ext == ".xml" and not truncated and "<!ENTITY" not in text:
+            try:
+                root = ET.fromstring(text)
+                child_counts: dict[str, int] = {}
+                for child in root:
+                    child_counts[child.tag] = child_counts.get(child.tag, 0) + 1
+                parts.append(f"Root element: <{root.tag}> ({len(list(root))} direct children)")
+                if child_counts:
+                    parts.append("Direct child tags: " + ", ".join(f"<{k}> x{v}" for k, v in list(child_counts.items())[:25]))
+            except Exception:
+                pass
+        elif ext == ".sql":
+            stmt_counts: dict[str, int] = {}
+            for m in re.finditer(r"^\s*(CREATE|INSERT|SELECT|UPDATE|DELETE|ALTER|DROP|WITH)\b", text, re.IGNORECASE | re.MULTILINE):
+                kw = m.group(1).upper()
+                stmt_counts[kw] = stmt_counts.get(kw, 0) + 1
+            if stmt_counts:
+                parts.append("SQL statements detected: " + ", ".join(f"{k}: {v}" for k, v in sorted(stmt_counts.items())))
+
+        preview_lines = text.splitlines()[:25]
+        if preview_lines:
+            parts.append("Preview (first 25 lines):\n" + "\n".join(preview_lines))
+        out = "\n\n".join(parts)
+        cap = max(1, int(max_output_chars or _DEFAULT_READ_MAX_OUTPUT_CHARS))
+        if len(out) > cap:
+            out = out[:cap]
+        return out
+    except Exception as e:
+        return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
+
+
+def _read_router(p: Path, params: dict):
+    ext = p.suffix.lower()
+    raw = params.get('mode') == 'raw' or params.get('offset') is not None
+    if params.get('force') or (raw and ext in _TEXT_OVERRIDE_EXTS):
+        return _read_text_slice
+    if params.get('mode') == 'summary' and not raw and ext in _STRUCTURED_SUMMARY_EXTS:
+        return _route_structured_summary
+    return _READ_ROUTERS.get(ext, _read_text_slice)
+
+
+def read_requires_fresh_preview(params: dict, config: dict) -> bool:
+    """Parsed media/GIS reads remain cacheable; text previews bind edits to a version."""
+    path = params.get('file_path')
+    if not isinstance(path, str) or not path:
+        return True
+    try:
+        base = Path(config.get('_worktree_cwd') or Path.cwd())
+        return _read_router((base / path).resolve(), params) is _read_text_slice
+    except (OSError, RuntimeError, ValueError):
+        return True
 
 
 def _read(file_path: str, **kwargs) -> str | ToolOutcome:
@@ -1387,7 +1514,7 @@ def _read(file_path: str, **kwargs) -> str | ToolOutcome:
     p = Path(file_path)
     if not p.exists():
         return ToolOutcome(f"Error: file not found: {file_path}", "error", "file_not_found")
-    if p.is_dir():
+    if p.is_dir() and p.suffix.lower() != ".gdb":
         return ToolOutcome(f"Error: {file_path} is a directory", "error", "not_a_file")
 
     ext = p.suffix.lower()
@@ -1400,85 +1527,55 @@ def _read(file_path: str, **kwargs) -> str | ToolOutcome:
 
     config = kwargs.get("config")
     kwargs["config"] = config if isinstance(config, dict) else {}
-    router = _read_text_slice if force or (raw and ext in _TEXT_OVERRIDE_EXTS) else _READ_ROUTERS.get(ext, _read_text_slice)
-    return router(p, **kwargs)
+    return _read_router(p, kwargs)(p, **kwargs)
 
 
 # ── Write / Edit / Glob ───────────────────────────────────────────────────
 
-def _write(file_path: str, content: str) -> str:
+def _write(file_path: str, content: str, *, config: dict) -> str:
     p = Path(file_path)
     try:
-        is_new = not p.exists()
-        old_content = "" if is_new else _read_preserving_newlines(p)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8", newline="")
-        if is_new:
-            lc = content.count("\n") + (1 if content and not content.endswith("\n") else 0)
-            return f"Created {file_path} ({lc} lines)"
-        diff = generate_unified_diff(old_content, content, p.name)
+        before, after = file_state.mutate_text(
+            file_path, config, lambda old: file_state.replacement_text(old, content), create=True)
+        if before is None:
+            return f"Created {file_path} ({len(after.splitlines())} lines)"
+        diff = generate_unified_diff(before, after, p.name)
         if not diff:
             return f"No changes in {file_path}"
         return f"File updated — {file_path}:\n\n{maybe_truncate_diff(diff)}"
-    except Exception as e:
-        return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
+    except file_state.FileEditError as e:
+        return ToolOutcome(f"Error: {e}", "error", e.code)
+    except (OSError, UnicodeError, TypeError) as e:
+        return ToolOutcome(f"Error: {type(e).__name__} writing {p.name}", "error", "filesystem_error")
 
 
-def _edit(file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+def _edit(file_path: str, old_string: str, new_string: str, replace_all: bool = False, *, config: dict) -> str:
     p = Path(file_path)
-    if not p.exists():
-        return ToolOutcome(f"Error: file not found: {file_path}", "error", "file_not_found")
-    if not old_string:
-        return ToolOutcome("Error: old_string cannot be empty.", "error", "edit_invalid_args")
     try:
-        content = _read_preserving_newlines(p)
-
-        has_crlf = "\r\n" in content
-        is_pure_crlf = has_crlf and (content.count("\r\n") == content.count("\n"))
-
-        content_norm = content.replace("\r\n", "\n") if has_crlf else content
-        old_norm = old_string.replace("\r\n", "\n") if "\r\n" in old_string else old_string
-        new_norm = new_string.replace("\r\n", "\n") if "\r\n" in new_string else new_string
-
-        count = content_norm.count(old_norm)
-        if count == 0:
-            return ToolOutcome(
-                "Error: old_string not found in file. Please ensure EXACT match, "
-                "including all exact leading spaces/indentation and trailing newlines.",
-                "error",
-                "edit_not_found",
-            )
-        if count > 1 and not replace_all:
-            return ToolOutcome(
-                f"Error: old_string appears {count} times. "
-                "Provide more context to make it unique, or use replace_all=true.",
-                "error",
-                "edit_ambiguous",
-            )
-
-        if replace_all:
-            new_content_norm = content_norm.replace(old_norm, new_norm)
-        else:
-            new_content_norm = content_norm.replace(old_norm, new_norm, 1)
-
-        if is_pure_crlf:
-            final_content = new_content_norm.replace("\n", "\r\n")
-            old_content_final = content
-        else:
-            final_content = new_content_norm
-            old_content_final = content_norm
-
-        p.write_text(final_content, encoding="utf-8", newline="")
-        diff = generate_unified_diff(old_content_final, final_content, p.name)
-        return f"Changes applied to {p.name}:\n\n{maybe_truncate_diff(diff)}"
-    except Exception as e:
-        return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
+        before, after = file_state.mutate_text(
+            file_path, config, lambda old: file_state.edit_text(old, old_string, new_string, replace_all), create=False)
+        diff = generate_unified_diff(before, after, p.name)
+        return f"Changes applied to {p.name}:\n\n{maybe_truncate_diff(diff)}" if diff else f"No changes in {file_path}"
+    except file_state.FileEditError as e:
+        return ToolOutcome(f"Error: {e}", "error", e.code)
+    except (OSError, UnicodeError, TypeError) as e:
+        return ToolOutcome(f"Error: {type(e).__name__} editing {p.name}", "error", "filesystem_error")
 
 
 def _glob(pattern: str, path: str = None, cwd: str = None) -> str:
     base = Path(path) if path else (Path(cwd) if cwd else Path.cwd())
     try:
-        matches = sorted(base.glob(pattern))
+        skip_dirs = {d for d in _GLOB_SKIP_DIRS if d not in pattern and d not in base.parts}
+        matches = []
+        for m in base.glob(pattern):
+            try:
+                rel_parts = m.relative_to(base).parts
+            except ValueError:
+                rel_parts = m.parts
+            if skip_dirs and any(part in skip_dirs for part in rel_parts):
+                continue
+            matches.append(m)
+        matches.sort()
         if not matches:
             return "No files matched"
         return "\n".join(str(m) for m in matches[:500])

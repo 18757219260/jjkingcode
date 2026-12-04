@@ -135,6 +135,9 @@ class RuntimeContext:
     # can't outlive the task it was given for.  See agent._check_permission.
     approved_sigs: set = field(default_factory=set)
 
+    # Native file read observations are live session state, never persisted.
+    file_read_versions: dict = field(default_factory=dict)
+
     # Voice
     voice_device_index: Optional[int] = None
 

@@ -1,4 +1,4 @@
-"""HTTP request bounds and cookie security shared by the ASGI adapters."""
+"""HTTP request bounds, Origin/Host checks and CSRF protection for local Web runtime."""
 from __future__ import annotations
 
 import hmac
@@ -6,20 +6,14 @@ import os
 import secrets
 from urllib.parse import unquote, urlsplit
 
-from fastapi import HTTPException, Request
+from fastapi import Request
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from .auth import auth_user_id
-
+LOCAL_OWNER_ID = 1
 MAX_BODY_BYTES = 12 * 1024 * 1024
 CSRF_COOKIE_NAME = "ccsrf"
-JWT_COOKIE_NAME = "ccjwt"
-CSRF_EXEMPT_PATHS = frozenset({
-    "/api/auth/bootstrap", "/api/auth/register", "/api/auth/login",
-    "/api/auth/logout",
-})
 
 
 def cookie_value(header: str, name: str) -> str:
@@ -28,6 +22,51 @@ def cookie_value(header: str, name: str) -> str:
         if separator and key == name:
             return unquote(value)
     return ""
+
+
+def allowed_host(scope: Scope, host_header: str | None) -> bool:
+    """Allow loopback hosts, testserver (under TestClient), or explicit configured hosts."""
+    if not host_header or not host_header.isascii() or any(ch in host_header for ch in "\r\n\t "):
+        return False
+    try:
+        parsed = urlsplit(f"http://{host_header}")
+        if (parsed.username or parsed.password or parsed.path or parsed.query
+                or parsed.fragment or not parsed.hostname):
+            return False
+        hostname = parsed.hostname.lower()
+    except ValueError:
+        return False
+
+    if hostname in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    server = scope.get("server")
+    if hostname == "testserver" and bool(server) and server[0] == "testserver":
+        return True
+
+    app = scope.get("app")
+    state = getattr(app, "state", None)
+    configured_hosts = {value.strip().lower() for value in getattr(state, "allowed_hosts", ())}
+    configured_hosts |= {
+        value.strip().lower()
+        for value in os.environ.get("JJKINGCODE_WEB_ALLOWED_HOSTS", "").split(",")
+        if value.strip()
+    }
+    if hostname in configured_hosts or host_header.lower() in configured_hosts:
+        return True
+
+    configured_origins = set(getattr(state, "allowed_origins", ())) | {
+        value.strip()
+        for value in os.environ.get("JJKINGCODE_WEB_ALLOWED_ORIGINS", "").split(",")
+        if value.strip()
+    }
+    for origin in configured_origins:
+        try:
+            op = urlsplit(origin)
+            if op.hostname and op.hostname.lower() == hostname:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def allowed_origin(scope: Scope, origin: str | None) -> bool:
@@ -56,21 +95,12 @@ def allowed_origin(scope: Scope, origin: str | None) -> bool:
         return False
 
 
-def get_jwt_user_id(cookie_str: str | None = None) -> int | None:
-    return auth_user_id(cookie_str or "")
-
-
-def get_current_user_id(request: Request) -> int | None:
-    if getattr(request.app.state, "no_auth", False):
-        return 1
-    return get_jwt_user_id(request.headers.get("cookie", ""))
+def get_current_user_id(request: Request) -> int:
+    return LOCAL_OWNER_ID
 
 
 def require_user(request: Request) -> int:
-    uid = get_current_user_id(request)
-    if uid is None:
-        raise HTTPException(401, "auth required")
-    return uid
+    return LOCAL_OWNER_ID
 
 
 def same_token(expected: str, supplied: str) -> bool:
@@ -108,6 +138,9 @@ class SecurityMiddleware:
                 headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff", **cors})
             await response(scope, receive, send)
 
+        if not allowed_host(scope, headers.get("host")):
+            return await reject(403, "host not allowed")
+
         lengths = headers.getlist("content-length")
         if lengths:
             try:
@@ -129,8 +162,7 @@ class SecurityMiddleware:
 
         cookie_header = headers.get("cookie", "")
         csrf = cookie_value(cookie_header, CSRF_COOKIE_NAME)
-        if scope["method"] in {"POST", "PUT", "PATCH", "DELETE"} \
-                and scope["path"] not in CSRF_EXEMPT_PATHS:
+        if scope["method"] in {"POST", "PUT", "PATCH", "DELETE"}:
             supplied = headers.get("x-csrf-token", "")
             if not same_token(csrf, supplied):
                 return await reject(403, "csrf token mismatch")

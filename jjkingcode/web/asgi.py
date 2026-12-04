@@ -21,7 +21,7 @@ from jjkingcode.common.config import load_config
 from jjkingcode.common.media import MediaError
 from jjkingcode.web import api, db
 from jjkingcode.web.api import shutdown_runtime
-from jjkingcode.web.routers import auth, chat, interactions, maps, platform, previews, session_files, sessions, speech, uploads, trajectory
+from jjkingcode.web.routers import auth, chat, interactions, maps, platform, previews, projects, session_files, sessions, speech, uploads, trajectory
 from jjkingcode.web.uploads import reap_uploads
 from jjkingcode.web.security import SecurityMiddleware
 from jjkingcode.web.gis_service import GisService
@@ -34,6 +34,13 @@ DEFAULT_PORT = 8080
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    with db.web_host():
+        async with runtime_lifespan(app):
+            yield
+
+
+@asynccontextmanager
+async def runtime_lifespan(app: FastAPI):
     from jjkingcode.web.logging_setup import setup_logging
     setup_logging()
     config = app.state.base_config
@@ -41,19 +48,28 @@ async def lifespan(app: FastAPI):
         config = await asyncio.to_thread(load_config)
     app.state.base_config = copy.deepcopy(config)
     await asyncio.to_thread(bootstrap, config)
-    await asyncio.to_thread(db.init_db)
     app.state.raster = RasterService()
     await asyncio.to_thread(api.initialize_web_tools)
-    if app.state.no_auth and await asyncio.to_thread(db.repo.user_count) == 0:
-        from jjkingcode.web.auth import hash_password
-        password_hash = await asyncio.to_thread(hash_password, secrets.token_urlsafe(48))
-        await asyncio.to_thread(db.repo.create_user, "local", password_hash, True)
+    await asyncio.to_thread(db.repo.ensure_default_project)
     async def reaper():
+        from jjkingcode.web.logging_setup import get_logger
+        log = get_logger("asgi.reaper")
         while True:
-            await asyncio.sleep(10)
-            await asyncio.to_thread(api.reap_stale_chat_sessions)
-            await asyncio.to_thread(reap_uploads)
-            await asyncio.to_thread(app.state.gis.reap)
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                raise
+            for name, fn in (
+                ("reap_stale_chat_sessions", api.reap_stale_chat_sessions),
+                ("reap_uploads", reap_uploads),
+                ("gis.reap", app.state.gis.reap),
+            ):
+                try:
+                    await asyncio.to_thread(fn)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.exception("background reaper task failed", extra={"task": name, "err": str(exc)})
 
     task = asyncio.create_task(reaper())
     try:
@@ -69,13 +85,12 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(shutdown_runtime)
 
 
-def create_app(*, base_config: dict | None = None, no_auth: bool = False,
+def create_app(*, base_config: dict | None = None,
                allowed_origins: tuple[str, ...] = (),
                dist_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="JjKingCode Web", version="1.0.0", lifespan=lifespan,
                   docs_url=None, redoc_url=None, openapi_url="/api/openapi.json")
     app.state.base_config = copy.deepcopy(base_config)
-    app.state.no_auth = no_auth
     app.state.allowed_origins = allowed_origins
     app.state.speech_runtime = speech.SpeechRuntime()
     app.state.gis = GisService()
@@ -102,7 +117,7 @@ def create_app(*, base_config: dict | None = None, no_auth: bool = False,
     def health():
         from jjkingcode.web.logging_setup import uptime_seconds
         try:
-            db.repo.user_count()
+            db.repo.list_projects()
             ok = True
         except Exception:
             ok = False
@@ -114,7 +129,7 @@ def create_app(*, base_config: dict | None = None, no_auth: bool = False,
         from jjkingcode.web.logging_setup import snapshot, uptime_seconds
         counters = snapshot()
         try:
-            counters = {**counters, "users_total": db.repo.user_count()}
+            counters = {**counters, "projects_total": len(db.repo.list_projects())}
         except Exception:
             pass
         lines = ["# TYPE jjkingcode_uptime_seconds gauge",
@@ -123,7 +138,7 @@ def create_app(*, base_config: dict | None = None, no_auth: bool = False,
             lines.extend([f"# TYPE jjkingcode_{name} counter", f"jjkingcode_{name} {value}"])
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
-    for router in (auth.router, sessions.router, session_files.router, chat.router, interactions.router, maps.router, speech.router, uploads.router, previews.router, platform.router, trajectory.router):
+    for router in (auth.router, projects.router, sessions.router, session_files.router, chat.router, interactions.router, maps.router, speech.router, uploads.router, previews.router, platform.router, trajectory.router):
         app.include_router(router)
 
     from jjkingcode.web.export_protocol import contract_fingerprint
@@ -172,7 +187,10 @@ def create_app(*, base_config: dict | None = None, no_auth: bool = False,
 app = create_app()
 
 
-def start_server(port: int | None = None, host: str = "127.0.0.1", no_auth: bool = False) -> None:
+def start_server(port: int | None = None, host: str = "127.0.0.1") -> None:
+    from jjkingcode.web.__main__ import is_loopback_host
+    if not is_loopback_host(host):
+        raise ValueError("本地工作台免登录模式下仅允许本机回环地址（127.0.0.1 / localhost / ::1）")
     import uvicorn
     previous = os.environ.get("JJKINGCODE_WEB_SERVER")
     if previous == "1":
@@ -188,8 +206,7 @@ def start_server(port: int | None = None, host: str = "127.0.0.1", no_auth: bool
                 raise
             listener = socket.create_server((host, 0), family=family)
         run_port = listener.getsockname()[1]
-        application = create_app(no_auth=no_auth)
-        config = uvicorn.Config(application, host=host, port=run_port, workers=1,
+        config = uvicorn.Config(app, host=host, port=run_port, workers=1,
             ws_max_size=256 * 1024, timeout_graceful_shutdown=20)
         display_host = f"[{host}]" if ":" in host else host
         print(f"农业科研 Agent 工作台：http://{display_host}:{run_port}/chat", flush=True)

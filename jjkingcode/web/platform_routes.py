@@ -8,7 +8,7 @@ from jjkingcode.tools.permissions import PERMISSION_MODES
 
 from jjkingcode.common.media import MediaError
 from jjkingcode.skill import loader
-from jjkingcode.tools.registry import get_active_tool_names, get_tool_profiles, normalize_tool_profile
+from jjkingcode.tools.registry import get_active_tool_names
 from . import db
 from .responses import RouteResponse, json_response, error, failure, valid_id
 from .workspace import Workspace, public_text, TEXT_EDIT_BYTES, SNAPSHOT_BYTES, SNAPSHOT_FILES
@@ -33,8 +33,9 @@ def _active_tools(config: dict) -> set[str]:
 
 def skill_catalog(config: dict) -> dict:
     active = _active_tools(config)
+    project_root = config.get("_worktree_cwd") or config.get("_project_root")
     items = []
-    for skill in loader.load_skills():
+    for skill in loader.load_skills(project_root=project_root):
         missing = sorted((set(skill.tools) | {"Skill"}) - active)
         items.append({
             "name": public_text(skill.name, 160), "description": public_text(skill.description, 600),
@@ -53,7 +54,8 @@ def skill_catalog(config: dict) -> dict:
 def selected_skill(name: str, config: dict):
     if not isinstance(name, str) or not name or len(name) > 160:
         raise MediaError("skill_name 必须是已安装技能名称", status=400)
-    skill = next((item for item in loader.load_skills() if item.name == name), None)
+    project_root = config.get("_worktree_cwd") or config.get("_project_root")
+    skill = next((item for item in loader.load_skills(project_root=project_root) if item.name == name), None)
     if skill is None:
         raise MediaError("Skill 未安装或已移除，请刷新技能中心", code="skill_not_found", status=404)
     if not skill.user_invocable:
@@ -88,6 +90,15 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
             return error(404, "对话不存在")
         if parts == ["", "api", "skills"] and method == "GET":
             return json_response(skill_catalog(config or {}))
+        if parts == ["", "api", "platform", "commands"] and method == "GET":
+            from jjkingcode.web.commands import command_meta
+            meta = command_meta(config or {}, "web")
+            return json_response({
+                "commands": [
+                    {"name": name, "description": desc, "subcommands": list(subs)}
+                    for name, (desc, subs) in sorted(meta.items())
+                ]
+            })
         if parts == ["", "api", "platform", "capabilities"] and method == "GET":
             from jjkingcode.tools.bwrap import execution_status
             execution = execution_status()
@@ -115,8 +126,22 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
         if parts == ["", "api", "artifacts"] and method == "GET":
             rid = values.get("run_id", [None])[0]
             if rid is not None:
-                Workspace().get_run(uid, rid)
+                Workspace().owned_run(uid, rid)
+            pid = values.get('project_id', [None])[0]
+            scope_key = values.get('scope_key', [None])[0]
+            if scope_key is not None and not pid:
+                return error(400, '按业务范围查找工件时必须指定项目')
+            if pid and not db.repo.get_project(pid):
+                return error(404, '项目不存在')
+            if scope_key is not None:
+                from .artifact_protocol import ScopeKey
+                from pydantic import TypeAdapter, ValidationError
+                try:
+                    scope_key = TypeAdapter(ScopeKey).validate_python(scope_key)
+                except ValidationError:
+                    return error(400, '工件范围键格式不正确')
             return json_response({"artifacts": db.repo.list_artifacts(uid, session_id=sid, run_id=rid,
+                project_id=pid, scope_key=scope_key,
                 limit=_integer(values, "limit", 50, 100), offset=_integer(values, "offset", 0))})
         if len(parts) in (4, 5) and parts[:3] == ["", "api", "runs"]:
             rid = valid_id(parts[3])
@@ -165,30 +190,51 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
             return error(404, "接口不存在")
         if len(parts) in (4, 5) and parts[:3] == ["", "api", "artifacts"]:
             aid = valid_id(parts[3])
-            if not aid or method != "GET":
+            if not aid:
                 return error(404, "工件不存在")
             workspace = Workspace()
-            if len(parts) == 4:
+            action = unquote(parts[4]) if len(parts) == 5 else ''
+            if action == 'review':
+                if method == 'GET':
+                    from .workbook_review import WorkbookReview
+                    sheet, cell = (values.get(name, [None])[0] for name in ('sheet', 'cell'))
+                    if not sheet or len(sheet) > 31:
+                        return error(400, '请指定工作表')
+                    return json_response(WorkbookReview(workspace).read(uid, aid, sheet, cell))
+                if method == 'POST' and run_action is not None and isinstance(body, dict):
+                    artifact = workspace.artifact(uid, aid)
+                    return json_response(run_action(uid, artifact['session_id'], aid, 'review', body))
+                return error(400, '无效的工作簿审阅操作')
+            if method != 'GET':
+                return error(404, '工件不存在')
+            if not action:
                 return json_response(workspace.artifact(uid, aid))
-            action = unquote(parts[4])
-            if action == "preview":
-                return json_response(workspace.preview(uid, aid))
-            if action not in {"download", "content"}:
-                return error(404, "接口不存在")
-            artifact = workspace.artifact(uid, aid, read=True)
-            data, kind = artifact["data"], artifact["kind"]
             if action == "download":
-                filename = quote(artifact["filename"], safe="")
-                return RouteResponse(200, "application/octet-stream", data,
-                    _CONTENT_HEADERS + f"Content-Disposition: attachment; filename*=UTF-8''{filename}\r\n")
+                item = workspace.artifact(uid, aid, read=True)
+                filename = quote(item["filename"], safe="")
+                return RouteResponse(
+                    200,
+                    "application/octet-stream",
+                    item["data"],
+                    _CONTENT_HEADERS + f"Content-Disposition: attachment; filename*=UTF-8''{filename}\r\n",
+                )
+            if action != "content":
+                return error(404, "接口不存在")
+            metadata = workspace.artifact(uid, aid)
+            kind = metadata["kind"]
+            if kind not in {"image", "html"}:
+                return error(415, "此类型不提供内嵌内容，请使用预览或下载")
+            from jjkingcode.tools.documents import MAX_DOCUMENT_BYTES
+            from .artifact_preview import PREVIEW_BYTES, static_report
+            limit = PREVIEW_BYTES if kind == "html" else MAX_DOCUMENT_BYTES
+            if metadata["size_bytes"] > limit:
+                return error(413, "文件超过安全内容预览上限")
+            data = workspace.artifact(uid, aid, read=True)["data"]
             if kind == "html":
-                from .artifact_preview import static_report
                 return RouteResponse(200, "text/html; charset=utf-8", static_report(data),
                     _CONTENT_HEADERS + f"Content-Security-Policy: {_HTML_CSP}\r\n")
-            if kind == "image":
-                from jjkingcode.tools.file import normalize_image
-                return RouteResponse(200, "image/png", normalize_image(data), _CONTENT_HEADERS)
-            return error(415, "此类型不提供内嵌内容，请使用预览或下载")
+            from jjkingcode.tools.file import normalize_image
+            return RouteResponse(200, "image/png", normalize_image(data), _CONTENT_HEADERS)
         return error(404, "接口不存在")
     except Exception as exc:
         return failure(exc)

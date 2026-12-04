@@ -88,6 +88,11 @@ def asset_metadata(identifier: UploadId, uid: int = Depends(require_user)):
     return UploadService().asset(uid, identifier)
 
 
+@router.delete("/api/data-assets/{identifier}")
+def delete_asset(identifier: UploadId, uid: int = Depends(require_user)):
+    return UploadService().delete_asset(uid, identifier)
+
+
 @router.get("/api/data-assets/{identifier}/download")
 def download_asset(identifier: UploadId, request: Request, uid: int = Depends(require_user)):
     service = UploadService()

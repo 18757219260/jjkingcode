@@ -1,15 +1,14 @@
-import Ajv2020 from 'ajv/dist/2020';
 import { Download, Eye } from 'lucide-react';
 import publicationSchema from '@/generated/artifact-publication.schema.json';
 import requestSchema from '@/generated/artifact-publication-request.schema.json';
 import type { ArtifactPublication, PublicationItem, PublicationRequest } from '@/generated/protocol';
+import { compileLazy } from '@/lib/ajv';
 import type { ToolCallItem } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { Button } from '@/components/ui/button';
 
-const ajv = new Ajv2020({ allErrors: true, strict: true });
-const validatePublication = ajv.compile<ArtifactPublication>(publicationSchema);
-const validateRequest = ajv.compile<PublicationRequest>(requestSchema);
+const validatePublication = compileLazy<ArtifactPublication>(publicationSchema);
+const validateRequest = compileLazy<PublicationRequest>(requestSchema);
 type Receipt = ArtifactPublication['artifacts'][number];
 type PublicationView = {
   request: PublicationRequest & { items: NonNullable<PublicationRequest['items']> };
@@ -41,9 +40,9 @@ export function ArtifactResultList({ publication }: { publication: PublicationVi
   const groups = new Map<string, Receipt[]>();
   for (const item of request.items) groups.set(item.group?.trim() ?? '', []);
   for (const artifact of result.artifacts) groups.get(request.items[artifact.index].group?.trim() ?? '')!.push(artifact);
-  return <section className="min-w-0 space-y-3 border-t p-3" aria-label="已发布成果">
-    <h3 className="break-words text-sm font-semibold">{request.title?.trim() || '发布结果'}</h3>
-    <p className="text-xs text-muted-foreground" role="status">已发布 {result.artifacts.length} 项{result.errors.length ? `，${result.errors.length} 项待处理` : ''}。</p>
+  return <section className="min-w-0 space-y-3 border-t p-3" aria-label="结果文件">
+    <h3 className="break-words text-sm font-semibold">{request.title?.trim() || '结果文件'}</h3>
+    <p className="text-xs text-muted-foreground" role="status">已生成 {result.artifacts.length} 个文件{result.errors.length ? `，${result.errors.length} 个失败` : ''}。</p>
     {[...groups].filter(([, artifacts]) => artifacts.length).map(([group, artifacts]) => <section key={group} className="space-y-2">
       {group && <h4 className="break-words text-xs font-semibold text-muted-foreground">{group}</h4>}
       {artifacts.map((artifact) => {
@@ -59,13 +58,13 @@ export function ArtifactResultList({ publication }: { publication: PublicationVi
             </Button>}
           </div>
           {item.actions?.includes('preview') && !artifact.actions.includes('preview')
-            && <p className="w-full text-xs text-muted-foreground">当前格式提供原文件下载。</p>}
+            && <p className="w-full text-xs text-muted-foreground">该格式请下载查看。</p>}
         </div>;
       })}
     </section>)}
-    {result.errors.length > 0 && <section className="space-y-1 text-xs" aria-label="待处理文件">
+    {result.errors.length > 0 && <section className="space-y-1 text-xs" aria-label="失败文件">
       {result.errors.map((error) => <p key={error.index} className="break-words text-destructive">
-        {itemTitle(request.items[error.index])}：{error.code}，请检查文件或任务状态后重试。
+        {itemTitle(request.items[error.index])}：{error.code}，请检查文件后重试。
       </p>)}
     </section>}
   </section>;

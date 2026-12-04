@@ -3,11 +3,47 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import sys
+import tempfile
+import threading
+from dataclasses import replace
 from pathlib import Path
 
+from jjkingcode import project_trust
+
 from .store import list_plugins
-from .types import PluginEntry, PluginScope
+from .types import PluginEntry, PluginManifest, PluginScope
+
+_stage_lock = threading.Lock()
+_stage_home = None
+_staged: dict[project_trust.Approval, Path] = {}
+
+
+def _stage(snapshot: project_trust.PluginSnapshot) -> Path:
+    """Load the same bytes that were verified, not a second read from the checkout."""
+    global _stage_home
+    with _stage_lock:
+        if snapshot.approval in _staged:
+            return _staged[snapshot.approval]
+        stale = [app for app in _staged if app.key == snapshot.approval.key and app != snapshot.approval]
+        for old_app in stale:
+            old_dir = _staged.pop(old_app)
+            old_str = str(old_dir)
+            if old_str in sys.path:
+                sys.path.remove(old_str)
+            shutil.rmtree(old_dir, ignore_errors=True)
+        if _stage_home is None:
+            _stage_home = tempfile.TemporaryDirectory(prefix='jjk-project-plugins-')
+        root = Path(tempfile.mkdtemp(prefix='plugin-', dir=_stage_home.name)).resolve(strict=True)
+        for directory in snapshot.directories:
+            (root / directory).mkdir(parents=True, exist_ok=True)
+        for relative, data, executable in snapshot.files:
+            target = root / relative
+            target.write_bytes(data)
+            target.chmod(0o600 | executable)
+        _staged[snapshot.approval] = root
+        return root
 
 
 def _plugins_disabled() -> bool:
@@ -21,7 +57,7 @@ def _plugin_allowlist() -> set[str] | None:
     return {name.strip() for name in raw.split(",") if name.strip()}
 
 
-def load_all_plugins(scope: PluginScope | None = None) -> list[PluginEntry]:
+def load_all_plugins(scope: PluginScope | None = None, *, project_root: Path | str | None = None) -> list[PluginEntry]:
     """Return enabled plugins (optionally filtered by scope).
 
     Gated by two env vars (defense in depth — plugins run arbitrary Python):
@@ -30,21 +66,37 @@ def load_all_plugins(scope: PluginScope | None = None) -> list[PluginEntry]:
     """
     if _plugins_disabled():
         return []
-    plugins = [p for p in list_plugins(scope) if p.enabled]
     allow = _plugin_allowlist()
-    if allow is not None:
-        plugins = [p for p in plugins if p.name in allow]
-    return plugins
+    plugins = []
+    resolved_root: Path | None = None
+    for entry in list_plugins(scope, project_root=project_root):
+        if not entry.enabled or (allow is not None and entry.name not in allow):
+            continue
+        if entry.scope == PluginScope.PROJECT:
+            try:
+                if resolved_root is None:
+                    resolved_root = project_trust.workspace_root(Path(project_root) if project_root is not None else None)
+                snapshot = project_trust.plugin_snapshot(resolved_root, entry.name, require_approval=True)
+                if snapshot is None:
+                    continue
+                directory = _stage(snapshot)
+                manifest = PluginManifest.from_plugin_dir(directory)
+                entry = replace(entry, install_dir=directory, manifest=manifest, approval=snapshot.approval)
+            except (OSError, TypeError, ValueError):
+                continue
+        plugins.append(entry)
+    installed = {p.name for p in plugins if p.scope != PluginScope.EXTERNAL}
+    return [p for p in plugins if p.scope != PluginScope.EXTERNAL or p.name not in installed]
 
 
-def load_plugin_tools(scope: PluginScope | None = None) -> list[dict]:
+def load_plugin_tools(scope: PluginScope | None = None, *, project_root: Path | str | None = None) -> list[dict]:
     """
     Import tool modules from all enabled plugins and collect their tool schemas.
     Supports both TOOL_SCHEMAS (raw dicts) and TOOL_DEFS (ToolDef instances).
     Returns combined list of tool schema dicts.
     """
     schemas: list[dict] = []
-    for entry in load_all_plugins(scope):
+    for entry in load_all_plugins(scope, project_root=project_root):
         if not entry.manifest or not entry.manifest.tools:
             continue
         for module_name in entry.manifest.tools:
@@ -64,14 +116,14 @@ def load_plugin_tools(scope: PluginScope | None = None) -> list[dict]:
     return schemas
 
 
-def register_plugin_tools(scope: PluginScope | None = None) -> int:
+def register_plugin_tools(scope: PluginScope | None = None, *, project_root: Path | str | None = None) -> int:
     """
     Import tool modules from enabled plugins and register them into tool_registry.
     Returns number of tools registered.
     """
-    from jjkingcode.tools.registry import register_tool, ToolDef
+    from jjkingcode.tools.registry import register_tool
     count = 0
-    for entry in load_all_plugins(scope):
+    for entry in load_all_plugins(scope, project_root=project_root):
         if not entry.manifest or not entry.manifest.tools:
             continue
         for module_name in entry.manifest.tools:
@@ -81,20 +133,37 @@ def register_plugin_tools(scope: PluginScope | None = None) -> int:
             # Register each ToolDef exported by the module
             if hasattr(mod, "TOOL_DEFS"):
                 for tdef in mod.TOOL_DEFS:
+                    if entry.approval:
+                        tdef = replace(tdef, func=_guard_tool(tdef.func, entry.approval), cacheable=False)
                     register_tool(tdef)
                     count += 1
     return count
 
 
-def load_plugin_skills(scope: PluginScope | None = None) -> list[Path]:
+def _guard_tool(handler, approval):
+    def invoke(*args, **kwargs):
+        if not approval.current():
+            from jjkingcode.tools.registry import ToolOutcome
+            return ToolOutcome('Project plugin changed or is not approved. Review it in the local terminal.',
+                               'denied', 'project_trust_required')
+        return handler(*args, **kwargs)
+    return invoke
+
+
+def load_plugin_skills(scope: PluginScope | None = None, *, project_root: Path | str | None = None) -> list[Path]:
     """Return paths to skill markdown files from enabled plugins."""
     paths: list[Path] = []
-    for entry in load_all_plugins(scope):
+    for entry in load_all_plugins(scope, project_root=project_root):
         if not entry.manifest:
             continue
         if entry.manifest.skills:
             for skill_rel in entry.manifest.skills:
                 skill_path = entry.install_dir / skill_rel
+                if entry.approval:
+                    try:
+                        skill_path = project_trust.confined_path(entry.install_dir, skill_path)
+                    except (OSError, TypeError, ValueError):
+                        continue
                 if skill_path.is_file():
                     paths.append(skill_path)
                 elif skill_path.is_dir():
@@ -107,7 +176,7 @@ def load_plugin_skills(scope: PluginScope | None = None) -> list[Path]:
     return paths
 
 
-def load_plugin_commands(scope: PluginScope | None = None) -> dict[str, dict]:
+def load_plugin_commands(scope: PluginScope | None = None, *, project_root: Path | str | None = None) -> dict[str, dict]:
     """
     Import command modules from enabled plugins and collect their COMMAND_DEFS.
 
@@ -125,26 +194,36 @@ def load_plugin_commands(scope: PluginScope | None = None) -> dict[str, dict]:
         }
     """
     result: dict[str, dict] = {}
-    for entry in load_all_plugins(scope):
+    for entry in load_all_plugins(scope, project_root=project_root):
         if not entry.manifest or not entry.manifest.commands:
             continue
         for module_name in entry.manifest.commands:
             mod = _import_plugin_module(entry, module_name)
             if mod and hasattr(mod, "COMMAND_DEFS"):
                 for cmd_name, cmd_def in mod.COMMAND_DEFS.items():
+                    if entry.approval:
+                        if not isinstance(cmd_def, dict) or not callable(cmd_def.get('func')):
+                            continue
+                        cmd_def = {**cmd_def, 'func': _guard_tool(cmd_def['func'], entry.approval)}
                     result[cmd_name] = cmd_def
     return result
 
 
-def load_plugin_mcp_configs(scope: PluginScope | None = None) -> dict:
+def load_plugin_mcp_configs(scope: PluginScope | None = None, *, approvals: dict | None = None, project_root: Path | str | None = None) -> dict:
     """Return mcp server configs contributed by enabled plugins."""
     configs: dict = {}
-    for entry in load_all_plugins(scope):
+    for entry in load_all_plugins(scope, project_root=project_root):
         if not entry.manifest or not entry.manifest.mcp_servers:
             continue
+        if not isinstance(entry.manifest.mcp_servers, dict):
+            continue
         for server_name, server_cfg in entry.manifest.mcp_servers.items():
-            # Prefix server name with plugin name to avoid collisions
+            # Prefix server name with plugin name to avoid collisions.
             qualified = f"{entry.name}__{server_name}"
+            if entry.approval and not project_trust.valid_mcp_record(server_cfg):
+                continue
+            if approvals is not None and entry.approval:
+                approvals[qualified] = entry.approval
             configs[qualified] = server_cfg
     return configs
 
@@ -181,12 +260,16 @@ def _import_plugin_module(entry: PluginEntry, module_name: str):
     # a malicious manifest cannot reach for `../../etc/passwd_loader.py` or
     # similar.
     install_dir = entry.install_dir.resolve()
+    if entry.scope == PluginScope.PROJECT:
+        if not entry.approval or _staged.get(entry.approval) != install_dir or not entry.approval.current():
+            return None
     plugin_dir_str = str(install_dir)
     if plugin_dir_str not in sys.path:
         sys.path.append(plugin_dir_str)
 
     # Build a unique module name to avoid collisions
-    unique_name = f"_plugin_{entry.name}_{module_name}"
+    unique_name = (f"_plugin_{entry.approval.key}_{entry.approval.fingerprint}_{module_name}" if entry.approval
+                   else f"_plugin_{entry.name}_{module_name}")
     if unique_name in sys.modules:
         return sys.modules[unique_name]
 

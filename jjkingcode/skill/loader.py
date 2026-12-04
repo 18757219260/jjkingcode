@@ -1,9 +1,11 @@
 """Skill loading: parse markdown files with YAML frontmatter into SkillDef objects."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+import threading
+from typing import Any, Optional
 
 
 @dataclass
@@ -26,9 +28,10 @@ class SkillDef:
 
 # ── Directory paths ────────────────────────────────────────────────────────
 
-def _get_skill_paths() -> list[Path]:
+def _get_skill_paths(project_root: Path | str | None = None) -> list[Path]:
+    root = Path(project_root) if project_root else Path.cwd()
     return [
-        Path.cwd() / ".jjkingcode" / "skills",   # project-level (priority)
+        root / ".jjkingcode" / "skills",   # project-level (priority)
         Path.home() / ".jjkingcode" / "skills",   # user-level
     ]
 
@@ -134,6 +137,33 @@ def _parse_skill_file(path: Path, source: str = "user") -> Optional[SkillDef]:
 # ── Registry of built-in skills (registered by builtin.py) ────────────────
 
 _BUILTIN_SKILLS: list[SkillDef] = []
+_SKILL_CACHE_LOCK = threading.Lock()
+_SKILL_FILE_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int] | None, int, Optional[SkillDef]]] = {}
+_LOAD_SKILLS_CACHE: dict[tuple, tuple[SkillDef, ...]] = {}
+_FAST_PLUGIN_CACHE: dict[tuple, tuple[tuple[tuple[str, Path, tuple[int, int, int] | None], ...], tuple[SkillDef, ...]]] = {}
+
+
+def _file_stat_sig(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _parse_skill_file_cached(path: Path, source: str, sig: tuple[int, int, int] | None) -> Optional[SkillDef]:
+    parser_id = id(_parse_skill_file)
+    cache_key = (str(path), source)
+    if sig is not None:
+        with _SKILL_CACHE_LOCK:
+            cached = _SKILL_FILE_CACHE.get(cache_key)
+            if cached is not None and cached[0] == sig and cached[1] == parser_id:
+                return cached[2]
+    parsed = _parse_skill_file(path, source=source)
+    if sig is not None:
+        with _SKILL_CACHE_LOCK:
+            _SKILL_FILE_CACHE[cache_key] = (sig, parser_id, parsed)
+    return parsed
 
 
 def register_builtin_skill(skill: SkillDef) -> None:
@@ -142,8 +172,81 @@ def register_builtin_skill(skill: SkillDef) -> None:
 
 # ── Load all skills ────────────────────────────────────────────────────────
 
-def load_skills(include_builtins: bool = True) -> list[SkillDef]:
+def _plugin_root_env_sig(project_root: Path | str | None) -> tuple:
+    base = Path(project_root) if project_root is not None else Path.cwd()
+    return (
+        os.environ.get("JJKINGCODE_DISABLE_PLUGINS", "0"),
+        os.environ.get("JJKINGCODE_PLUGIN_ALLOWLIST", ""),
+        os.environ.get("JJKINGCODE_PLUGIN_PATH", ""),
+        _file_stat_sig(Path.home() / ".jjkingcode" / "plugins" / "installed.json"),
+        _file_stat_sig(Path.home() / ".jjkingcode" / "plugins.json"),
+        _file_stat_sig(base / ".jjkingcode" / "plugins.json"),
+    )
+
+
+def load_skills(include_builtins: bool = True, *, project_root: Path | str | None = None) -> list[SkillDef]:
     """Return skills from disk + builtins, deduplicated (project > user > builtin)."""
+    builtin_sig = tuple(id(sk) for sk in _BUILTIN_SKILLS) if include_builtins else ()
+
+    skill_paths = _get_skill_paths(project_root)
+    dir_entries: list[tuple[str, tuple[tuple[str, Path, tuple[int, int, int] | None], ...]]] = []
+    for i, skill_dir in enumerate(reversed(skill_paths)):
+        src = "user" if i == 0 else "project"
+        files = tuple((str(p), p, _file_stat_sig(p)) for p in _iter_skill_files(skill_dir)) if skill_dir.is_dir() else ()
+        dir_entries.append((src, files))
+
+    dir_sig = tuple((src, tuple((path_str, sig) for path_str, _p, sig in files)) for src, files in dir_entries)
+    try:
+        from jjkingcode.plugin import loader as _plugin_loader
+        plugin_fn = _plugin_loader.load_plugin_skills
+        load_all_fn = getattr(_plugin_loader, "load_all_plugins", None)
+    except Exception:
+        plugin_fn = None
+        load_all_fn = None
+
+    fast_key = (
+        include_builtins,
+        builtin_sig,
+        id(_parse_skill_file),
+        id(plugin_fn),
+        id(load_all_fn),
+        dir_sig,
+        _plugin_root_env_sig(project_root),
+    )
+    with _SKILL_CACHE_LOCK:
+        fast_hit = _FAST_PLUGIN_CACHE.get(fast_key)
+    if fast_hit is not None:
+        prev_plugin_entries, cached_skills = fast_hit
+        if all(_file_stat_sig(p) == prev_sig for _ps, p, prev_sig in prev_plugin_entries):
+            return list(cached_skills)
+
+    plugin_paths: list[Path] = []
+    if plugin_fn is not None:
+        try:
+            try:
+                plugin_paths = list(plugin_fn(project_root=project_root))
+            except TypeError:
+                plugin_paths = list(plugin_fn())
+        except Exception:
+            plugin_paths = []
+    plugin_entries = tuple((str(p), p, _file_stat_sig(p)) for p in plugin_paths)
+
+    cache_key = (
+        include_builtins,
+        builtin_sig,
+        id(_parse_skill_file),
+        tuple((path_str, sig) for path_str, _p, sig in plugin_entries),
+        dir_sig,
+    )
+    with _SKILL_CACHE_LOCK:
+        cached_result = _LOAD_SKILLS_CACHE.get(cache_key)
+    if cached_result is not None:
+        with _SKILL_CACHE_LOCK:
+            if len(_FAST_PLUGIN_CACHE) > 32:
+                _FAST_PLUGIN_CACHE.clear()
+            _FAST_PLUGIN_CACHE[fast_key] = (plugin_entries, cached_result)
+        return list(cached_result)
+
     seen: dict[str, SkillDef] = {}
 
     # Builtins go in first (lowest priority)
@@ -152,27 +255,27 @@ def load_skills(include_builtins: bool = True) -> list[SkillDef]:
             seen[sk.name] = sk
 
     # Plugin-level next
-    try:
-        from jjkingcode.plugin.loader import load_plugin_skills
-        for skill_path in load_plugin_skills():
-            skill = _parse_skill_file(skill_path, source="plugin")
-            if skill:
-                seen[skill.name] = skill
-    except Exception:
-        pass
+    for _path_str, skill_path, sig in plugin_entries:
+        skill = _parse_skill_file_cached(skill_path, "plugin", sig)
+        if skill:
+            seen[skill.name] = skill
 
     # User-level next, project-level last (highest priority)
-    skill_paths = _get_skill_paths()
-    for i, skill_dir in enumerate(reversed(skill_paths)):
-        src = "user" if i == 0 else "project"
-        if not skill_dir.is_dir():
-            continue
-        for md_file in _iter_skill_files(skill_dir):
-            skill = _parse_skill_file(md_file, source=src)
+    for src, files in dir_entries:
+        for _path_str, md_file, sig in files:
+            skill = _parse_skill_file_cached(md_file, src, sig)
             if skill:
                 seen[skill.name] = skill
 
-    return list(seen.values())
+    result = tuple(seen.values())
+    with _SKILL_CACHE_LOCK:
+        if len(_LOAD_SKILLS_CACHE) > 32:
+            _LOAD_SKILLS_CACHE.clear()
+        _LOAD_SKILLS_CACHE[cache_key] = result
+        if len(_FAST_PLUGIN_CACHE) > 32:
+            _FAST_PLUGIN_CACHE.clear()
+        _FAST_PLUGIN_CACHE[fast_key] = (plugin_entries, result)
+    return list(result)
 
 
 def find_skill(query: str) -> Optional[SkillDef]:

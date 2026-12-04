@@ -9,12 +9,13 @@ import shutil
 import tempfile
 
 from jjkingcode.common.media import MediaError
-from .stt import _audio_file_to_pcm, _pcm_to_wav
 from .pcm import SAMPLE_RATE
+from .streaming_asr import MAX_TEXT_CHARS
+from .stt import _audio_file_to_pcm, _pcm_to_wav
+from .ws_adapters import DEFAULT_DASHSCOPE_MODEL
 
 
-ASR_MODEL = "qwen-audio-3.1-asr-flash-streaming"
-MAX_TEXT_CHARS = 32 * 1024
+ASR_MODEL = DEFAULT_DASHSCOPE_MODEL
 
 
 def api_key(config: dict | None) -> str:
@@ -95,12 +96,13 @@ def transcribe_pcm(pcm: bytes, config: dict | None = None) -> tuple[str, list[di
             audio.write_bytes(_pcm_to_wav(pcm))
             audio.chmod(0o600)
             timeout = max(60, math.ceil(len(pcm) / (SAMPLE_RATE * 2)) + 30)
-            phrase_id = (config or {}).get("dashscope_phrase_id")
+            model = (config or {}).get("dashscope_model") or ASR_MODEL
+            phrase_id = (config or {}).get("dashscope_vocabulary_id") or (config or {}).get("dashscope_phrase_id")
             kwargs = {}
             if phrase_id:
                 kwargs["phrase_id"] = phrase_id
             recognition = Recognition(
-                model=ASR_MODEL, format="wav", sample_rate=SAMPLE_RATE,
+                model=model, format="wav", sample_rate=SAMPLE_RATE,
                 callback=None, api_key=key,
                 request_timeout=timeout,
             )
@@ -120,5 +122,6 @@ def transcribe_pcm(pcm: bytes, config: dict | None = None) -> tuple[str, list[di
 def transcribe(filename: str, data: bytes, config: dict) -> dict:
     pcm = _audio_file_to_pcm(data, Path(filename).suffix)
     text, segments = transcribe_pcm(pcm, config)
-    return {"text": text, "segments": segments, "processor": "cloud_asr", "model": ASR_MODEL,
+    model = (config or {}).get("dashscope_model") or ASR_MODEL
+    return {"text": text, "segments": segments, "processor": "cloud_asr", "model": model,
             "complete": True, "status": "transcribed_unreviewed"}

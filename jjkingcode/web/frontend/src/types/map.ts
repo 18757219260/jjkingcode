@@ -5,6 +5,10 @@ import type { MapPreviewState } from './preview';
 export interface MapFocusRequest { revision: number; center: [number, number]; zoom: number }
 export interface MapLayer {
   id: string; label: string; data: FeatureCollection; sourceRefs: FileReference[]; visible: boolean; coordinateApproximate?: boolean;
+  agriPlotId?: string;
+  agriGeometryId?: string;
+  agriPlotName?: string;
+  agriMeta?: { area_mu?: number | null; computed_area_mu?: number | null; centroid?: [number, number] | null };
   importInfo?: Pick<VectorImportResult, 'format' | 'source_crs' | 'crs_source' | 'transformed' | 'topology_checked' | 'warnings'>;
 }
 export interface RemovedMapFeature {
@@ -42,6 +46,7 @@ export interface MapDraft {
   selection: MapSnapshot['origin']['selection'];
   reference: MapSelection | null;
   references?: MapSelection[];
+  pendingPlotBind?: { plotId: string; plotName: string } | null;
   pending: MapPacketRequest | null;
   creating: boolean;
   error: string | null;

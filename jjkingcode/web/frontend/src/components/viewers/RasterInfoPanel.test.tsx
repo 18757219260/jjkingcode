@@ -29,7 +29,7 @@ describe('RasterInfoPanel', () => {
     expect(screen.getByText('GTiff')).not.toBeNull();
     expect(screen.getByText('EPSG:4326')).not.toBeNull();
     expect(screen.getByText('0.1, 0, 10, 0, -0.1, 40')).not.toBeNull();
-    expect(screen.getByText(source.sha256, { exact: false })).not.toBeNull();
+    expect(screen.queryByText(source.sha256, { exact: false })).toBeNull();
     expect(request).toHaveBeenCalledTimes(1);
     expect(request.mock.calls[0][0]).toBe(`/api/artifacts/${source.assetId}/raster-info?sha256=${source.sha256}`);
   });
@@ -50,7 +50,7 @@ describe('RasterInfoPanel', () => {
   ])('rejects a response with mismatched %s', async (_case, response) => {
     vi.spyOn(api, 'apiRequest').mockResolvedValue(response);
     renderPanel();
-    expect(await screen.findByText('栅格元数据身份或版本不匹配，已拒绝显示。')).not.toBeNull();
+    expect(await screen.findByText('栅格信息与当前文件不匹配，请重试。')).not.toBeNull();
     expect(screen.queryByText('640 × 480 · 307,200 像元')).toBeNull();
   });
 });

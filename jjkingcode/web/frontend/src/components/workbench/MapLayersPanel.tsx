@@ -1,17 +1,31 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
+  Check,
   Eye,
   EyeOff,
+  FileUp,
   Layers,
+  Link2,
   Locate,
+  Map as MapIcon,
+  Pencil,
   PenTool,
   SlidersHorizontal,
+  Sprout,
   Trash2,
+  Unlink,
+  Upload,
   X,
 } from 'lucide-react';
+import type { Geometry } from 'geojson';
+import type { MapLayer } from '@/types/map';
+import { apiRequest } from '@/lib/api';
+import { extractAgriPlotId, isAgriLayerId } from '@/lib/mapConstants';
 import { useMapStore } from '@/store/useMapStore';
-import { computeGeoJsonCenterAndZoom } from '@/lib/mapCoordinates';
+import { useWorkbenchStore } from '@/store/useWorkbenchStore';
+import { computeBoundsCenterAndZoom, computeFeatureCollectionAreaMu, computeGeometryAreaMu, extractFeatureDisplayName } from '@/lib/mapCoordinates';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
 interface MapLayersPanelProps {
@@ -19,53 +33,510 @@ interface MapLayersPanelProps {
   isOpen: boolean;
   onClose: () => void;
   onFitView?: () => void;
+  onRefreshAgriPlots?: () => void;
+  onDeleteAgriLayer?: (layerId: string) => void | Promise<void>;
+  onStartDraw?: () => void;
+  onRequestUpload?: () => void;
+  initialLinkTarget?: { layerId: string; featureIndex?: number } | null;
+  onConsumeInitialLink?: () => void;
 }
 
-export function MapLayersPanel({ sid, isOpen, onClose }: MapLayersPanelProps) {
+interface AgriPlotOption {
+  id: string;
+  name: string;
+  area_mu: number | null;
+  has_geometry?: boolean;
+  geometry_count?: number;
+}
+
+export function MapLayersPanel({
+  sid,
+  isOpen,
+  onClose,
+  onRefreshAgriPlots,
+  onDeleteAgriLayer,
+  onStartDraw,
+  onRequestUpload,
+  initialLinkTarget,
+  onConsumeInitialLink,
+}: MapLayersPanelProps) {
   const draft = useMapStore((state) => state.sessions[sid]);
 
   const vectorLayers = draft?.layers ?? [];
   const rasterLayers = draft?.rasterLayers ?? [];
   const drawingVisible = draft?.drawingVisible !== false;
 
+  const agriPlotLayers = useMemo(() => vectorLayers.filter((l) => isAgriLayerId(l.id)), [vectorLayers]);
   const handDrawnLayers = useMemo(() => vectorLayers.filter((l) => l.id.startsWith('draw_')), [vectorLayers]);
-  const uploadedVectorLayers = useMemo(() => vectorLayers.filter((l) => !l.id.startsWith('draw_')), [vectorLayers]);
+  const uploadedVectorLayers = useMemo(
+    () => vectorLayers.filter((l) => !isAgriLayerId(l.id) && !l.id.startsWith('draw_')),
+    [vectorLayers],
+  );
   const hasDraft = Boolean(draft?.view.geometry || (draft?.view.points && draft.view.points.length > 0));
+
+  const [renamingLayerId, setRenamingLayerId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [linkingTarget, setLinkingTarget] = useState<{ layerId: string; featureIndex?: number } | null>(null);
+  const linkingLayerId = linkingTarget?.layerId ?? null;
+  const [linkMode, setLinkMode] = useState<'new' | 'existing'>('new');
+  const [linkBoundaryName, setLinkBoundaryName] = useState('');
+  const [linkPlotName, setLinkPlotName] = useState('');
+  const [linkPlotArea, setLinkPlotArea] = useState('');
+  const [linkTargetPlotId, setLinkTargetPlotId] = useState('');
+  const [linkApplyArea, setLinkApplyArea] = useState(false);
+  const [availablePlots, setAvailablePlots] = useState<AgriPlotOption[]>([]);
+  const [linkSaving, setLinkSaving] = useState(false);
+  const [linkError, setLinkError] = useState<string | null>(null);
 
   const totalCount =
     (hasDraft ? 1 : 0) +
     vectorLayers.length +
     rasterLayers.length;
 
-  const handleZoomToVector = (layerId: string) => {
-    const layer = vectorLayers.find((l) => l.id === layerId);
-    if (!layer || !layer.data) return;
-    const centerInfo = computeGeoJsonCenterAndZoom(layer.data);
-    if (centerInfo) {
-      useMapStore.getState().focus(sid, centerInfo.center[0], centerInfo.center[1], centerInfo.zoom);
-    }
+  const handleFocusVector = (layerId: string) => {
+    useMapStore.getState().focusLayer(sid, layerId);
   };
 
   const handleZoomToRaster = (rasterId: string) => {
     const raster = rasterLayers.find((r) => r.id === rasterId);
     if (!raster || !raster.bounds) return;
-    const b = raster.bounds;
-    if (b.every(Number.isFinite) && b[0] < b[2] && b[1] < b[3]) {
-      const centerLat = (b[1] + b[3]) / 2;
-      const centerLng = (b[0] + b[2]) / 2;
-      const latSpan = Math.abs(b[3] - b[1]);
-      const lngSpan = Math.abs(b[2] - b[0]);
-      const maxSpan = Math.max(latSpan, lngSpan);
-      let zoom = 14;
-      if (maxSpan > 10) zoom = 5;
-      else if (maxSpan > 5) zoom = 7;
-      else if (maxSpan > 1) zoom = 9;
-      else if (maxSpan > 0.2) zoom = 12;
-      else if (maxSpan > 0.05) zoom = 14;
-      else if (maxSpan > 0.01) zoom = 16;
-      else zoom = 17;
-      useMapStore.getState().focus(sid, centerLat, centerLng, zoom);
+    const target = computeBoundsCenterAndZoom(raster.bounds);
+    if (target && target.bounds[0] < target.bounds[2] && target.bounds[1] < target.bounds[3]) {
+      useMapStore.getState().focus(sid, target.center[0], target.center[1], target.zoom);
     }
+  };
+
+  const openLinkPanel = (layer: MapLayer, forceOpen = false, featureIndex?: number) => {
+    const sameTarget =
+      linkingTarget?.layerId === layer.id && linkingTarget?.featureIndex === featureIndex;
+    if (!forceOpen && sameTarget) {
+      setLinkingTarget(null);
+      return;
+    }
+    const targetFeat = featureIndex !== undefined ? layer.data.features[featureIndex] : undefined;
+    const defaultLabel = targetFeat
+      ? extractFeatureDisplayName(targetFeat, layer.label, featureIndex!, layer.data.features.length)
+      : layer.label;
+    const estMu = targetFeat
+      ? computeGeometryAreaMu(targetFeat.geometry)
+      : computeFeatureCollectionAreaMu(layer.data.features);
+    setLinkingTarget({ layerId: layer.id, featureIndex });
+    setLinkMode('new');
+    setLinkBoundaryName(defaultLabel);
+    setLinkPlotName(defaultLabel);
+    setLinkPlotArea(estMu !== null ? String(estMu) : '');
+    setLinkError(null);
+    void apiRequest<{ plots?: AgriPlotOption[] }>('/api/agri/context')
+      .then((res) => {
+        const plots = res?.plots ?? [];
+        setAvailablePlots(plots);
+        if (plots.length > 0) {
+          setLinkMode('existing');
+          setLinkTargetPlotId(plots[0].id);
+          setLinkApplyArea(plots[0].area_mu === null);
+        } else {
+          setLinkMode('new');
+          setLinkTargetPlotId('');
+        }
+      })
+      .catch(() => {
+        setAvailablePlots([]);
+      });
+  };
+
+  useEffect(() => {
+    if (!isOpen || !initialLinkTarget) return;
+    const target = vectorLayers.find((l) => l.id === initialLinkTarget.layerId);
+    if (target) {
+      openLinkPanel(target, true, initialLinkTarget.featureIndex);
+    }
+    onConsumeInitialLink?.();
+  }, [isOpen, initialLinkTarget]);
+
+  const submitLinkLayer = async (layer: MapLayer) => {
+    let geom: Geometry | undefined;
+    if (linkingTarget?.layerId === layer.id && linkingTarget.featureIndex !== undefined) {
+      geom = layer.data.features[linkingTarget.featureIndex]?.geometry ?? undefined;
+    } else if (layer.data.features.length <= 1) {
+      geom = layer.data.features[0]?.geometry ?? undefined;
+    } else {
+      const polygons = layer.data.features
+        .map((f) => f.geometry)
+        .filter((g): g is Extract<Geometry, { type: 'Polygon' | 'MultiPolygon' }> =>
+          g?.type === 'Polygon' || g?.type === 'MultiPolygon',
+        );
+      if (polygons.length !== layer.data.features.length) {
+        setLinkError('该图层包含非多边形的多要素，请在地图上点击单个要素后再关联地块。');
+        return;
+      }
+      geom = {
+        type: 'MultiPolygon',
+        coordinates: polygons.flatMap((g) => (g.type === 'Polygon' ? [g.coordinates] : g.coordinates)),
+      };
+    }
+    if (!geom) {
+      setLinkError('该图层没有可用的几何要素。');
+      return;
+    }
+    setLinkSaving(true);
+    setLinkError(null);
+    const source = layer.id.startsWith('draw_') ? 'map_draw' : 'vector_import';
+    const boundaryName = linkBoundaryName.trim() || layer.label;
+    try {
+      if (linkMode === 'new') {
+        const cleanName = linkPlotName.trim();
+        if (!cleanName) throw new Error('请输入新地块名称。');
+        let parsedArea: number | null = null;
+        if (linkPlotArea.trim()) {
+          const val = Number(linkPlotArea.trim());
+          if (!Number.isFinite(val) || val <= 0) throw new Error('面积须为正数。');
+          parsedArea = val;
+        }
+        await apiRequest('/api/agri/plots', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: cleanName,
+            area_mu: parsedArea,
+            geometry: geom,
+            geometry_name: boundaryName,
+            source,
+            approximate: Boolean(layer.coordinateApproximate),
+          }),
+        });
+      } else {
+        if (!linkTargetPlotId) throw new Error('请选择要关联的地块。');
+        await apiRequest(`/api/agri/plots/${encodeURIComponent(linkTargetPlotId)}/geometries`, {
+          method: 'POST',
+          body: JSON.stringify({
+            geometry: geom,
+            name: boundaryName,
+            source,
+            approximate: Boolean(layer.coordinateApproximate),
+            apply_area_mu: linkApplyArea,
+          }),
+        });
+      }
+      if (layer.id.startsWith('draw_')) {
+        useMapStore.getState().removeLayer(sid, layer.id);
+      }
+      setLinkingTarget(null);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      onRefreshAgriPlots?.();
+    } catch (cause) {
+      setLinkError(cause instanceof Error ? cause.message : '关联地块失败。');
+    } finally {
+      setLinkSaving(false);
+    }
+  };
+
+  const handleUnbindAgriPlot = async (plotId: string, geometryId?: string) => {
+    setLinkError(null);
+    try {
+      const targetUrl = geometryId
+        ? `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(geometryId)}`
+        : `/api/agri/plots/${encodeURIComponent(plotId)}/geometry`;
+      const res = await apiRequest<{
+        unbound_geometries?: Array<{
+          id?: string;
+          name?: string;
+          geometry?: Geometry;
+          meta?: { approximate?: boolean };
+        }>;
+      }>(targetUrl, { method: 'DELETE' });
+      const items = (res?.unbound_geometries ?? [])
+        .filter((g): g is { id?: string; name?: string; geometry: Geometry; meta?: { approximate?: boolean } } => Boolean(g.geometry))
+        .map((g) => ({
+          id: g.id,
+          name: g.name,
+          geometry: g.geometry,
+          approximate: Boolean(g.meta?.approximate),
+        }));
+      useMapStore.getState().detachAgriLayers(sid, plotId, geometryId, items.length > 0 ? items : undefined);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      onRefreshAgriPlots?.();
+    } catch (cause) {
+      setLinkError(cause instanceof Error ? cause.message : '取消关联失败，请重试。');
+    }
+  };
+
+  const handleDeleteAgriBoundary = async (layer: MapLayer) => {
+    if (onDeleteAgriLayer) {
+      await onDeleteAgriLayer(layer.id);
+      return;
+    }
+    setLinkError(null);
+    const plotId = extractAgriPlotId(layer);
+    try {
+      const targetUrl = layer.agriGeometryId
+        ? `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(layer.agriGeometryId)}`
+        : `/api/agri/plots/${encodeURIComponent(plotId)}/geometry`;
+      await apiRequest(targetUrl, { method: 'DELETE' });
+      useMapStore.getState().removeLayer(sid, layer.id);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      onRefreshAgriPlots?.();
+    } catch (cause) {
+      setLinkError(cause instanceof Error ? cause.message : '删除失败，请重试。');
+    }
+  };
+
+  const handleRenameLayerSubmit = async (layer: MapLayer) => {
+    const clean = renameDraft.trim();
+    if (!clean) return;
+    if (isAgriLayerId(layer.id) && layer.agriPlotId && layer.agriGeometryId) {
+      setLinkSaving(true);
+      setLinkError(null);
+      try {
+        await apiRequest(
+          `/api/agri/plots/${encodeURIComponent(layer.agriPlotId)}/geometries/${encodeURIComponent(layer.agriGeometryId)}`,
+          { method: 'PATCH', body: JSON.stringify({ name: clean }) },
+        );
+        setRenamingLayerId(null);
+        useWorkbenchStore.getState().bumpAgriDataVersion();
+        onRefreshAgriPlots?.();
+      } catch (cause) {
+        setLinkError(cause instanceof Error ? cause.message : '重命名失败，请重试。');
+      } finally {
+        setLinkSaving(false);
+      }
+      return;
+    }
+    useMapStore.getState().renameLayer(sid, layer.id, clean);
+    setRenamingLayerId(null);
+  };
+
+  const renderVectorLayerCard = (layer: MapLayer) => {
+    const estMu = computeFeatureCollectionAreaMu(layer.data.features);
+    const isLinking = linkingLayerId === layer.id;
+    const isRenaming = renamingLayerId === layer.id;
+    const selectedPlot = availablePlots.find((p) => p.id === linkTargetPlotId);
+
+    return (
+      <div
+        key={layer.id}
+        className="space-y-2 rounded-lg border border-border/75 bg-background/70 p-2 transition-colors hover:border-foreground/25 hover:bg-background"
+      >
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <Button
+              size="icon"
+              variant="ghost"
+              className={`h-6 w-6 shrink-0 rounded-md ${layer.visible ? 'text-foreground' : 'text-muted-foreground/50'}`}
+              onClick={() => useMapStore.getState().setLayerVisible(sid, layer.id, !layer.visible)}
+              aria-label={layer.visible ? `隐藏图层 ${layer.label}` : `显示图层 ${layer.label}`}
+            >
+              {layer.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            </Button>
+            {isRenaming ? (
+              <div className="flex min-w-0 flex-1 items-center gap-1">
+                <Input
+                  aria-label={`重命名输入框 ${layer.label}`}
+                  className="h-6 flex-1 text-xs"
+                  value={renameDraft}
+                  onChange={(e) => setRenameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') { e.preventDefault(); void handleRenameLayerSubmit(layer); }
+                    else if (e.key === 'Escape') setRenamingLayerId(null);
+                  }}
+                />
+                <Button size="icon" variant="ghost" className="h-6 w-6 shrink-0 text-emerald-700" aria-label="确认重命名图层" onClick={() => void handleRenameLayerSubmit(layer)}>
+                  <Check className="h-3.5 w-3.5" />
+                </Button>
+                <Button size="icon" variant="ghost" className="h-6 w-6 shrink-0 text-muted-foreground" aria-label="取消重命名图层" onClick={() => setRenamingLayerId(null)}>
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="min-w-0 flex-1 text-left"
+                onClick={() => handleFocusVector(layer.id)}
+              >
+                <div className="truncate font-medium text-foreground" title={layer.label}>
+                  {layer.label}
+                </div>
+                <div className="truncate text-[11px] text-muted-foreground">
+                  {layer.data.features.length > 1
+                    ? (estMu !== null ? `共约 ${estMu} 亩 · ${layer.data.features.length} 要素` : `${layer.data.features.length} 个要素`)
+                    : (estMu !== null ? `约 ${estMu} 亩` : `${layer.data.features.length} 个要素`)}
+                </div>
+              </button>
+            )}
+          </div>
+          {!isRenaming && (
+            <div className="flex shrink-0 items-center gap-0.5">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant={isLinking ? 'secondary' : 'ghost'}
+                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-emerald-700"
+                    onClick={() => openLinkPanel(layer)}
+                    aria-label={`关联农事地块 ${layer.label}`}
+                  >
+                    <Link2 className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">关联到农事地块</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-foreground"
+                    onClick={() => { setRenamingLayerId(layer.id); setRenameDraft(layer.label); }}
+                    aria-label={`重命名图层 ${layer.label}`}
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">重命名</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-foreground"
+                    onClick={() => handleFocusVector(layer.id)}
+                    aria-label={`定位到图层 ${layer.label}`}
+                  >
+                    <Locate className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">定位查看</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-destructive"
+                    onClick={() => useMapStore.getState().removeLayer(sid, layer.id)}
+                    aria-label={`移除图层 ${layer.label}`}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">移除</TooltipContent>
+              </Tooltip>
+            </div>
+          )}
+        </div>
+
+        {isLinking && (
+          <div className="space-y-2 rounded-lg border border-dashed border-border bg-card p-2 text-[11px]">
+            <Input
+              aria-label="地块边界名称"
+              className="h-7 text-xs"
+              placeholder="地图边界名称（如：东1号田）"
+              value={linkBoundaryName}
+              onChange={(e) => setLinkBoundaryName(e.target.value)}
+            />
+            <div className="flex gap-1">
+              <Button
+                type="button"
+                size="sm"
+                variant={linkMode === 'existing' ? 'default' : 'outline'}
+                className="h-6 flex-1 px-2 text-[11px]"
+                disabled={availablePlots.length === 0}
+                onClick={() => setLinkMode('existing')}
+              >
+                追加到已有地块
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant={linkMode === 'new' ? 'default' : 'outline'}
+                className="h-6 flex-1 px-2 text-[11px]"
+                onClick={() => setLinkMode('new')}
+              >
+                新建地块
+              </Button>
+            </div>
+
+            {linkMode === 'new' ? (
+              <div className="space-y-1.5">
+                <Input
+                  aria-label="关联新地块名称"
+                  className="h-7 text-xs"
+                  placeholder="地块名称"
+                  value={linkPlotName}
+                  onChange={(e) => setLinkPlotName(e.target.value)}
+                />
+                <Input
+                  type="number"
+                  step="any"
+                  min="0"
+                  aria-label="关联新地块面积"
+                  className="h-7 text-xs"
+                  placeholder="面积（亩，选填）"
+                  value={linkPlotArea}
+                  onChange={(e) => setLinkPlotArea(e.target.value)}
+                />
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                <select
+                  aria-label="选择已有地块"
+                  className="h-7 w-full rounded-md border bg-background px-2 text-xs"
+                  value={linkTargetPlotId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setLinkTargetPlotId(nextId);
+                    const nextPlot = availablePlots.find((p) => p.id === nextId);
+                    setLinkApplyArea(nextPlot ? nextPlot.area_mu === null : false);
+                  }}
+                >
+                  {availablePlots.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}{p.geometry_count ? `（已关联 ${p.geometry_count} 块）` : ''}
+                    </option>
+                  ))}
+                </select>
+                {estMu !== null && (
+                  <label className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      checked={linkApplyArea}
+                      onChange={(e) => setLinkApplyArea(e.target.checked)}
+                    />
+                    <span>
+                      同步更新地块面积
+                      {selectedPlot?.area_mu != null ? `（原 ${selectedPlot.area_mu} 亩）` : ''}
+                    </span>
+                  </label>
+                )}
+              </div>
+            )}
+
+            {linkError && <p className="text-destructive">{linkError}</p>}
+
+            <div className="flex justify-end gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 text-[11px]"
+                disabled={linkSaving}
+                onClick={() => setLinkingTarget(null)}
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="h-6 px-2.5 text-[11px]"
+                disabled={linkSaving}
+                onClick={() => void submitLinkLayer(layer)}
+              >
+                {linkSaving ? '保存中…' : '确认关联'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
   };
 
   if (!isOpen) return null;
@@ -73,22 +544,23 @@ export function MapLayersPanel({ sid, isOpen, onClose }: MapLayersPanelProps) {
   return (
     <TooltipProvider delayDuration={200}>
       <div
-        className="absolute top-14 right-14 z-[1000] w-80 max-h-[calc(100vh-160px)] flex flex-col rounded-xl border bg-background/95 backdrop-blur shadow-xl text-foreground text-xs overflow-hidden animate-in fade-in zoom-in-95 duration-150"
-        aria-label="GEE图层管理器"
+        className="absolute top-14 right-14 z-[1000] flex max-h-[calc(100%-5rem)] w-76 sm:w-80 flex-col overflow-hidden rounded-xl border border-border bg-card/95 text-xs text-foreground shadow-xl backdrop-blur animate-in fade-in zoom-in-95 duration-150"
+        aria-label="图层管理面板"
       >
-        {/* Panel Header */}
-        <div className="flex items-center justify-between px-3.5 py-2.5 border-b bg-muted/40 shrink-0">
-          <div className="flex items-center gap-1.5 font-semibold text-sm">
-            <Layers className="h-4 w-4 text-primary" />
-            <span>图层列表 (Layers)</span>
-            <span className="ml-1 inline-flex items-center rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-bold text-primary">
-              {totalCount}
-            </span>
+        <div className="flex shrink-0 items-center justify-between border-b border-border/70 bg-muted/40 px-3.5 py-2.5">
+          <div className="flex items-center gap-1.5 font-serif text-sm font-bold">
+            <Layers className="h-4 w-4 text-seal" />
+            <span>图层管理</span>
+            {totalCount > 0 && (
+              <span className="ml-0.5 inline-flex items-center rounded-full bg-primary/10 px-1.5 py-0.5 font-sans text-[11px] font-semibold text-foreground">
+                {totalCount}
+              </span>
+            )}
           </div>
           <Button
             size="icon"
             variant="ghost"
-            className="h-6 w-6 rounded-md hover:bg-muted text-muted-foreground"
+            className="h-6 w-6 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
             onClick={onClose}
             aria-label="关闭图层管理"
           >
@@ -96,289 +568,351 @@ export function MapLayersPanel({ sid, isOpen, onClose }: MapLayersPanelProps) {
           </Button>
         </div>
 
-        {/* Layer Categories List */}
-        <div className="overflow-y-auto min-h-0 flex-1 divide-y divide-border/60">
-          {/* Section 1: 自己画的矢量 */}
-          <div className="p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-muted-foreground text-[11px] uppercase tracking-wider flex items-center gap-1">
-                <PenTool className="h-3 w-3 text-orange-500" /> 自己画的矢量 ({handDrawnLayers.length + (hasDraft ? 1 : 0)})
-              </span>
-              <span className="text-[11px] text-muted-foreground">
-                {hasDraft ? (draft?.view.geometry ? '草稿已闭合' : `${draft?.view.points?.length}个草稿点`) : handDrawnLayers.length > 0 ? `${handDrawnLayers.length}个绘制图层` : '空'}
-              </span>
-            </div>
-
-            {/* Active Drawing Draft */}
-            {hasDraft && (
-              <div className="flex items-center justify-between rounded-lg border border-orange-500/30 bg-orange-500/5 p-2 shadow-2xs">
-                <div className="flex items-center gap-2 min-w-0 pr-1">
+        <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-border/60">
+          {totalCount === 0 ? (
+            <div className="space-y-3 p-5 text-center">
+              <div className="mx-auto flex h-9 w-9 items-center justify-center rounded-full bg-muted text-muted-foreground">
+                <MapIcon className="h-4 w-4" />
+              </div>
+              <div className="space-y-1">
+                <p className="font-medium text-foreground">当前还没有地图图层</p>
+                <p className="text-[11px] leading-relaxed text-muted-foreground">
+                  可绘制边界、上传矢量文件，或在“文件”页打开遥感影像。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-1">
+                {onStartDraw && (
                   <Button
-                    size="icon"
-                    variant="ghost"
-                    className={`h-6 w-6 rounded-md shrink-0 ${drawingVisible ? 'text-orange-500' : 'text-muted-foreground'}`}
-                    onClick={() => useMapStore.getState().setDrawingVisible(sid, !drawingVisible)}
-                    aria-label={drawingVisible ? '隐藏手绘草稿' : '显示手绘草稿'}
+                    type="button"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => {
+                      onClose();
+                      onStartDraw();
+                    }}
                   >
-                    {drawingVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                    <PenTool className="mr-1 h-3 w-3" />
+                    绘制地块
                   </Button>
-                  <div className="truncate">
-                    <div className="font-medium truncate text-orange-600 dark:text-orange-400">正在绘制草稿 (Draft)</div>
-                    <div className="text-[10px] text-muted-foreground">
-                      模式: {draft?.view.mode === 'polygon' ? '多边形' : draft?.view.mode === 'path' ? '折线' : draft?.view.mode === 'point' ? '标记点' : '浏览'} · {draft?.view.geometry ? '已闭合' : `${draft?.view.points?.length ?? 0}点`}
-                    </div>
-                  </div>
-                </div>
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="h-6 w-6 text-muted-foreground hover:text-destructive rounded-md"
-                  onClick={() => {
-                    useMapStore.getState().updateView(sid, { points: [], geometry: null });
-                  }}
-                  aria-label="清空当前手绘草稿"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </Button>
-              </div>
-            )}
-
-            {/* Finished Hand-Drawn Layers */}
-            {handDrawnLayers.map((layer) => (
-              <div
-                key={layer.id}
-                className="flex items-center justify-between rounded-lg border bg-card/60 p-2 shadow-2xs hover:bg-card/90 transition-colors"
-              >
-                <div className="flex items-center gap-2 min-w-0 pr-1">
+                )}
+                {onRequestUpload && (
                   <Button
-                    size="icon"
-                    variant="ghost"
-                    className={`h-6 w-6 rounded-md shrink-0 ${layer.visible ? 'text-primary' : 'text-muted-foreground'}`}
-                    onClick={() => useMapStore.getState().setLayerVisible(sid, layer.id, !layer.visible)}
-                    aria-label={layer.visible ? `隐藏图层 ${layer.label}` : `显示图层 ${layer.label}`}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2.5 text-xs"
+                    onClick={() => {
+                      onRequestUpload();
+                    }}
                   >
-                    {layer.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                    <Upload className="mr-1 h-3 w-3" />
+                    上传矢量
                   </Button>
-                  <div className="truncate">
-                    <div className="font-medium truncate" title={layer.label}>
-                      {layer.label}
-                    </div>
-                    <div className="text-[10px] text-muted-foreground">
-                      {layer.data.features.length} 个要素
-                    </div>
-                  </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="h-6 w-6 text-muted-foreground hover:text-primary rounded-md"
-                        onClick={() => handleZoomToVector(layer.id)}
-                        aria-label={`定位到图层 ${layer.label}`}
-                      >
-                        <Locate className="h-3.5 w-3.5" />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="top">定位到该图层</TooltipContent>
-                  </Tooltip>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="h-6 w-6 text-muted-foreground hover:text-destructive rounded-md"
-                        onClick={() => useMapStore.getState().removeLayer(sid, layer.id)}
-                        aria-label={`移除图层 ${layer.label}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </TooltipTrigger>
-                    <TooltipContent side="top">移除图层</TooltipContent>
-                  </Tooltip>
-                </div>
+                )}
               </div>
-            ))}
-
-            {!hasDraft && handDrawnLayers.length === 0 && (
-              <div className="rounded-lg border border-dashed py-2 px-2 text-center text-muted-foreground text-[11px]">
-                暂无手绘要素，点击右侧绘图工具开始
-              </div>
-            )}
-          </div>
-
-          {/* Section 2: 上传的矢量 */}
-          <div className="p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-muted-foreground text-[11px] uppercase tracking-wider">
-                上传的矢量 ({uploadedVectorLayers.length})
-              </span>
             </div>
-
-            {uploadedVectorLayers.length === 0 ? (
-              <div className="rounded-lg border border-dashed py-3 px-2 text-center text-muted-foreground text-[11px]">
-                暂无上传的矢量，可通过右侧工具栏上传
-              </div>
-            ) : (
-              <div className="space-y-1.5">
-                {uploadedVectorLayers.map((layer) => (
-                  <div
-                    key={layer.id}
-                    className="flex items-center justify-between rounded-lg border bg-card/60 p-2 shadow-2xs hover:bg-card/90 transition-colors"
-                  >
-                    <div className="flex items-center gap-2 min-w-0 pr-1">
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className={`h-6 w-6 rounded-md shrink-0 ${layer.visible ? 'text-primary' : 'text-muted-foreground'}`}
-                        onClick={() => useMapStore.getState().setLayerVisible(sid, layer.id, !layer.visible)}
-                        aria-label={layer.visible ? `隐藏图层 ${layer.label}` : `显示图层 ${layer.label}`}
-                      >
-                        {layer.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                      </Button>
-                      <div className="truncate">
-                        <div className="font-medium truncate" title={layer.label}>
-                          {layer.label}
-                        </div>
-                        <div className="text-[10px] text-muted-foreground">
-                          {layer.data.features.length} 个要素
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="h-6 w-6 text-muted-foreground hover:text-primary rounded-md"
-                            onClick={() => handleZoomToVector(layer.id)}
-                            aria-label={`定位到图层 ${layer.label}`}
-                          >
-                            <Locate className="h-3.5 w-3.5" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent side="top">定位到该图层</TooltipContent>
-                      </Tooltip>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button
-                            size="icon"
-                            variant="ghost"
-                            className="h-6 w-6 text-muted-foreground hover:text-destructive rounded-md"
-                            onClick={() => useMapStore.getState().removeLayer(sid, layer.id)}
-                            aria-label={`移除图层 ${layer.label}`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent side="top">移除图层</TooltipContent>
-                      </Tooltip>
-                    </div>
+          ) : (
+            <>
+              {/* 农事地块边界 */}
+              {agriPlotLayers.length > 0 && (
+                <div className="space-y-2 p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
+                      <Sprout className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                      农事地块 ({agriPlotLayers.length})
+                    </span>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* Section 3: 上传的栅格 (遥感影像) */}
-          <div className="p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold text-muted-foreground text-[11px] uppercase tracking-wider">
-                上传的栅格 ({rasterLayers.length})
-              </span>
-            </div>
-
-            {rasterLayers.length === 0 ? (
-              <div className="rounded-lg border border-dashed py-3 px-2 text-center text-muted-foreground text-[11px]">
-                暂无遥感影像，可在工件中点击【在地图中打开】
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {rasterLayers.map((raster) => (
-                  <div
-                    key={raster.id}
-                    className="rounded-lg border bg-card/60 p-2 shadow-2xs space-y-1.5 hover:bg-card/90 transition-colors"
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2 min-w-0 pr-1">
-                        <Button
-                          size="icon"
-                          variant="ghost"
-                          className={`h-6 w-6 rounded-md shrink-0 ${raster.visible ? 'text-primary' : 'text-muted-foreground'}`}
-                          onClick={() => useMapStore.getState().setRasterVisible(sid, raster.id, !raster.visible)}
-                          aria-label={raster.visible ? `隐藏栅格 ${raster.label}` : `显示栅格 ${raster.label}`}
+                  <div className="space-y-1.5">
+                    {agriPlotLayers.map((layer) => {
+                      const plotId = extractAgriPlotId(layer);
+                      const displayMu = layer.agriMeta?.computed_area_mu ?? layer.agriMeta?.area_mu;
+                      const isRenamingAgri = renamingLayerId === layer.id;
+                      return (
+                        <div
+                          key={layer.id}
+                          className="flex items-center justify-between gap-1 rounded-lg border border-emerald-600/20 bg-emerald-500/5 p-2 transition-colors hover:bg-emerald-500/10"
                         >
-                          {raster.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                        </Button>
-                        <div className="truncate">
-                          <div className="font-medium truncate" title={raster.label}>
-                            {raster.label}
-                          </div>
-                          <div className="text-[10px] text-muted-foreground">
-                            {raster.mode === 'rgb' ? 'GeoTIFF · 真彩色RGB渲染' : 'GeoTIFF · 瓦片渲染'}
-                          </div>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {raster.bounds && (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                className="h-6 w-6 text-muted-foreground hover:text-primary rounded-md"
-                                onClick={() => handleZoomToRaster(raster.id)}
-                                aria-label={`定位到栅格 ${raster.label}`}
-                              >
-                                <Locate className="h-3.5 w-3.5" />
-                              </Button>
-                            </TooltipTrigger>
-                            <TooltipContent side="top">定位到该栅格范围</TooltipContent>
-                          </Tooltip>
-                        )}
-                        <Tooltip>
-                          <TooltipTrigger asChild>
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
                             <Button
                               size="icon"
                               variant="ghost"
-                              className="h-6 w-6 text-muted-foreground hover:text-destructive rounded-md"
-                              onClick={() => useMapStore.getState().removeRasterLayer(sid, raster.id)}
-                              aria-label={`移除栅格 ${raster.label}`}
+                              className={`h-6 w-6 shrink-0 rounded-md ${layer.visible ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground/50'}`}
+                              onClick={() => useMapStore.getState().setLayerVisible(sid, layer.id, !layer.visible)}
+                              aria-label={layer.visible ? `隐藏地块 ${layer.label}` : `显示地块 ${layer.label}`}
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              {layer.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
                             </Button>
-                          </TooltipTrigger>
-                          <TooltipContent side="top">移除栅格</TooltipContent>
-                        </Tooltip>
-                      </div>
-                    </div>
-
-                    {/* Opacity slider for raster */}
-                    <div className="flex items-center gap-2 pt-1 px-1 border-t border-border/40">
-                      <SlidersHorizontal className="h-3 w-3 text-muted-foreground shrink-0" />
-                      <span className="text-[10px] text-muted-foreground w-10 shrink-0">透明度</span>
-                      <input
-                        type="range"
-                        min="0"
-                        max="100"
-                        value={Math.round((raster.opacity ?? 1) * 100)}
-                        onChange={(e) =>
-                          useMapStore.getState().setRasterOpacity(sid, raster.id, Number(e.target.value) / 100)
-                        }
-                        className="h-1.5 flex-1 cursor-pointer accent-primary"
-                        aria-label={`${raster.label} 不透明度滑块`}
-                      />
-                      <span className="text-[10px] font-mono text-muted-foreground w-7 text-right">
-                        {Math.round((raster.opacity ?? 1) * 100)}%
-                      </span>
-                    </div>
+                            {isRenamingAgri ? (
+                              <div className="flex min-w-0 flex-1 items-center gap-1">
+                                <Input
+                                  aria-label={`重命名边界输入框 ${layer.label}`}
+                                  className="h-6 flex-1 text-xs"
+                                  value={renameDraft}
+                                  onChange={(e) => setRenameDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') { e.preventDefault(); void handleRenameLayerSubmit(layer); }
+                                    else if (e.key === 'Escape') setRenamingLayerId(null);
+                                  }}
+                                />
+                                <Button size="icon" variant="ghost" className="h-6 w-6 shrink-0 text-emerald-700" aria-label="确认重命名边界" onClick={() => void handleRenameLayerSubmit(layer)}>
+                                  <Check className="h-3.5 w-3.5" />
+                                </Button>
+                                <Button size="icon" variant="ghost" className="h-6 w-6 shrink-0 text-muted-foreground" aria-label="取消重命名边界" onClick={() => setRenamingLayerId(null)}>
+                                  <X className="h-3.5 w-3.5" />
+                                </Button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                className="min-w-0 flex-1 text-left"
+                                onClick={() => handleFocusVector(layer.id)}
+                              >
+                                <div className="truncate font-medium text-foreground" title={layer.label}>
+                                  {layer.label}
+                                </div>
+                                <div className="truncate text-[11px] text-muted-foreground">
+                                  {displayMu !== null && displayMu !== undefined ? `${displayMu} 亩` : '面积未记录'}
+                                  {layer.agriPlotName && layer.agriPlotName !== layer.label ? ` · ${layer.agriPlotName}` : ''}
+                                </div>
+                              </button>
+                            )}
+                          </div>
+                          {!isRenamingAgri && (
+                            <div className="flex shrink-0 items-center gap-0.5">
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-emerald-700"
+                                    onClick={() => useWorkbenchStore.getState().openAgriPlot(plotId)}
+                                    aria-label={`查看农事 ${layer.label}`}
+                                  >
+                                    <Sprout className="h-3.5 w-3.5" />
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent side="top">查看农事台账</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-foreground"
+                                    onClick={() => handleFocusVector(layer.id)}
+                                    aria-label={`定位到图层 ${layer.label}`}
+                                  >
+                                    <Locate className="h-3.5 w-3.5" />
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent side="top">定位查看</TooltipContent>
+                              </Tooltip>
+                              {layer.agriGeometryId && (
+                                <Tooltip>
+                                  <TooltipTrigger asChild>
+                                    <Button
+                                      size="icon"
+                                      variant="ghost"
+                                      className="h-6 w-6 rounded-md text-muted-foreground hover:text-foreground"
+                                      onClick={() => { setRenamingLayerId(layer.id); setRenameDraft(layer.label); }}
+                                      aria-label={`重命名边界 ${layer.label}`}
+                                    >
+                                      <Pencil className="h-3 w-3" />
+                                    </Button>
+                                  </TooltipTrigger>
+                                  <TooltipContent side="top">重命名边界</TooltipContent>
+                                </Tooltip>
+                              )}
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-amber-700"
+                                    onClick={() => void handleUnbindAgriPlot(plotId, layer.agriGeometryId)}
+                                    aria-label={`取消关联地块 ${layer.label}`}
+                                  >
+                                    <Unlink className="h-3.5 w-3.5" />
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent side="top">取消关联（保留图形）</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-destructive"
+                                    onClick={() => void handleDeleteAgriBoundary(layer)}
+                                    aria-label={`删除边界 ${layer.label}`}
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent side="top">删除边界（保留农事记录）</TooltipContent>
+                              </Tooltip>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                </div>
+              )}
+
+              {/* 手绘图形 */}
+              {(hasDraft || handDrawnLayers.length > 0) && (
+                <div className="space-y-2 p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
+                      <PenTool className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400" />
+                      手绘图形 ({handDrawnLayers.length + (hasDraft ? 1 : 0)})
+                    </span>
+                  </div>
+
+                  {hasDraft && (
+                    <div className="flex items-center justify-between rounded-lg border border-amber-600/30 bg-amber-500/5 p-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <Button
+                          size="icon"
+                          variant="ghost"
+                          className={`h-6 w-6 shrink-0 rounded-md ${drawingVisible ? 'text-amber-700' : 'text-muted-foreground/50'}`}
+                          onClick={() => useMapStore.getState().setDrawingVisible(sid, !drawingVisible)}
+                          aria-label={drawingVisible ? '隐藏手绘草稿' : '显示手绘草稿'}
+                        >
+                          {drawingVisible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                        </Button>
+                        <div className="truncate">
+                          <div className="truncate font-medium text-amber-800 dark:text-amber-300">绘制中的草稿</div>
+                          <div className="text-[11px] text-muted-foreground">
+                            {draft?.view.geometry ? '已闭合' : `已选 ${draft?.view.points?.length ?? 0} 个点`}
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className="h-6 w-6 rounded-md text-muted-foreground hover:text-destructive"
+                        onClick={() => useMapStore.getState().updateView(sid, { points: [], geometry: null })}
+                        aria-label="清空当前手绘草稿"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  )}
+
+                  {handDrawnLayers.map((layer) => renderVectorLayerCard(layer))}
+                </div>
+              )}
+
+              {/* 导入矢量 */}
+              {uploadedVectorLayers.length > 0 && (
+                <div className="space-y-2 p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
+                      <FileUp className="h-3.5 w-3.5" />
+                      导入矢量 ({uploadedVectorLayers.length})
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {uploadedVectorLayers.map((layer) => renderVectorLayerCard(layer))}
+                  </div>
+                </div>
+              )}
+
+              {/* 遥感影像 */}
+              {rasterLayers.length > 0 && (
+                <div className="space-y-2 p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold text-muted-foreground">
+                      遥感影像 ({rasterLayers.length})
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {rasterLayers.map((raster) => (
+                      <div
+                        key={raster.id}
+                        className="space-y-1.5 rounded-lg border border-border/75 bg-background/70 p-2 transition-colors hover:border-foreground/25 hover:bg-background"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className={`h-6 w-6 shrink-0 rounded-md ${raster.visible ? 'text-foreground' : 'text-muted-foreground/50'}`}
+                              onClick={() => useMapStore.getState().setRasterVisible(sid, raster.id, !raster.visible)}
+                              aria-label={raster.visible ? `隐藏栅格 ${raster.label}` : `显示栅格 ${raster.label}`}
+                            >
+                              {raster.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                            </Button>
+                            <div className="truncate">
+                              <div className="truncate font-medium" title={raster.label}>
+                                {raster.label}
+                              </div>
+                              <div className="text-[11px] text-muted-foreground">
+                                {raster.mode === 'rgb' ? 'GeoTIFF · 真彩色' : 'GeoTIFF · 瓦片'}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            {raster.bounds && (
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-foreground"
+                                    onClick={() => handleZoomToRaster(raster.id)}
+                                    aria-label={`定位到栅格 ${raster.label}`}
+                                  >
+                                    <Locate className="h-3.5 w-3.5" />
+                                  </Button>
+                                </TooltipTrigger>
+                                <TooltipContent side="top">定位范围</TooltipContent>
+                              </Tooltip>
+                            )}
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  className="h-6 w-6 rounded-md text-muted-foreground hover:text-destructive"
+                                  onClick={() => useMapStore.getState().removeRasterLayer(sid, raster.id)}
+                                  aria-label={`移除栅格 ${raster.label}`}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </Button>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">移除影像</TooltipContent>
+                            </Tooltip>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 border-t border-border/40 px-1 pt-1.5">
+                          <SlidersHorizontal className="h-3 w-3 shrink-0 text-muted-foreground" />
+                          <span className="w-10 shrink-0 text-[11px] text-muted-foreground">透明度</span>
+                          <input
+                            type="range"
+                            min="0"
+                            max="100"
+                            value={Math.round((raster.opacity ?? 1) * 100)}
+                            onChange={(e) =>
+                              useMapStore.getState().setRasterOpacity(sid, raster.id, Number(e.target.value) / 100)
+                            }
+                            className="h-1.5 flex-1 cursor-pointer accent-primary"
+                            aria-label={`${raster.label} 不透明度滑块`}
+                          />
+                          <span className="w-7 text-right font-mono text-[11px] text-muted-foreground">
+                            {Math.round((raster.opacity ?? 1) * 100)}%
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
       </div>
     </TooltipProvider>

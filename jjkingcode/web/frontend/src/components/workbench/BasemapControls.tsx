@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Check } from 'lucide-react';
 import type { GisProviderInfo } from '@/generated/protocol';
 import { apiRequest } from '@/lib/api';
 import { parseGisProviders, usableBasemap } from '@/lib/gis';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
-import { useChatStore } from '@/store/useChatStore';
 import { ErrorNotice } from '@/components/Feedback';
 
 const PROVIDER_TITLES: Record<string, string> = {
@@ -16,6 +16,10 @@ const PROVIDER_TITLES: Record<string, string> = {
   'google-imagery': 'Google 卫星影像',
   'esri-imagery': 'Esri 卫星影像',
 };
+
+function providerKindTag(provider: string): string {
+  return provider.includes('imagery') ? '影像' : '矢量';
+}
 
 export function BasemapControls({
   sid,
@@ -30,13 +34,12 @@ export function BasemapControls({
 }) {
   const parse = useCallback((value: unknown) => {
     const result = parseGisProviders(value);
-    if (result.session_id !== sid) throw new Error('地图配置返回的会话不一致。');
+    if (result.session_id !== sid) throw new Error('底图配置与当前对话不匹配。');
     return result;
   }, [sid]);
 
   const query = useOwnedQuery(`/api/map-providers/${encodeURIComponent(sid)}`, { parse, pollMs: 30000 });
   const [error, setError] = useState<string | null>(null);
-  const identity = useChatStore((state) => state.identityVersion);
   const change = useRef(onSelect);
   change.current = onSelect;
 
@@ -91,40 +94,50 @@ export function BasemapControls({
         change.current(provider);
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : '无法启用该地图底图');
+      setError(cause instanceof Error ? cause.message : '无法启用该底图');
     }
   };
 
   const providers = query.data?.providers ?? [];
-
   const activeError = error || query.error;
 
   return (
-    <div className="w-48 overflow-hidden rounded border border-neutral-200 bg-white text-foreground shadow-lg dark:border-zinc-700 dark:bg-zinc-900" aria-label="底图切换菜单">
+    <div
+      className="w-52 overflow-hidden rounded-xl border border-border bg-card/95 text-foreground shadow-xl backdrop-blur"
+      aria-label="底图切换菜单"
+    >
+      <div className="border-b border-border/70 bg-muted/40 px-3 py-2 text-xs font-semibold text-muted-foreground">
+        底图来源
+      </div>
       {activeError && (
         <div className="p-2 text-xs">
-          <ErrorNotice message={activeError} />
+          <ErrorNotice message={activeError} onClose={() => setError(null)} />
         </div>
       )}
-      <div className="flex flex-col">
-        {providers.map((item, index) => {
+      <div className="flex flex-col py-1">
+        {providers.map((item) => {
           const isSelected = selected?.provider === item.provider;
           return (
             <button
               key={item.provider}
               type="button"
-              className={`w-full px-3 py-2 text-left text-sm transition-colors cursor-pointer select-none border-b border-neutral-100 last:border-b-0 dark:border-zinc-800 ${
+              className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs transition-colors select-none ${
                 isSelected
-                  ? 'border border-[#2563eb] bg-[#ebf3fe] font-medium text-[#1d4ed8] dark:border-blue-500 dark:bg-blue-950/40 dark:text-blue-300'
-                  : 'text-neutral-800 hover:bg-neutral-100 dark:text-neutral-200 dark:hover:bg-zinc-800'
+                  ? 'bg-primary/10 font-semibold text-foreground'
+                  : 'text-foreground/85 hover:bg-muted/70'
               }`}
               onClick={() => handleSelect(item)}
             >
-              {PROVIDER_TITLES[item.provider] || item.title || item.provider}
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                <Check className={`h-3.5 w-3.5 shrink-0 ${isSelected ? 'text-seal opacity-100' : 'opacity-0'}`} />
+                <span className="truncate">{PROVIDER_TITLES[item.provider] || item.title || item.provider}</span>
+              </span>
+              <span aria-hidden="true" className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[10px] font-normal text-muted-foreground">
+                {providerKindTag(item.provider)}
+              </span>
             </button>
           );
         })}
-
       </div>
     </div>
   );

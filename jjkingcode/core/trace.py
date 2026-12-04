@@ -309,6 +309,7 @@ class TraceWriter:
             kind, data, stamp = event["type"], event["data"], event["time"]
             active_turn = data.get("turn", active_turn)
             turn = turns.setdefault(active_turn, {"turn": active_turn, "started_at": stamp, "completed_at": stamp, "records": []})
+            turn["started_at"] = min(turn["started_at"], stamp)
             turn["completed_at"] = max(turn["completed_at"], stamp)
             if kind in {"turn/start", "request/header", "assistant/message", "tool/call"}:
                 status = "active"
@@ -359,11 +360,10 @@ class TraceWriter:
                 rec.update(lane=1, kind="compaction", title="Context Compaction")
             turn["records"].append(rec)
         ordered = [turns[key] for key in sorted(turns)]
-        first = min((t["started_at"] for t in ordered), default=header.get("createdAt", 0))
-        last = max((t["completed_at"] for t in ordered), default=first)
+        total_duration_ms = sum(max(0, t["completed_at"] - t["started_at"]) for t in ordered)
         return {"session_id": self.session_id, "created_at": header.get("createdAt", 0), "status": status,
                 "recording_error": self.recording_error, "metadata_only": True,
-                "stats": {"total_duration_ms": max(0, last - first), "total_turns": len(ordered),
+                "stats": {"total_duration_ms": total_duration_ms, "total_turns": len(ordered),
                           "total_steps": steps, "total_tool_calls": total_calls, "tokens": tokens,
                           "approvals": {"total": len(approvals), "pending": sum(r["approval_status"] == "pending" for r in approvals.values()),
                                         "approved": sum(r["approval_status"] == "granted" for r in approvals.values()),

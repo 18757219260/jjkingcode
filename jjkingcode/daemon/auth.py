@@ -157,14 +157,40 @@ class AuditLog:
 
 
 class Throttle:
+    _MAX_PEERS = 4096
+
     def __init__(self) -> None:
         self._fails: dict[str, list[float]] = {}
         self._locked_until: dict[str, float] = {}
         self._lock = threading.Lock()
 
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - THROTTLE_WINDOW_S
+        expired_locks = [k for k, until in self._locked_until.items() if until <= now]
+        for k in expired_locks:
+            del self._locked_until[k]
+
+        empty_fails = []
+        for k, arr in list(self._fails.items()):
+            recent = [t for t in arr if t >= cutoff]
+            if recent:
+                self._fails[k] = recent
+            else:
+                empty_fails.append(k)
+        for k in empty_fails:
+            del self._fails[k]
+
+        while len(self._fails) > self._MAX_PEERS:
+            oldest = next(iter(self._fails))
+            del self._fails[oldest]
+        while len(self._locked_until) > self._MAX_PEERS:
+            oldest = next(iter(self._locked_until))
+            del self._locked_until[oldest]
+
     def check(self, peer: str) -> None:
         now = time.time()
         with self._lock:
+            self._prune_locked(now)
             until = self._locked_until.get(peer)
             if until and until > now:
                 raise RateLimited(f"locked for {int(until - now)}s")
@@ -172,13 +198,12 @@ class Throttle:
     def record_failure(self, peer: str) -> None:
         now = time.time()
         with self._lock:
+            self._prune_locked(now)
             arr = self._fails.setdefault(peer, [])
             arr.append(now)
-            cutoff = now - THROTTLE_WINDOW_S
-            self._fails[peer] = [t for t in arr if t >= cutoff]
-            if len(self._fails[peer]) >= THROTTLE_FAIL_LIMIT:
+            if len(arr) >= THROTTLE_FAIL_LIMIT:
                 self._locked_until[peer] = now + THROTTLE_LOCKOUT_S
-                self._fails[peer] = []
+                self._fails.pop(peer, None)
 
 
 # ── Auth gate (called from request handler) ─────────────────────────────────
@@ -241,7 +266,7 @@ class AuthGate:
             uid = get_peer_uid(sock)
             return f"uid:{uid}"
         try:
-            return f"{client_address[0]}:{client_address[1]}"
+            return str(client_address[0])
         except Exception:
             return "tcp:?"
 

@@ -32,7 +32,7 @@ describe('preview panel lifecycle and protocol', () => {
     expect(screen.queryByText('two content')).toBeNull();
     fireEvent.click(await screen.findByRole('button', { name: '关闭预览：one.txt' }));
     await screen.findByText('two content');
-    expect(screen.getAllByRole('region', { name: '工件预览' })).toHaveLength(1);
+    expect(screen.getAllByRole('region', { name: '结果预览' })).toHaveLength(1);
   });
   it('keeps table pagination across a switch and fullscreen remount', async () => {
     vi.mocked(fetch).mockImplementation(async (input) => {
@@ -69,13 +69,13 @@ describe('preview panel lifecycle and protocol', () => {
   });
   it('rejects a wrong asset version instead of showing the body', async () => {
     useWorkbenchStore.getState().openPreview('artifact', 'one', 'b'.repeat(64)); render(<PreviewTabs />);
-    await screen.findByText('预览响应的身份或文件版本不一致，已拒绝显示。');
+    await screen.findByText('预览与当前文件不一致，请重试。');
     expect(screen.queryByText('one content')).toBeNull();
   });
   it('checks the generated protocol before rendering untrusted response data', async () => {
     vi.mocked(fetch).mockResolvedValue(json({ ...text('one'), kind: 'script', text: 'not rendered' }));
     useWorkbenchStore.getState().openArtifact('one'); render(<PreviewTabs />);
-    await screen.findByText('预览响应不符合当前协议，请刷新后重试。');
+    await screen.findByText('预览加载失败，请刷新重试。');
     expect(screen.queryByText('not rendered')).toBeNull();
   });
 });

@@ -3,8 +3,10 @@ import { useShallow } from 'zustand/react/shallow';
 import type { ClientCommand, ClientPromptCmd, FileReference, MapContextRef, ServerEvent, InteractionView, InteractionResponse } from '@/generated/protocol';
 import { ApiError, apiRequest, getCsrfToken } from '@/lib/api';
 import { parseServerEvent } from '@/lib/protocol';
+import type { RollbackOptions, RollbackPreview, RollbackResult } from '@/lib/rollback';
 import { applyUserInteraction, emptySession, isBusy, receiveEvent } from './chatReducer';
 import type { InputDraft, SessionView } from './chatReducer';
+import { useProjectStore } from './useProjectStore';
 
 export type { ChatMessage, ToolCallItem, PendingPermission } from './chatReducer';
 
@@ -16,8 +18,11 @@ type State = {
   sessions: Record<string, SessionView>;
   homeDraft: string;
   sessionVersion: number;
+  rollbackFocusNonce: number;
   bindUser: (id: number | null) => void;
   connectSession: (sid: string) => void;
+  evictSession: (sid: string) => void;
+  clearSessions: () => void;
   ensureSession: () => Promise<string>;
   disconnect: () => void;
   synchronise: () => Promise<void>;
@@ -28,11 +33,14 @@ type State = {
   setActiveSkill: (skill: string | null) => void;
   setDraft: (text: string) => void;
   setGuide: (visible: boolean) => void;
+  dismissNotice: (index: number) => void;
   dismissInteraction: (id: string) => void;
   setInteractionValue: (id: string, name: string, value: InputDraft[string]) => void;
   respondInteraction: (id: string, action: 'submit' | 'cancel', values?: InteractionResponse['values']) => Promise<void>;
   checkInteraction: (id: string) => Promise<void>;
   discardPending: (key: string) => void;
+  previewRollback: (messageId: number) => Promise<RollbackPreview>;
+  rollbackToMessage: (messageId: number, options: RollbackOptions) => Promise<RollbackResult>;
 };
 
 const EMPTY = emptySession();
@@ -96,7 +104,7 @@ function markDisconnected(sid: string) {
 
 function consume(sid: string, event: ServerEvent, ticket: number) {
   if (!current(sid, ticket)) return;
-  if (event.session_id !== sid) throw new Error('收到其他会话的事件。');
+  if (event.session_id !== sid) throw new Error('收到其他对话的消息。');
   patch(sid, (view) => receiveEvent(view, event));
   for (const [key, timer] of acknowledgements) {
     if (!useChatStore.getState().sessions[sid]?.outbox[key]) {
@@ -122,7 +130,7 @@ async function snapshot(sid: string, ticket: number) {
     const result = await apiRequest<unknown>(`/api/sessions/${encodeURIComponent(sid)}/snapshot?${query}`,
                                              { signal: controller.signal });
     const event = parseServerEvent(result);
-    if (event.type !== 'ui_snapshot') throw new Error('服务端没有返回会话快照。');
+    if (event.type !== 'ui_snapshot') throw new Error('服务器未返回对话内容。');
     // A recovered live subscription supersedes an older in-flight HTTP projection.
     if (liveVersion !== liveSnapshotVersion && socket?.readyState === WebSocket.OPEN
         && useChatStore.getState().sessions[sid]?.ready) return;
@@ -143,7 +151,7 @@ function scheduleHttpPolling(sid: string, ticket: number) {
       await snapshot(sid, ticket);
     } catch (error) {
       if (!current(sid, ticket)) return;
-      fail(sid, ticket, error instanceof Error ? error.message : '备用连接同步失败。');
+      fail(sid, ticket, error instanceof Error ? error.message : '同步失败，请稍后重试。');
       if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
         detach();
         return;
@@ -185,7 +193,7 @@ function dial(sid: string, ticket: number) {
       }
     } catch {
       patch(sid, (view) => ({ ...view, ready: false, eventStream: null, eventCursor: 0 }));
-      fail(sid, ticket, '实时事件需要重新同步；后台任务不会因此停止。');
+      fail(sid, ticket, '连接同步中，后台任务不会中断。');
       connection.close(4000, 'Resync required');
     }
   };
@@ -195,7 +203,7 @@ function dial(sid: string, ticket: number) {
     socket = null;
     markDisconnected(sid);
     if ([1008, 4401, 4403, 4404].includes(event.code)) {
-      fail(sid, ticket, event.code === 4404 ? '会话已不存在，请选择其他会话。' : '连接未获授权，请重新登录或刷新页面。');
+      fail(sid, ticket, event.code === 4404 ? '该对话已不存在，请选择其他对话。' : '连接已失效，请刷新页面。');
       detach();
       return;
     }
@@ -213,9 +221,14 @@ function acceptedHttp(sid: string, key: string, ticket: number) {
     if (!pending) return view;
     const outbox = { ...view.outbox };
     delete outbox[key];
+    const nextReceipts: Record<string, 'accepted' | 'rejected'> = { ...view.receipts, [key]: 'accepted' };
+    const receiptKeys = Object.keys(nextReceipts);
+    if (receiptKeys.length > 128) {
+      for (const oldKey of receiptKeys.slice(0, receiptKeys.length - 128)) delete nextReceipts[oldKey];
+    }
     return {
       ...view, outbox, guideVisible: false,
-      receipts: { ...view.receipts, [key]: 'accepted' },
+      receipts: nextReceipts,
       activeSkill: view.activeSkill === pending.command.skill_name ? null : view.activeSkill,
     };
   });
@@ -231,7 +244,7 @@ async function sendHttp(command: ClientPromptCmd, ticket: number) {
       const result = await apiRequest<{ session_id: string; run_id: string | null }>('/api/prompt', {
         method: 'POST', body: JSON.stringify(commandBody(command)), signal: controller.signal,
       });
-      if (result.session_id !== sid) throw new Error('响应不属于当前请求。');
+      if (result.session_id !== sid) throw new Error('返回结果与当前对话不匹配。');
       acceptedHttp(sid, command.request_key, ticket);
       if (current(sid, ticket)) await snapshot(sid, ticket);
       return;
@@ -242,7 +255,7 @@ async function sendHttp(command: ClientPromptCmd, ticket: number) {
                  'X-CSRF-Token': getCsrfToken() ?? '' },
       body: JSON.stringify(commandBody(command)),
     });
-    if (!response.ok || !response.body) throw new ApiError('命令未能送达服务端。', response.status);
+    if (!response.ok || !response.body) throw new ApiError('命令发送失败。', response.status);
     acceptedHttp(sid, command.request_key, ticket);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
@@ -258,7 +271,17 @@ async function sendHttp(command: ClientPromptCmd, ticket: number) {
         if (typeof value === 'object' && value !== null && 'type' in value && value.type === 'done') continue;
         consume(sid, parseServerEvent(value), ticket);
       }
-      if (part.done) break;
+      if (part.done) {
+        if (buffer.trim()) {
+          for (const trailing of buffer.split('\n')) {
+            if (!trailing.startsWith('data: ')) continue;
+            const value: unknown = JSON.parse(trailing.slice(6));
+            if (typeof value === 'object' && value !== null && 'type' in value && value.type === 'done') continue;
+            consume(sid, parseServerEvent(value), ticket);
+          }
+        }
+        break;
+      }
     }
   } finally {
     requests.delete(controller);
@@ -298,7 +321,7 @@ async function dispatch(command: ClientPromptCmd, ticket: number) {
         } },
       };
     });
-    fail(sid, ticket, error instanceof Error ? error.message : '发送状态未知，请同步后使用原请求编号重试。');
+    fail(sid, ticket, error instanceof Error ? error.message : '发送结果未确认，请重试。');
   }
 }
 
@@ -309,14 +332,14 @@ async function readInteraction(sid: string, id: string, ticket: number): Promise
     const interaction = await apiRequest<InteractionView>(`/api/interactions/${encodeURIComponent(id)}`,
       { signal: controller.signal });
     if (!current(sid, ticket)) return null;
-    if (interaction.interaction_id !== id || interaction.session_id !== sid) throw new Error('交互响应归属不一致。');
+    if (interaction.interaction_id !== id || interaction.session_id !== sid) throw new Error('表单状态不一致，请刷新页面。');
     patch(sid, (view) => applyUserInteraction(view, interaction));
     return interaction;
   } finally { requests.delete(controller); }
 }
 
 export const useChatStore = create<State>()((set, get) => ({
-  userId: null, identityVersion: 0, navigationVersion: 0, activeSessionId: null, sessions: {}, homeDraft: '', sessionVersion: 0,
+  userId: null, identityVersion: 0, navigationVersion: 0, activeSessionId: null, sessions: {}, homeDraft: '', sessionVersion: 0, rollbackFocusNonce: 0,
   bindUser(id) {
     if (get().userId === id) return;
     detach();
@@ -341,12 +364,13 @@ export const useChatStore = create<State>()((set, get) => ({
     const uid = get().userId;
     if (uid === null) throw new Error('请先登录。');
     const ticket = generation;
+    const projectId = useProjectStore.getState().activeProjectId;
     const pending = (async () => {
       const result = await apiRequest<{ session_id: string }>('/api/prompt', {
-        method: 'POST', body: JSON.stringify({ prompt: '', session_id: '' }),
+        method: 'POST', body: JSON.stringify({ prompt: '', session_id: '', ...(projectId ? { project_id: projectId } : {}) }),
       });
       if (get().userId !== uid || generation !== ticket || get().activeSessionId) {
-        throw new Error('会话已切换，未发送消息。');
+        throw new Error('已切换对话，消息未发送。');
       }
       const draft = get().homeDraft;
       get().connectSession(result.session_id);
@@ -364,17 +388,30 @@ export const useChatStore = create<State>()((set, get) => ({
     detach();
     set({ activeSessionId: null, navigationVersion: generation });
   },
+  evictSession(sid) {
+    if (get().activeSessionId === sid) get().disconnect();
+    set((state) => {
+      if (!(sid in state.sessions)) return state;
+      const sessions = { ...state.sessions };
+      delete sessions[sid];
+      return { sessions };
+    });
+  },
+  clearSessions() {
+    if (get().activeSessionId) get().disconnect();
+    set({ sessions: {} });
+  },
   async synchronise() {
     const sid = get().activeSessionId;
     const ticket = generation;
     if (sid) {
       try { await snapshot(sid, ticket); }
-      catch (error) { fail(sid, ticket, error instanceof Error ? error.message : '会话同步失败。'); }
+      catch (error) { fail(sid, ticket, error instanceof Error ? error.message : '同步失败，请重试。'); }
     }
   },
   async sendPrompt(prompt, attachmentIds = [], displayText, fileRefs = [], mapContext) {
     if (!prompt.trim() && !attachmentIds.length && !fileRefs.length && !mapContext && !get().sessions[get().activeSessionId ?? '']?.activeSkill) {
-      throw new Error('请输入任务、引用文件或选择 Skill。');
+      throw new Error('请输入内容、选择文件或技能。');
     }
     const before = get().activeSessionId;
     const ticketBefore = generation;
@@ -393,8 +430,8 @@ export const useChatStore = create<State>()((set, get) => ({
       await get().retryPrompt(existing[0]);
       return existing[0];
     }
-    if (isBusy(view)) throw new Error('当前会话已有活动任务。');
-    if (Object.keys(view.outbox).length >= 128) throw new Error('请先同步并处理尚未确认的发送。');
+    if (isBusy(view)) throw new Error('当前有任务正在运行，请等待完成或先停止。');
+    if (Object.keys(view.outbox).length >= 128) throw new Error('待发送消息过多，请先处理或清理提示。');
     const key = crypto.randomUUID();
     const command: ClientPromptCmd = {
       type: 'prompt', session_id: sid, request_key: key, prompt,
@@ -415,7 +452,7 @@ export const useChatStore = create<State>()((set, get) => ({
     if (!view.ready) {
       try { await snapshot(sid, ticket); }
       catch (error) {
-        fail(sid, ticket, error instanceof Error ? error.message : '无法恢复会话状态。');
+        fail(sid, ticket, error instanceof Error ? error.message : '无法恢复对话状态，请重试。');
         patch(sid, (previous) => ({ ...previous, draft: previous.draft || prompt,
           outbox: { ...previous.outbox, [key]: { ...previous.outbox[key], delivery: 'rejected' } } }));
         return key;
@@ -435,9 +472,9 @@ export const useChatStore = create<State>()((set, get) => ({
     if (!pending) return;
     await snapshot(sid, ticket);
     if (!current(sid, ticket) || !get().sessions[sid].outbox[key]) return;
-    if (isBusy(get().sessions[sid])) throw new Error('服务端仍有活动任务，请先核对任务状态。');
+    if (isBusy(get().sessions[sid])) throw new Error('当前仍有任务在运行，请稍后再试。');
     if ((pending.command.prompt ?? '').startsWith('/') && !pending.command.skill_name && pending.delivery === 'unknown') {
-      throw new Error('此命令的发送结果未知；请核对历史后再决定是否重新执行。');
+      throw new Error('命令发送结果未确认，请先查看历史后再决定是否重发。');
     }
     patch(sid, (view) => ({ ...view, outbox: { ...view.outbox, [key]: { ...pending, delivery: 'sending' } } }));
     await dispatch(pending.command, ticket);
@@ -447,7 +484,7 @@ export const useChatStore = create<State>()((set, get) => ({
     if (!sid) return;
     const ticket = generation;
     const pending = get().sessions[sid]?.pendingPermission;
-    if (!pending || pending.request_id !== requestId) throw new Error('审批已失效。');
+    if (!pending || pending.request_id !== requestId) throw new Error('确认请求已过期。');
     patch(sid, (view) => ({ ...view, approvalSubmitting: requestId }));
     const command: ClientCommand = { type: 'approve', session_id: sid, run_id: pending.run_id, request_id: requestId, granted };
     try {
@@ -461,7 +498,7 @@ export const useChatStore = create<State>()((set, get) => ({
     } catch (error) {
       if (current(sid, ticket)) {
         patch(sid, (view) => ({ ...view, approvalSubmitting: null }));
-        fail(sid, ticket, error instanceof Error ? error.message : '审批响应未确认，请刷新状态。');
+        fail(sid, ticket, error instanceof Error ? error.message : '操作未确认，请刷新页面。');
       }
     }
   },
@@ -470,7 +507,7 @@ export const useChatStore = create<State>()((set, get) => ({
     if (!sid) return;
     const view = get().sessions[sid];
     const runId = expectedRunId === undefined ? view.state?.run_id ?? null : expectedRunId;
-    if (!isBusy(view) || runId !== (view.state?.run_id ?? null)) throw new Error('此任务已结束或不再是当前任务。');
+    if (!isBusy(view) || runId !== (view.state?.run_id ?? null)) throw new Error('该任务已结束。');
     const ticket = generation;
     patch(sid, (previous) => ({ ...previous, stopSubmitting: true }));
     try {
@@ -483,7 +520,7 @@ export const useChatStore = create<State>()((set, get) => ({
     } catch (error) {
       if (current(sid, ticket)) {
         patch(sid, (previous) => ({ ...previous, stopSubmitting: false }));
-        fail(sid, ticket, error instanceof Error ? error.message : '停止请求未确认。');
+        fail(sid, ticket, error instanceof Error ? error.message : '停止未确认，请检查状态。');
       }
     }
   },
@@ -499,6 +536,14 @@ export const useChatStore = create<State>()((set, get) => ({
   setGuide(visible) {
     const sid = get().activeSessionId;
     if (sid) patch(sid, (view) => ({ ...view, guideVisible: visible }));
+  },
+  dismissNotice(index) {
+    const sid = get().activeSessionId;
+    if (sid) patch(sid, (view) => ({
+      ...view,
+      error: null,
+      notices: view.notices.filter((_, i) => i !== index),
+    }));
   },
   discardPending(key) {
     const sid = get().activeSessionId;
@@ -539,8 +584,8 @@ export const useChatStore = create<State>()((set, get) => ({
       if (view.interactionReplies[id]?.delivery === 'submitting') return;
     }
     const interaction = view.userInteractions.find((item) => item.interaction_id === id);
-    if (interaction?.status !== 'pending' || interaction.expires_at * 1000 <= Date.now()) throw new Error('此交互已失效，请核实状态。');
-    if (isBusy(view)) throw new Error('会话仍有活动任务，填写内容已保留。');
+    if (interaction?.status !== 'pending' || interaction.expires_at * 1000 <= Date.now()) throw new Error('表单已过期，请刷新页面。');
+    if (isBusy(view)) throw new Error('当前有任务正在运行，填写内容已保留。');
     const body: InteractionResponse = previous?.delivery === 'unknown' && previous.attempt ? previous.attempt : {
       action, values: action === 'cancel' ? {} : structuredClone(values), version: 1,
       schema_sha256: interaction.schema_sha256, request_key: crypto.randomUUID(),
@@ -557,7 +602,7 @@ export const useChatStore = create<State>()((set, get) => ({
       });
       if (!current(sid, ticket)) return;
       const verified = await readInteraction(sid, id, ticket);
-      if (verified?.status === 'pending') throw new Error('回复接收状态尚未确认，请核实后使用原编号重试。');
+      if (verified?.status === 'pending') throw new Error('提交未确认，请重试。');
     } catch (error) {
       if (!current(sid, ticket)) return;
       const rejected = error instanceof ApiError && error.status >= 400 && error.status < 500;
@@ -566,7 +611,7 @@ export const useChatStore = create<State>()((set, get) => ({
         if (!reply || reply.attempt?.request_key !== body.request_key) return currentView;
         return { ...currentView, interactionReplies: { ...currentView.interactionReplies, [id]: {
           ...reply, delivery: rejected ? 'rejected' : 'unknown',
-          error: error instanceof Error ? error.message : '回复状态未知，请先核实。',
+          error: error instanceof Error ? error.message : '提交状态未知，请先检查。',
         } } };
       });
       if (rejected) {
@@ -580,6 +625,51 @@ export const useChatStore = create<State>()((set, get) => ({
       interactions: view.interactions.map((item) => item.id === id ? { ...item, submitted: true } : item),
     }));
   },
+  async previewRollback(messageId) {
+    const sid = get().activeSessionId;
+    if (!sid) throw new Error('当前没有活动对话。');
+    const query = new URLSearchParams({ message_id: String(messageId) });
+    return apiRequest<RollbackPreview>(`/api/sessions/${encodeURIComponent(sid)}/rollback/preview?${query}`);
+  },
+  async rollbackToMessage(messageId, options) {
+    const sid = get().activeSessionId;
+    if (!sid) throw new Error('当前没有活动对话。');
+    const ticket = generation;
+    const result = await apiRequest<RollbackResult>(`/api/sessions/${encodeURIComponent(sid)}/rollback`, {
+      method: 'POST',
+      body: JSON.stringify({
+        message_id: messageId,
+        revert_files: options.revert_files,
+        revert_agri: options.revert_agri,
+        force_file_conflicts: Boolean(options.force_file_conflicts),
+      }),
+    });
+    if (current(sid, ticket)) {
+      const wsOpen = socket?.readyState === WebSocket.OPEN && get().sessions[sid]?.ready;
+      if (!wsOpen) {
+        await snapshot(sid, ticket);
+      }
+    }
+    if (current(sid, ticket)) {
+      const skippedNotes: string[] = [];
+      if (result.skipped_files.length) {
+        skippedNotes.push(`以下文件未覆盖：${result.skipped_files.map((item) => item.path).join('、')}`);
+      }
+      if (result.skipped_agri.length) {
+        skippedNotes.push(`部分农事记录因后续已有变更未撤销（${result.skipped_agri.length} 条）`);
+      }
+      patch(sid, (view) => ({
+        ...view,
+        draft: result.restored_prompt,
+        error: null,
+        usage: null,
+        resourceVersion: view.resourceVersion + 1,
+        notices: skippedNotes.length ? [...view.notices, ...skippedNotes].slice(-20) : view.notices,
+      }));
+      set((state) => ({ rollbackFocusNonce: state.rollbackFocusNonce + 1 }));
+    }
+    return result;
+  },
 }));
 
 export function useActiveChat() {
@@ -590,9 +680,10 @@ export function useActiveChat() {
     sendPrompt: state.sendPrompt, respondPermission: state.respondPermission,
     stopRun: state.stopRun, setActiveSkill: state.setActiveSkill, setDraft: state.setDraft,
     setGuide: state.setGuide, ensureSession: state.ensureSession, retryPrompt: state.retryPrompt,
-    dismissInteraction: state.dismissInteraction, synchronise: state.synchronise,
+    dismissNotice: state.dismissNotice, dismissInteraction: state.dismissInteraction, synchronise: state.synchronise,
     discardPending: state.discardPending, setInteractionValue: state.setInteractionValue,
     respondInteraction: state.respondInteraction, checkInteraction: state.checkInteraction,
+    previewRollback: state.previewRollback, rollbackToMessage: state.rollbackToMessage,
   })));
   return { ...view, ...actions, activeSessionId: sid, draft: sid ? view.draft : homeDraft,
     busy: isBusy(view), runStatus: view.state?.run_status ?? (view.ready ? 'idle' : 'connecting'),

@@ -6,6 +6,8 @@ import type { MapPreviewState } from '@/types/preview';
 import type { MapFocusRequest, MapLocation } from '@/types/map';
 import type { GisProviderInfo } from '@/generated/protocol';
 import { attachBasemap } from '@/lib/mapTiles';
+import { MAX_MAP_ZOOM } from '@/lib/mapConstants';
+import { computeFeatureLabelPoint, computeGeometryAreaMu, formatPolygonCanvasLabel } from '@/lib/mapCoordinates';
 import { createLocationLabel } from '@/lib/mapLocation';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -20,6 +22,8 @@ export interface MapViewerActionHandle {
   clear: () => void;
   setMode: (mode: Mode) => void;
   popVertex: () => void;
+  zoomIn?: () => void;
+  zoomOut?: () => void;
 }
 
 export interface RasterMapLayer {
@@ -40,6 +44,7 @@ export interface MapViewerProps {
   featureKey?: (feature: Feature, index: number) => string;
   selectedKeys?: string[];
   onSelectFeature?: (key: string, isMulti: boolean) => void;
+  onClearSelection?: () => void;
   onSendFeature?: (key: string) => void;
   initialBounds?: L.LatLngBoundsExpression;
   viewRequest?: MapFocusRequest | null;
@@ -56,9 +61,11 @@ export interface MapViewerProps {
   onRasterClick?: (longitude: number, latitude: number) => void;
   deleteMode?: boolean;
   onDeleteFeature?: (key: string) => void;
+  onOpenAgriPlot?: (plotId: string) => void;
   location?: MapLocation | null;
   readOnly?: boolean;
   drawingVisible?: boolean;
+  onError?: (message: string | null) => void;
 }
 
 function getVertexCount(geom: Geometry | null | undefined): number {
@@ -109,14 +116,19 @@ export function LeafletMapViewer({
   onRasterClick,
   deleteMode = false,
   onDeleteFeature,
+  onOpenAgriPlot,
   onSelectFeature,
+  onClearSelection,
   location,
   readOnly = false,
   drawingVisible = true,
+  onError,
 }: MapViewerProps) {
   const snapshot = useRef<MapPreviewState>({ ...initialState });
   const change = useRef(onStateChange);
   change.current = onStateChange;
+  const onOpenAgriPlotRef = useRef(onOpenAgriPlot);
+  onOpenAgriPlotRef.current = onOpenAgriPlot;
   const finishCallback = useRef(onFinishDrawing);
   finishCallback.current = onFinishDrawing;
   const rasterClick = useRef(onRasterClick);
@@ -129,9 +141,15 @@ export function LeafletMapViewer({
   onDeleteFeatureRef.current = onDeleteFeature;
   const onSelectFeatureRef = useRef(onSelectFeature);
   onSelectFeatureRef.current = onSelectFeature;
+  const onClearSelectionRef = useRef(onClearSelection);
+  onClearSelectionRef.current = onClearSelection;
+  const selectedKeysRef = useRef(selectedKeys);
+  selectedKeysRef.current = selectedKeys;
   const onSendFeatureRef = useRef(onSendFeature);
   onSendFeatureRef.current = onSendFeature;
   const ctrlPressed = useRef(false);
+  const pointerModifierRef = useRef(false);
+  const pointerModifierTsRef = useRef(0);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -144,15 +162,50 @@ export function LeafletMapViewer({
         ctrlPressed.current = false;
       }
     };
+    const handleMouseDown = (e: MouseEvent) => {
+      const held = Boolean(e.ctrlKey || e.metaKey || e.shiftKey);
+      pointerModifierRef.current = held;
+      pointerModifierTsRef.current = Date.now();
+      if (held) ctrlPressed.current = true;
+    };
+    const handleBlur = (e: FocusEvent) => {
+      if (e.target === window) {
+        ctrlPressed.current = false;
+        pointerModifierRef.current = false;
+      }
+    };
     window.addEventListener('keydown', handleKeyDown, true);
     window.addEventListener('keyup', handleKeyUp, true);
+    window.addEventListener('mousedown', handleMouseDown, true);
+    window.addEventListener('blur', handleBlur, false);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('keyup', handleKeyUp, true);
+      window.removeEventListener('mousedown', handleMouseDown, true);
+      window.removeEventListener('blur', handleBlur, false);
     };
+  }, []);
+
+  const isMultiSelectEvent = useCallback((event: L.LeafletMouseEvent) => {
+    const winEvent = typeof window !== 'undefined' ? (window.event as MouseEvent | undefined) : undefined;
+    const recentPointerMod = pointerModifierRef.current && Date.now() - pointerModifierTsRef.current < 1000;
+    return Boolean(
+      event.originalEvent?.ctrlKey ||
+      event.originalEvent?.metaKey ||
+      event.originalEvent?.shiftKey ||
+      (event as any).originEvent?.ctrlKey ||
+      (event as any).originEvent?.metaKey ||
+      (event as any).originEvent?.shiftKey ||
+      winEvent?.ctrlKey ||
+      winEvent?.metaKey ||
+      winEvent?.shiftKey ||
+      recentPointerMod ||
+      ctrlPressed.current
+    );
   }, []);
   const handledOriginEvents = useRef(new WeakSet<Event>());
   const [localSelectedKeys, setLocalSelectedKeys] = useState<string[]>([]);
+  const [tableOpen, setTableOpen] = useState(false);
   const activeSelectedKeys = selectedKeys ?? localSelectedKeys;
   const featureEntriesRef = useRef<Array<{ feature: Feature; layer: L.Layer; key: string }>>([]);
   const host = useRef<HTMLDivElement>(null);
@@ -169,6 +222,7 @@ export function LeafletMapViewer({
   const modeRef = useRef<Mode>(initialState?.mode ?? 'pan');
   const pointsRef = useRef<Position[]>(initialState?.points ?? []);
   const [points, setPoints] = useState<Position[]>(initialState?.points ?? []);
+  const lastEmittedPointsRef = useRef<Position[] | undefined>(initialState?.points);
   const [geometry, setGeometry] = useState<Geometry | null>(initialState?.geometry ?? null);
   const pointsApproximate = useRef(initialState?.pointsApproximate ?? false);
   const geometryApproximate = useRef(initialState?.geometryApproximate ?? false);
@@ -192,9 +246,13 @@ export function LeafletMapViewer({
           });
           if (item instanceof L.CircleMarker) item.setRadius(10);
         } else {
+          const isAgriOrigin = feature.properties?.origin === 'agri_plot';
+          const fallbackBase: L.PathOptions = isAgriOrigin
+            ? { color: '#10b981', fillColor: '#10b981', weight: 2, fillOpacity: 0.18 }
+            : baseStyle;
           const defaultStyle = featureStyle
-            ? (item instanceof L.CircleMarker ? { ...baseStyle, ...featureStyle(feature) } : featureStyle(feature))
-            : (item instanceof L.CircleMarker ? { ...baseStyle, fillOpacity: 0.85 } : baseStyle);
+            ? (item instanceof L.CircleMarker ? { ...fallbackBase, ...featureStyle(feature) } : featureStyle(feature))
+            : (item instanceof L.CircleMarker ? { ...fallbackBase, fillOpacity: 0.85 } : fallbackBase);
           item.setStyle(defaultStyle);
           if (item instanceof L.CircleMarker) item.setRadius(8);
         }
@@ -221,6 +279,7 @@ export function LeafletMapViewer({
       selectedKey,
       ...patch,
     };
+    lastEmittedPointsRef.current = snapshot.current.points;
     change.current?.({ ...snapshot.current });
   };
 
@@ -239,7 +298,12 @@ export function LeafletMapViewer({
   }, [initialState?.geometry]);
 
   useEffect(() => {
-    if (initialState?.points && initialState.points.length === 0 && pointsRef.current.length > 0) {
+    if (
+      initialState?.points &&
+      initialState.points.length === 0 &&
+      pointsRef.current.length > 0 &&
+      initialState.points !== lastEmittedPointsRef.current
+    ) {
       updatePoints([], false);
       draft.current?.clearLayers();
       liveGuide.current?.clearLayers();
@@ -247,6 +311,12 @@ export function LeafletMapViewer({
   }, [initialState?.points]);
 
   const [error, setError] = useState<string | null>(null);
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const reportError = useCallback((message: string | null) => {
+    setError(message);
+    onErrorRef.current?.(message);
+  }, []);
 
   const updatePoints = (values: Position[], approximate = false) => {
     pointsApproximate.current = approximate;
@@ -303,22 +373,25 @@ export function LeafletMapViewer({
       updatePoints(next, next.length > 1 && pointsApproximate.current);
       liveGuide.current?.clearLayers();
       snappedToStart.current = false;
-      setError(null);
+      reportError(null);
       notifyChange({ points: next });
     } else if (pointsRef.current.length === 1) {
-      clear();
-      changeMode('pan', true);
+      updatePoints([], false);
+      liveGuide.current?.clearLayers();
+      snappedToStart.current = false;
+      reportError(null);
+      notifyChange({ points: [] });
     }
   };
 
   const finish = () => {
     if (!annotations.current) return;
     if (modeRef.current === 'polygon' && isPolygonSelfIntersecting(pointsRef.current)) {
-      setError('多边形边界自相交，无法闭合；请调整或撤销顶点。');
+      reportError('边界不能交叉，请调整或撤回顶点。');
       return;
     }
     if (modeRef.current === 'path' && isPathSelfIntersecting(pointsRef.current)) {
-      setError('折线自相交，无法完成绘制；请调整或撤销顶点。');
+      reportError('折线不能交叉，请调整或撤回顶点。');
       return;
     }
     const shape = finishDrawing(modeRef.current, pointsRef.current);
@@ -330,7 +403,7 @@ export function LeafletMapViewer({
       liveGuide.current?.clearLayers();
       snappedToStart.current = false;
       changeMode('pan', false);
-      setError(null);
+      reportError(null);
       notifyChange({ geometry: shape, points: [], mode: 'pan', geometryApproximate: approx });
       finishCallback.current?.(shape, approx);
     }
@@ -344,7 +417,7 @@ export function LeafletMapViewer({
     draft.current?.clearLayers();
     liveGuide.current?.clearLayers();
     snappedToStart.current = false;
-    setError(null);
+    reportError(null);
     notifyChange({ points: [], geometry: null });
   };
 
@@ -356,6 +429,8 @@ export function LeafletMapViewer({
         clear,
         setMode: (m) => changeMode(m, true),
         popVertex,
+        zoomIn: () => { map?.zoomIn(); },
+        zoomOut: () => { map?.zoomOut(); },
       };
     }
     return () => {
@@ -365,12 +440,14 @@ export function LeafletMapViewer({
 
   useEffect(() => {
     if (L.version !== '1.9.4') {
-      setError('地图库版本必须为 Leaflet 1.9.4。');
+      reportError('地图库版本必须为 Leaflet 1.9.4。');
       return;
     }
     const canvasRenderer = L.canvas({ tolerance: 10 });
     const instance = L.map(host.current!, {
       attributionControl: false,
+      zoomControl: !fullCanvas,
+      maxZoom: MAX_MAP_ZOOM,
       preferCanvas: true,
       fadeAnimation: false,
       renderer: canvasRenderer,
@@ -429,6 +506,17 @@ export function LeafletMapViewer({
     const capture = (event: L.LeafletMouseEvent) => {
       if (modeRef.current === 'pan') {
         rasterClick.current?.(event.latlng.lng, event.latlng.lat);
+        const origin = event.originalEvent;
+        const hitFeature = Boolean(origin && handledOriginEvents.current.has(origin));
+        if (!hitFeature && !isMultiSelectEvent(event)) {
+          if (!selectedKeysRef.current) {
+            setLocalSelectedKeys([]);
+          }
+          setSelected(null);
+          setSelectedIndex(null);
+          setSelectedKey(null);
+          onClearSelectionRef.current?.();
+        }
         return;
       }
       if (pointsRef.current.length >= 2000) return;
@@ -440,7 +528,7 @@ export function LeafletMapViewer({
       // If clicked while snapped to start vertex, auto-finish polygon!
       if (modeRef.current === 'polygon' && pointsRef.current.length >= 3 && snappedToStart.current) {
         if (isPolygonSelfIntersecting(pointsRef.current)) {
-          setError('多边形边界自相交，无法闭合；请调整或撤销顶点。');
+          reportError('边界不能交叉，请调整或撤回顶点。');
           return;
         }
         finish();
@@ -452,13 +540,16 @@ export function LeafletMapViewer({
       const point = event.latlng.wrap();
       const values = appendDrawingPoint(modeRef.current, pointsRef.current, [point.lng, point.lat]);
       updatePoints(values, values.length > 1 && pointsApproximate.current);
+      if (modeRef.current === 'rectangle' && values.length >= 2) {
+        liveGuide.current?.clearLayers();
+      }
 
       if (modeRef.current === 'path' && isPathSelfIntersecting(values)) {
-        setError('折线发生自相交，无法完成绘制；请调整或撤销顶点。');
+        reportError('折线不能交叉，请调整或撤回顶点。');
       } else if (modeRef.current === 'polygon' && isPolygonSelfIntersecting(values)) {
-        setError('多边形发生自相交，无法闭合；请调整或撤销顶点。');
+        reportError('边界不能交叉，请调整或撤回顶点。');
       } else {
-        setError(null);
+        reportError(null);
       }
 
       if (modeRef.current === 'point' && values.length >= 1) {
@@ -485,7 +576,7 @@ export function LeafletMapViewer({
       if (modeRef.current === 'polygon') {
         if (count >= 3) {
           if (isPolygonSelfIntersecting(pointsRef.current)) {
-            setError('多边形边界自相交，无法闭合；请调整或撤销顶点。');
+            reportError('边界不能交叉，请调整或撤回顶点。');
             return;
           }
           finish();
@@ -496,7 +587,7 @@ export function LeafletMapViewer({
       } else if (modeRef.current === 'path') {
         if (count >= 2) {
           if (isPathSelfIntersecting(pointsRef.current)) {
-            setError('折线自相交，无法完成绘制；请调整或撤销顶点。');
+            reportError('折线不能交叉，请调整或撤回顶点。');
             return;
           }
           finish();
@@ -506,6 +597,13 @@ export function LeafletMapViewer({
         }
       } else if (modeRef.current === 'point') {
         if (count >= 1) {
+          finish();
+        } else {
+          clear();
+          changeMode('pan', true);
+        }
+      } else if (modeRef.current === 'rectangle') {
+        if (count >= 2) {
           finish();
         } else {
           clear();
@@ -534,7 +632,7 @@ export function LeafletMapViewer({
         if (coordinatesNonFullRef.current) coordinatesNonFullRef.current.textContent = coordText;
         if (srCoordinatesRef.current) srCoordinatesRef.current.textContent = coordText;
 
-        if ((modeRef.current !== 'polygon' && modeRef.current !== 'path') || pointsRef.current.length === 0) {
+        if ((modeRef.current !== 'polygon' && modeRef.current !== 'path' && modeRef.current !== 'rectangle') || pointsRef.current.length === 0) {
           liveGuide.current?.clearLayers();
           snappedToStart.current = false;
           return;
@@ -544,6 +642,25 @@ export function LeafletMapViewer({
         const pts = pointsRef.current;
         const lastPt: L.LatLngTuple = [pts[pts.length - 1][1], pts[pts.length - 1][0]];
         const mousePt: L.LatLngTuple = [point.lat, point.lng];
+
+        if (modeRef.current === 'rectangle') {
+          snappedToStart.current = false;
+          if (pts.length !== 1) return;
+          if (Math.abs(pts[0][0] - point.lng) > 1e-9 || Math.abs(pts[0][1] - point.lat) > 1e-9) {
+            const rect = finishDrawing('rectangle', [pts[0], [point.lng, point.lat]]);
+            if (rect?.type === 'Polygon') {
+              const ringLatLng: L.LatLngTuple[] = rect.coordinates[0].map((c) => [c[1], c[0]]);
+              L.polygon(ringLatLng, {
+                color: '#ea6734',
+                fillColor: '#38bdf8',
+                fillOpacity: 0.22,
+                weight: 2,
+                dashArray: '5 4',
+              }).addTo(liveGuide.current!);
+            }
+          }
+          return;
+        }
 
         // Auto snap to start for polygon when points >= 3
         if (modeRef.current === 'polygon' && pts.length >= 3) {
@@ -694,9 +811,18 @@ export function LeafletMapViewer({
 
   useEffect(() => {
     if (!map) return;
-    setError(null);
-    if (sessionId && basemap) return attachBasemap(map, sessionId, basemap, setError);
-  }, [map, sessionId, basemap]);
+    reportError(null);
+    if (sessionId && basemap) return attachBasemap(map, sessionId, basemap, (msg) => reportError(msg));
+  }, [map, sessionId, basemap, reportError]);
+
+  const lastFittedBoundsRef = useRef<string>('');
+  useEffect(() => {
+    if (!map || !initialBounds || initialState?.center) return;
+    const serialized = JSON.stringify(initialBounds);
+    if (lastFittedBoundsRef.current === serialized) return;
+    lastFittedBoundsRef.current = serialized;
+    map.fitBounds(initialBounds, { padding: [24, 24], maxZoom: 17 });
+  }, [map, initialBounds, initialState?.center]);
 
   const activeRasterMap = useRef<Map<string, { layer: L.TileLayer; url: string; failed: () => void }>>(new Map());
 
@@ -715,14 +841,23 @@ export function LeafletMapViewer({
     }
 
     // Add or update layers
-    (rasterLayers ?? []).forEach(({ id, url, opacity, zIndex }) => {
+    (rasterLayers ?? []).forEach(({ id, url, opacity, zIndex, bounds }) => {
+      const layerBounds = bounds && bounds.length === 4 && bounds.every(Number.isFinite)
+        && bounds[0] >= -180 && bounds[2] <= 180 && bounds[1] >= -90 && bounds[3] <= 90
+        && bounds[0] < bounds[2] && bounds[1] < bounds[3]
+        ? ([[bounds[1], bounds[0]], [bounds[3], bounds[2]]] as L.LatLngBoundsExpression)
+        : undefined;
+      const tileOptions: L.TileLayerOptions = {
+        opacity, zIndex, minZoom: 0, maxZoom: MAX_MAP_ZOOM, maxNativeZoom: MAX_MAP_ZOOM, noWrap: true,
+        ...(layerBounds ? { bounds: layerBounds } : {}),
+      };
       const existing = currentMap.get(id);
       if (existing) {
         if (existing.url !== url) {
           existing.layer.off('tileerror', existing.failed);
           existing.layer.remove();
-          const layer = L.tileLayer(url, { opacity, zIndex, minZoom: 0, maxZoom: 22, maxNativeZoom: 22, noWrap: true });
-          const failed = () => setError('GeoTIFF瓦片读取失败；请核对资产版本、CRS和栅格处理依赖。');
+          const layer = L.tileLayer(url, tileOptions);
+          const failed = () => reportError('影像图层加载失败，请重试。');
           layer.on('tileerror', failed);
           layer.addTo(map);
           currentMap.set(id, { layer, url, failed });
@@ -731,14 +866,18 @@ export function LeafletMapViewer({
           existing.layer.setZIndex(zIndex);
         }
       } else {
-        const layer = L.tileLayer(url, { opacity, zIndex, minZoom: 0, maxZoom: 22, maxNativeZoom: 22, noWrap: true });
-        const failed = () => setError('GeoTIFF瓦片读取失败；请核对资产版本、CRS和栅格处理依赖。');
+        const layer = L.tileLayer(url, tileOptions);
+        const failed = () => reportError('影像图层加载失败，请重试。');
         layer.on('tileerror', failed);
         layer.addTo(map);
         currentMap.set(id, { layer, url, failed });
       }
     });
+  }, [map, rasterLayers]);
 
+  useEffect(() => {
+    if (!map) return;
+    const currentMap = activeRasterMap.current;
     return () => {
       for (const [id, item] of Array.from(currentMap.entries())) {
         item.layer.off('tileerror', item.failed);
@@ -746,7 +885,7 @@ export function LeafletMapViewer({
         currentMap.delete(id);
       }
     };
-  }, [map, rasterLayers]);
+  }, [map]);
 
   useEffect(() => {
     if (map && viewRequest) {
@@ -864,118 +1003,172 @@ export function LeafletMapViewer({
     if (!map) return;
     const featureEntries: Array<{ feature: Feature; layer: L.Layer; key: string }> = [];
     const hitBuffers: (L.Polyline | L.CircleMarker)[] = [];
+    const labelMarkers: L.Marker[] = [];
+    const escapeHtmlText = (value: string) =>
+      value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] ?? ch);
     const layer = L.geoJSON(geoJson, {
-      style: featureStyle ?? baseStyle,
-      pointToLayer: (feature, latlng) =>
-        L.circleMarker(
+      style: (feature) => {
+        if (featureStyle) return featureStyle(feature);
+        if (feature?.properties?.origin === 'agri_plot') {
+          return { color: '#10b981', fillColor: '#10b981', weight: 2, fillOpacity: 0.18 };
+        }
+        return baseStyle;
+      },
+      pointToLayer: (feature, latlng) => {
+        const isAgriOrigin = feature?.properties?.origin === 'agri_plot';
+        const fallbackPoint = isAgriOrigin
+          ? { color: '#10b981', fillColor: '#10b981', weight: 2, fillOpacity: 0.85 }
+          : baseStyle;
+        return L.circleMarker(
           latlng,
           featureStyle
-            ? { ...baseStyle, radius: 8, ...featureStyle(feature) }
-            : { ...baseStyle, radius: 8, fillOpacity: 0.85, weight: 2 }
-        ),
+            ? { ...fallbackPoint, radius: 8, ...featureStyle(feature) }
+            : { ...fallbackPoint, radius: 8, fillOpacity: 0.85, weight: 2 }
+        );
+      },
       onEachFeature(feature, item) {
         const index = featureEntries.length;
         const key = (feature as any).__mapKey ?? (featureKey?.(feature, index) ?? String(index));
         featureEntries.push({ feature, layer: item, key });
 
-        // Actionable card popup
-        const customName = feature.properties?.name;
-        const hasCustomName = typeof customName === 'string' && customName.trim() !== '' && customName !== '地图范围';
-        const geomType = feature.geometry?.type;
-        const fallbackTitle = (geomType === 'Polygon' || geomType === 'MultiPolygon')
-          ? '多边形标注'
-          : (geomType === 'LineString' || geomType === 'MultiLineString')
-          ? '折线标注'
-          : (geomType === 'Point' || geomType === 'MultiPoint')
-          ? '点标注'
-          : '地图要素';
-        const title = hasCustomName ? customName : fallbackTitle;
-        const vertexCount = getVertexCount(feature.geometry);
-
-        const popupContainer = document.createElement('div');
-        popupContainer.className = 'feature-card-popup';
-        popupContainer.style.cssText = 'padding: 4px 2px; min-width: 145px; font-family: inherit;';
-
-        const titleEl = document.createElement('div');
-        titleEl.style.cssText = 'font-weight: 600; font-size: 14px; color: #0f172a; line-height: 1.4;';
-        titleEl.textContent = title;
-        popupContainer.appendChild(titleEl);
-
-        const subtitleEl = document.createElement('div');
-        subtitleEl.style.cssText = 'font-size: 12px; color: #64748b; margin-top: 2px; margin-bottom: 8px;';
-        subtitleEl.textContent = `点数: ${vertexCount}`;
-        popupContainer.appendChild(subtitleEl);
-
-        const visibleFields = popupFields?.(feature);
-        if (visibleFields && visibleFields.length > 0) {
-          Object.entries(feature.properties ?? {})
-            .filter(([name]) => visibleFields.includes(name) && name !== 'name')
-            .slice(0, 4)
-            .forEach(([name, value]) => {
-              const line = document.createElement('p');
-              line.style.cssText = 'font-size: 11px; color: #475569; margin: 2px 0;';
-              line.textContent = `${name}：${display(value).slice(0, 100)}`;
-              popupContainer.appendChild(line);
-            });
+        const labelText = formatPolygonCanvasLabel(feature);
+        const labelPoint = labelText ? computeFeatureLabelPoint(feature.geometry) : null;
+        if (labelText && labelPoint) {
+          const escaped = escapeHtmlText(labelText);
+          const labelIcon = L.divIcon({
+            className: 'map-polygon-centroid-label',
+            html: `<div style="pointer-events:none;transform:translate(-50%,-50%);white-space:nowrap;border-radius:9999px;background:rgba(255,255,255,0.9);color:#0f172a;font-size:11px;font-weight:600;line-height:1.2;padding:2px 7px;border:1px solid rgba(15,23,42,0.18);box-shadow:0 1px 3px rgba(0,0,0,0.18);display:inline-block;">${escaped}</div>`,
+            iconSize: [0, 0],
+            iconAnchor: [0, 0],
+          });
+          const labelMarker = L.marker([labelPoint[1], labelPoint[0]], {
+            icon: labelIcon,
+            interactive: false,
+            zIndexOffset: 600,
+          });
+          if (initialState?.resultsVisible !== false) labelMarker.addTo(map);
+          labelMarkers.push(labelMarker);
         }
 
-        const btnRow = document.createElement('div');
-        btnRow.style.cssText = 'display: flex; gap: 6px; align-items: center; justify-content: flex-start;';
+        // Actionable card popup (only in standalone non-fullCanvas viewers; fullCanvas uses the single bottom selection bar)
+        if (!fullCanvas) {
+          const customName = feature.properties?.name;
+          const hasCustomName = typeof customName === 'string' && customName.trim() !== '' && customName !== '地图范围';
+          const geomType = feature.geometry?.type;
+          const fallbackTitle = (geomType === 'Polygon' || geomType === 'MultiPolygon')
+            ? '多边形标注'
+            : (geomType === 'LineString' || geomType === 'MultiLineString')
+            ? '折线标注'
+            : (geomType === 'Point' || geomType === 'MultiPoint')
+            ? '点标注'
+            : '地图要素';
+          const title = hasCustomName ? customName : fallbackTitle;
+          const vertexCount = getVertexCount(feature.geometry);
+          const estMu = computeGeometryAreaMu(feature.geometry);
+          const isAgriOrigin = feature.properties?.origin === 'agri_plot';
+          const agriPlotId = typeof feature.properties?.plot_id === 'string' ? feature.properties.plot_id : null;
+          const agriPlotName = typeof feature.properties?.plot_name === 'string' ? feature.properties.plot_name : null;
 
-        // 发送按钮
-        const sendBtn = document.createElement('button');
-        sendBtn.type = 'button';
-        sendBtn.textContent = '发送';
-        sendBtn.style.cssText = 'padding: 3px 10px; font-size: 12px; border-radius: 6px; border: 1px solid #bfdbfe; background: #eff6ff; color: #1d4ed8; cursor: pointer; transition: background 0.15s; font-weight: 500;';
-        sendBtn.onmouseover = () => { sendBtn.style.background = '#dbeafe'; };
-        sendBtn.onmouseout = () => { sendBtn.style.background = '#eff6ff'; };
-        sendBtn.onclick = (e) => {
-          e.stopPropagation();
-          item.closePopup();
-          if (onSendFeatureRef.current && key) {
-            onSendFeatureRef.current(key);
+          const popupContainer = document.createElement('div');
+          popupContainer.className = 'feature-card-popup';
+          popupContainer.style.cssText = 'padding: 4px 2px; min-width: 155px; font-family: inherit;';
+
+          const titleEl = document.createElement('div');
+          titleEl.style.cssText = 'font-weight: 600; font-size: 13px; color: #1f1d1a; line-height: 1.4;';
+          titleEl.textContent = title;
+          popupContainer.appendChild(titleEl);
+
+          const subtitleParts: string[] = [];
+          if (isAgriOrigin && agriPlotName && agriPlotName !== title) subtitleParts.push(`所属：${agriPlotName}`);
+          if (estMu !== null) subtitleParts.push(`约 ${estMu} 亩`);
+          else if (vertexCount > 0) subtitleParts.push(`${vertexCount} 个顶点`);
+
+          const subtitleEl = document.createElement('div');
+          subtitleEl.style.cssText = 'font-size: 12px; color: #635d55; margin-top: 2px; margin-bottom: 8px;';
+          subtitleEl.textContent = subtitleParts.join(' · ');
+          popupContainer.appendChild(subtitleEl);
+
+          const visibleFields = popupFields?.(feature);
+          if (visibleFields && visibleFields.length > 0) {
+            Object.entries(feature.properties ?? {})
+              .filter(([name]) => visibleFields.includes(name) && name !== 'name')
+              .slice(0, 4)
+              .forEach(([name, value]) => {
+                const line = document.createElement('p');
+                line.style.cssText = 'font-size: 11px; color: #475569; margin: 2px 0;';
+                line.textContent = `${name}：${display(value).slice(0, 100)}`;
+                popupContainer.appendChild(line);
+              });
           }
-        };
-        btnRow.appendChild(sendBtn);
 
-        // 缩放按钮
-        const zoomBtn = document.createElement('button');
-        zoomBtn.type = 'button';
-        zoomBtn.textContent = '缩放';
-        zoomBtn.style.cssText = 'padding: 3px 10px; font-size: 12px; border-radius: 6px; border: 1px solid #e2e8f0; background: #f8fafc; color: #334155; cursor: pointer; transition: background 0.15s; font-weight: 500;';
-        zoomBtn.onmouseover = () => { zoomBtn.style.background = '#f1f5f9'; };
-        zoomBtn.onmouseout = () => { zoomBtn.style.background = '#f8fafc'; };
-        zoomBtn.onclick = (e) => {
-          e.stopPropagation();
-          if (item instanceof L.Polyline || item instanceof L.Polygon) {
-            const bounds = item.getBounds();
-            if (bounds.isValid()) {
-              map.fitBounds(bounds, { padding: [50, 50], maxZoom: 17 });
+          const btnRow = document.createElement('div');
+          btnRow.style.cssText = 'display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: flex-start;';
+
+          // 引用到对话按钮
+          const sendBtn = document.createElement('button');
+          sendBtn.type = 'button';
+          sendBtn.textContent = '引用到对话';
+          sendBtn.style.cssText = 'padding: 3px 9px; font-size: 12px; border-radius: 6px; border: 1px solid #24221f; background: #24221f; color: #f6f3ec; cursor: pointer; transition: opacity 0.15s; font-weight: 500;';
+          sendBtn.onmouseover = () => { sendBtn.style.opacity = '0.88'; };
+          sendBtn.onmouseout = () => { sendBtn.style.opacity = '1'; };
+          sendBtn.onclick = (e) => {
+            e.stopPropagation();
+            item.closePopup();
+            if (onSendFeatureRef.current && key) {
+              onSendFeatureRef.current(key);
             }
-          } else if (item instanceof L.CircleMarker || item instanceof L.Marker) {
-            map.setView(item.getLatLng(), Math.max(map.getZoom(), 16));
-          }
-        };
-        btnRow.appendChild(zoomBtn);
+          };
+          btnRow.appendChild(sendBtn);
 
-        // 删除按钮
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.textContent = '删除';
-        delBtn.style.cssText = 'padding: 3px 10px; font-size: 12px; border-radius: 6px; border: 1px solid #fecaca; background: #fef2f2; color: #ef4444; cursor: pointer; transition: background 0.15s; font-weight: 500;';
-        delBtn.onmouseover = () => { delBtn.style.background = '#fee2e2'; };
-        delBtn.onmouseout = () => { delBtn.style.background = '#fef2f2'; };
-        delBtn.onclick = (e) => {
-          e.stopPropagation();
-          item.closePopup();
-          if (onDeleteFeatureRef.current && key) {
-            onDeleteFeatureRef.current(key);
+          if (isAgriOrigin && agriPlotId && onOpenAgriPlotRef.current) {
+            const agriBtn = document.createElement('button');
+            agriBtn.type = 'button';
+            agriBtn.textContent = '查看农事';
+            agriBtn.style.cssText = 'padding: 3px 9px; font-size: 12px; border-radius: 6px; border: 1px solid #a7f3d0; background: #ecfdf5; color: #047857; cursor: pointer; font-weight: 500;';
+            agriBtn.onclick = (e) => {
+              e.stopPropagation();
+              item.closePopup();
+              onOpenAgriPlotRef.current?.(agriPlotId);
+            };
+            btnRow.appendChild(agriBtn);
           }
-        };
-        btnRow.appendChild(delBtn);
 
-        popupContainer.appendChild(btnRow);
-        item.bindPopup(popupContainer);
+          // 缩放按钮
+          const zoomBtn = document.createElement('button');
+          zoomBtn.type = 'button';
+          zoomBtn.textContent = '定位';
+          zoomBtn.style.cssText = 'padding: 3px 9px; font-size: 12px; border-radius: 6px; border: 1px solid #ddd6c8; background: #fbfaf6; color: #1f1d1a; cursor: pointer; font-weight: 500;';
+          zoomBtn.onclick = (e) => {
+            e.stopPropagation();
+            if (item instanceof L.Polyline || item instanceof L.Polygon) {
+              const bounds = item.getBounds();
+              if (bounds.isValid()) {
+                map.fitBounds(bounds, { padding: [50, 50], maxZoom: 17 });
+              }
+            } else if (item instanceof L.CircleMarker || item instanceof L.Marker) {
+              map.setView(item.getLatLng(), Math.max(map.getZoom(), 16));
+            }
+          };
+          btnRow.appendChild(zoomBtn);
+
+          if (onDeleteFeatureRef.current) {
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.textContent = '删除';
+            delBtn.style.cssText = 'padding: 3px 9px; font-size: 12px; border-radius: 6px; border: 1px solid #fecaca; background: #fef2f2; color: #b23a2c; cursor: pointer; font-weight: 500;';
+            delBtn.onclick = (e) => {
+              e.stopPropagation();
+              item.closePopup();
+              if (onDeleteFeatureRef.current && key) {
+                onDeleteFeatureRef.current(key);
+              }
+            };
+            btnRow.appendChild(delBtn);
+          }
+
+          popupContainer.appendChild(btnRow);
+          item.bindPopup(popupContainer);
+        }
 
         item.on('mouseover', () => {
           if (map) map.getContainer().style.cursor = 'pointer';
@@ -998,24 +1191,13 @@ export function LeafletMapViewer({
             return;
           }
           if (modeRef.current === 'pan') {
+            L.DomEvent.stopPropagation(event);
             const origin = (event as any).originalEvent as Event | undefined;
             if (origin && handledOriginEvents.current.has(origin)) return;
             if (origin) handledOriginEvents.current.add(origin);
 
-            const winEvent = typeof window !== 'undefined' ? (window.event as MouseEvent | undefined) : undefined;
-            const isCtrl = Boolean(
-              event.originalEvent?.ctrlKey ||
-              event.originalEvent?.metaKey ||
-              event.originalEvent?.shiftKey ||
-              (event as any).originEvent?.ctrlKey ||
-              (event as any).originEvent?.metaKey ||
-              (event as any).originEvent?.shiftKey ||
-              winEvent?.ctrlKey ||
-              winEvent?.metaKey ||
-              winEvent?.shiftKey ||
-              ctrlPressed.current
-            );
-            if (isCtrl) {
+            const isCtrl = isMultiSelectEvent(event);
+            if (!fullCanvas && isCtrl) {
               item.closePopup();
               setTimeout(() => item.closePopup(), 0);
             }
@@ -1059,21 +1241,9 @@ export function LeafletMapViewer({
             }
           });
           hitBuffer.on('click', (event: L.LeafletMouseEvent) => {
-            const winEvent = typeof window !== 'undefined' ? (window.event as MouseEvent | undefined) : undefined;
-            const isCtrl = Boolean(
-              event.originalEvent?.ctrlKey ||
-              event.originalEvent?.metaKey ||
-              event.originalEvent?.shiftKey ||
-              (event as any).originEvent?.ctrlKey ||
-              (event as any).originEvent?.metaKey ||
-              (event as any).originEvent?.shiftKey ||
-              winEvent?.ctrlKey ||
-              winEvent?.metaKey ||
-              winEvent?.shiftKey ||
-              ctrlPressed.current
-            );
+            const isCtrl = isMultiSelectEvent(event);
             item.fire('click', event);
-            if (!isCtrl && !deleteModeRef.current) {
+            if (!fullCanvas && !isCtrl && !deleteModeRef.current) {
               item.openPopup(event.latlng);
             }
           });
@@ -1099,18 +1269,9 @@ export function LeafletMapViewer({
             }
           });
           hitBuffer.on('click', (event: L.LeafletMouseEvent) => {
-            const winEvent = typeof window !== 'undefined' ? (window.event as MouseEvent | undefined) : undefined;
-            const isCtrl = Boolean(
-              event.originalEvent?.ctrlKey ||
-              event.originalEvent?.metaKey ||
-              (event as any).originEvent?.ctrlKey ||
-              (event as any).originEvent?.metaKey ||
-              winEvent?.ctrlKey ||
-              winEvent?.metaKey ||
-              ctrlPressed.current
-            );
+            const isCtrl = isMultiSelectEvent(event);
             item.fire('click', event);
-            if (!isCtrl && !deleteModeRef.current) {
+            if (!fullCanvas && !isCtrl && !deleteModeRef.current) {
               item.openPopup(event.latlng);
             }
           });
@@ -1148,6 +1309,7 @@ export function LeafletMapViewer({
     return () => {
       controls?.remove();
       hitBuffers.forEach((b) => b.remove());
+      labelMarkers.forEach((m) => m.remove());
       layer.clearLayers();
       layer.remove();
       setEntries([]);
@@ -1183,7 +1345,19 @@ export function LeafletMapViewer({
         weight: 1.5,
       }).addTo(draft.current!)
     );
-    if (points.length > 1) {
+    if (mode === 'rectangle' && points.length >= 2) {
+      const rectGeom = finishDrawing('rectangle', points);
+      if (rectGeom?.type === 'Polygon') {
+        const ringLatLng: L.LatLngTuple[] = rectGeom.coordinates[0].map((c) => [c[1], c[0]]);
+        L.polygon(ringLatLng, {
+          color: strokeColor,
+          fillColor: '#38bdf8',
+          fillOpacity: 0.22,
+          dashArray: '5 4',
+          weight: 2,
+        }).addTo(draft.current!);
+      }
+    } else if (points.length > 1) {
       L.polyline(
         points.map((point) => [point[1], point[0]] as L.LatLngTuple),
         { color: strokeColor, dashArray: '5 4', weight: 2 }
@@ -1192,7 +1366,7 @@ export function LeafletMapViewer({
     return () => {
       draft.current?.clearLayers();
     };
-  }, [map, points, drawingVisible]);
+  }, [map, mode, points, drawingVisible]);
 
   useEffect(() => {
     if (!map || !annotations.current) return;
@@ -1222,10 +1396,14 @@ export function LeafletMapViewer({
         data-library="leaflet"
         data-library-version={L.version}
       >
-        <ErrorNotice message={error} />
         <div ref={host} className={className ?? "h-full w-full"} aria-label="GeoJSON结果地图" />
-        <div ref={coordinatesRef} className="pointer-events-none absolute bottom-3 left-1/2 -translate-x-1/2 z-[400] rounded-full bg-background/90 px-3 py-1 text-xs shadow-md border backdrop-blur text-foreground tabular-nums select-none">
-          移动鼠标查看经纬度
+        {error && !onError && (
+          <div className="pointer-events-auto absolute top-14 left-3 z-[950] max-w-[min(calc(100%-4.5rem),24rem)] rounded-xl bg-card/95 shadow-xl backdrop-blur">
+            <ErrorNotice message={error} onClose={() => reportError(null)} />
+          </div>
+        )}
+        <div ref={coordinatesRef} className="pointer-events-none absolute bottom-10 left-3 z-[400] rounded-md border border-border/70 bg-card/85 px-2 py-0.5 text-[11px] text-muted-foreground shadow-xs backdrop-blur tabular-nums select-none">
+          WGS84
         </div>
         {/* Accessible hidden controls for compatibility with headless acceptance tests */}
         <div className="sr-only">
@@ -1234,6 +1412,7 @@ export function LeafletMapViewer({
             <SelectContent>
               <SelectItem value="pan">浏览地图</SelectItem>
               <SelectItem value="point">标记点</SelectItem>
+              <SelectItem value="rectangle">矩形选区</SelectItem>
               <SelectItem value="polygon">多边形选区</SelectItem>
               <SelectItem value="path">绘制路径</SelectItem>
             </SelectContent>
@@ -1253,35 +1432,40 @@ export function LeafletMapViewer({
   }
 
   return (
-    <section className="space-y-3" data-library="leaflet" data-library-version={L.version}>
-      <p className="text-xs text-muted-foreground">
-        WGS84 经纬度{basemap ? ` · 当前底图：${basemap.title}` : ''}
-      </p>
-      <ErrorNotice message={error} />
-      <div className="flex flex-wrap gap-2">
-        {!readOnly && (
-          <Select value={mode} onValueChange={(value) => changeMode(value as Mode, true)}>
-            <SelectTrigger className="h-8 w-32 text-xs" aria-label="地图模式">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {([
-                ['pan', '浏览地图'],
-                ['point', '标记点'],
-                ['rectangle', '矩形选区'],
-                ['polygon', '多边形选区'],
-                ['path', '绘制路径'],
-              ] as const).map(([id, label]) => (
-                <SelectItem key={id} value={id}>
-                  {label}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        )}
-        <Button size="sm" variant="outline" onClick={fit}>适合视图</Button>
-        {!readOnly && (
-          <>
+    <section className="space-y-2" data-library="leaflet" data-library-version={L.version}>
+      <ErrorNotice message={error} onClose={() => reportError(null)} />
+      {readOnly ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-muted-foreground">
+            WGS84 经纬度{basemap ? ` · 当前底图：${basemap.title}` : ''}
+          </p>
+          <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={fit}>适合视图</Button>
+        </div>
+      ) : (
+        <>
+          <p className="text-xs text-muted-foreground">
+            WGS84 经纬度{basemap ? ` · 当前底图：${basemap.title}` : ''}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Select value={mode} onValueChange={(value) => changeMode(value as Mode, true)}>
+              <SelectTrigger className="h-8 w-32 text-xs" aria-label="地图模式">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {([
+                  ['pan', '浏览地图'],
+                  ['point', '标记点'],
+                  ['rectangle', '矩形选区'],
+                  ['polygon', '多边形选区'],
+                  ['path', '绘制路径'],
+                ] as const).map(([id, label]) => (
+                  <SelectItem key={id} value={id}>
+                    {label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button size="sm" variant="outline" onClick={fit}>适合视图</Button>
             <Button size="sm" variant="outline" disabled={points.length < minimum[mode]} onClick={finish}>完成绘制</Button>
             <Button size="sm" variant="outline" onClick={clear}>清除临时选区</Button>
             <Button
@@ -1300,11 +1484,11 @@ export function LeafletMapViewer({
             >
               导出选区
             </Button>
-          </>
-        )}
-      </div>
+          </div>
+        </>
+      )}
       {!readOnly && geometry && geometryApproximate.current && (
-        <p className="text-xs text-muted-foreground">此临时选区源自GCJ02近似显示/反变换；切换到本地或其他底图不会移除其近似标记，不是测绘保证。</p>
+        <p className="text-xs text-muted-foreground">此选区来自高德底图，坐标为近似 WGS84。</p>
       )}
       <div className="relative w-full isolate">
         <div ref={host} className={className ?? "h-[400px] min-h-[320px] w-full rounded-lg border bg-muted"} aria-label="GeoJSON结果地图" />
@@ -1313,9 +1497,9 @@ export function LeafletMapViewer({
         </div>
       </div>
       <p ref={srCoordinatesRef} className="sr-only tabular-nums">移动鼠标查看经纬度</p>
-      {!readOnly && (
+      {!readOnly && mode !== 'pan' && (
         <p role="status" className="text-xs text-muted-foreground">
-          {mode === 'pan' ? '临时绘制只保留在当前预览；导出选区不等于保存农事。' : `当前 ${points.length} 个点；至少 ${minimum[mode]} 点后完成。`}
+          已标记 {points.length} 个点，至少 {minimum[mode]} 点可完成绘制。
         </p>
       )}
       {showProperties && (
@@ -1335,36 +1519,38 @@ export function LeafletMapViewer({
           )}
         </section>
       )}
-      <details className="rounded-lg border p-3">
-        <summary className="cursor-pointer text-sm font-medium">要素表（{entries.length}）</summary>
-        <div className="mt-2 max-h-64 space-y-2 overflow-auto">
-          {entries.map((entry, index) => (
-            <div key={index} className="flex items-start gap-2 border-b pb-2 text-xs">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  changeMode('pan', true);
-                  setSelected(entry.feature);
-                  setSelectedIndex(index);
-                  const key = featureKey?.(entry.feature, index) ?? null;
-                  setSelectedKey(key);
-                  notifyChange({ selectedKey: key, selectedIndex: index });
-                  const layer = entry.layer;
-                  if (layer instanceof L.Polyline || layer instanceof L.FeatureGroup) map?.fitBounds(layer.getBounds(), { padding: [24, 24], maxZoom: 17 });
-                  else if (layer instanceof L.CircleMarker || layer instanceof L.Marker) map?.setView(layer.getLatLng(), 17);
-                  layer.openPopup();
-                }}
-              >
-                {String(entry.feature.id ?? index + 1)}
-              </Button>
-              <span className="min-w-0 break-all">
-                {entry.feature.geometry?.type ?? '空几何'} · {JSON.stringify(entry.feature.properties ?? {}).slice(0, 300)}
-              </span>
-            </div>
-          ))}
-        </div>
-      </details>
+      {(!readOnly || entries.length > 0) && (
+        <details className="rounded-lg border p-3" open={tableOpen} onToggle={(e) => setTableOpen(e.currentTarget.open)}>
+          <summary className="cursor-pointer text-sm font-medium">要素表（{entries.length}）</summary>
+          {tableOpen && <div className="mt-2 max-h-64 space-y-2 overflow-auto">
+            {entries.map((entry, index) => (
+              <div key={index} className="flex items-start gap-2 border-b pb-2 text-xs">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    changeMode('pan', true);
+                    setSelected(entry.feature);
+                    setSelectedIndex(index);
+                    const key = featureKey?.(entry.feature, index) ?? null;
+                    setSelectedKey(key);
+                    notifyChange({ selectedKey: key, selectedIndex: index });
+                    const layer = entry.layer;
+                    if (layer instanceof L.Polyline || layer instanceof L.FeatureGroup) map?.fitBounds(layer.getBounds(), { padding: [24, 24], maxZoom: 17 });
+                    else if (layer instanceof L.CircleMarker || layer instanceof L.Marker) map?.setView(layer.getLatLng(), 17);
+                    layer.openPopup();
+                  }}
+                >
+                  {String(entry.feature.id ?? index + 1)}
+                </Button>
+                <span className="min-w-0 break-all">
+                  {entry.feature.geometry?.type ?? '空几何'} · {JSON.stringify(entry.feature.properties ?? {}).slice(0, 300)}
+                </span>
+              </div>
+            ))}
+          </div>}
+        </details>
+      )}
     </section>
   );
 }

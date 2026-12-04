@@ -19,8 +19,20 @@ from typing import Any
 
 from .types import FileBackup, Snapshot, MAX_SNAPSHOTS
 
-# Max file size to back up (1 MB)
-_MAX_FILE_SIZE = 1 * 1024 * 1024
+# Max file size to back up (20 MB default)
+_MAX_FILE_SIZE = 20 * 1024 * 1024
+
+
+def _max_file_size() -> int:
+    raw = os.environ.get("JJKINGCODE_CHECKPOINT_MAX_FILE_BYTES")
+    if raw is not None:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return _MAX_FILE_SIZE
 
 # Per-file version counters (reset per session)
 _file_versions: dict[str, int] = {}
@@ -51,9 +63,25 @@ def _path_hash(file_path: str) -> str:
     return hashlib.sha256(file_path.encode()).hexdigest()[:16]
 
 
-def _next_version(file_path: str) -> int:
-    v = _file_versions.get(file_path, 0) + 1
-    _file_versions[file_path] = v
+def _next_version(session_id: str, file_path: str) -> int:
+    key = f"{session_id}:{file_path}"
+    v = _file_versions.get(key)
+    if v is None:
+        prefix = f"{_path_hash(file_path)}@v"
+        max_existing = 0
+        bdir = _backups_dir(session_id)
+        try:
+            for item in bdir.iterdir():
+                if item.name.startswith(prefix):
+                    try:
+                        max_existing = max(max_existing, int(item.name[len(prefix):]))
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        v = max_existing
+    v += 1
+    _file_versions[key] = v
     return v
 
 
@@ -96,12 +124,12 @@ def track_file_edit(session_id: str, file_path: str) -> str | None:
         size = p.stat().st_size
     except OSError:
         return None
-    if size > _MAX_FILE_SIZE:
+    if size > _max_file_size():
         print(f"[checkpoint] skipping large file ({size} bytes): {file_path}")
         return None
 
     # Copy file to backups/
-    version = _next_version(file_path)
+    version = _next_version(session_id, file_path)
     backup_name = f"{_path_hash(file_path)}@v{version}"
     backup_path = bdir / backup_name
     try:
@@ -141,34 +169,38 @@ def make_snapshot(
 
     # Add/update files that were edited this turn — back up their CURRENT state
     if tracked_edits:
-        for path in tracked_edits:
+        for path, before_backup in tracked_edits.items():
             p = Path(path)
-            if p.exists():
-                try:
-                    size = p.stat().st_size
-                except OSError:
-                    continue
-                if size > _MAX_FILE_SIZE:
-                    continue
-                version = _next_version(path)
-                backup_name = f"{_path_hash(path)}@v{version}"
-                bdir = _backups_dir(session_id)
-                try:
-                    shutil.copy2(str(p), str(bdir / backup_name))
-                except Exception:
-                    continue
-                new_backups[path] = FileBackup(
-                    backup_filename=backup_name,
-                    version=version,
-                    backup_time=now,
-                )
+            previous = prev_backups.get(path)
+            backup_name = None
+            version = _file_versions.get(f"{session_id}:{path}", 0)
+            post_unbacked = False
+            try:
+                size = p.stat().st_size
+            except FileNotFoundError:
+                pass  # The turn deleted this file.
+            except OSError:
+                post_unbacked = True
             else:
-                # File was deleted during the turn (unlikely but possible)
-                new_backups[path] = FileBackup(
-                    backup_filename=None,
-                    version=_file_versions.get(path, 0),
-                    backup_time=now,
-                )
+                post_unbacked = True
+                if size <= _max_file_size():
+                    version = _next_version(session_id, path)
+                    name = f"{_path_hash(path)}@v{version}"
+                    try:
+                        shutil.copy2(p, _backups_dir(session_id) / name)
+                    except OSError:
+                        pass
+                    else:
+                        backup_name = name
+                        post_unbacked = False
+            new_backups[path] = FileBackup(
+                backup_filename=backup_name,
+                version=version,
+                backup_time=now,
+                first_before_backup=previous.first_before_backup if previous else before_backup,
+                first_edit_created_file=previous.first_edit_created_file if previous else before_backup is None,
+                post_unbacked=post_unbacked,
+            )
 
     next_id = (snapshots[-1].id + 1) if snapshots else 1
 
@@ -227,33 +259,48 @@ def rewind_files(session_id: str, snapshot_id: int) -> list[str]:
 
     Returns list of restored/deleted file paths.
     """
-    snapshot = get_snapshot(session_id, snapshot_id)
+    snapshots = _load_snapshots(session_id)
+    snapshot = next((s for s in snapshots if s.id == snapshot_id), None)
     if snapshot is None:
         return []
 
     bdir = _backups_dir(session_id)
     restored: list[str] = []
 
-    for file_path, fb in snapshot.file_backups.items():
+    def restore(file_path: str, backup_filename: str | None) -> None:
         try:
-            if fb.backup_filename is None:
-                # File didn't exist at snapshot time → delete it
-                p = Path(file_path)
-                if p.exists():
+            p = Path(file_path)
+            if backup_filename is None:
+                if p.is_symlink() or p.is_file():
                     p.unlink()
                     restored.append(f"deleted: {file_path}")
             else:
-                # Restore from backup
-                backup_path = bdir / fb.backup_filename
-                if backup_path.exists():
-                    p = Path(file_path)
+                backup_path = bdir / backup_filename
+                if backup_path.is_file():
                     p.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(str(backup_path), str(p))
+                    shutil.copy2(backup_path, p)
                     restored.append(f"restored: {file_path}")
                 else:
                     restored.append(f"backup missing: {file_path}")
-        except Exception as e:
+        except OSError as e:
             restored.append(f"error restoring {file_path}: {e}")
+
+    for file_path, fb in snapshot.file_backups.items():
+        if fb.post_unbacked:
+            restored.append(f"backup missing: {file_path}")
+        else:
+            restore(file_path, fb.backup_filename)
+
+    first_later_edits: dict[str, FileBackup] = {}
+    for later in snapshots:
+        if later.id > snapshot_id:
+            for file_path, fb in later.file_backups.items():
+                if file_path not in snapshot.file_backups:
+                    first_later_edits.setdefault(file_path, fb)
+    for file_path, fb in sorted(first_later_edits.items()):
+        if fb.first_before_backup is not None or fb.first_edit_created_file:
+            restore(file_path, fb.first_before_backup)
+        # Legacy snapshots without first-edit evidence cannot justify deleting a file.
 
     return restored
 

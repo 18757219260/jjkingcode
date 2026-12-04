@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, TypeAdapter, field_validator, model_validator
 
+from .gis_constants import MAX_MAP_ZOOM
 from .map_types import BasemapId
 from .protocol import Identifier, PublicModel
 
@@ -176,7 +177,7 @@ VizLayer = Annotated[VectorLayer | RasterLayer | XyzLayer | WmsLayer, Field(disc
 
 class MapView(PublicModel):
     center: list[Finite] | None = Field(default=None, min_length=2, max_length=2)
-    zoom: Finite = Field(default=2, ge=0, le=22)
+    zoom: Finite = Field(default=2, ge=0, le=MAX_MAP_ZOOM)
     bounds: list[Finite] | None = Field(default=None, min_length=4, max_length=4)
 
     @model_validator(mode="after")

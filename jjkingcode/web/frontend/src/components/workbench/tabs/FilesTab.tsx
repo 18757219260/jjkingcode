@@ -1,117 +1,654 @@
-import { useEffect, useState } from 'react';
-import { ArrowLeft, Folder, FileText, RefreshCw } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Download, FileClock, FileOutput, FolderCode, FolderInput,
+  Loader2, MapPin, Maximize2, PanelLeftClose, PanelLeftOpen, RefreshCw, Send,
+} from 'lucide-react';
+import type { BrowserDocument, BrowserEntry, BrowserListing } from '@/generated/protocol';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
-import { useFileStore, draftDirty } from '@/store/useFileStore';
-import type { ExecutionSpec } from '@/store/useFileStore';
+import { useProjectStore } from '@/store/useProjectStore';
+import { useReferenceStore, referenceKey } from '@/store/useReferenceStore';
+import { fileBrowserUrl, fileRequest } from '@/lib/fileBrowser';
+import { previewUrl } from '@/lib/previews';
+import { isSpatialFilename, openAssetSpatialInMap } from '@/lib/openInMap';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
-import type { Capabilities, FileListing, RunDetail } from '@/types/workbench';
+import type { ArtifactItem } from '@/types/workbench';
 import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
-import { Checkbox } from '@/components/ui/checkbox';
-import { Select, SelectTrigger, SelectContent, SelectItem, SelectValue } from '@/components/ui/select';
-import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from '@/components/ui/alert-dialog';
-import { EmptyState, ErrorNotice, Loading, statusNames } from '@/components/Feedback';
-import { RunPicker } from './RunsTab';
-import { RunLogs } from '../RunLogs';
+import { EmptyState, ErrorNotice, Loading, display } from '@/components/Feedback';
+import { ArtifactPreview } from '../ArtifactPreview';
+import { PreviewTabs } from '../PreviewTabs';
+import { ProjectFileBrowser } from '../ProjectFileBrowser';
+import { SegmentedTabs } from '../SegmentedTabs';
+import { SessionFileBrowserBody } from '../SessionFileBrowser';
 
-function strings(text: string, label: string): string[] {
-  let value: unknown;
-  try { value = JSON.parse(text); } catch { throw new Error(`${label}不是有效 JSON 数组。`); }
-  if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) throw new Error(`${label}须为字符串数组。`);
-  return value as string[];
+const formatBytes = (bytes: number | null | undefined) =>
+  bytes == null ? '—' : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+
+function isImageFilename(name: string): boolean {
+  return /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
+}
+
+function artifactPreviewTarget(artifact: ArtifactItem) {
+  return {
+    key: `artifact:${artifact.id}:${artifact.sha256}`,
+    source: 'artifact' as const,
+    id: artifact.id,
+    sha256: artifact.sha256,
+    label: artifact.filename,
+    view: {},
+  };
+}
+
+type SelectedOutput =
+  | { kind: 'artifact'; id: string }
+  | { kind: 'run_file'; path: string }
+  | null;
+
+function OutputsSection() {
+  const { activeSessionId: sid, resourceVersion } = useActiveChat();
+  const { scope, setMobileView, openProjectFile } = useWorkbenchStore();
+  const projectId = useProjectStore((s) => s.activeProjectId);
+  const sessionRefs = useReferenceStore((s) => (sid ? s.sessions[sid] : undefined));
+  const [scopeInput, setScopeInput] = useState('');
+  const [scopeKey, setScopeKey] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [openingArtifactId, setOpeningArtifactId] = useState<string | null>(null);
+  const [mapOpenError, setMapOpenError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<SelectedOutput>(null);
+  const [listCollapsed, setListCollapsed] = useState(false);
+  const [previewFullscreen, setPreviewFullscreen] = useState(false);
+
+  const [runFileDoc, setRunFileDoc] = useState<BrowserDocument | null>(null);
+  const [runFileLoading, setRunFileLoading] = useState(false);
+  const [runFileError, setRunFileError] = useState<string | null>(null);
+  const [runFileImageError, setRunFileImageError] = useState<string | null>(null);
+  const runFileTicketRef = useRef(0);
+
+  useEffect(() => { setOffset(0); }, [scope, sid, projectId, scopeKey]);
+
+  const base = `/api/artifacts?limit=50&offset=${offset}`;
+  const artifactPath = scopeKey
+    ? projectId ? `${base}&project_id=${encodeURIComponent(projectId)}&scope_key=${encodeURIComponent(scopeKey)}` : null
+    : scope === 'session' && !sid ? null : `${base}${scope === 'session' ? `&session_id=${encodeURIComponent(sid!)}` : ''}`;
+  const runFilesPath = scope === 'session' && sid && !scopeKey
+    ? `/api/session-files/${encodeURIComponent(sid)}?space=session&path=run_files&flat=1`
+    : null;
+
+  const index = useOwnedQuery<{ artifacts: ArtifactItem[] }>(artifactPath, { watch: resourceVersion, pollMs: 4000 });
+  const runFilesQuery = useOwnedQuery<BrowserListing>(runFilesPath, { watch: resourceVersion });
+
+  const artifacts = Array.isArray(index.data?.artifacts) ? index.data.artifacts : [];
+  const runFiles = Array.isArray(runFilesQuery.data?.entries) ? runFilesQuery.data.entries : [];
+
+  const selectedArtifact = selected?.kind === 'artifact'
+    ? artifacts.find((item) => item.id === selected.id) ?? null
+    : null;
+  const selectedRunFile = selected?.kind === 'run_file'
+    ? runFiles.find((item) => item.path === selected.path) ?? null
+    : null;
+
+  useEffect(() => {
+    if (!selected) return;
+    if (selected.kind === 'artifact' && index.data && !artifacts.some((item) => item.id === selected.id)) {
+      setSelected(null);
+      setPreviewFullscreen(false);
+    }
+    if (selected.kind === 'run_file' && runFilesQuery.data && !runFiles.some((item) => item.path === selected.path)) {
+      setSelected(null);
+      setPreviewFullscreen(false);
+    }
+  }, [index.data, runFilesQuery.data, selected, artifacts, runFiles]);
+
+  useEffect(() => {
+    setRunFileDoc(null);
+    setRunFileError(null);
+    setRunFileImageError(null);
+    if (!sid || !selectedRunFile) {
+      setRunFileLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const ticket = ++runFileTicketRef.current;
+    setRunFileLoading(true);
+    void fileRequest<BrowserDocument>(fileBrowserUrl(sid, 'session', selectedRunFile.path, 'file'), {
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (!controller.signal.aborted && runFileTicketRef.current === ticket) {
+          setRunFileDoc(res);
+        }
+      })
+      .catch((cause) => {
+        if (!controller.signal.aborted && runFileTicketRef.current === ticket) {
+          setRunFileError(cause instanceof Error ? cause.message : '无法加载文件预览。');
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && runFileTicketRef.current === ticket) {
+          setRunFileLoading(false);
+        }
+      });
+    return () => controller.abort();
+  }, [sid, selectedRunFile?.path]);
+
+  const openArtifactInMap = async (artifact: ArtifactItem) => {
+    setMapOpenError(null);
+    setOpeningArtifactId(artifact.id);
+    try {
+      await openAssetSpatialInMap({
+        sid,
+        source: 'artifact',
+        assetId: artifact.id,
+        sha256: artifact.sha256,
+        filename: artifact.filename,
+        kindHint: artifact.kind === 'raster' ? 'raster' : artifact.kind === 'geojson' ? 'geojson' : undefined,
+      });
+      setPreviewFullscreen(false);
+    } catch (err) {
+      setMapOpenError(err instanceof Error ? err.message : '无法在地图中打开。');
+    } finally {
+      setOpeningArtifactId(null);
+    }
+  };
+
+  const referenceRunFileInChat = (relPath: string) => {
+    const store = useChatStore.getState();
+    const activeSid = store.activeSessionId;
+    const currentDraft = activeSid ? (store.sessions[activeSid]?.draft ?? '') : store.homeDraft;
+    const prefix = currentDraft && !/\s$/.test(currentDraft) ? `${currentDraft} ` : currentDraft;
+    store.setDraft(`${prefix}@${relPath} `);
+    setPreviewFullscreen(false);
+    setMobileView('chat');
+    requestAnimationFrame(() => document.getElementById('prompt-input')?.focus());
+  };
+
+  const renderArtifactActions = (artifact: ArtifactItem) => {
+    const isSpatial = artifact.kind === 'raster' || artifact.kind === 'geojson' || isSpatialFilename(artifact.filename);
+    const isOpening = openingArtifactId === artifact.id;
+    const refPayload = { kind: 'artifact' as const, id: artifact.id, sha256: artifact.sha256 };
+    const refKey = referenceKey(refPayload);
+    const isReferenced = !!(sid && sessionRefs?.[refKey]);
+    const downloadHref = previewUrl(artifactPreviewTarget(artifact), 'download');
+
+    return (
+      <>
+        {isSpatial && (
+          <Button
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs"
+            disabled={isOpening}
+            onClick={() => void openArtifactInMap(artifact)}
+          >
+            <MapPin className="size-3.5" />
+            {isOpening ? '打开中…' : '在地图中打开'}
+          </Button>
+        )}
+        <Button asChild size="sm" variant="ghost" className="h-7 gap-1 px-2 text-xs">
+          <a href={downloadHref} download>
+            <Download className="size-3.5" />
+            下载原文件
+          </a>
+        </Button>
+        {sid && (
+          isReferenced ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              className="h-7 px-2 text-xs"
+              onClick={() => useReferenceStore.getState().remove(sid, refKey)}
+            >
+              已引用（点击取消）
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-xs"
+              onClick={() => {
+                if (useReferenceStore.getState().add(sid, refPayload, artifact.filename, artifact.size_bytes)) {
+                  setPreviewFullscreen(false);
+                  setMobileView('chat');
+                }
+              }}
+            >
+              引用到对话
+            </Button>
+          )
+        )}
+      </>
+    );
+  };
+
+  const renderRunFileActions = (entry: BrowserEntry) => {
+    if (!sid) return null;
+    return (
+      <>
+        {projectId && (
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1 px-2 text-xs"
+            onClick={() => {
+              setPreviewFullscreen(false);
+              openProjectFile(entry.name);
+            }}
+          >
+            <FolderCode className="size-3.5" />
+            在项目文件中编辑
+          </Button>
+        )}
+        <Button
+          size="sm"
+          variant="outline"
+          className="h-7 gap-1 px-2 text-xs"
+          onClick={() => referenceRunFileInChat(entry.name)}
+        >
+          <Send className="size-3.5" />
+          引用到对话
+        </Button>
+        <Button asChild size="sm" variant="ghost" className="h-7 gap-1 px-2 text-xs">
+          <a href={fileBrowserUrl(sid, 'session', entry.path, 'download')} download>
+            <Download className="size-3.5" />
+            下载原文件
+          </a>
+        </Button>
+      </>
+    );
+  };
+
+  const renderRunFilePreviewBody = (entry: BrowserEntry, isFullscreen: boolean) => {
+    if (!sid) return null;
+    return (
+      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
+        <ErrorNotice message={runFileError} />
+        {runFileLoading && <Loading text="正在加载预览…" />}
+        {!runFileLoading && runFileDoc && (
+          <>
+            {runFileDoc.text === null && isImageFilename(entry.name) ? (
+              runFileImageError ? (
+                <p className="text-xs text-destructive">{runFileImageError}</p>
+              ) : (
+                <div className="overflow-auto rounded-md border bg-muted/20 p-2">
+                  <img
+                    src={fileBrowserUrl(sid, 'session', entry.path, 'content')}
+                    alt={entry.name}
+                    className={`mx-auto max-w-full rounded object-contain ${isFullscreen ? 'max-h-[80dvh]' : 'max-h-[60dvh]'}`}
+                    onError={() => setRunFileImageError('图片预览加载失败，可下载原文件查看。')}
+                  />
+                </div>
+              )
+            ) : runFileDoc.text === null ? (
+              <p className="text-xs text-muted-foreground">{runFileDoc.reason}</p>
+            ) : (
+              <pre className={`overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/35 p-3 font-mono text-xs leading-relaxed ${isFullscreen ? 'max-h-[78dvh]' : 'max-h-[58dvh]'}`}>
+                {runFileDoc.text}
+              </pre>
+            )}
+            {runFileDoc.truncated && (
+              <p role="status" className="text-xs text-muted-foreground">{runFileDoc.reason}</p>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const hasAnyOutput = artifacts.length > 0 || runFiles.length > 0;
+  const isInitialLoading = (index.loading && !index.data) && (!runFilesPath || (runFilesQuery.loading && !runFilesQuery.data));
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden" aria-label="输出文件浏览">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs">
+        <Button
+          size="sm"
+          variant={listCollapsed ? 'secondary' : 'outline'}
+          className="h-7 gap-1 px-2 text-xs"
+          aria-label={listCollapsed ? '展开文件列表' : '收起文件列表'}
+          onClick={() => setListCollapsed((prev) => !prev)}
+        >
+          {listCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
+          {listCollapsed ? '展开目录' : '收起目录'}
+        </Button>
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          className="h-7 w-7"
+          aria-label="刷新文件"
+          onClick={() => { index.refresh(); if (runFilesPath) runFilesQuery.refresh(); }}
+        >
+          <RefreshCw className="size-3" />
+        </Button>
+        {projectId && (
+          <form
+            className="flex min-w-[200px] flex-1 items-center gap-1.5"
+            onSubmit={event => {
+              event.preventDefault(); setOffset(0); setScopeKey(scopeInput.trim());
+            }}
+          >
+            <Input
+              className="h-7 text-xs"
+              aria-label="项目内归档范围"
+              placeholder="按项目范围跨对话查找，如 project:q2"
+              maxLength={160}
+              value={scopeInput}
+              onChange={event => setScopeInput(event.target.value)}
+            />
+            <Button size="sm" variant="outline" className="h-7 shrink-0 px-2 text-xs" type="submit">查找</Button>
+            {scopeKey && (
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 shrink-0 px-2 text-xs"
+                type="button"
+                onClick={() => { setScopeKey(''); setScopeInput(''); }}
+              >
+                清除
+              </Button>
+            )}
+          </form>
+        )}
+      </div>
+
+      {(mapOpenError || index.error) && (
+        <div className="shrink-0">
+          <ErrorNotice message={mapOpenError ?? index.error} onRetry={index.refresh} />
+        </div>
+      )}
+
+      {!artifactPath ? (
+        <EmptyState>请选择对话，或切换为“全部记录”查看输出文件。</EmptyState>
+      ) : (
+        <div className={`grid min-h-0 flex-1 gap-2 ${listCollapsed ? 'grid-cols-1' : 'md:grid-cols-[minmax(150px,196px)_minmax(0,1fr)]'}`}>
+          {!listCollapsed && (
+            <section
+              aria-label="文件列表"
+              className="flex min-h-0 max-h-60 flex-col rounded-lg border p-2 md:h-full md:max-h-none"
+            >
+              <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
+                {isInitialLoading && <Loading text="加载中…" />}
+                {!isInitialLoading && !hasAnyOutput && <EmptyState>暂无输出文件。</EmptyState>}
+
+                {artifacts.map((artifact) => {
+                  const isSpatial = artifact.kind === 'raster' || artifact.kind === 'geojson' || isSpatialFilename(artifact.filename);
+                  const isOpening = openingArtifactId === artifact.id;
+                  const active = selectedArtifact?.id === artifact.id;
+                  const titleText = display(artifact.metadata?.title ?? artifact.filename);
+                  return (
+                    <div
+                      key={artifact.id}
+                      data-artifact-id={artifact.id}
+                      className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors ${
+                        active ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60 text-foreground/85'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1 text-left"
+                        title={`${titleText} (${artifact.filename})`}
+                        onClick={() => setSelected({ kind: 'artifact', id: artifact.id })}
+                      >
+                        <FileOutput className="size-3.5 shrink-0 text-seal" />
+                        <span className="min-w-0 flex-1 truncate">{titleText}</span>
+                        <span className="shrink-0 text-[11px] text-muted-foreground">{formatBytes(artifact.size_bytes)}</span>
+                      </button>
+                      {isSpatial && (
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          className="h-6 w-6 shrink-0 text-muted-foreground hover:text-seal"
+                          aria-label={`在地图中打开 ${artifact.filename}`}
+                          title="直接在地图中打开"
+                          disabled={isOpening}
+                          onClick={() => void openArtifactInMap(artifact)}
+                        >
+                          {isOpening ? <Loader2 className="size-3.5 animate-spin" /> : <MapPin className="size-3.5" />}
+                        </Button>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {runFiles.length > 0 && (
+                  <div className={artifacts.length > 0 ? 'mt-2 border-t pt-2 space-y-1' : 'space-y-1'}>
+                    {artifacts.length > 0 && (
+                      <p className="px-1 text-[11px] font-medium text-muted-foreground">工作区生成 / 修改</p>
+                    )}
+                    {runFiles.map((entry) => {
+                      const active = selectedRunFile?.path === entry.path;
+                      return (
+                        <div
+                          key={entry.path}
+                          data-run-file-path={entry.path}
+                          className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors ${
+                            active ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60 text-foreground/85'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1 text-left"
+                            title={entry.name}
+                            onClick={() => setSelected({ kind: 'run_file', path: entry.path })}
+                          >
+                            <FileClock className="size-3.5 shrink-0 text-muted-foreground" />
+                            <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+                            <span className="shrink-0 text-[11px] text-muted-foreground">{formatBytes(entry.size_bytes)}</span>
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+              {(artifacts.length > 0 || offset > 0) && (
+                <div className="mt-1.5 flex shrink-0 items-center justify-between border-t pt-1.5">
+                  <Button variant="outline" size="sm" className="h-6 px-2 text-[11px]" disabled={!offset} onClick={() => setOffset(Math.max(0, offset - 50))}>上一页</Button>
+                  <Button variant="outline" size="sm" className="h-6 px-2 text-[11px]" disabled={artifacts.length < 50} onClick={() => setOffset(offset + 50)}>下一页</Button>
+                </div>
+              )}
+            </section>
+          )}
+
+          <section
+            aria-label="文件预览"
+            className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-lg border p-2.5"
+          >
+            {!selectedArtifact && !selectedRunFile ? (
+              <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
+                点击左侧文件可预览、下载或引用到对话。
+              </div>
+            ) : selectedArtifact ? (
+              <>
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-medium" title={selectedArtifact.filename}>
+                      {display(selectedArtifact.metadata?.title ?? selectedArtifact.filename)}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      {selectedArtifact.filename} · {formatBytes(selectedArtifact.size_bytes)}
+                      {selectedArtifact.scope_key ? ` · ${selectedArtifact.scope_key}` : ''}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {renderArtifactActions(selectedArtifact)}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1 px-2 text-xs"
+                      aria-label="全屏查看文件"
+                      onClick={() => setPreviewFullscreen(true)}
+                    >
+                      <Maximize2 className="size-3.5" />
+                      全屏查看
+                    </Button>
+                  </div>
+                </div>
+                {previewFullscreen ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                    <p>正在全屏弹窗中查看 {selectedArtifact.filename}</p>
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setPreviewFullscreen(false)}>
+                      退出全屏查看
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="min-h-0 flex-1 overflow-y-auto">
+                    <ArtifactPreview
+                      key={`embedded:artifact:${selectedArtifact.id}:${selectedArtifact.sha256}`}
+                      target={artifactPreviewTarget(selectedArtifact)}
+                      epoch={0}
+                      embedded
+                      mapClassName="h-[360px] min-h-[260px] w-full rounded-lg border bg-muted"
+                    />
+                  </div>
+                )}
+              </>
+            ) : selectedRunFile ? (
+              <>
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-1.5">
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-sm font-medium" title={selectedRunFile.name}>
+                      {selectedRunFile.name}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      工作区生成 / 修改 · {formatBytes(selectedRunFile.size_bytes)}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {renderRunFileActions(selectedRunFile)}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1 px-2 text-xs"
+                      aria-label="全屏查看文件"
+                      onClick={() => setPreviewFullscreen(true)}
+                    >
+                      <Maximize2 className="size-3.5" />
+                      全屏查看
+                    </Button>
+                  </div>
+                </div>
+                {previewFullscreen ? (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+                    <p>正在全屏弹窗中查看 {selectedRunFile.name}</p>
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setPreviewFullscreen(false)}>
+                      退出全屏查看
+                    </Button>
+                  </div>
+                ) : (
+                  renderRunFilePreviewBody(selectedRunFile, false)
+                )}
+              </>
+            ) : null}
+          </section>
+        </div>
+      )}
+
+      {previewFullscreen && (selectedArtifact || selectedRunFile) && (
+        <Dialog open onOpenChange={setPreviewFullscreen}>
+          <DialogContent className="flex h-[94dvh] w-[95vw] max-w-none flex-col gap-2 overflow-hidden p-4 sm:max-w-none">
+            <DialogHeader className="shrink-0 border-b pb-2 pr-8">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0 flex-1">
+                  <DialogTitle className="break-all text-sm font-semibold">
+                    {selectedArtifact
+                      ? display(selectedArtifact.metadata?.title ?? selectedArtifact.filename)
+                      : selectedRunFile!.name}
+                  </DialogTitle>
+                  <DialogDescription className="sr-only">全屏查看输出文件</DialogDescription>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {selectedArtifact ? renderArtifactActions(selectedArtifact) : renderRunFileActions(selectedRunFile!)}
+                </div>
+              </div>
+            </DialogHeader>
+            {selectedArtifact ? (
+              <div className="min-h-0 flex-1 overflow-y-auto">
+                <ArtifactPreview
+                  key={`fullscreen:artifact:${selectedArtifact.id}:${selectedArtifact.sha256}`}
+                  target={artifactPreviewTarget(selectedArtifact)}
+                  epoch={0}
+                  embedded
+                  mapClassName="h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted"
+                />
+              </div>
+            ) : (
+              renderRunFilePreviewBody(selectedRunFile!, true)
+            )}
+          </DialogContent>
+        </Dialog>
+      )}
+    </div>
+  );
 }
 
 export function FilesTab() {
-  const { selectedRunId: rid, openFiles, selectRun, openArtifact, setActiveTab } = useWorkbenchStore();
-  const chat = useActiveChat();
-  const files = useFileStore();
-  const [directory, setDirectory] = useState('');
-  const [newPath, setNewPath] = useState('');
-  const [selected, setSelected] = useState<string[]>([]);
-  const [extra, setExtra] = useState('[]');
-  const [args, setArgs] = useState('[]');
-  const [runtime, setRuntime] = useState<'python' | 'node' | 'shell'>('python');
-  const [timeout, setTimeoutValue] = useState('300');
-  const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
-  const [confirm, setConfirm] = useState<'reload' | 'discard' | 'execute' | null>(null);
-  const runQuery = useOwnedQuery<RunDetail>(rid ? `/api/runs/${encodeURIComponent(rid)}` : null, { pollMs: 2000, watch: chat.resourceVersion });
-  const run = runQuery.data;
-  const listing = useOwnedQuery<FileListing>(rid ? `/api/runs/${encodeURIComponent(rid)}/files?path=${encodeURIComponent(directory)}` : null,
-    { watch: chat.resourceVersion });
-  const caps = useOwnedQuery<Capabilities>(run ? `/api/platform/capabilities?session_id=${encodeURIComponent(run.session_id)}` : null);
-  const key = run ? files.activeBySession[run.session_id] : undefined;
-  const doc = key && files.documents[key]?.rid === rid ? files.documents[key] : undefined;
-  const dirty = doc ? draftDirty(doc) : false;
-  const canEdit = !!run?.editable && !!doc?.document.editable;
-  useEffect(() => { setDirectory(''); setSelected([]); setExtra('[]'); setError(null); }, [rid]);
-  useEffect(() => {
-    if (!doc) return;
-    const extension = doc.path.toLowerCase().split('.').pop();
-    setRuntime(extension === 'sh' ? 'shell' : ['js', 'mjs', 'cjs'].includes(extension ?? '') ? 'node' : 'python');
-  }, [doc?.key]);
-  const work = async (action: () => Promise<unknown>) => {
-    setPending(true); setError(null);
-    try { await action(); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : '操作未确认。'); }
-    finally { setPending(false); }
-  };
-  if (!rid) return <section className="space-y-3 p-4"><Button variant="outline" onClick={() => useWorkbenchStore.getState().openFilesBrowser()}><Folder />会话／上传文件</Button><RunPicker onSelect={openFiles} /></section>;
-  if (!run) return <section className="space-y-3 p-4"><Button variant="ghost" onClick={() => selectRun(null)}><ArrowLeft />选择任务</Button><ErrorNotice message={runQuery.error} onRetry={runQuery.refresh} /><Loading /></section>;
-  const runtimeInfo = caps.data?.workspace.runtimes.find((item) => item.name === runtime);
-  const extension = doc ? '.' + doc.path.toLowerCase().split('.').pop() : '';
-  const executable = !!doc && !!runtimeInfo?.available && runtimeInfo.extensions.includes(extension) && !!caps.data?.workspace.script_execution;
-  const dirtyDrafts = Object.values(files.documents).filter((item) => item.sid === run.session_id && draftDirty(item));
-  const execute = async () => {
-    if (!doc?.baseSha || dirty || !executable) throw new Error('请先保存入口并选择可用运行时。');
-    const navigation = useChatStore.getState().navigationVersion;
-    const spec: ExecutionSpec = { path: doc.path, runtime, args: strings(args, '参数'),
-      include_paths: [...new Set([doc.path, ...selected, ...strings(extra, '额外依赖')])],
-      sha256: doc.baseSha, timeout: Number(timeout) };
-    if (!Number.isInteger(spec.timeout) || spec.timeout < 1 || spec.timeout > 3600) throw new Error('超时须为1–3600秒整数。');
-    const result = await files.execute(run.id, spec);
-    if (result && navigation === useChatStore.getState().navigationVersion) openFiles(result.run_id);
-  };
-  return <section className="space-y-4 p-4" aria-label="任务文件工作区">
-    <div className="flex flex-wrap items-center justify-between gap-2"><Button variant="ghost" size="sm" onClick={() => selectRun(null)}><ArrowLeft />选择任务</Button><Button size="sm" variant="outline" onClick={() => useWorkbenchStore.getState().openFilesBrowser()}><Folder />会话／上传文件</Button><Button size="sm" variant="outline" onClick={() => { selectRun(run.id); setActiveTab('runs'); }}>任务详情</Button><Button variant="ghost" size="icon" aria-label="刷新工作文件" onClick={() => { listing.refresh(); runQuery.refresh(); }}><RefreshCw /></Button></div>
-    <h2 className="break-words font-semibold">{run.title}</h2><p className="text-xs text-muted-foreground">{statusNames[run.status]} · {run.editable ? '可编辑工作文件；执行总是创建新任务副本。' : '运行中或停止未确认，工作目录只读。'}</p>
-    {run.session_id !== chat.activeSessionId && <Button variant="outline" size="sm" onClick={() => { useChatStore.getState().connectSession(run.session_id); openFiles(run.id); }}>切换到所属对话后运行</Button>}
-    <ErrorNotice message={error ?? doc?.error ?? listing.error ?? runQuery.error} onRetry={listing.refresh} />
-    {!!dirtyDrafts.length && <Select value={doc?.key ?? ''} onValueChange={(value) => { const item = files.documents[value]; if (item) { openFiles(item.rid); void files.open(item.sid, item.rid, item.path); } }}><SelectTrigger aria-label="未保存草稿"><SelectValue placeholder={`未保存草稿（${dirtyDrafts.length}）`} /></SelectTrigger><SelectContent>{dirtyDrafts.map((item) => <SelectItem key={item.key} value={item.key}>{item.path} · {item.rid.slice(0, 6)}</SelectItem>)}</SelectContent></Select>}
-    <div className="flex gap-2"><Input value={newPath} onChange={(event) => setNewPath(event.target.value)} aria-label="新文件相对路径" placeholder="新文件相对路径，例如 analysis.py" /><Button variant="outline" disabled={!run.editable || !newPath.trim()} onClick={() => {
-      try { files.create(run.session_id, run.id, newPath.trim()); setNewPath(''); setError(null); } catch (cause) { setError(cause instanceof Error ? cause.message : '无法新建。'); }
-    }}>新建文本文件</Button></div>
-    <div className="flex flex-wrap items-center gap-1 text-xs"><Button size="sm" variant="ghost" onClick={() => setDirectory('')}>根目录</Button>{directory && <Button size="sm" variant="ghost" onClick={() => setDirectory(directory.split('/').slice(0, -1).join('/'))}>上一级</Button>}<span className="break-all">/{directory}</span></div>
-    <div className="max-h-52 space-y-1 overflow-auto rounded-lg border p-2">{listing.data?.entries.map((entry) => <div key={entry.path} className="flex items-center gap-2 rounded px-1 py-1 hover:bg-muted/50">
-      <Checkbox aria-label={`选择依赖 ${entry.path}`} checked={selected.includes(entry.path)} disabled={!entry.readable} onCheckedChange={(checked) => setSelected((values) => checked === true ? [...new Set([...values, entry.path])] : values.filter((value) => value !== entry.path))} />
-      <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs" disabled={!entry.readable} onClick={() => {
-        if (entry.kind === 'directory') setDirectory(entry.path);
-        else void work(() => files.open(run.session_id, run.id, entry.path));
-      }}>{entry.kind === 'directory' ? <Folder className="size-4 shrink-0" /> : <FileText className="size-4 shrink-0" />}<span className="truncate">{entry.name}</span><span className="ml-auto shrink-0 text-muted-foreground">{!entry.readable ? '受限' : entry.size_bytes === null ? '目录' : `${entry.size_bytes} B`}</span></button>
-    </div>)}{listing.data?.entries.length === 0 && <EmptyState>该目录为空。</EmptyState>}{listing.data?.truncated && <p className="text-xs text-muted-foreground">目录超过500项；请直接输入所需相对路径。</p>}</div>
-    <form className="flex gap-2" onSubmit={(event) => { event.preventDefault(); const path = String(new FormData(event.currentTarget).get('path') ?? '').trim(); if (path) void work(() => files.open(run.session_id, run.id, path)); }}><Input name="path" aria-label="打开文件路径" placeholder="也可直接输入相对文件路径" /><Button variant="outline" type="submit">打开文件</Button></form>
-    {doc && <section className="space-y-3 rounded-lg border p-3" aria-label="文件编辑器"><div className="space-y-1"><h3 className="break-all text-sm font-semibold">{doc.path}</h3><p className="break-all text-[10px] text-muted-foreground">{doc.baseSha ? `SHA-256 ${doc.baseSha}` : '尚未创建到服务端'} · {dirty ? '有未保存修改' : '已保存版本'}</p></div>
-      <div className="flex flex-wrap gap-2"><Button size="sm" disabled={!canEdit || !dirty || doc.saving} onClick={() => { void work(async () => { await files.save(doc.key); listing.refresh(); }); }}>保存文件</Button><Button size="sm" variant="outline" disabled={doc.baseSha === null || pending} onClick={() => dirty ? setConfirm('reload') : void work(() => files.open(doc.sid, doc.rid, doc.path, true))}>重新读取</Button>
-        <Button size="sm" variant="outline" disabled={!run.editable || dirty || doc.baseSha === null || pending} onClick={() => { const navigation = useChatStore.getState().navigationVersion; void work(async () => { const artifact = await files.publish(doc.key); if (artifact && navigation === useChatStore.getState().navigationVersion) openArtifact(artifact.id); }); }}>发布为结果</Button>
-        <Button size="sm" variant="ghost" onClick={() => dirty ? setConfirm('discard') : files.closeDraft(doc.key)}>关闭草稿</Button>
-        {doc.baseSha && <Button asChild variant="outline" size="sm"><a href={`/api/runs/${encodeURIComponent(run.id)}/file?path=${encodeURIComponent(doc.path)}&download=1`} download>下载工作文件</a></Button>}
-      </div>
-      {doc.document.text === null ? <p className="text-xs text-muted-foreground">{doc.document.reason} · 不会把二进制伪装为可编辑文本。</p> : <Textarea value={doc.text} data-file-editor aria-label="文件内容" spellCheck={false} readOnly={!canEdit} className="min-h-64 resize-y font-mono text-xs leading-relaxed" onChange={(event) => { try { files.setText(doc.key, event.target.value); } catch (cause) { setError(cause instanceof Error ? cause.message : '无法修改。'); } }} />}
-      {doc.conflict && <p className="text-xs text-destructive">服务端已有不同版本，未覆盖；草稿仍保留。重新读取需明确放弃本地修改。</p>}
-      <p className="text-xs text-muted-foreground">发布只是不可变工件快照，不会正式保存农事。最多20份内存草稿，退出登录清除。</p>
-      <details className="rounded-lg border p-3"><summary className="cursor-pointer text-sm font-medium">运行已保存的脚本（创建新任务副本）</summary><div className="mt-3 space-y-3">
-        <p className="text-xs text-muted-foreground">入口：{doc.path}。勾选依赖才会复制，查看文件不等于选择依赖。须通过原生 Bash 审批。</p>
-        <Select value={runtime} onValueChange={(value) => setRuntime(value as ExecutionSpec['runtime'])}><SelectTrigger aria-label="脚本运行时"><SelectValue /></SelectTrigger><SelectContent>{caps.data?.workspace.runtimes.map((item) => <SelectItem key={item.name} value={item.name} disabled={!item.available}>{item.name}{item.available ? '' : '（未安装）'}</SelectItem>)}</SelectContent></Select>
-        <label className="grid gap-1 text-xs">字符串 JSON 参数数组<Input value={args} onChange={(event) => setArgs(event.target.value)} aria-label="脚本参数JSON" /></label>
-        <label className="grid gap-1 text-xs">额外相对依赖路径 JSON 数组<Input value={extra} onChange={(event) => setExtra(event.target.value)} aria-label="额外依赖JSON" /></label>
-        <label className="grid gap-1 text-xs">超时（1–3600秒）<Input type="number" min={1} max={3600} value={timeout} onChange={(event) => setTimeoutValue(event.target.value)} aria-label="脚本超时秒数" /></label>
-        <Button disabled={pending || dirty || doc.baseSha === null || !executable || run.session_id !== chat.activeSessionId || chat.busy || !chat.ready} onClick={() => setConfirm('execute')}>运行已保存版本</Button>
-        {!executable && <p className="text-xs text-muted-foreground">入口扩展名、运行时或工具权限不满足条件；不会自动安装运行环境。</p>}
-      </div></details>
-    </section>}
-    <RunLogs run={run} />
-    <AlertDialog open={confirm !== null} onOpenChange={(open) => { if (!open) setConfirm(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{confirm === 'execute' ? '运行已核对的保存版本？' : '放弃这份未保存修改？'}</AlertDialogTitle><AlertDialogDescription>{confirm === 'execute' ? `创建新任务并复制所选输入，随后重新审批。脚本具有宿主权限，可能产生副作用；参数为 ${args}。不是断点续跑。` : '本地草稿将被关闭或替换；不会覆盖服务端文件。此操作不能从本地撤销。'}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>取消</AlertDialogCancel><AlertDialogAction disabled={pending} onClick={() => { const action = confirm; setConfirm(null); if (!doc) return; if (action === 'discard') files.closeDraft(doc.key); else if (action === 'reload') void work(() => files.open(doc.sid, doc.rid, doc.path, true)); else if (action === 'execute') void work(execute); }}>{confirm === 'execute' ? '确认运行' : '确认放弃本地修改'}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
-  </section>;
+  const { activeSessionId: sid } = useActiveChat();
+  const identity = useChatStore((state) => state.identityVersion);
+  const {
+    activePreviewKey, filesSection,
+    setFilesSection, filesInputSource: inputSource, setFilesInputSource: setInputSource,
+  } = useWorkbenchStore();
+
+  if (activePreviewKey) {
+    return <div className="h-full min-w-0 overflow-auto"><PreviewTabs /></div>;
+  }
+
+  return (
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
+      <PreviewTabs />
+      <section className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden p-2.5" aria-label="文件与结果">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2">
+          <SegmentedTabs
+            ariaLabel="文件分类"
+            value={filesSection}
+            onChange={setFilesSection}
+            options={[
+              { id: 'project', label: '项目文件', icon: <FolderCode className="size-3.5" /> },
+              { id: 'output', label: '输出文件', icon: <FileOutput className="size-3.5" /> },
+              { id: 'input', label: '输入文件', icon: <FolderInput className="size-3.5" /> },
+            ]}
+          />
+        </div>
+
+        {filesSection === 'project' && <ProjectFileBrowser />}
+
+        {filesSection !== 'project' && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            {filesSection === 'output' && <OutputsSection />}
+
+            {filesSection === 'input' && (
+              sid ? (
+                <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-hidden">
+                  <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+                    <SegmentedTabs
+                      size="sm"
+                      ariaLabel="输入文件来源"
+                      value={inputSource}
+                      onChange={setInputSource}
+                      options={[
+                        { id: 'session', label: '当前对话输入' },
+                        { id: 'uploads', label: '历史上传记录' },
+                      ]}
+                    />
+                  </div>
+                  <SessionFileBrowserBody
+                    key={`input:${inputSource}:${identity}:${sid}`}
+                    sid={sid}
+                    initialSpace={inputSource}
+                    initialPath={inputSource === 'session' ? 'skill_inputs' : ''}
+                    hideTabs
+                    embedded
+                  />
+                </div>
+              ) : (
+                <EmptyState>请先选择或新建一个对话以查看输入文件。</EmptyState>
+              )
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
 }

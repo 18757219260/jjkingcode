@@ -20,37 +20,77 @@ def command_clear(_args: str, _ctx: CommandContext):
     return CommandResult("Conversation cleared.", clear_history=True)
 
 
+def _active_tool_schemas(config: dict) -> list:
+    from jjkingcode.tools.registry import get_tool_schemas
+
+    tool_schemas = get_tool_schemas(
+        disabled_tools=config.get("disabled_tools") or (),
+        config=config,
+    )
+    allowed = config.get("_allowed_tools")
+    if isinstance(allowed, (list, tuple, set, frozenset)):
+        allowed_set = set(allowed)
+        tool_schemas = [s for s in tool_schemas if s.get("name") in allowed_set]
+    return tool_schemas
+
+
 def command_context(_args: str, ctx: CommandContext):
-    from jjkingcode.core.compaction import estimate_tokens, get_context_limit
+    from jjkingcode.core.compaction import context_budget_summary, estimate_tokens
     from jjkingcode.common import context
     from jjkingcode.memory import get_memory_context
     from jjkingcode.prompts import pick_base_prompt
     from jjkingcode.core.providers import detect_provider
     from jjkingcode.skill import load_skills
-    from jjkingcode.tools.registry import get_tool_schemas
 
     model = ctx.config.get("model", "")
     provider = detect_provider(model) if model else ""
-    limit = get_context_limit(model, ctx.config) or 0
     def estimate(text):
         return estimate_tokens([{"role": "system", "content": text}]) if text else 0
-    system = (estimate(pick_base_prompt(provider, model))
-              + estimate(context._render_env_block(ctx.config))
-              + estimate(context._render_commands_block(ctx.config)))
-    tools = estimate(json.dumps(get_tool_schemas(disabled_tools=ctx.config.get("disabled_tools") or ())))
-    skills = estimate("\n".join(f"{skill.name}: {skill.description} {' '.join(skill.triggers or [])}"
-                                for skill in load_skills()))
-    categories = [("System prompt", system), ("System tools", tools),
-                  ("Memory files", estimate(get_memory_context())), ("Skills", skills),
-                  ("Messages", estimate_tokens(getattr(ctx.state, "messages", [])))]
-    used = sum(value for _, value in categories)
+
+    base_prompt = pick_base_prompt(provider, model)
+    env_block = context._render_env_block(ctx.config)
+    cmd_block = context._render_commands_block(ctx.config)
+    memory_text = get_memory_context()
+    skills_text = "\n".join(
+        f"{skill.name}: {skill.description} {' '.join(skill.triggers or [])}"
+        for skill in load_skills()
+    )
+    tool_schemas = _active_tool_schemas(ctx.config)
+    actual_system_prompt = ctx.config.get("_system_prompt")
+    if not actual_system_prompt:
+        parts = [base_prompt, env_block, cmd_block, memory_text, skills_text]
+        actual_system_prompt = "\n\n".join(p for p in parts if p)
+
+    summary = context_budget_summary(
+        ctx.state,
+        ctx.config,
+        system_prompt=actual_system_prompt,
+        tool_schemas=tool_schemas,
+    )
+    limit = summary["limit"]
+    system_parts = estimate(base_prompt) + estimate(env_block) + estimate(cmd_block)
+    categories = [
+        ("System prompt", system_parts),
+        ("System tools", summary["tools_tokens"]),
+        ("Memory files", estimate(memory_text)),
+        ("Skills", estimate(skills_text)),
+        ("Messages", summary["messages_tokens"]),
+    ]
+    used = summary["prompt_tokens"]
+    calib_note = " (calibrated)" if summary["calibrated"] else ""
     emit(f"Context Usage — {model}")
-    emit(f"Estimated tokens: {used:,} / {limit:,}" if limit else f"Estimated tokens: {used:,}; context limit unknown")
+    emit(
+        f"Estimated tokens: {used:,} / {limit:,}{calib_note}"
+        if limit
+        else f"Estimated tokens: {used:,}{calib_note}; context limit unknown"
+    )
     for name, count in categories:
         ratio = f" ({count / limit:.1%})" if limit else ""
         emit(f"{name}: {count:,}{ratio}")
     if limit:
-        emit(f"Free space: {max(0, limit - used):,}")
+        emit(f"Output reserve: {summary['reserve']:,} | Safety margin: {summary['safety']:,}")
+        emit(f"Auto-compact threshold: {summary['threshold']:,}")
+        emit(f"Free space: {summary['free_space']:,}")
 
 
 def command_cost(_args: str, ctx: CommandContext):
@@ -72,15 +112,25 @@ def command_compact(args: str, ctx: CommandContext):
 
 def command_status(_args: str, ctx: CommandContext):
     from jjkingcode import VERSION
-    from jjkingcode.core.compaction import estimate_tokens, get_context_limit
+    from jjkingcode.core.compaction import context_budget_summary
     from jjkingcode.core.providers import detect_provider
     model = ctx.config.get("model", "unknown")
+    tool_schemas = _active_tool_schemas(ctx.config)
+    summary = context_budget_summary(
+        ctx.state,
+        ctx.config,
+        system_prompt=ctx.config.get("_system_prompt"),
+        tool_schemas=tool_schemas,
+    )
     emit(f"Version: {VERSION}\nModel: {model} ({detect_provider(model)})")
     emit(f"Permissions: {ctx.config.get('permission_mode', 'auto')}")
     emit(f"Session: {ctx.config.get('_session_id', 'N/A')}\nTurns: {getattr(ctx.state, 'turn_count', 0)}")
     emit(f"Messages: {len(getattr(ctx.state, 'messages', []))}")
     emit(f"Tokens: ~{getattr(ctx.state, 'total_input_tokens', 0)} in / ~{getattr(ctx.state, 'total_output_tokens', 0)} out")
-    emit(f"Context: ~{estimate_tokens(getattr(ctx.state, 'messages', []))} / {get_context_limit(model, ctx.config)}")
+    if summary["limit"]:
+        emit(f"Context: ~{summary['prompt_tokens']:,} / {summary['limit']:,} (compact at {summary['threshold']:,})")
+    else:
+        emit(f"Context: ~{summary['prompt_tokens']:,} / unknown")
 
 
 def command_history(_args: str, ctx: CommandContext):
@@ -154,12 +204,6 @@ def command_config(args: str, ctx: CommandContext):
     emit(f"Set {key} = {value!r}")
 
 
-def command_verbose(_args: str, ctx: CommandContext):
-    enabled = not ctx.config.get("verbose", False)
-    ctx.update({"verbose": enabled})
-    emit("Verbose mode: " + ("ON" if enabled else "OFF"))
-
-
 def command_thinking(args: str, ctx: CommandContext):
     from jjkingcode.core.providers import detect_provider
     arg = args.strip().lower()
@@ -190,7 +234,26 @@ def command_permissions(args: str, ctx: CommandContext):
         live.approved_sigs.clear()
         emit(f"Cleared {count} session permission grant(s).")
         return
-    verb, _, rest = arg.partition(" ")
+    words = arg.split(None, 1)
+    verb, rest = words[0], words[1] if len(words) == 2 else ''
+    if verb in {'allow-bash', 'allow-bash-session'}:
+        from jjkingcode.tools.security import bash_grant_signature
+        display = f'/permissions {verb} [命令已隐藏]'
+        signature = bash_grant_signature(rest)
+        if not signature:
+            return CommandResult('只能记住一条字面 Bash 命令；组合命令或动态语法请逐条授权或使用一次性审批。',
+                                 display_command=display)
+        temporary = verb == 'allow-bash-session'
+        grants = live.approved_sigs if temporary else permissions.saved_signatures(ctx.config)
+        if signature not in grants and len(grants) >= 1000:
+            return CommandResult('当前会话的授权数量已达上限，请先清理。', display_command=display)
+        grants.add(signature)
+        if not temporary:
+            ctx.config['always_allow'] = sorted(grants)
+            if ctx.session is not None:
+                ctx.session.update_config({})
+        scope = '仅本次会话运行时' if temporary else '保存到当前 Web 会话'
+        return CommandResult(f'已记住 Bash 命令（{scope}）：{signature}', display_command=display)
     if verb in {"allow", "remember", "forget"}:
         signatures = rest.split()
         if not signatures or len(signatures) > 100 or any(len(value) > 1024 for value in signatures):
@@ -200,6 +263,9 @@ def command_permissions(args: str, ctx: CommandContext):
         if verb == "forget":
             updated = set() if signatures == ["all"] else saved - set(signatures)
         else:
+            if not all(permissions.is_current_grant_signature(key) for key in signatures):
+                emit('授权格式无效。Bash 请使用 /permissions allow-bash 登记完整命令。')
+                return
             updated = saved | set(signatures)
         if len(updated) > 1000:
             emit("当前会话保存的权限签名过多，请先清理。")

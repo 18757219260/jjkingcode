@@ -14,7 +14,7 @@ export function getCsrfToken(): string | null {
 export async function apiRequest<T = unknown>(url: string, options: RequestInit = {}): Promise<T> {
   const target = new URL(url, location.origin);
   if (target.origin !== location.origin || !target.pathname.startsWith('/api/')) {
-    throw new Error('API 请求必须指向当前工作台。');
+    throw new Error('请求地址无效。');
   }
   const headers = new Headers(options.headers);
   headers.set('Accept', headers.get('Accept') ?? 'application/json');

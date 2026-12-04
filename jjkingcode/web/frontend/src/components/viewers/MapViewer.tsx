@@ -10,7 +10,7 @@ const LeafletMapViewer = lazy(() => import('./LeafletMapViewer').then((module) =
 const AmapMapViewer = lazy(() => import('./AmapMapViewer').then((module) => ({ default: module.AmapMapViewer })));
 
 export function MapViewer(props: MapViewerProps) {
-  return <Suspense fallback={<Loading text="正在加载地图…" />}>
+  return <Suspense fallback={<Loading text="加载地图…" />}>
     {props.basemap?.renderer === 'amap' ? <AmapMapViewer {...props} /> : <LeafletMapViewer {...props} />}
   </Suspense>;
 }

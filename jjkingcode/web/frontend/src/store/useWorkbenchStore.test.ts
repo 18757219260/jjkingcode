@@ -14,9 +14,16 @@ const store = () => useWorkbenchStore.getState();
 describe('bounded owned preview tabs', () => {
   it('opens through the original artifact entry and reactivates without duplicates', () => {
     store().openArtifact('first'); store().openArtifact('second'); store().openArtifact('first');
+    expect(store().activeTab).toBe('files');
+    expect(store().filesSection).toBe('output');
     expect(store().previewTabs).toHaveLength(2);
     expect(store().selectedArtifactId).toBe('first');
     expect(store().activePreviewKey).toBe('artifact:first');
+    store().openFiles('run-1');
+    expect(store().activeTab).toBe('files');
+    expect(store().filesSection).toBe('output');
+    expect(store().selectedRunId).toBe('run-1');
+    expect(store().activePreviewKey).toBeNull();
   });
   it('rejects the eleventh without evicting existing results', () => {
     for (let i = 0; i < MAX_PREVIEW_TABS; i++) expect(store().openPreview('artifact', String(i))).toBe(true);
@@ -68,5 +75,23 @@ describe('bounded owned preview tabs', () => {
     store().openPreview('artifact', 'first', 'a'.repeat(64));
     expect(store().resolvePreview('artifact:first', 'b'.repeat(64), 'wrong', store().previewEpoch)).toBe(false);
     expect(store().previewTabs[0].sha256).toBe('a'.repeat(64));
+  });
+  it('opens the unified file workbench directly to a specific section', () => {
+    store().openArtifact('first');
+    store().openFiles('run-1');
+    store().openFileWorkbench('input');
+    expect(store().isOpen).toBe(true);
+    expect(store().activeTab).toBe('files');
+    expect(store().filesSection).toBe('input');
+    expect(store().selectedRunId).toBeNull();
+    expect(store().activePreviewKey).toBeNull();
+    expect(store().mobileView).toBe('workbench');
+  });
+  it('opens a project file path in the project section', () => {
+    store().openProjectFile('src/calc.py');
+    expect(store().isOpen).toBe(true);
+    expect(store().activeTab).toBe('files');
+    expect(store().filesSection).toBe('project');
+    expect(store().projectFocusPath).toBe('src/calc.py');
   });
 });

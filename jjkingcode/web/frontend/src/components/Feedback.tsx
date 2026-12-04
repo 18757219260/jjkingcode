@@ -14,7 +14,7 @@ export function ErrorNotice({ message, onRetry, onClose }: { message?: string | 
       </div>
     </AlertDescription></Alert>;
 }
-export function Loading({ text = '正在读取…' }: { text?: string }) {
+export function Loading({ text = '加载中…' }: { text?: string }) {
   return <div role="status" className="flex items-center gap-2 p-4 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />{text}</div>;
 }
 export function EmptyState({ children }: { children: ReactNode }) {
@@ -24,8 +24,8 @@ export function display(value: unknown): string {
   return value === null || value === undefined ? '—' : typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 export const statusNames: Record<string, string> = {
-  queued: '排队中', running: '运行中', waiting_approval: '待确认', stopping: '正在停止',
-  completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', idle: '就绪', connecting: '正在连接',
+  queued: '排队中', running: '运行中', waiting_approval: '待确认', stopping: '停止中',
+  completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', idle: '就绪', connecting: '连接中',
 };
 export function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);

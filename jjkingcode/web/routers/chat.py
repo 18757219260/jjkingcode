@@ -20,7 +20,7 @@ from jjkingcode.web.protocol import (
     CLIENT_COMMAND, ClientSubscribeCmd, FileReference, Identifier, MapContextRef, PublicModel, RequestKey,
 )
 from jjkingcode.web.security import (
-    allowed_origin, cookie_value, get_jwt_user_id, require_user, same_token,
+    LOCAL_OWNER_ID, allowed_host, allowed_origin, cookie_value, require_user, same_token,
 )
 from .context import base_config, owned_chat
 
@@ -31,6 +31,7 @@ router = APIRouter(tags=["chat"])
 class PromptReq(PublicModel):
     prompt: str = Field(default="", max_length=32768)
     session_id: str = ""
+    project_id: str | None = Field(default=None, max_length=64)
     attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
     file_refs: list[FileReference] = Field(default_factory=list, max_length=10)
     map_context: MapContextRef | None = None
@@ -55,6 +56,11 @@ class ConfigUpdateReq(PublicModel):
     config: dict[str, JsonValue]
 
 
+class ProviderCheckReq(PublicModel):
+    session_id: Identifier
+    provider: str = Field(min_length=1, max_length=40)
+
+
 def slash_events(bridge: ChatSessionBridge, snapshot: dict, completed_cursor: int | None):
     try:
         yield "data: " + json.dumps(snapshot, ensure_ascii=False) + "\n\n"
@@ -73,7 +79,7 @@ def slash_events(bridge: ChatSessionBridge, snapshot: dict, completed_cursor: in
 
 @router.post("/api/prompt")
 def post_prompt(body: PromptReq, request: Request, uid: int = Depends(require_user)):
-    chat = owned_chat(body.session_id, uid, request) if body.session_id else create_chat_session(base_config(request), uid)
+    chat = owned_chat(body.session_id, uid, request) if body.session_id else create_chat_session(base_config(request), uid, project_id=body.project_id)
     if body.prompt.startswith("/") and body.skill_name is None:
         if body.attachment_ids or body.file_refs or body.map_context is not None:
             raise HTTPException(400, "附件、资料和地图请随普通聊天消息发送，不与斜杠命令混用")
@@ -135,7 +141,12 @@ def get_config(request: Request, sid: str | None = None, session_id: str | None 
 @router.patch("/api/config")
 def patch_config(body: ConfigUpdateReq, request: Request, uid: int = Depends(require_user)):
     try:
-        return owned_chat(body.session_id, uid, request).update_config(body.config)
+        result = owned_chat(body.session_id, uid, request).update_config(body.config)
+        if any(k in body.config for k in ("amap_key", "amap_security_key", "tianditu_key")):
+            gis = getattr(request.app.state, "gis", None)
+            if gis is not None:
+                gis.clear(uid=uid)
+        return result
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -155,17 +166,24 @@ def refresh_models(body: GatewayRefreshRequest, request: Request, uid: int = Dep
         raise HTTPException(exc.status, exc.message) from None
 
 
+@router.post("/api/providers/check")
+def check_provider(body: ProviderCheckReq, request: Request, uid: int = Depends(require_user)):
+    from jjkingcode.web.provider_check import check_provider_connectivity
+    chat = owned_chat(body.session_id, uid, request)
+    try:
+        return check_provider_connectivity(body.provider, dict(chat.config))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.websocket("/ws")
 async def websocket_chat(websocket: WebSocket):
-    if not allowed_origin(websocket.scope, websocket.headers.get("origin")):
+    if not allowed_host(websocket.scope, websocket.headers.get("host")) \
+            or not allowed_origin(websocket.scope, websocket.headers.get("origin")):
         await websocket.close(code=1008)
         return
     cookie = websocket.headers.get("cookie", "")
-    no_auth = getattr(websocket.app.state, "no_auth", False)
-    uid = 1 if no_auth else await asyncio.to_thread(get_jwt_user_id, cookie)
-    if uid is None:
-        await websocket.close(code=1008)
-        return
+    uid = LOCAL_OWNER_ID
     await websocket.accept()
     bridge = None
     tasks = []
@@ -189,27 +207,42 @@ async def websocket_chat(websocket: WebSocket):
             close_code = 1008
             return
         chat = await asyncio.to_thread(owned_chat, command.session_id, uid, websocket)
+        loop = asyncio.get_running_loop()
+        wakeup_event = asyncio.Event()
         bridge = ChatSessionBridge(chat)
-        snapshot = await asyncio.to_thread(bridge.subscribe_snapshot, command)
+        snapshot = await asyncio.to_thread(
+            bridge.subscribe_snapshot, command, wakeup=(loop, wakeup_event),
+        )
         await send(snapshot)
 
         async def event_sender():
             last_sent = time.monotonic()
             while True:
-                event = await asyncio.to_thread(bridge.poll)
+                event = bridge.poll_nowait()
                 if event is not None:
                     await send(event)
                     last_sent = time.monotonic()
-                elif time.monotonic() - last_sent >= 15:
+                    continue
+                wakeup_event.clear()
+                event = bridge.poll_nowait()
+                if event is not None:
+                    await send(event)
+                    last_sent = time.monotonic()
+                    continue
+                remaining = 15 - (time.monotonic() - last_sent)
+                if remaining <= 0:
+                    await send(bridge.watermark())
+                    last_sent = time.monotonic()
+                    continue
+                try:
+                    await asyncio.wait_for(wakeup_event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
                     await send(bridge.watermark())
                     last_sent = time.monotonic()
 
         async def command_receiver():
             while True:
                 client = CLIENT_COMMAND.validate_json(await receive_text())
-                current_uid = 1 if no_auth else await asyncio.to_thread(get_jwt_user_id, cookie)
-                if current_uid != uid:
-                    raise PermissionError("authentication expired")
                 reply = await asyncio.to_thread(bridge.handle_command, client)
                 await send(reply)
 

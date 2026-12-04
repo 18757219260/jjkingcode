@@ -1,15 +1,52 @@
 """Single-process, application-wide geocoder budget and private bounded memory cache."""
+from __future__ import annotations
+
 import hashlib
+import http.client
+import json
 import os
+import ssl
 import threading
 import time
+import urllib.parse
 import uuid
 
 from jjkingcode.common.media import MediaError
 from .gis_cache import cache_lifetime
-from .gis_http import fetch_search
+from .gis_http import fetch_search, public_addresses
 from .search_protocol import MapSearchInfo, MapSearchRequest, MapSearchResult
 from .search_provider import DEFAULT_SEARCH_HOST, search_host, search_target, validate_search
+
+
+def _pinned_https_json(host: str, path: str, headers: dict[str, str], max_bytes: int = 256 * 1024):
+    """Fetch JSON over HTTPS with SSRF public-address validation and optional HTTP proxy."""
+    public_addresses(host)
+    proxy = (
+        os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+        or os.environ.get("all_proxy") or os.environ.get("ALL_PROXY")
+        or os.environ.get("http_proxy") or os.environ.get("HTTP_PROXY")
+    )
+    if proxy:
+        parsed = urllib.parse.urlparse(proxy)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise MediaError("代理地址协议无效", code="gis_search_error", status=502)
+        p_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        conn = http.client.HTTPSConnection(parsed.hostname, port=p_port, timeout=4, context=ssl.create_default_context())
+        conn.set_tunnel(host, 443)
+    else:
+        from .gis_http import _PinnedHTTPSConnection
+        conn = _PinnedHTTPSConnection(host, port=443, timeout=4, context=ssl.create_default_context())
+    try:
+        conn.request("GET", path, headers=headers)
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise MediaError("地名建议请求失败", code="gis_search_error", status=502)
+        raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise MediaError("地名建议响应过大", code="gis_search_response", status=502)
+        return json.loads(raw.decode("utf-8"))
+    finally:
+        conn.close()
 
 
 class MapSearchService:
@@ -21,6 +58,7 @@ class MapSearchService:
         self.clock, self.monotonic = clock, monotonic
         self.lock = threading.RLock()
         self.cache, self.active = {}, {}
+        self.suggest_cache: dict[str, tuple[float, list[dict]]] = {}
         self.busy = False
         self.next_request = 0
 
@@ -31,6 +69,7 @@ class MapSearchService:
         with self.lock:
             now = self.clock()
             self.cache = {key: entry for key, entry in self.cache.items() if entry[0] > now}
+            self.suggest_cache = {key: entry for key, entry in self.suggest_cache.items() if entry[0] > now}
 
     def clear(self, uid=None, sid=None):
         def matches(key):
@@ -38,6 +77,8 @@ class MapSearchService:
         with self.lock:
             self.cache = {key: entry for key, entry in self.cache.items() if not matches(key)}
             self.active = {key: token for key, token in self.active.items() if not matches(key)}
+            if uid is None and sid is None:
+                self.suggest_cache.clear()
 
     def search(self, uid, sid, command: MapSearchRequest):
         if not self.host:
@@ -89,28 +130,42 @@ class MapSearchService:
                 self.next_request = max(self.next_request, self.monotonic() + 1)
 
 
+    def _put_suggest_cache(self, cache_key: str, results: list[dict]) -> None:
+        with self.lock:
+            now = self.clock()
+            self.suggest_cache.pop(cache_key, None)
+            self.suggest_cache[cache_key] = (now + 3600, results)
+            while len(self.suggest_cache) > 256:
+                oldest = next(iter(self.suggest_cache))
+                self.suggest_cache.pop(oldest, None)
+
     def suggest(self, query: str):
         query = query.strip()
         if not query or len(query) < 2:
             return []
+        if not self.host:
+            return []
         cache_key = f"suggest:{query}"
         with self.lock:
-            cached = self.cache.get(cache_key)
+            cached = self.suggest_cache.get(cache_key)
             if cached and cached[0] > self.clock():
                 return cached[1]
 
-        tianditu_key = (
-            os.environ.get("JJKINGCODE_TIANDITU_KEY")
-            or os.environ.get("TIANDITU_KEY")
-            or ""
-        ).strip()
+        stored_tdt = ""
+        try:
+            from . import db
+            if db._engine is not None:
+                val = db.repo.get_credentials(1).get("tianditu", "")
+                if isinstance(val, str):
+                    stored_tdt = val.strip()
+        except Exception:
+            stored_tdt = ""
+
+        tianditu_key = stored_tdt
 
         if tianditu_key:
             try:
-                import json as _json
-                import urllib.parse
-                import urllib.request
-                post_str = _json.dumps({
+                post_str = json.dumps({
                     "keyWord": query,
                     "level": 11,
                     "mapBound": "73,4,135,53",
@@ -118,20 +173,14 @@ class MapSearchService:
                     "count": 7,
                     "start": 0,
                 })
-                url = f"http://api.tianditu.gov.cn/v2/search?postStr={urllib.parse.quote(post_str)}&type=query&tk={tianditu_key}"
-                proxy = os.environ.get("https_proxy") or os.environ.get("http_proxy")
-                opener = urllib.request.build_opener()
-                if proxy:
-                    opener.add_handler(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-                req = urllib.request.Request(url, headers={"User-Agent": "curl/7.68.0"})
-                with opener.open(req, timeout=4) as resp:
-                    data = _json.loads(resp.read().decode())
+                path = f"/v2/search?postStr={urllib.parse.quote(post_str)}&type=query&tk={urllib.parse.quote(tianditu_key, safe='')}"
+                data = _pinned_https_json("api.tianditu.gov.cn", path, {"User-Agent": "JjKingCode-GIS/1.0"})
                 pois = data.get("pois", [])
                 results = []
                 for item in pois:
                     name = item.get("name", "")
                     address = item.get("address", "")
-                    lonlat = item.get("lonlat", "").split(",")
+                    lonlat = str(item.get("lonlat", "")).split(",")
                     if len(lonlat) == 2:
                         try:
                             lon, lat = float(lonlat[0]), float(lonlat[1])
@@ -139,24 +188,20 @@ class MapSearchService:
                         except ValueError:
                             pass
                 if results:
-                    with self.lock:
-                        self.cache[cache_key] = (self.clock() + 3600, results)
+                    self._put_suggest_cache(cache_key, results)
                     return results
             except Exception:
                 pass
 
         try:
-            import json as _json
-            import urllib.parse
-            import urllib.request
-            url = f"https://nominatim.openstreetmap.org/search?q={urllib.parse.quote(query)}&format=jsonv2&limit=5&addressdetails=0&accept-language=zh,en"
-            proxy = os.environ.get("https_proxy") or os.environ.get("http_proxy")
-            opener = urllib.request.build_opener()
-            if proxy:
-                opener.add_handler(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-            req = urllib.request.Request(url, headers={"User-Agent": "Antigravity/1.0"})
-            with opener.open(req, timeout=4) as resp:
-                data = _json.loads(resp.read().decode())
+            q = urllib.parse.urlencode({
+                "q": query,
+                "format": "jsonv2",
+                "limit": "5",
+                "addressdetails": "0",
+                "accept-language": "zh,en",
+            })
+            data = _pinned_https_json(self.host, f"/search?{q}", {"User-Agent": "JjKingCode-GIS/1.0"})
             results = []
             for item in data:
                 name = item.get("display_name", "")
@@ -167,8 +212,7 @@ class MapSearchService:
                 lon = float(item["lon"])
                 results.append({"name": title, "address": addr or name, "longitude": lon, "latitude": lat})
             if results:
-                with self.lock:
-                    self.cache[cache_key] = (self.clock() + 3600, results)
+                self._put_suggest_cache(cache_key, results)
             return results
         except Exception:
             return []

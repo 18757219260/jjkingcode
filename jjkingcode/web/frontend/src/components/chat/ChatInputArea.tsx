@@ -14,9 +14,14 @@ import { ErrorNotice } from '@/components/Feedback';
 import { UploadControls, UploadQueue } from './UploadPanel';
 import { FileReferences } from './FileReferences';
 import { ComposerMediaAttachments } from './ComposerMediaAttachments';
+import { MediaPanel } from './MediaPanel';
 import { VoiceInputControls } from './VoiceInputControls';
 import { VoiceInputButton } from './VoiceInputButton';
 import { MapReference } from './MapReference';
+import { SlashCommandMenu, useSlashCommandCatalog } from './SlashCommandMenu';
+import type { SlashItem } from './SlashCommandMenu';
+import { ModelThinkingPicker } from './ModelThinkingPicker';
+import { PermissionModePicker } from './PermissionModePicker';
 import { displayUserPrompt } from '@/lib/message';
 
 export function ChatInputArea() {
@@ -28,11 +33,60 @@ export function ChatInputArea() {
   const selectedFiles = useReferenceStore((state) => chat.activeSessionId ? state.sessions[chat.activeSessionId] ?? EMPTY_FILE_SELECTION : EMPTY_FILE_SELECTION);
   const selectedMap = useMapStore((state) => chat.activeSessionId ? state.sessions[chat.activeSessionId]?.reference : null);
   const mapWaiting = useMapStore((state) => !!(chat.activeSessionId && state.sessions[chat.activeSessionId]?.pending));
+  const hasPendingMediaReview = Boolean(media.error) || media.attachments.some((info) => !(info.id in media.selected));
   const field = useRef<HTMLTextAreaElement>(null);
+  const rollbackFocusNonce = useChatStore((state) => state.rollbackFocusNonce);
   const [error, setError] = useState<string | null>(null);
   const [preparing, setPreparing] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const dragCounter = useRef(0);
+  const { items: slashItems, loading: slashLoading } = useSlashCommandCatalog(chat.draft, chat.activeSessionId);
+  const [activeSlashIndex, setActiveSlashIndex] = useState(0);
+  const [dismissedSlashDraft, setDismissedSlashDraft] = useState<string | null>(null);
+  const slashMenuOpen = chat.draft.startsWith('/') && dismissedSlashDraft !== chat.draft && (slashItems.length > 0 || slashLoading);
+
+  useEffect(() => {
+    setActiveSlashIndex(0);
+    if (dismissedSlashDraft !== null && dismissedSlashDraft !== chat.draft) {
+      setDismissedSlashDraft(null);
+    }
+  }, [chat.draft, dismissedSlashDraft]);
+
+  const selectSlashItem = (item: SlashItem) => {
+    chat.setDraft(item.insertText);
+    setActiveSlashIndex(0);
+    if (item.keepOpen) {
+      setDismissedSlashDraft(null);
+    } else {
+      setDismissedSlashDraft(item.insertText);
+    }
+    requestAnimationFrame(() => field.current?.focus());
+  };
+
+  useEffect(() => {
+    if (!chat.draft && field.current) {
+      field.current.style.height = '';
+    }
+  }, [chat.draft]);
+
+  useEffect(() => {
+    if (rollbackFocusNonce <= 0) return;
+    const focusInput = () => {
+      const el = field.current;
+      if (!el) return;
+      el.focus();
+      el.style.height = 'auto';
+      el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    };
+    if (typeof requestAnimationFrame !== 'function') {
+      focusInput();
+      return;
+    }
+    const frame = requestAnimationFrame(focusInput);
+    return () => cancelAnimationFrame(frame);
+  }, [rollbackFocusNonce]);
 
   useEffect(() => {
     const handleGlobalDragOver = (e: DragEvent) => {
@@ -88,7 +142,7 @@ export function ChatInputArea() {
         const sid = await chat.ensureSession();
         useUploadStore.getState().enqueue(files, sid, 'auto');
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : '无法加入上传队列。');
+        setError(cause instanceof Error ? cause.message : '无法添加文件，请重试。');
       }
     }
   };
@@ -114,7 +168,7 @@ export function ChatInputArea() {
       const selection = { ...state.selected };
       const ids = Object.keys(selection);
       const references = ids.map((id) => state.attachments.find((info) => info.id === id));
-      if (references.some((info) => !info || !referenceReady(info))) throw new Error('引用附件的文字状态已变化，请重新核对并引用。');
+      if (references.some((info) => !info || !referenceReady(info))) throw new Error('附件内容已更新，请重新确认后再引用。');
       const skill = useChatStore.getState().sessions[sid]?.activeSkill ?? null;
       const files = { ...(useReferenceStore.getState().sessions[sid] ?? EMPTY_FILE_SELECTION) };
       const entries = Object.values(files), fileRefs = entries.map((value) => ({ ...value.reference }));
@@ -166,14 +220,14 @@ export function ChatInputArea() {
         const sid = await chat.ensureSession();
         useUploadStore.getState().enqueue(files, sid, 'auto');
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : '无法加入上传队列。');
+        setError(cause instanceof Error ? cause.message : '无法添加文件，请重试。');
       }
     }
   };
   return (
     <div
       id="input-area"
-      className="relative shrink-0 border-t bg-card px-3 pb-[max(.75rem,env(safe-area-inset-bottom))] pt-3 lg:px-5"
+      className="@container relative shrink-0 pb-[max(.75rem,env(safe-area-inset-bottom))] pt-2"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -182,63 +236,118 @@ export function ChatInputArea() {
       {isDragging && (
         <div className="pointer-events-none absolute inset-0 z-50 flex flex-col items-center justify-center rounded-t-xl border-2 border-dashed border-primary bg-background/90 backdrop-blur-xs text-xs font-medium text-primary shadow-lg animate-in fade-in duration-150">
           <Paperclip className="mb-1 h-6 w-6 stroke-1.5" />
-          <span>松开鼠标添加文件至对话</span>
+          <span>松开鼠标上传文件</span>
         </div>
       )}
-      <div className="mx-auto max-w-3xl space-y-2">
-      <div className="max-h-[55dvh] space-y-2 overflow-y-auto" aria-label="附件与输入辅助">
-        {/* Upload and File Browser Action Strip */}
-        <div className="flex flex-wrap items-center gap-2">
-          <UploadControls />
-          <Button
-            size="sm"
-            variant="outline"
-            type="button"
-            onClick={() => useWorkbenchStore.getState().openFilesBrowser('uploads')}
-          >
-            <FolderOpen />浏览已有文件
-          </Button>
-          <span id="media-status" role="status" className="text-xs text-muted-foreground">
-            {media.uploading ? '正在上传到本应用…' : Object.keys(media.selected).length ? `下一条消息引用 ${Object.keys(media.selected).length} 个附件` : ''}
+      <div className="mx-auto max-w-3xl space-y-2 px-2.5 @md:px-5">
+      <div className="max-h-[55dvh] space-y-2 overflow-y-auto empty:hidden" aria-label="附件与上传">
+        {(media.uploading > 0 || Object.keys(media.selected).length > 0) && (
+          <span id="media-status" role="status" className="block text-xs text-muted-foreground">
+            {media.uploading ? '上传中…' : `已选 ${Object.keys(media.selected).length} 个附件`}
           </span>
-        </div>
+        )}
 
         {/* Unified Reference Badges & Thumbnails Row (Map, Files, Images in ONE row) */}
-        <div className="flex flex-wrap items-center gap-2" aria-label="本轮引用与附件">
+        <div className="flex flex-wrap items-center gap-2 empty:hidden" aria-label="已选附件与引用">
           <MapReference sid={chat.activeSessionId} />
           <FileReferences sid={chat.activeSessionId} />
           <ComposerMediaAttachments sid={chat.activeSessionId} />
           <UploadQueue sid={chat.activeSessionId} compact={true} />
         </div>
+        {hasPendingMediaReview && <MediaPanel />}
 
         <VoiceInputControls field={field} />
-      {chat.activeSkill && <div id="active-skill" className="flex flex-wrap items-center gap-2 text-xs text-primary"><Sparkles className="size-3.5" /><span>本次指定：{chat.activeSkill}</span><Button size="sm" variant="ghost" onClick={() => chat.setActiveSkill(null)}>恢复自动调度</Button></div>}
-      {chat.guideVisible && <section id="agri-record-guide" role="status" className="rounded-lg border bg-accent/40 p-3 text-xs leading-relaxed">
-        <p>直接描述地块、日期、实际农事操作与用量即可；缺少的信息会继续追问。核对预览并明确确认后，才会保存正式记录。</p>
-        {chat.activeSkill && <p className="mt-1">已手选 {chat.activeSkill}；如需自动选择农事 Skill，可点击“恢复自动调度”。</p>}
-        <Button id="agri-record-guide-close" size="sm" variant="ghost" className="mt-1" onClick={() => { chat.setGuide(false); field.current?.focus(); }}><X />收起指引</Button>
-      </section>}
+        {chat.activeSkill && <div id="active-skill" className="flex flex-wrap items-center gap-2 text-xs text-primary"><Sparkles className="size-3.5" /><span>使用技能：{chat.activeSkill}</span><Button size="sm" variant="ghost" onClick={() => chat.setActiveSkill(null)}>恢复自动</Button></div>}
+        {chat.guideVisible && <section id="agri-record-guide" role="status" className="rounded-lg border bg-accent/40 p-3 text-xs leading-relaxed">
+          <p>直接写下地块、日期、农事操作和用量，确认后即可保存。</p>
+          <Button id="agri-record-guide-close" size="sm" variant="ghost" className="mt-1" onClick={() => { chat.setGuide(false); field.current?.focus(); }}><X />收起</Button>
+        </section>}
       </div>
       <ErrorNotice message={error} />
-      <div className="flex items-end gap-2">
-        <Textarea id="prompt-input" ref={field} rows={1} value={chat.draft} aria-label="输入任务、农事记录或咨询"
-          placeholder="描述任务或引用文件，也可从技能中心选择本次使用的 Skill" className="max-h-40 min-h-12 resize-none text-sm"
+      <div className="@container relative rounded-xl border border-border bg-card px-3 pt-2.5 pb-2 shadow-[0_2px_10px_-4px_rgba(31,29,26,0.08)] transition-all focus-within:border-foreground/30 focus-within:shadow-[0_4px_16px_-6px_rgba(31,29,26,0.14)]">
+        <SlashCommandMenu
+          open={slashMenuOpen}
+          loading={slashLoading}
+          items={slashItems}
+          activeIndex={Math.min(activeSlashIndex, Math.max(0, slashItems.length - 1))}
+          onHoverIndex={setActiveSlashIndex}
+          onSelect={selectSlashItem}
+        />
+        <Textarea id="prompt-input" ref={field} rows={1} value={chat.draft} aria-label="输入消息"
+          placeholder="输入消息，使用 / 调用命令" className="max-h-40 min-h-10 w-full resize-none border-0 bg-transparent px-1.5 py-1.5 text-[15px] leading-relaxed shadow-none focus-visible:ring-0 md:text-[15px] dark:bg-transparent"
           onPaste={handlePaste}
           onChange={(event) => {
             useVoiceInputStore.getState().manualEdit();
             chat.setDraft(event.target.value);
             event.target.style.height = 'auto'; event.target.style.height = `${Math.min(event.target.scrollHeight, 160)}px`;
           }} onKeyDown={(event) => {
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-              event.preventDefault(); if (!chat.busy) void submit();
+            if (!event.nativeEvent.isComposing && event.keyCode !== 229) {
+              if (slashMenuOpen && slashItems.length > 0) {
+                if (event.key === 'ArrowDown') {
+                  event.preventDefault();
+                  setActiveSlashIndex((idx) => (idx + 1) % slashItems.length);
+                  return;
+                }
+                if (event.key === 'ArrowUp') {
+                  event.preventDefault();
+                  setActiveSlashIndex((idx) => (idx - 1 + slashItems.length) % slashItems.length);
+                  return;
+                }
+                if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setDismissedSlashDraft(chat.draft);
+                  return;
+                }
+                if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+                  event.preventDefault();
+                  const chosen = slashItems[Math.min(activeSlashIndex, slashItems.length - 1)];
+                  if (chosen) selectSlashItem(chosen);
+                  return;
+                }
+              }
+              if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault(); if (!chat.busy) void submit();
+              }
             }
           }} />
-        <VoiceInputButton field={field} />
-        {chat.busy ? <Button id="send-btn" size="icon-lg" className="h-12 w-12" variant="destructive" disabled={chat.stopSubmitting || chat.runStatus === 'stopping'} aria-label="停止当前任务" onClick={() => {
-          setError(null); void chat.stopRun().catch((cause) => setError(cause instanceof Error ? cause.message : '停止请求未确认。'));
-        }}><Square className="fill-current" /></Button> : <Button id="send-btn" className="h-12 min-w-14" disabled={chat.submitting || preparing || media.uploading > 0 || queuedMedia || mapWaiting || voicePhase === 'stopping' || (!chat.draft.trim() && !Object.keys(media.selected).length && !Object.keys(selectedFiles).length && !selectedMap && !chat.activeSkill && voicePhase !== 'listening')} aria-label="发送" onClick={() => { void submit(); }}><Send /><span className="hidden sm:inline">{preparing || chat.submitting ? '发送中' : '发送'}</span></Button>}
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
+          <div className="flex shrink-0 items-center gap-0.5 @sm:gap-1">
+            <UploadControls onError={setError} />
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              type="button"
+              aria-label="选择已有文件"
+              title="选择已有文件"
+              className="size-7 @sm:size-8 shrink-0 rounded-full text-muted-foreground hover:bg-muted/70 hover:text-foreground"
+              onClick={() => {
+                const wb = useWorkbenchStore.getState();
+                if (chat.activeSessionId) {
+                  wb.openFileWorkbench('input');
+                  return;
+                }
+                void chat.ensureSession()
+                  .then(() => useWorkbenchStore.getState().openFileWorkbench('input'))
+                  .catch(() => useWorkbenchStore.getState().openFileWorkbench('project'));
+              }}
+            >
+              <FolderOpen className="size-4" />
+            </Button>
+            <PermissionModePicker />
+          </div>
+          <div className="ml-auto flex min-w-0 max-w-full items-center gap-0.5 @sm:gap-1.5">
+            <ModelThinkingPicker />
+            <VoiceInputButton field={field} />
+            {chat.busy ? (
+              <Button id="send-btn" size="icon-sm" className="size-7 @sm:size-8 shrink-0 rounded-full" variant="destructive" disabled={chat.stopSubmitting || chat.runStatus === 'stopping'} aria-label="停止" onClick={() => {
+                setError(null); void chat.stopRun().catch((cause) => setError(cause instanceof Error ? cause.message : '停止失败，请重试。'));
+              }}><Square className="size-3.5 fill-current" /></Button>
+            ) : (
+              <Button id="send-btn" size="icon-sm" className="size-7 @sm:size-8 shrink-0 rounded-full disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-100" disabled={chat.submitting || preparing || media.uploading > 0 || queuedMedia || mapWaiting || voicePhase === 'stopping' || (!chat.draft.trim() && !Object.keys(media.selected).length && !Object.keys(selectedFiles).length && !selectedMap && !chat.activeSkill && voicePhase !== 'listening')} aria-label="发送" onClick={() => { void submit(); }}><Send className="size-3.5" /></Button>
+            )}
+          </div>
+        </div>
       </div>
-      <p className="text-[11px] leading-relaxed text-muted-foreground">文件、识别和校对不等于正式农事保存。后台任务可在切换会话后继续，重新执行不是断点续跑。</p>
     </div>
   </div>
   );

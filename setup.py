@@ -12,6 +12,19 @@ from setuptools import setup
 from setuptools.command.build_py import build_py
 
 ROOT = Path(__file__).resolve().parent
+_DEFAULT_FRONTEND_LIBRARIES = {'echarts': '5.6.0', 'leaflet': '1.9.4'}
+
+
+def _expected_frontend_libraries() -> dict[str, str]:
+    pkg = ROOT / 'jjkingcode/web/frontend/package.json'
+    if not pkg.is_file():
+        return dict(_DEFAULT_FRONTEND_LIBRARIES)
+    deps = json.loads(pkg.read_text(encoding='utf-8')).get('dependencies', {})
+    versions = {}
+    for name, fallback in _DEFAULT_FRONTEND_LIBRARIES.items():
+        raw = str(deps.get(name, '')).strip()
+        versions[name] = raw.lstrip('^~') or fallback
+    return versions
 
 
 def require_workbench():
@@ -36,7 +49,7 @@ def require_workbench():
                 digest.update(path.name.encode('utf-8') + b'\0' + path.read_text(encoding='utf-8').encode('utf-8') + b'\0')
         if digest.hexdigest() != fingerprint:
             raise RuntimeError('工作台与当前生成协议不匹配。' + hint)
-    for name, version in {'echarts': '5.6.0', 'leaflet': '1.9.4'}.items():
+    for name, version in _expected_frontend_libraries().items():
         library = value.get('libraries', {}).get(name, {})
         files = library.get('files', [])
         if library.get('version') != version or not files or not any(path.endswith('.js') for path in files):

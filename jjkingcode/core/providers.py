@@ -47,10 +47,8 @@ PROVIDERS: dict[str, dict] = {
         "api_key_env": "ANTHROPIC_API_KEY",
         "context_limit": 1000000,
         "models": [
-            "claude-5-1-opus-20260805", "claude-5-1-sonnet-20260630", "claude-5-haiku-20260310",
-            "claude-4-5-sonnet-20250929", "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5-20251001",
-            "claude-3-7-sonnet-20250219", "claude-3-7-sonnet-latest",
-            "claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022",
+            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+            "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5-20251001",
         ],
     },
     "openai": {
@@ -61,10 +59,8 @@ PROVIDERS: dict[str, dict] = {
         "max_completion_tokens": 128000,
         "models": [
             "gpt-6.2-astra", "gpt-6.2-sol",
-            "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna",
-            "o3", "o3-mini", "o1", "o1-mini", "o4-mini",
-            "gpt-4.5-preview", "gpt-4o", "gpt-4o-mini", "gpt-4-turbo",
-            "gpt-5", "gpt-5-mini", "gpt-4.1", "gpt-4.1-mini",
+            "gpt-5", "gpt-5-mini", "o3", "o4-mini",
+            "gpt-4.1", "gpt-4o",
         ],
     },
     "gemini": {
@@ -73,10 +69,8 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://generativelanguage.googleapis.com/v1beta/openai/",
         "context_limit": 2000000,
         "models": [
-            "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen",
-            "gemini-3.8-flash", "gemini-3.5-flash-lite",
-            "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-pro-preview-03-25",
-            "gemini-2.0-flash", "gemini-2.0-flash-lite",
+            "gemini-4-carbon", "gemini-4-neon",
+            "gemini-3.8-flash", "gemini-2.5-pro", "gemini-2.5-flash",
         ],
     },
     "kimi": {
@@ -86,9 +80,7 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 1048576,
         "models": [
             "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3",
-            "kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5",
-            "kimi-latest", "moonshot-v1-auto",
-            "moonshot-v1-128k", "moonshot-v1-32k", "moonshot-v1-8k",
+            "kimi-k2.7-code", "kimi-k2.6",
         ],
     },
     "qwen": {
@@ -97,13 +89,8 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "context_limit": 1000000,
         "models": [
-            "qwen4-max", "qwen3.8-max", "qwen3.8-flash",
+            "qwen4-max", "qwen3.8-max", "qwen3.8-flash", "qwen3.8-omni-flash",
             "qwen3.5-plus", "qwen3.5-flash", "qwen3-vl-plus",
-            "qwen4-max-preview", "qwen-plus", "qwen-flash",
-            "qwen-turbo", "qwen-max", "qwen-long",
-            "qwen2.5-72b-instruct", "qwen2.5-32b-instruct", "qwen2.5-14b-instruct",
-            "qwen2.5-coder-32b-instruct", "qwen2.5-coder-7b-instruct",
-            "qwq-32b", "qwq-32b-preview", "qwen2.5-vl-72b-instruct",
         ],
     },
     "zhipu": {
@@ -122,8 +109,8 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://api.deepseek.com/v1",
         "context_limit": 1000000,
         "models": [
-            "deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash",
-            "deepseek-chat", "deepseek-reasoner", "deepseek-coder",
+            "deepseek-v4-flash", "deepseek-v4-pro",
+            "deepseek-chat", "deepseek-reasoner",
         ],
     },
     # OpenRouter — 400+ models from many vendors behind one OpenAI-compatible
@@ -142,20 +129,41 @@ PROVIDERS: dict[str, dict] = {
         "max_completion_tokens": 16384,
         "models": [
             "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1017",
             "deepseek/deepseek-v4-pro",
             "deepseek/deepseek-v4-flash",
             "deepseek/deepseek-chat",
+            "anthropic/claude-fable-5.2",
+            "anthropic/claude-opus-5.5",
+            "anthropic/claude-sonnet-5.5",
+            "anthropic/claude-haiku-5.5",
             "anthropic/claude-sonnet-4.6",
             "anthropic/claude-opus-4.6",
+            "openai/gpt-6.2-astra-pro",
+            "openai/gpt-6.2-astra",
+            "openai/gpt-6.2-sol-pro",
+            "openai/gpt-6.2-sol",
             "openai/gpt-6-astra",
             "openai/gpt-6.1-sol",
             "openai/gpt-4o",
+            "google/gemini-4-carbon",
+            "google/gemini-4-neon",
+            "google/gemini-4-argon",
             "google/gemini-4-hydrogen",
             "google/gemini-2.5-pro",
             "google/gemini-2.5-flash",
             "google/gemini-3.8-flash",
             "qwen/qwen4-max",
+            "qwen/qwen3.8-max-prime",
+            "qwen/qwen3.8-omni-flash",
             "qwen/qwen3.8-flash",
+            "moonshotai/kimi-k3.1-pro",
+            "minimax/minimax-m3.1-flash",
+            "z-ai/glm-5.3-prime",
+            "z-ai/glm-5.3-flashx",
+            "x-ai/grok-4.7",
+            "meta-llama/llama-4-maverick",
+            "meta-llama/llama-4-scout",
             "meta-llama/llama-3.3-70b-instruct",
             "mistralai/mistral-large-4-0",
         ],
@@ -178,10 +186,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://api.minimax.cn/v1",
         "context_limit": 4194304,
         "models": [
-            "MiniMax-M3.1-Flash", "MiniMax-M3",
-            "MiniMax-Text-01", "MiniMax-VL-01",
-            "abab6.5s-chat", "abab6.5-chat",
-            "abab5.5s-chat", "abab5.5-chat",
+            "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed",
         ],
     },
     "ollama": {
@@ -191,9 +196,7 @@ PROVIDERS: dict[str, dict] = {
         "api_key":    "ollama",
         "context_limit": 128000,
         "models": [
-            "gemma4:e4b", "qwen3-vl", "llama3.2-vision",
-            "llama3.3", "llama3.2", "phi4", "mistral", "mixtral",
-            "qwen2.5-coder", "deepseek-r1", "gemma3",
+            "gemma4:e4b",
         ],
     },
     "lmstudio": {
@@ -264,6 +267,14 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 128000,
         "max_completion_tokens": 16384,
         "models": [
+            "minimaxai/minimax-m3.1-flash",
+            "moonshotai/kimi-k3.1-pro",
+            "z-ai/glm-5.3-flash",
+            "mistralai/mistral-large-4-1t-a52b",
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "stepfun-ai/step-5-preview",
             "deepseek-ai/deepseek-r1",
             "deepseek-ai/deepseek-v3.1",
             "meta/llama-3.3-70b-instruct",
@@ -273,6 +284,7 @@ PROVIDERS: dict[str, dict] = {
             "qwen/qwen2.5-72b-instruct",
             "qwen/qwen2.5-coder-32b-instruct",
             "microsoft/phi-3-medium-128k-instruct",
+            "google/gemma-3-12b-it",
             "google/gemma-2-27b-it",
         ],
     },
@@ -280,6 +292,10 @@ PROVIDERS: dict[str, dict] = {
 
 # Cost per million tokens (approximate, fallback to 0 for unknown)
 COSTS = {
+    "claude-fable-5-2":         (8.0,  40.0),
+    "claude-opus-5-5":          (4.0,  20.0),
+    "claude-sonnet-5-5":        (2.0,  10.0),
+    "claude-haiku-5-5":         (0.1,   0.5),
     "claude-5-1-opus-20260805": (15.0, 75.0),
     "claude-5-1-sonnet-20260630": (3.0, 15.0),
     "claude-3-7-sonnet-20250219": (3.0,  15.0),
@@ -289,6 +305,10 @@ COSTS = {
     "claude-haiku-4-5-20251001": (0.8,  4.0),
     "claude-3-5-sonnet-20241022": (3.0,  15.0),
     "claude-3-5-haiku-20241022":  (0.8,  4.0),
+    "gpt-6.2-astra-pro":        (8.0,  40.0),
+    "gpt-6.2-astra":            (8.0,  40.0),
+    "gpt-6.2-sol-pro":          (2.0,  10.0),
+    "gpt-6.2-sol":              (2.0,  10.0),
     "gpt-6-astra":              (3.0,  15.0),
     "gpt-6.1-sol":              (5.0,  25.0),
     "gpt-4o":                   (2.5,  10.0),
@@ -296,6 +316,9 @@ COSTS = {
     "o3":                       (10.0, 40.0),
     "o3-mini":                  (1.1,   4.4),
     "gemini-4-carbon":          (1.25, 10.0),
+    "gemini-4-neon":            (3.0,  15.0),
+    "gemini-4-argon":           (2.0,  10.0),
+    "gemini-4-hydrogen":        (1.5,   7.5),
     "gemini-3.8-flash":         (0.075, 0.3),
     "gemini-2.5-pro":           (1.25, 10.0),
     "gemini-2.0-flash":         (0.075, 0.3),
@@ -306,6 +329,8 @@ COSTS = {
     "moonshot-v1-8k":           (1.0,   3.0),
     "moonshot-v1-32k":          (2.4,   7.0),
     "moonshot-v1-128k":         (8.0,  24.0),
+    "qwen3.8-max-prime":        (4.0,  12.0),
+    "qwen3.8-omni-flash":       (0.15,  0.47),
     "qwen4-max-preview":        (2.4,   9.6),
     "qwen-max":                 (2.4,   9.6),
     "qwen-plus":                (0.4,   1.2),
@@ -318,7 +343,10 @@ COSTS = {
     # DeepSeek v4 — pricing placeholder (matches v3 tiers; verify before billing UX)
     "deepseek-v4-flash":        (0.27,  1.1),
     "deepseek-v4-pro":          (0.55,  2.19),
+    "glm-5.3-prime":            (1.68,  5.28),
     "glm-5.3":                  (1.0,   1.0),
+    "llama-4-maverick":         (0.35,  1.0),
+    "llama-4-scout":            (0.1,   0.3),
     "MiniMax-Text-01":          (0.7,   2.1),
     "MiniMax-M3.1-Flash":       (0.1,   0.1),
     "abab6.5s-chat":            (0.1,   0.1),
@@ -326,6 +354,14 @@ COSTS = {
     # NVIDIA NIM — free tier (no per-token billing on build.nvidia.com).
     # Listed for completeness so cost displays show $0 instead of "unknown".
     # If NVIDIA later monetises a tier, update only the affected rows.
+    "minimaxai/minimax-m3.1-flash":              (0.0, 0.0),
+    "moonshotai/kimi-k3.1-pro":                  (0.0, 0.0),
+    "z-ai/glm-5.3-flash":                        (0.0, 0.0),
+    "mistralai/mistral-large-4-1t-a52b":         (0.0, 0.0),
+    "nvidia/nemotron-3.5-super-vl-120b-a12b":    (0.0, 0.0),
+    "nvidia/nemotron-3.5-lightning-30b-a3b":     (0.0, 0.0),
+    "nvidia/nemotron-3-ultra-550b-a55b":         (0.0, 0.0),
+    "stepfun-ai/step-5-preview":                 (0.0, 0.0),
     "deepseek-ai/deepseek-r1":                   (0.0, 0.0),
     "deepseek-ai/deepseek-v3.1":                 (0.0, 0.0),
     "meta/llama-3.3-70b-instruct":               (0.0, 0.0),
@@ -335,6 +371,7 @@ COSTS = {
     "qwen/qwen2.5-72b-instruct":                 (0.0, 0.0),
     "qwen/qwen2.5-coder-32b-instruct":           (0.0, 0.0),
     "microsoft/phi-3-medium-128k-instruct":      (0.0, 0.0),
+    "google/gemma-3-12b-it":                     (0.0, 0.0),
     "google/gemma-2-27b-it":                     (0.0, 0.0),
 }
 
@@ -471,6 +508,10 @@ def nim_next_model(current: str) -> str | None:
 # Per-model output limits for well-known models (output tokens, not context)
 _MODEL_OUTPUT_LIMITS: dict[str, int] = {
     # Anthropic
+    "claude-fable-5-2":           128000,
+    "claude-opus-5-5":            128000,
+    "claude-sonnet-5-5":          128000,
+    "claude-haiku-5-5":           128000,
     "claude-5-1-opus-20260805":   64000,
     "claude-5-1-sonnet-20260630": 64000,
     "claude-5-haiku-20260310":    32768,
@@ -484,7 +525,11 @@ _MODEL_OUTPUT_LIMITS: dict[str, int] = {
     "claude-3-5-sonnet-20241022": 8192,
     "claude-3-5-haiku-20241022":  8192,
     # OpenAI
-    "gpt-6-astra":  128000,
+    "gpt-6.2-astra-pro": 128000,
+    "gpt-6.2-astra":     128000,
+    "gpt-6.2-sol-pro":   128000,
+    "gpt-6.2-sol":       128000,
+    "gpt-6-astra":   128000,
     "gpt-6.1-sol":  128000,
     "gpt-6.1-terra": 65536,
     "gpt-6-luna":   32768,
@@ -512,8 +557,14 @@ _MODEL_OUTPUT_LIMITS: dict[str, int] = {
     "deepseek-v4-flash":   131072,
     "deepseek-v4-pro":     131072,
     # Qwen & Zhipu & Kimi & MiniMax
+    "qwen4-max":           131072,
+    "qwen3.8-max-prime":   131072,
+    "qwen3.8-omni-flash":  131072,
     "qwen4-max-preview":   131072,
+    "glm-5.3-prime":       131072,
     "glm-5.3":             131072,
+    "llama-4-maverick":    32768,
+    "llama-4-scout":       16384,
     "kimi-k3.1-pro":       131072,
     "MiniMax-Text-01":     245760,
 }
@@ -535,9 +586,14 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "qwen2.5-coder-32b-instruct":  131072,
     "qwen2.5-7b-instruct-1m":      1048576,
     # Qwen 3 / 4 family
+    "qwen4-max":                   1000000,
     "qwen4-max-preview":           1048576,
     "qwen-plus":                   1048576,
     "qwen-flash":                  1048576,
+    "qwen3.8":                     262144,
+    "qwen3.8-flash-next":          262144,
+    "qwen3.8-max-prime":           1000000,
+    "qwen3.8-omni-flash":          1000000,
     "qwen3.8-flash":               1048576,
     "qwen-turbo":                  1048576,
     "qwen-long":                   10000000,
@@ -552,6 +608,8 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "llama3.2":                    131072,
     "llama3.1":                    131072,
     "llama-3.3-70b-instruct":      131072,
+    "llama-4-maverick":            524288,
+    "llama-4-scout":               1310720,
     "llama-3.1-405b-instruct":     131072,
     # Mistral / Mixtral
     "mistral":                     32768,
@@ -577,6 +635,7 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     # Llava (vision)
     "llava":                       4096,
     # Current GLM entries only; unlisted routes can declare model_limits.
+    "glm-5.3-prime":               1000000,
     "glm-5.3":                     1048576,
     "glm-5":                       1048576,
     # Kimi
@@ -586,12 +645,25 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "MiniMax-Text-01":             4194304,
     "MiniMax-M3.1-Flash":          1000000,
     # Anthropic & OpenAI
+    "claude-fable-5-2":            1000000,
+    "claude-opus-5-5":             1000000,
+    "claude-sonnet-5-5":           1000000,
+    "claude-haiku-5-5":            1000000,
     "claude-5-1-opus-20260805":    1000000,
     "claude-5-1-sonnet-20260630":  1000000,
     "claude-3-7-sonnet-20250219":  200000,
     "claude-3-7-sonnet-latest":    200000,
+    "gpt-6.2-astra-pro":           1050000,
+    "gpt-6.2-astra":               1050000,
+    "gpt-6.2-sol-pro":             1050000,
+    "gpt-6.2-sol":                 1050000,
     "gpt-6-astra":                 1048576,
     "gpt-6.1-sol":                 2097152,
+    # Gemini 4
+    "gemini-4-carbon":             1048576,
+    "gemini-4-neon":               1048576,
+    "gemini-4-argon":              1048576,
+    "gemini-4-hydrogen":           1048576,
 }
 
 # Cache: base_url → {model_id → max_model_len}
@@ -845,6 +917,11 @@ def get_api_key(provider_name: str, config: dict) -> str:
     cfg_key = config.get(f"{provider_name}_api_key", "")
     if cfg_key:
         return cfg_key
+    # Web UI runtime uses Web credentials strictly (no env/disk fallback).
+    if config.get("_command_surface") == "web":
+        if prov.get("api_key_env") is None:
+            return prov.get("api_key", "")
+        return ""
     # 2. Check env var
     env_var = prov.get("api_key_env")
     if env_var:
@@ -1731,7 +1808,12 @@ def stream_openai_compat(
         if config.get("thinking") is False:
             kwargs.setdefault("extra_body", {})["thinking"] = {"type": "disabled"}
         eff = config.get("reasoning_effort")
-        if eff:
+        if eff in ("low", "medium", "high"):
+            kwargs["reasoning_effort"] = eff
+    elif _prov == "openai":
+        eff = config.get("reasoning_effort")
+        bare = model.split("/", 1)[-1].lower()
+        if eff in ("low", "medium", "high") and bare.startswith(("o1", "o3", "o4", "gpt-5")):
             kwargs["reasoning_effort"] = eff
     _effective_mt = resolve_max_tokens(config, _prov, model, base_url, api_key)
     if _effective_mt:
@@ -2284,6 +2366,8 @@ def stream(
     session_id    = config.get("_session_id", "default")
     if provider_name in ('requesty', 'runcrate') and not api_key:
         raise ProviderConfigurationError('请先配置所选网关的 API Key')
+    if prov.get("api_key_env") is not None and provider_name not in ("custom", "litellm") and not api_key:
+        raise ProviderConfigurationError(f'未配置 {provider_name} 的 API 密钥，请先在「设置 -> 基础配置」中添加密钥。')
     endpoint = provider_endpoint(provider_name, config)
     if provider_name == 'custom' and not endpoint:
         raise ProviderConfigurationError('custom provider requires a base_url')

@@ -20,7 +20,7 @@ export function ComposerMediaAttachments({ sid }: { sid: string | null }) {
               key={id}
               data-media-attachment={id}
               className="group relative h-14 w-14 shrink-0 rounded-lg border bg-muted overflow-hidden shadow-xs cursor-pointer select-none"
-              title={`点击预览原图：${info.filename}`}
+              title={`预览：${info.filename}`}
               onClick={() => {
                 window.open(`/api/attachments/${encodeURIComponent(info.id)}`, '_blank');
               }}
@@ -33,7 +33,7 @@ export function ComposerMediaAttachments({ sid }: { sid: string | null }) {
               <Button
                 size="icon-xs"
                 variant="destructive"
-                aria-label={`移除图片：${info.filename}`}
+                aria-label={`移除：${info.filename}`}
                 className="absolute -top-1.5 -right-1.5 h-4 w-4 rounded-full p-0 shadow-sm"
                 onClick={(e) => {
                   e.stopPropagation();
@@ -51,7 +51,7 @@ export function ComposerMediaAttachments({ sid }: { sid: string | null }) {
             key={id}
             data-media-attachment={id}
             className="group inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-muted/40 px-2.5 py-1 text-xs select-none hover:bg-muted/70 transition-colors cursor-pointer"
-            title={`点击查看附件：${info.filename}`}
+            title={`打开：${info.filename}`}
             onClick={() => {
               window.open(`/api/attachments/${encodeURIComponent(info.id)}`, '_blank');
             }}
@@ -63,7 +63,7 @@ export function ComposerMediaAttachments({ sid }: { sid: string | null }) {
             <Button
               size="icon-xs"
               variant="ghost"
-              aria-label={`移除附件：${info.filename}`}
+              aria-label={`移除：${info.filename}`}
               className="ml-0.5 h-4 w-4 rounded-full p-0 text-muted-foreground hover:bg-destructive/15 hover:text-destructive transition-colors flex items-center justify-center"
               onClick={(e) => {
                 e.stopPropagation();

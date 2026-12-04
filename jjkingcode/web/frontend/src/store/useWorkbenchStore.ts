@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { WorkbenchTab, MobileView } from '@/types/workbench';
+import type { FilesSection, MobileView, RunsViewMode, WorkbenchTab } from '@/types/workbench';
 import type { PreviewTab, PreviewViewState } from '@/types/preview';
 import { previewKey } from '@/types/preview';
 import { useChatStore } from './useChatStore';
@@ -9,6 +9,8 @@ interface WorkbenchState {
   isOpen: boolean;
   sidebarOpen: boolean;
   activeTab: WorkbenchTab;
+  filesSection: FilesSection;
+  runsViewMode: RunsViewMode;
   mobileView: MobileView;
   settingsOpen: boolean;
   filesBrowserOpen: boolean;
@@ -21,12 +23,28 @@ interface WorkbenchState {
   previewFullscreen: boolean;
   previewEpoch: number;
   scope: 'session' | 'all';
+  agriDataVersion: number;
+  agriFocusPlotId: string | null;
+  projectFocusPath: string | null;
+  projectDirByProject: Record<string, string>;
+  projectSelectedByProject: Record<string, string | null>;
+  filesInputSource: 'session' | 'uploads';
+  sessionBrowserPaths: Record<string, string>;
   setIsOpen: (open: boolean) => void;
   setSidebarOpen: (open: boolean) => void;
   setActiveTab: (tab: WorkbenchTab) => void;
   toggleTab: (tab: WorkbenchTab) => void;
+  setFilesSection: (section: FilesSection) => void;
+  setRunsViewMode: (mode: RunsViewMode) => void;
   setMobileView: (view: MobileView) => void;
   setSettingsOpen: (open: boolean) => void;
+  openFileWorkbench: (section?: FilesSection) => void;
+  openProjectFile: (path: string) => void;
+  clearProjectFocusPath: () => void;
+  setProjectDir: (projectId: string, dirPath: string) => void;
+  setProjectSelected: (projectId: string, path: string | null) => void;
+  setFilesInputSource: (source: 'session' | 'uploads') => void;
+  setSessionBrowserPath: (key: string, path: string) => void;
   openFilesBrowser: (space?: 'session' | 'uploads') => void;
   setFilesBrowserOpen: (open: boolean) => void;
   selectRun: (id: string | null) => void;
@@ -40,15 +58,25 @@ interface WorkbenchState {
   setPreviewFullscreen: (open: boolean) => void;
   backToArtifacts: () => void;
   setScope: (scope: 'session' | 'all') => void;
+  bumpAgriDataVersion: () => void;
+  openAgriPlot: (plotId: string) => void;
+  clearAgriFocusPlot: () => void;
   reset: () => void;
 }
 
 let epoch = 0;
 const emptyPreviews = () => ({ previewTabs: [] as PreviewTab[], activePreviewKey: null,
   selectedArtifactId: null, previewError: null, previewFullscreen: false, previewEpoch: ++epoch });
-const initial = { isOpen: true, sidebarOpen: true, activeTab: 'skills' as WorkbenchTab, mobileView: 'chat' as MobileView,
+const initial = { isOpen: true, sidebarOpen: true, activeTab: 'files' as WorkbenchTab,
+  filesSection: 'project' as FilesSection, runsViewMode: 'list' as RunsViewMode,
+  mobileView: 'chat' as MobileView,
   settingsOpen: false, filesBrowserOpen: false, filesBrowserSpace: 'session' as const,
-  selectedRunId: null, scope: 'session' as const };
+  selectedRunId: null, scope: 'session' as const,
+  agriDataVersion: 0, agriFocusPlotId: null as string | null, projectFocusPath: null as string | null,
+  projectDirByProject: {} as Record<string, string>,
+  projectSelectedByProject: {} as Record<string, string | null>,
+  filesInputSource: 'session' as 'session' | 'uploads',
+  sessionBrowserPaths: {} as Record<string, string> };
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   ...initial, ...emptyPreviews(),
@@ -56,26 +84,64 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setSidebarOpen: (sidebarOpen) => set({ sidebarOpen }),
   setActiveTab: (activeTab) => set({ activeTab, isOpen: true, mobileView: 'workbench', previewFullscreen: false }),
   toggleTab(tab) { get().setActiveTab(tab); },
+  setFilesSection: (filesSection) => set({ filesSection, activePreviewKey: null, selectedArtifactId: null, previewFullscreen: false }),
+  setRunsViewMode: (runsViewMode) => set({ runsViewMode }),
   setMobileView: (mobileView) => set({ mobileView, previewFullscreen: false }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  openFileWorkbench: (filesSection) => set((state) => ({
+    isOpen: true,
+    activeTab: 'files',
+    filesSection: filesSection ?? state.filesSection,
+    selectedRunId: null,
+    activePreviewKey: null,
+    selectedArtifactId: null,
+    previewFullscreen: false,
+    mobileView: 'workbench',
+  })),
+  openProjectFile: (projectFocusPath) => set({
+    isOpen: true,
+    activeTab: 'files',
+    filesSection: 'project',
+    projectFocusPath,
+    selectedRunId: null,
+    activePreviewKey: null,
+    selectedArtifactId: null,
+    previewFullscreen: false,
+    mobileView: 'workbench',
+  }),
+  clearProjectFocusPath: () => set({ projectFocusPath: null }),
+  setProjectDir: (projectId, dirPath) => set((state) => ({
+    projectDirByProject: { ...state.projectDirByProject, [projectId]: dirPath },
+  })),
+  setProjectSelected: (projectId, path) => set((state) => ({
+    projectSelectedByProject: { ...state.projectSelectedByProject, [projectId]: path },
+  })),
+  setFilesInputSource: (filesInputSource) => set({ filesInputSource }),
+  setSessionBrowserPath: (key, path) => set((state) => ({
+    sessionBrowserPaths: { ...state.sessionBrowserPaths, [key]: path },
+  })),
   openFilesBrowser: (filesBrowserSpace = 'session') => set({ filesBrowserOpen: true, filesBrowserSpace }),
   setFilesBrowserOpen: (filesBrowserOpen) => set({ filesBrowserOpen }),
   selectRun: (selectedRunId) => set({ selectedRunId }),
-  openFiles: (selectedRunId) => set({ selectedRunId, activeTab: 'files', isOpen: true, mobileView: 'workbench', previewFullscreen: false }),
+  openFiles: (selectedRunId) => set({
+    selectedRunId, activeTab: 'files', filesSection: 'output',
+    activePreviewKey: null, selectedArtifactId: null,
+    isOpen: true, mobileView: 'workbench', previewFullscreen: false,
+  }),
   openArtifact: (id) => { get().openPreview('artifact', id); },
   openPreview(source, id, sha256, label) {
     const state = get(), key = previewKey(source, id), existing = state.previewTabs.find((item) => item.key === key);
     if (existing?.sha256 && sha256 && existing.sha256 !== sha256) {
-      set({ previewError: '同一资产的版本不一致；请重新核对，未覆盖原标签。' }); return false;
+      set({ previewError: '文件版本不一致，请重新打开。' }); return false;
     }
     if (!existing && state.previewTabs.length >= MAX_PREVIEW_TABS) {
-      set({ previewError: '最多打开10个预览标签，请先关闭一个；没有替换已有结果。', activeTab: 'artifacts', isOpen: true, mobileView: 'workbench' }); return false;
+      set({ previewError: '最多打开 10 个预览标签，请先关闭一个。', activeTab: 'files', isOpen: true, mobileView: 'workbench' }); return false;
     }
     const target = existing ? { ...existing, sha256: existing.sha256 ?? sha256 ?? null, label: label ?? existing.label }
       : { key, source, id, sha256: sha256 ?? null, label: label ?? id.slice(0, 8), view: {} };
     set({ previewTabs: existing ? state.previewTabs.map((item) => item.key === key ? target : item) : [...state.previewTabs, target],
       activePreviewKey: key, selectedArtifactId: source === 'artifact' ? id : null, previewError: null,
-      activeTab: 'artifacts', isOpen: true, mobileView: 'workbench' });
+      activeTab: 'files', filesSection: 'output', isOpen: true, mobileView: 'workbench' });
     return true;
   },
   activatePreview(key) {
@@ -95,7 +161,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const state = get(), tab = state.previewTabs.find((item) => item.key === key);
     if (!tab || state.previewEpoch !== expectedEpoch) return false;
     if (tab.sha256 && tab.sha256 !== sha256) {
-      set({ previewError: '服务端返回了不同文件版本，预览已拒绝。' }); return false;
+      set({ previewError: '文件版本已变化，无法预览。' }); return false;
     }
     if (tab.sha256 !== sha256 || tab.label !== label) set({ previewTabs: state.previewTabs.map((item) => item.key === key ? { ...item, sha256, label } : item) });
     return true;
@@ -107,13 +173,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   setPreviewFullscreen: (previewFullscreen) => set({ previewFullscreen }),
   backToArtifacts: () => set({ activePreviewKey: null, selectedArtifactId: null, previewFullscreen: false }),
   setScope: (scope) => { if (scope !== get().scope) set({ scope, selectedRunId: null, ...emptyPreviews() }); },
+  bumpAgriDataVersion: () => set((state) => ({ agriDataVersion: state.agriDataVersion + 1 })),
+  openAgriPlot: (plotId) => set({
+    activeTab: 'agri', agriFocusPlotId: plotId,
+    isOpen: true, mobileView: 'workbench', previewFullscreen: false,
+  }),
+  clearAgriFocusPlot: () => set({ agriFocusPlotId: null }),
   reset: () => set({ ...initial, ...emptyPreviews() }),
 }));
 
 const unsubscribe = useChatStore.subscribe((state, previous) => {
   if (state.identityVersion !== previous.identityVersion || state.userId !== previous.userId) useWorkbenchStore.getState().reset();
   else if (state.activeSessionId !== previous.activeSessionId) {
-    useWorkbenchStore.setState({ selectedRunId: null, ...emptyPreviews() });
+    useWorkbenchStore.setState({ selectedRunId: null, projectFocusPath: null, ...emptyPreviews() });
   }
 });
 if (import.meta.hot) import.meta.hot.dispose(unsubscribe);

@@ -5,12 +5,14 @@ from io import BytesIO
 import hashlib
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
+from jjkingcode.web.artifact_preview import describe
 from jjkingcode.web.attachment_routes import get_attachments
 from jjkingcode.web.file_protocol import BrowserDocument, BrowserListing, FileImportReply, ImportFile
 from jjkingcode.web.file_responses import download_file
+from jjkingcode.web.preview_service import DOCUMENT_BYTES
 from jjkingcode.web.security import require_user
 from jjkingcode.web.session_files import SessionFiles
 from .context import owned_chat
@@ -23,9 +25,9 @@ Space = Literal["session", "uploads"]
 
 @router.get("/api/session-files/{sid}", response_model=BrowserListing)
 def list_files(sid: SessionId, request: Request, path: str = "", space: Space = "session",
-               uid: int = Depends(require_user)):
+               flat: bool = False, uid: int = Depends(require_user)):
     owned_chat(sid, uid, request)
-    return SessionFiles().list(uid, sid, space=space, path=path)
+    return SessionFiles().list(uid, sid, space=space, path=path, flat=flat)
 
 
 @router.get("/api/session-files/{sid}/file", response_model=BrowserDocument)
@@ -33,6 +35,41 @@ def read_file(sid: SessionId, path: FilePath, request: Request, space: Space = "
               uid: int = Depends(require_user)):
     owned_chat(sid, uid, request)
     return SessionFiles().read(uid, sid, space=space, path=path)
+
+
+@router.get("/api/session-files/{sid}/content")
+def read_content(sid: SessionId, path: FilePath, request: Request, space: Space = "session",
+                 uid: int = Depends(require_user)):
+    owned_chat(sid, uid, request)
+    files = SessionFiles()
+    kind, value = files.resolve(uid, sid, space, path)
+    if kind == "history":
+        raise HTTPException(415, "此文件不支持图片内联预览，请下载原文件")
+    if kind == "attachment":
+        attachment = get_attachments().read(str(uid), value["id"])
+        data = attachment["data"]
+        filename = value["filename"]
+        if len(data) > DOCUMENT_BYTES:
+            raise HTTPException(413, "文件超过安全内容预览上限")
+    elif kind == "run":
+        result = files.workspace.read_file(uid, value[0], value[1], binary=True, max_bytes=DOCUMENT_BYTES)
+        data = result["data"]
+        filename = value[1].split("/")[-1]
+    else:
+        with files.open_reference(uid, value) as (metadata, source):
+            if metadata["size_bytes"] > DOCUMENT_BYTES:
+                raise HTTPException(413, "文件超过安全内容预览上限")
+            data = source.read(DOCUMENT_BYTES + 1)
+            filename = metadata["filename"]
+        if len(data) > DOCUMENT_BYTES:
+            raise HTTPException(413, "文件超过安全内容预览上限")
+    _, file_kind, _ = describe(filename, data)
+    if file_kind != "image":
+        raise HTTPException(415, "此文件不支持图片内联预览，请下载原文件")
+    from jjkingcode.tools.file import normalize_image
+    png = normalize_image(data)
+    return Response(png, media_type="image/png",
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.get("/api/session-files/{sid}/download")

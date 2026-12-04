@@ -64,10 +64,40 @@
         "geojson",
         "kml",
         "gpx",
-        "shapefile"
+        "shapefile",
+        "gpkg"
       ],
       "title": "Format",
       "type": "string"
+    },
+    "layers": {
+      "anyOf": [
+        {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 128,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Layers"
+    },
+    "selected_layer": {
+      "anyOf": [
+        {
+          "maxLength": 200,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Selected Layer"
     },
     "source_crs": {
       "pattern": "^EPSG:[0-9]{4,6}$",

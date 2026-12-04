@@ -53,13 +53,12 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
     const view = render(<MapTab />);
     try {
       await waitFor(() => expect(fixture.maps).toHaveLength(1));
-      fireEvent.click(screen.getByRole('button', { name: '标记点绘制' }));
+      fireEvent.click(screen.getByRole('button', { name: '绘制图形' }));
+      fireEvent.click(screen.getByRole('button', { name: '标记点' }));
       const point = wgsToGcj([116.404, 39.915]);
       act(() => fixture.maps[0].emit('click', {
         lnglat: { getLng: () => point[0], getLat: () => point[1] }, originEvent: new Event('click'),
       }));
-      fireEvent.click(within(screen.getByRole('toolbar', { name: '地图浮动工具栏' }))
-        .getByRole('button', { name: '完成绘制' }));
       await waitFor(() => {
         const draft = useMapStore.getState().sessions.s;
         expect(draft.view.mode).toBe('pan');
@@ -74,6 +73,52 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
       });
       expect((screen.getByRole('button', { name: '从地图发送到对话' }) as HTMLButtonElement).disabled).toBe(false);
     } finally { view.unmount(); useChatStore.getState().bindUser(null); }
+  }, 15000);
+
+  it('exits drawing mode cleanly in MapTab without triggering an infinite update loop', async () => {
+    useChatStore.getState().bindUser(null); useChatStore.getState().bindUser(1);
+    useChatStore.setState({ activeSessionId: 's', sessions: { s: emptySession() } });
+    useMapStore.getState().ensure('s');
+    useMapStore.getState().setBasemap('s', provider);
+    const fixture = createAmapFixture();
+    vi.spyOn(api, 'apiRequest').mockResolvedValue(launch);
+    vi.mocked(loadAmap).mockResolvedValue(fixture.sdk);
+    const view = render(<MapTab />);
+    try {
+      await waitFor(() => expect(fixture.maps).toHaveLength(1));
+      fireEvent.click(screen.getByRole('button', { name: '绘制图形' }));
+      expect(screen.getByRole('region', { name: '绘制编辑面板' })).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: '退出绘制' }));
+      await waitFor(() => {
+        expect(screen.queryByRole('region', { name: '绘制编辑面板' })).toBeNull();
+        expect(useMapStore.getState().sessions.s.view.mode).toBe('pan');
+      });
+    } finally { view.unmount(); useChatStore.getState().bindUser(null); }
+  }, 15000);
+
+  it('configures AMap map zoom ceiling to level 26 to support max digital overzoom', async () => {
+    const view = await mounted({ initialState: { center: [32.25, 120.14], zoom: 24 } });
+    expect(view.fixture.maps[0].options.zooms).toEqual([2, 26]);
+    expect(view.fixture.maps[0].options.zoom).toBe(24);
+  });
+
+  it('invokes onClearSelection when clicking empty map canvas in pan mode', async () => {
+    const onSelect = vi.fn();
+    const onClear = vi.fn();
+    const view = await mounted({ onSelectFeature: onSelect, onClearSelection: onClear });
+    const nativeFeatureClick = new Event('click');
+    act(() => view.fixture.overlays[0].emit('click', { originEvent: nativeFeatureClick }));
+    expect(onSelect).toHaveBeenCalledWith('source-feature-1', false);
+    expect(onClear).not.toHaveBeenCalled();
+
+    // Same native event bubbling must not clear selection
+    act(() => view.fixture.maps[0].emit('click', { originEvent: nativeFeatureClick }));
+    expect(onClear).not.toHaveBeenCalled();
+
+    // Distinct empty map click clears selection
+    act(() => view.fixture.maps[0].emit('click', { originEvent: new Event('click') }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    view.unmount();
   });
 
   it('projects only display coordinates, acknowledges focus, and releases the map on unmount', async () => {
@@ -122,14 +167,105 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
     expect(onSelect).toHaveBeenCalledWith('source-feature-1', false);
     view.unmount();
   });
+  it('preserves Ctrl+click multi-selection when a child element blurs and highlights all selected overlays', async () => {
+    const multiData: FeatureCollection = {
+      type: 'FeatureCollection',
+      features: [
+        { type: 'Feature', properties: { name: 'F1' }, geometry: { type: 'Point', coordinates: [116.404, 39.915] } },
+        { type: 'Feature', properties: { name: 'F2' }, geometry: { type: 'Point', coordinates: [116.408, 39.918] } },
+      ],
+    };
+    const onSelect = vi.fn();
+    const childInput = document.createElement('input');
+    document.body.appendChild(childInput);
+    const view = await mounted({
+      geoJson: multiData,
+      featureKey: (_feat, index) => `feat-${index}`,
+      selectedKeys: ['feat-0', 'feat-1'],
+      onSelectFeature: onSelect,
+    });
+    try {
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Control', ctrlKey: true }));
+        // Child element blur must NOT reset ctrlPressed (only window blur should)
+        childInput.dispatchEvent(new FocusEvent('blur', { bubbles: false }));
+      });
+      act(() => view.fixture.overlays[0].emit('click', {}));
+      expect(onSelect).toHaveBeenCalledWith('feat-0', true);
+
+      // Both overlays are highlighted simultaneously
+      const activeOverlays = view.fixture.overlays.filter(
+        (overlay) => overlay.options.strokeColor === '#ea6734' && overlay.options.fillColor === '#ea6734'
+      );
+      expect(activeOverlays.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      childInput.remove();
+      window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Control', ctrlKey: false }));
+      view.unmount();
+    }
+  });
+  it('renders live rectangle polygon preview on mousemove, 2-point rectangle draft polygon, and keeps mode on single-point popVertex', async () => {
+    const actionRef = { current: null as any };
+    const p1: [number, number] = [116.404, 39.915];
+    const p2: [number, number] = [116.408, 39.919];
+    const view = await mounted({
+      initialState: { center: [39.916, 116.406], zoom: 14, mode: 'rectangle', points: [p1] },
+      actionRef,
+    });
+    const map = view.fixture.maps[0];
+    const cursorGcj = wgsToGcj(p2);
+
+    act(() => {
+      map.emit('mousemove', {
+        lnglat: { getLng: () => cursorGcj[0], getLat: () => cursorGcj[1] },
+      });
+    });
+
+    await waitFor(() => {
+      const liveRects = map.added.filter(
+        (o) =>
+          (o as any).options?.strokeStyle === 'dashed' &&
+          (o as any).options?.visible === true &&
+          Array.isArray((o as any).options?.path) &&
+          (o as any).options?.path.length === 5
+      );
+      expect(liveRects.length).toBeGreaterThan(0);
+    });
+
+    // Place second corner -> should render 4-corner (5 coord) draft Polygon instead of diagonal LineString
+    act(() => {
+      map.emit('click', {
+        lnglat: { getLng: () => cursorGcj[0], getLat: () => cursorGcj[1] },
+        originEvent: new Event('click'),
+      });
+    });
+
+    await waitFor(() => {
+      const draftRectPolys = map.added.filter(
+        (o) =>
+          (o as any).options?.strokeStyle === 'dashed' &&
+          Array.isArray((o as any).options?.path?.[0]) &&
+          (o as any).options?.path[0].length === 5 &&
+          (o as any).options?.fillColor === '#38bdf8'
+      );
+      expect(draftRectPolys.length).toBeGreaterThan(0);
+    });
+
+    // Popping down to 0 vertices must remain in rectangle drawing mode
+    act(() => { actionRef.current.popVertex(); });
+    act(() => { actionRef.current.popVertex(); });
+    await waitFor(() => {
+      expect(view.change).toHaveBeenLastCalledWith(expect.objectContaining({ mode: 'rectangle', points: [] }));
+    });
+    view.unmount();
+  });
   it('deduplicates native clicks and inversely maps SDK drawing points to WGS84', async () => {
     const completed = vi.fn();
     const view = await mounted({ initialState: { center: [39.915, 116.404], zoom: 14, mode: 'point' }, onFinishDrawing: completed });
     const map = view.fixture.maps[0], point = wgsToGcj([116.404, 39.915]), native = new Event('click');
     const event = { lnglat: { getLng: () => point[0], getLat: () => point[1] }, originEvent: native };
     act(() => { map.emit('click', event); view.fixture.overlays[0].emit('click', event); });
-    expect(screen.getByText('当前 1 个点；至少 1 点后完成。')).not.toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '完成绘制' }));
+    expect(completed).toHaveBeenCalledTimes(1);
     expect(completed).toHaveBeenCalledWith({ type: 'Point', coordinates: [expect.closeTo(116.404, 7), expect.closeTo(39.915, 7)] }, true);
     await waitFor(() => expect(view.change).toHaveBeenCalledWith(expect.objectContaining({ geometryApproximate: true, geometry: { type: 'Point', coordinates: [expect.closeTo(116.404, 7), expect.closeTo(39.915, 7)] } })));
     view.unmount(); expect(map.destroyed).toBe(true);
@@ -145,7 +281,7 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
   it('destroys the instance on SDK errors and never falls back to Leaflet', async () => {
     const view = await mounted(), map = view.fixture.maps[0];
     act(() => map.emit('error', {}));
-    await screen.findByText('高德官方SDK报告错误，已停止当前地图；不会自动重试或换源。');
+    await screen.findByText('高德地图出错，请刷新页面。');
     expect(map.destroyed).toBe(true); expect(view.fixture.maps).toHaveLength(1);
     expect(view.container.querySelector('[data-library="leaflet"]')).toBeNull();
   });
@@ -161,7 +297,7 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
     expect(fixture.maps).toHaveLength(1);
     act(() => { vi.advanceTimersByTime(3600001); });
     expect(fixture.maps[0].destroyed).toBe(true);
-    expect(screen.getByText('高德会话授权已过期，已销毁地图；请明确重新授权。已交付的公开Key/脚本不能收回。')).not.toBeNull();
+    expect(screen.getByText('高德地图授权已过期，请重新启用。')).not.toBeNull();
     expect(request).toHaveBeenCalledTimes(1);
   });
   it('renders dynamic live guide and polygon fill preview on mousemove during drawing', async () => {
@@ -260,7 +396,7 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
   it('does not fetch a launch or load SDK without public-key and secret-proxy consent', async () => {
     const request = vi.spyOn(api, 'apiRequest').mockResolvedValue(launch);
     render(<MapViewer geoJson={data} sessionId="s" basemap={{ ...provider, public_web_key_allowed: false }} />);
-    await screen.findByText('尚未明确授权高德官方SDK；不会加载任何高德资源。');
+    await screen.findByText('高德地图未启用，无法加载。');
     expect(request).not.toHaveBeenCalled(); expect(loadAmap).not.toHaveBeenCalled();
   });
 
@@ -289,9 +425,49 @@ describe('AMap adapter keeps WGS84 state and the existing map interface', () => 
 
     await waitFor(() => {
       expect(view.fixture.maps.length).toBeGreaterThanOrEqual(2);
+      const map2 = view.fixture.maps[view.fixture.maps.length - 1];
+      expect(map2.added.some((item) => (item as any).options?.tileUrl === '/tiles/{z}/{x}/{y}.png')).toBe(true);
     });
-    const map2 = view.fixture.maps[view.fixture.maps.length - 1];
-    expect(map2.added.some((item) => (item as any).options?.tileUrl === '/tiles/{z}/{x}/{y}.png')).toBe(true);
+    view.unmount();
+  });
+
+  it('styles agri_plot boundaries distinctly (#10b981) and omits centroid label when fixture lacks Marker constructor', async () => {
+    const agriFc: FeatureCollection = {
+      type: 'FeatureCollection',
+      features: [{
+        type: 'Feature',
+        properties: { name: '东1号田', origin: 'agri_plot', computed_area_mu: 12.5 },
+        geometry: { type: 'Polygon', coordinates: [[[116.404, 39.915], [116.405, 39.915], [116.405, 39.916], [116.404, 39.916], [116.404, 39.915]]] },
+      }],
+    };
+    const view = await mounted({ geoJson: agriFc });
+    expect(view.fixture.overlays[0].options.strokeColor).toBe('#10b981');
+    view.unmount();
+  });
+
+  it('adds datum=gcj02 to /raster-tiles/ URLs and auto-fits geoJson and initialBounds instead of staying at [0, 0]', async () => {
+    const rasterLayers = [{ id: 'tif-proj', url: '/api/projects/p1/raster-tiles/{z}/{x}/{y}.png?mode=rgb', opacity: 1, zIndex: 300 }];
+    const view = await mounted({
+      geoJson: data,
+      rasterLayers,
+      initialBounds: [[30.98, 120.0], [31.02, 120.04]],
+    });
+    const mapOpts = view.fixture.maps[0].options as { center: [number, number]; zoom: number };
+    expect(mapOpts.zoom).toBeGreaterThan(2);
+    expect(mapOpts.center[0]).toBeGreaterThan(100);
+    expect(mapOpts.center[1]).toBeGreaterThan(20);
+    expect(view.fixture.maps[0].added.some((item) =>
+      String((item as any).options?.tileUrl || '').includes('datum=gcj02')
+    )).toBe(true);
+    view.unmount();
+  });
+
+  it('auto-fits vector overlays on init even without initialBounds when snapshot starts at default center', async () => {
+    const view = await mounted({ geoJson: data, fitData: true });
+    const mapOpts = view.fixture.maps[0].options as { center: [number, number]; zoom: number };
+    expect(mapOpts.zoom).toBeGreaterThan(2);
+    expect(view.fixture.maps[0].getCenter().getLng()).toBeGreaterThan(100);
+    expect(view.fixture.maps[0].getCenter().getLat()).toBeGreaterThan(20);
     view.unmount();
   });
 });

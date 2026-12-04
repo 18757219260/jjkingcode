@@ -79,10 +79,9 @@ export function ChartViewer({ spec, artifactId, initialState, onStateChange, tab
         link.href = chart.getDataURL({ type: 'png', pixelRatio: 2, backgroundColor: palette.surface }); link.click();
       }}>导出 PNG</Button>
     </div>
-    <div className="flex flex-wrap gap-x-4 gap-y-2">{spec.series.map((item, index) => <label key={item.name} className="flex items-center gap-1.5 text-xs"><Checkbox checked={settings.selected[item.name] !== false} onCheckedChange={(checked) => setSettings((value) => ({ ...value, selected: { ...value.selected, [item.name]: checked === true } }))} /><span className="h-0.5 w-4" style={{ background: palette.colors[index] }} />{item.name}</label>)}</div>
+    <div className="flex flex-wrap gap-x-4 gap-y-2">{spec.series.map((item, index) => <label key={item.name} className="flex items-center gap-1.5 text-xs"><Checkbox checked={settings.selected[item.name] !== false} onCheckedChange={(checked) => setSettings((value) => ({ ...value, selected: { ...value.selected, [item.name]: checked === true } }))} /><span className="h-0.5 w-4" style={{ background: palette.colors[index % palette.colors.length] }} />{item.name}</label>)}</div>
     <p className="text-xs" style={{ color: palette.muted }}>X：{spec.x_label ?? 'X'} · Y：{spec.y_label ?? '数值'}（单一纵轴）</p>
     <div ref={plot} role="img" aria-label={`${spec.title ?? '结果图表'}；数据可通过数值表访问`} className="h-[350px] min-h-[300px] w-full" hidden={settings.table} />
     {settings.table && <TableViewer initialPage={tablePage} onPageChange={onTablePageChange} columns={[spec.x_label ?? 'X', ...visible.map((item) => item.name)]} rows={spec.x.map((value, index) => [value, ...visible.map((item) => item.values[index])])} />}
-    <p className="text-[11px]" style={{ color: palette.muted }}>缩放只改变图形视窗，数值表保留全部已选系列数据；不同单位须拆成多张图。</p>
   </section>;
 }

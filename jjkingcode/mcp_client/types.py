@@ -4,7 +4,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
+
+if TYPE_CHECKING:
+    from jjkingcode.project_trust import Approval
 
 
 # ── Server config ─────────────────────────────────────────────────────────────
@@ -40,6 +43,11 @@ class MCPServerConfig:
     # optional
     timeout: int = 30                             # seconds per request
     disabled: bool = False
+    approval: Approval | None = field(default=None, repr=False, compare=False)
+
+    def require_project_approval(self) -> None:
+        if self.approval is not None and not self.approval.current():
+            raise PermissionError('Project MCP configuration changed or is not approved. Review it locally.')
 
     @classmethod
     def from_dict(cls, name: str, d: dict) -> "MCPServerConfig":

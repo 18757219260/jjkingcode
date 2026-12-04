@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field, JsonValue, TypeAdapter, field_validator, model_validator
 
 from .artifact_preview import validate_geojson
+from .gis_constants import MAX_MAP_ZOOM
 from .map_types import BasemapId
 from .protocol import FileReference, Identifier, MapContextRef, PublicModel, RequestKey
 
@@ -22,7 +23,7 @@ def canonical_map_json(value) -> bytes:
 
 class MapViewport(PublicModel):
     center: list[Finite] = Field(min_length=2, max_length=2)
-    zoom: Finite = Field(ge=0, le=22)
+    zoom: Finite = Field(ge=0, le=MAX_MAP_ZOOM)
     bounds: list[Finite] | None = Field(default=None, min_length=4, max_length=4)
 
     @model_validator(mode="after")

@@ -1,8 +1,8 @@
 """Load MCP server configs from .mcp.json files (project + user level).
 
-Config search order (project-level overrides user-level by server name):
+Config search order (approved project entries override by server name):
   1. ~/.jjkingcode/mcp.json          — user-level, lowest priority
-  2. <cwd>/.mcp.json                  — project-level, highest priority
+  2. <project-root>/.mcp.json        — local approval required
 
 File format (matches Claude Code's .mcp.json format):
     {
@@ -26,6 +26,8 @@ import json
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from jjkingcode import project_trust
+
 from .types import MCPServerConfig
 
 
@@ -46,46 +48,57 @@ def _load_file(path: Path) -> Dict[str, dict]:
         return {}
 
 
-def find_project_config(start: Optional[Path] = None, max_depth: int = 10) -> Optional[Path]:
-    """Walk up from start (defaults to Path.cwd()) up to max_depth levels to find .mcp.json."""
-    p = (start or Path.cwd()).resolve()
-    for _ in range(max_depth):
-        candidate = p / PROJECT_MCP_NAME
-        if candidate.exists():
-            return candidate
-        parent = p.parent
-        if parent == p:
-            break
-        p = parent
-    return None
+def find_project_config(start: Optional[Path] = None, max_depth: int | None = None) -> Optional[Path]:
+    """Look only at the selected project root, not a parent of a Git checkout."""
+    try:
+        selected = (start or Path.cwd()).expanduser().resolve(strict=True)
+        root = project_trust.workspace_root(selected)
+        if max_depth is not None and len(selected.relative_to(root).parts) >= max_depth:
+            return None
+        candidate = project_trust.confined_path(root, Path(PROJECT_MCP_NAME))
+        return candidate if candidate.is_file() else None
+    except (OSError, ValueError):
+        return None
 
 
-def load_mcp_configs() -> Dict[str, MCPServerConfig]:
-    """Return all MCP server configs: plugin-level < user-level < project-level."""
+def load_mcp_configs(project_root: Path | str | None = None) -> Dict[str, MCPServerConfig]:
+    """Merge only approved project entries; pending entries cannot shadow user config."""
     servers: Dict[str, dict] = {}
+    approvals: dict[str, project_trust.Approval] = {}
 
-    # Plugin-contributed MCP configs (base priority)
     try:
         from jjkingcode.plugin.loader import load_plugin_mcp_configs
-        plugin_servers = load_plugin_mcp_configs()
-        if plugin_servers:
-            servers.update(plugin_servers)
+        servers.update(load_plugin_mcp_configs(approvals=approvals, project_root=project_root))
     except Exception:
         pass
 
-    # User-level config
-    servers.update(_load_file(USER_MCP_CONFIG))
+    user_servers = _load_file(USER_MCP_CONFIG)
+    if isinstance(user_servers, dict):
+        servers.update(user_servers)
+        for name in user_servers:
+            approvals.pop(name, None)
 
-    # Project-level config (highest priority)
-    project_cfg = find_project_config()
+    start_path = Path(project_root) if project_root is not None else None
+    project_cfg = find_project_config(start=start_path)
     if project_cfg:
-        project_servers = _load_file(project_cfg)
-        servers.update(project_servers)   # project wins
+        root = project_cfg.parent
+        for name, raw in project_trust.project_mcp_records(root).items():
+            if not project_trust.valid_mcp_record(raw) or raw.get('disabled'):
+                continue
+            approval = project_trust.mcp_approval(root, name, raw)
+            if approval.approved():
+                servers[name] = raw
+                approvals[name] = approval
 
-    return {
-        name: MCPServerConfig.from_dict(name, raw)
-        for name, raw in servers.items()
-    }
+    result = {}
+    for name, raw in servers.items():
+        try:
+            config = MCPServerConfig.from_dict(name, raw)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        config.approval = approvals.get(name)
+        result[name] = config
+    return result
 
 
 def save_user_mcp_config(servers: Dict[str, dict]) -> None:

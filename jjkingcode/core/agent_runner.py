@@ -294,21 +294,7 @@ class AgentRunner:
             print(text)
 
     def _on_quota_exceeded(self, qe) -> None:
-        """RFC 0002 §F-9 hook — called from ``_run_loop`` when the
-        pre-iteration ``quota.check_quota`` call raised QuotaExceeded.
-
-        Base impl is a **no-op** so today's REPL path keeps its current
-        behaviour: the iteration proceeds, ``agent.run`` catches
-        QuotaExceeded internally, yields a ``[Quota exceeded …]`` text
-        chunk, and breaks; the runner sleeps ``interval`` seconds and
-        tries again. Operators see the warning in the iteration log.
-
-        Subclasses override this to *block* until the cap is lifted —
-        ``_PipeAgentRunner`` ships ``paused_budget`` over IPC so the
-        supervisor can flip ``agent_runs.status`` and the originator can
-        decide what to do (typically ``agent.resume(name=…)`` with a new
-        ceiling).
-        """
+        """Legacy hook retained for subclass compatibility when request limits are exceeded."""
         return
 
     def _handle_permission_request(self, event) -> str:
@@ -411,26 +397,7 @@ class AgentRunner:
             self.status = f"running (iter {iteration})"
             t_start = time.monotonic()
 
-            # RFC 0002 §F-9 — pre-flight quota check. If a budget is
-            # exhausted, hand the situation off to ``_on_quota_exceeded``
-            # and re-check after it returns (the F-4 subprocess override
-            # blocks there until ``agent.resume`` lifts the cap; the
-            # base impl is a no-op so today's REPL behaviour — agent.run
-            # catches it internally and yields a quota text chunk —
-            # remains unchanged).
-            try:
-                from jjkingcode.core import quota as _quota_mod
-                _quota_mod.check_quota(
-                    self._config.get("_session_id", "default"), self._config)
-            except _quota_mod.QuotaExceeded as _qe:
-                self._on_quota_exceeded(_qe)
-                if self._stop_event.is_set():
-                    break
-                # Re-check after _on_quota_exceeded returned; if a new
-                # budget didn't actually lift the cap, the override
-                # should already have called _stop_event.set(). Falling
-                # through here means the operator bumped the ceiling
-                # and we can attempt the iteration.
+
 
             prompt = (
                 f"Begin the program. Args: {self.args}" if iteration == 1 and self.args
@@ -462,12 +429,13 @@ class AgentRunner:
                             break
 
                     elif isinstance(event, ToolStart):
+                        tool_name = getattr(event, "tool_name", None) or getattr(event, "name", "")
+                        tool_inputs = getattr(event, "arguments", None) or getattr(event, "inputs", None) or {}
                         cmd_preview = str(
-                            (event.inputs or {}).get("command",
-                             (event.inputs or {}).get("file_path", ""))
+                            tool_inputs.get("command", tool_inputs.get("file_path", ""))
                         ).strip()[:60]
                         _log.debug("agent_tool_start", name=self.name,
-                                   tool=event.name, cmd=cmd_preview)
+                                   tool=tool_name, cmd=cmd_preview)
 
                     elif isinstance(event, TurnDone):
                         tokens_in += getattr(event, "input_tokens", 0) or 0
@@ -941,11 +909,13 @@ class _PipeAgentRunner(AgentRunner):
         # the wait setup.
         self._pending_perms[rid] = ev
         try:
+            tool_name = getattr(event, "tool_name", None) or getattr(event, "name", "") or ""
+            tool_inputs = getattr(event, "arguments", None) or getattr(event, "inputs", None) or {}
             self._chan.send({
                 "op":         "permission_request",
                 "request_id": rid,
-                "tool":       getattr(event, "name", "") or "",
-                "input":      getattr(event, "inputs", {}) or {},
+                "tool":       tool_name,
+                "input":      tool_inputs,
                 "rationale":  getattr(event, "description", "") or "",
             })
         except (BrokenPipeError, OSError):

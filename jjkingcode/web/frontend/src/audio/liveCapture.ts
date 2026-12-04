@@ -11,7 +11,7 @@ export async function openSpeechCapture(onFrame: (frame: ArrayBuffer) => void,
                                         signal?: AbortSignal): Promise<SpeechCapture> {
   if (!navigator.mediaDevices?.getUserMedia || typeof AudioContext === 'undefined' ||
       typeof AudioWorkletNode === 'undefined' || !window.isSecureContext) {
-    throw new Error('浏览器不支持安全实时语音，请使用原有录音附件或上传音频。');
+    throw new Error('当前浏览器不支持实时语音，请上传音频文件。');
   }
   const release = claimMicrophone();
   let stream: MediaStream | undefined;
@@ -45,7 +45,7 @@ export async function openSpeechCapture(onFrame: (frame: ArrayBuffer) => void,
     if (closed) { stream.getTracks().forEach((track) => track.stop()); throw new DOMException('Capture cancelled', 'AbortError'); }
     await context.audioWorklet.addModule(new URL('./pcm.worklet.js?no-inline', import.meta.url).href);
     if (closed) throw new DOMException('Capture cancelled', 'AbortError');
-    if (context.sampleRate < 16000) throw new Error('浏览器采样率过低，请改用音频附件。');
+    if (context.sampleRate < 16000) throw new Error('设备采样率过低，请改用音频文件。');
     source = context.createMediaStreamSource(stream);
     node = new AudioWorkletNode(context, 'jjkingcode-pcm-input', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     muted = context.createGain(); muted.gain.value = 0;
@@ -55,8 +55,8 @@ export async function openSpeechCapture(onFrame: (frame: ArrayBuffer) => void,
       if (event.data instanceof ArrayBuffer) onFrame(event.data);
       else if (event.data === 'flushed') { clearTimeout(timer); flush?.(); flush = undefined; }
     };
-    node.onprocessorerror = () => { onError('实时音频处理失败，已填文字保留。'); close(); };
-    stream.getTracks().forEach((track) => { track.onended = () => { onError('麦克风已断开，已填文字保留。'); close(); }; });
+    node.onprocessorerror = () => { onError('录音处理失败，已输入文字已保留。'); close(); };
+    stream.getTracks().forEach((track) => { track.onended = () => { onError('麦克风已断开，已输入文字已保留。'); close(); }; });
     return {
       start() {
         if (closed || started) return;
@@ -67,7 +67,7 @@ export async function openSpeechCapture(onFrame: (frame: ArrayBuffer) => void,
         if (closed || !started) { close(); return Promise.resolve(); }
         return new Promise<void>((resolve, reject) => {
           flush = () => { resolve(); };
-          timer = setTimeout(() => { flush = undefined; close(); reject(new Error('停止拾音超时，已填文字保留；请核对后重新发送。')); }, 1000);
+          timer = setTimeout(() => { flush = undefined; close(); reject(new Error('停止语音超时，已输入文字已保留，请检查后发送。')); }, 1000);
           node!.port.postMessage('stop');
         }).finally(close);
       },

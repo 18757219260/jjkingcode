@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, FolderOpen, RefreshCw } from 'lucide-react';
-import type { BrowserDocument, BrowserEntry, BrowserListing, FileImportReply } from '@/generated/protocol';
+import { ArrowLeft, Download, FolderOpen, Loader2, MapPin, Maximize2, PanelLeftClose, PanelLeftOpen, RefreshCw } from 'lucide-react';
+import type { GeoJsonObject } from 'geojson';
+import type { BrowserDocument, BrowserEntry, BrowserListing, FileImportReply, PreviewResponse } from '@/generated/protocol';
 import { fileBrowserUrl, fileRequest } from '@/lib/fileBrowser';
+import { parsePreview, previewUrl } from '@/lib/previews';
+import { isRasterFilename, isSpatialFilename, isVectorFilename, openAssetSpatialInMap } from '@/lib/openInMap';
 import { apiRequest } from '@/lib/api';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
-import { useReferenceStore } from '@/store/useReferenceStore';
+import { useReferenceStore, referenceKey } from '@/store/useReferenceStore';
 import { draftDirty, fileKey, useFileStore } from '@/store/useFileStore';
 import { useMediaStore } from '@/store/useMediaStore';
 import type { AttachmentInfo } from '@/store/useMediaStore';
@@ -17,16 +20,65 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { EmptyState, ErrorNotice, Loading } from '@/components/Feedback';
 import { FileIcon } from '@/components/chat/FileIcon';
+import { RasterAssetViewer } from '@/components/viewers/RasterAssetViewer';
+import { VectorAssetViewer } from '@/components/viewers/VectorAssetViewer';
+import { ArtifactPreview } from './ArtifactPreview';
 
-const sizes = (bytes: number | null) => bytes === null ? '—' : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
-const sourceNames: Record<BrowserEntry['source'], string> = { folder: '目录', input: '版本输入', run: '任务工作文件', artifact: '已发布结果', history: '公开历史导出', upload: '私有上传', attachment: '已有附件（按原流程校对／引用）' };
+const sizes = (bytes: number | null) => bytes === null ? '—' : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+const sourceNames: Record<BrowserEntry['source'], string> = { folder: '目录', input: '输入', run: '输出文件', artifact: '输出文件', history: '历史导出', upload: '上传资料', attachment: '媒体附件' };
+const rootFolderDisplay: Record<string, { label: string; hint: string; order: number }> = {
+  artifacts: { label: '输出文件', hint: '最终产出文件', order: 0 },
+  skill_inputs: { label: '输入文件', hint: '输入文件与附件', order: 1 },
+  run_files: { label: '中间文件', hint: '任务运行期间生成或修改的文件', order: 2 },
+  skill_outputs: { label: '中间文件', hint: '任务运行期间生成或修改的文件', order: 2 },
+};
 
-export function SessionFileBrowserBody({ sid, initialSpace, onPick }: {
-  sid: string; initialSpace: 'session' | 'uploads'; onPick?: (entry: BrowserEntry) => void;
+function formatSessionPathDisplay(space: 'session' | 'uploads', path: string): string {
+  if (space !== 'session') return '历史上传';
+  if (!path) return '对话文件';
+  const [head, ...rest] = path.split('/');
+  const headLabel =
+    head === 'artifacts' ? '输出文件'
+      : head === 'skill_inputs' ? '输入文件'
+        : head === 'run_files' || head === 'skill_outputs' ? '中间文件'
+          : head;
+  return rest.length ? `${headLabel} / ${rest.join(' / ')}` : headLabel;
+}
+
+export function formatSessionRootEntries(entries: BrowserEntry[]): BrowserEntry[] {
+  return entries
+    .filter((entry) => entry.source !== 'history' && entry.path !== 'messages.jsonl')
+    .slice()
+    .sort((a, b) => (rootFolderDisplay[a.path]?.order ?? 99) - (rootFolderDisplay[b.path]?.order ?? 99));
+}
+
+function isImageEntry(entry: BrowserEntry): boolean {
+  return (entry.content_type.startsWith('image/') && !entry.content_type.includes('svg'))
+    || /\.(png|jpe?g|webp|gif|bmp)$/i.test(entry.name);
+}
+
+function isRasterEntry(entry: BrowserEntry): boolean {
+  return isRasterFilename(entry.name);
+}
+
+function isVectorEntry(entry: BrowserEntry): boolean {
+  return isVectorFilename(entry.name);
+}
+
+export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hideTabs = false, embedded = false, onPick }: {
+  sid: string; initialSpace: 'session' | 'uploads'; initialPath?: string; hideTabs?: boolean; embedded?: boolean; onPick?: (entry: BrowserEntry) => void;
 }) {
   const [space, setSpace] = useState(initialSpace);
-  const [path, setPath] = useState('');
-  const [location, setLocation] = useState('');
+  const rootPath = initialPath;
+  const initialResolvedPath = (() => {
+    if (!embedded) return rootPath;
+    const saved = useWorkbenchStore.getState().sessionBrowserPaths[`${sid}:${initialSpace}:${rootPath}`];
+    if (!saved) return rootPath;
+    if (!rootPath || saved === rootPath || saved.startsWith(`${rootPath}/`)) return saved;
+    return rootPath;
+  })();
+  const [path, setPath] = useState(initialResolvedPath);
+  const [location, setLocation] = useState(initialResolvedPath);
   const [listing, setListing] = useState<BrowserListing | null>(null);
   const [selected, setSelected] = useState<BrowserEntry | null>(null);
   const [document, setDocument] = useState<BrowserDocument | null>(null);
@@ -34,8 +86,15 @@ export function SessionFileBrowserBody({ sid, initialSpace, onPick }: {
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [reading, setReading] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [inlinePreview, setInlinePreview] = useState<PreviewResponse | null>(null);
+  const [inlinePreviewLoading, setInlinePreviewLoading] = useState(false);
+  const [openingMap, setOpeningMap] = useState(false);
+  const [openingEntryPath, setOpeningEntryPath] = useState<string | null>(null);
   const [version, setVersion] = useState(0);
   const [copyPath, setCopyPath] = useState('');
+  const [listCollapsed, setListCollapsed] = useState(false);
+  const [previewFullscreen, setPreviewFullscreen] = useState(false);
   const rid = useWorkbenchStore((state) => state.selectedRunId);
   const run = useOwnedQuery<RunDetail>(rid ? `/api/runs/${encodeURIComponent(rid)}` : null, { pollMs: 2000 });
   const actions = useRef(new Set<AbortController>());
@@ -51,29 +110,81 @@ export function SessionFileBrowserBody({ sid, initialSpace, onPick }: {
     setLoading(true); setError(null); setListing(null);
     void fileRequest<BrowserListing>(fileBrowserUrl(sid, space, path), { signal: controller.signal }).then((result) => {
       if (controller.signal.aborted || listingRevision.current !== ticket) return;
-      if (!('entries' in result) || result.session_id !== sid || result.space !== space || result.path !== path) throw new Error('文件列表上下文不一致。');
+      if (!('entries' in result) || result.session_id !== sid || result.space !== space || result.path !== path) throw new Error('文件列表与当前对话不匹配。');
       setListing(result);
-    }).catch((cause) => { if (!controller.signal.aborted && listingRevision.current === ticket) setError(cause instanceof Error ? cause.message : '无法读取目录。'); })
+    }).catch((cause) => { if (!controller.signal.aborted && listingRevision.current === ticket) setError(cause instanceof Error ? cause.message : '无法打开目录。'); })
       .finally(() => { if (!controller.signal.aborted && listingRevision.current === ticket) setLoading(false); });
     return () => controller.abort();
   }, [sid, space, path, version, identity]);
   useEffect(() => {
+    setImageError(null);
+    setInlinePreview(null);
+    setInlinePreviewLoading(false);
     if (!selected) { setDocument(null); return; }
     const controller = new AbortController(), ticket = ++readingRevision.current;
     setReading(true); setDocument(null); setError(null);
     void fileRequest<BrowserDocument>(fileBrowserUrl(sid, space, selected.path, 'file'), { signal: controller.signal }).then((result) => {
       if (!controller.signal.aborted && readingRevision.current === ticket) {
-        if (!('text' in result) || result.name !== selected.name || (selected.reference && result.sha256 !== selected.reference.sha256)) throw new Error('文件预览的身份或版本不一致。');
+        if (!('text' in result) || result.name !== selected.name || (selected.reference && result.sha256 !== selected.reference.sha256)) throw new Error('文件预览已过期，请刷新后重试。');
         setDocument(result);
       }
     }).catch((cause) => { if (!controller.signal.aborted && readingRevision.current === ticket) setError(cause instanceof Error ? cause.message : '无法预览此文件。'); })
       .finally(() => { if (!controller.signal.aborted && readingRevision.current === ticket) setReading(false); });
+
+    const wantsVectorInline = !onPick && !!selected.reference && isVectorEntry(selected);
+    if (wantsVectorInline && selected.reference) {
+      setInlinePreviewLoading(true);
+      const url = previewUrl({
+        source: selected.reference.kind === 'artifact' ? 'artifact' : 'data',
+        id: selected.reference.id,
+        sha256: selected.reference.sha256,
+      }, 'preview');
+      void apiRequest<unknown>(url, { signal: controller.signal })
+        .then((rawRes) => parsePreview(rawRes))
+        .then((res) => {
+          if (!controller.signal.aborted && readingRevision.current === ticket) {
+            setInlinePreview(res);
+          }
+        })
+        .catch((cause) => {
+          if (!controller.signal.aborted && readingRevision.current === ticket) {
+            setInlinePreview({
+              asset: {
+                source: selected.reference!.kind === 'artifact' ? 'artifact' : 'data',
+                id: selected.reference!.id,
+                run_id: null,
+                session_id: sid,
+                filename: selected.name,
+                content_type: selected.content_type || 'application/octet-stream',
+                kind: 'download',
+                size_bytes: selected.size_bytes ?? 0,
+                sha256: selected.reference!.sha256,
+                metadata: {},
+              },
+              artifact: null,
+              truncated: false,
+              reason: cause instanceof Error ? cause.message : '无法解析矢量文件。',
+              kind: 'download',
+            });
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted && readingRevision.current === ticket) {
+            setInlinePreviewLoading(false);
+          }
+        });
+    }
     return () => controller.abort();
-  }, [sid, space, selected, identity]);
+  }, [sid, space, selected, identity, onPick]);
   const navigate = (next: string) => {
     listingRevision.current++; readingRevision.current++;
     const target = next.trim();
-    setPath(target === '.' ? '' : target); setLocation(target === '.' ? '' : target); setSelected(null); setDocument(null); setReading(false); setError(null);
+    const bounded = target === '.' ? rootPath : (rootPath && !target.startsWith(rootPath) ? rootPath : target);
+    setPath(bounded); setLocation(bounded); setSelected(null); setDocument(null); setReading(false); setError(null);
+    if (embedded) {
+      useWorkbenchStore.getState().setSessionBrowserPath(`${sid}:${space}:${rootPath}`, bounded);
+    }
+    setPreviewFullscreen(false);
     setVersion((value) => value + 1);
   };
   const choose = (entry: BrowserEntry) => {
@@ -91,96 +202,330 @@ export function SessionFileBrowserBody({ sid, initialSpace, onPick }: {
       if (alive.current && !controller.signal.aborted && identity === current.identityVersion && navigation === current.navigationVersion) setError(cause instanceof Error ? cause.message : '文件操作未确认。');
     } finally { actions.current.delete(controller); if (alive.current && !controller.signal.aborted) setBusy(false); }
   };
-  const close = () => useWorkbenchStore.getState().setFilesBrowserOpen(false);
+  const close = () => {
+    setPreviewFullscreen(false);
+    if (!embedded) useWorkbenchStore.getState().setFilesBrowserOpen(false);
+  };
+
+  const handleOpenEntryInMap = async (entry: BrowserEntry, existingGeoJson?: unknown) => {
+    if (!entry.reference) return;
+    const ref = entry.reference;
+    const srcKind = ref.kind === 'artifact' ? 'artifact' : 'data';
+    const isSelectedRow = selected?.path === entry.path;
+    if (isSelectedRow) setOpeningMap(true);
+    setOpeningEntryPath(entry.path);
+    setError(null);
+    try {
+      await openAssetSpatialInMap({
+        sid,
+        source: srcKind,
+        assetId: ref.id,
+        sha256: ref.sha256,
+        filename: entry.name,
+        kindHint: isRasterEntry(entry) ? 'raster' : isVectorEntry(entry) ? 'geojson' : undefined,
+        existingGeoJson,
+      });
+      close();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '在地图中打开文件失败。');
+    } finally {
+      if (isSelectedRow) setOpeningMap(false);
+      setOpeningEntryPath(null);
+    }
+  };
+
+  const handleOpenSpatialInMap = async () => {
+    if (!selected) return;
+    await handleOpenEntryInMap(selected, inlinePreview?.kind === 'geojson' ? inlinePreview.data : undefined);
+  };
   const canCopy = !!selected?.reference && !!run.data?.editable && run.data.session_id === sid;
-  return <div className="flex min-h-0 flex-1 flex-col gap-3">
-    <Tabs value={space} onValueChange={(value) => { setSpace(value as typeof space); navigate(''); }}><TabsList className="grid w-full grid-cols-2">
-      <TabsTrigger value="session">会话目录</TabsTrigger><TabsTrigger value="uploads">本人上传池</TabsTrigger>
-    </TabsList></Tabs>
-    <div className="flex flex-wrap items-center gap-2">
-      <Button size="sm" variant="outline" disabled={!path || space !== 'session'} onClick={() => navigate(path.split('/').slice(0, -1).join('/'))}><ArrowLeft />上一级</Button>
-      <Button size="sm" variant="ghost" onClick={() => navigate('')}><FolderOpen />根目录</Button>
-      <Button size="icon-sm" variant="ghost" aria-label="刷新会话文件" onClick={() => {
+  const sessionRefs = useReferenceStore((state) => state.sessions[sid]);
+  const selectedRefKey = selected?.reference ? referenceKey(selected.reference) : null;
+  const isReferenced = !!(selectedRefKey && sessionRefs?.[selectedRefKey]);
+  const isSessionRoot = space === 'session' && path === '';
+  const visibleEntries = listing ? (isSessionRoot ? formatSessionRootEntries(listing.entries) : listing.entries) : [];
+  const pathDisplay = formatSessionPathDisplay(space, path);
+  const emptyText = space === 'session' && (path === 'run_files' || path === 'skill_outputs')
+    ? '暂无任务中间文件（仅记录任务运行期间生成或修改的文件）。'
+    : '暂无文件。';
+  const renderActionButtons = () => {
+    if (!selected) return null;
+    return <>
+      {!onPick && selected.reference && (isRasterEntry(selected) || (isVectorEntry(selected) && inlinePreview?.kind === 'geojson')) && (
+        <Button size="sm" className="h-7 gap-1 px-2 text-xs" disabled={busy || openingMap} onClick={() => void handleOpenSpatialInMap()}>
+          <MapPin className="size-3.5" />
+          {openingMap ? '打开中…' : '在地图中打开'}
+        </Button>
+      )}
+      <Button size="sm" variant="ghost" className="h-7 gap-1 px-2 text-xs" asChild>
+        <a href={fileBrowserUrl(sid, space, selected.path, 'download')} download>
+          <Download className="size-3.5" />
+          下载原文件
+        </a>
+      </Button>
+      {selected.reference && onPick && (
+        <Button size="sm" className="h-7 px-2 text-xs" disabled={busy || reading || !document} onClick={() => onPick(selected)}>
+          加入地图导入清单
+        </Button>
+      )}
+      {selected.reference && !onPick && (isReferenced ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          className="h-7 px-2 text-xs"
+          disabled={busy}
+          onClick={() => {
+            if (selectedRefKey) useReferenceStore.getState().remove(sid, selectedRefKey);
+          }}
+        >
+          已引用（点击取消）
+        </Button>
+      ) : (
+        <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={busy || reading || !document} onClick={() => {
+          if (useReferenceStore.getState().add(sid, selected.reference!, selected.name, selected.size_bytes ?? 0)) {
+            close(); useWorkbenchStore.getState().setMobileView('chat');
+            requestAnimationFrame(() => documentGlobalFocus());
+          } else setError(useReferenceStore.getState().error);
+        }}>引用到对话</Button>
+      ))}
+      {selected.attachment_id && !onPick && (
+        <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={busy || !selected.session_id} onClick={() => { void act(async (signal) => {
+          const navigation = useChatStore.getState().navigationVersion;
+          const result = await apiRequest<{ attachment: AttachmentInfo }>(`/api/attachments/${encodeURIComponent(selected.attachment_id!)}/metadata`, { signal });
+          if (result.attachment.id !== selected.attachment_id || result.attachment.session_id !== selected.session_id) throw new Error('附件所在对话已变化。');
+          if (signal.aborted || identity !== useChatStore.getState().identityVersion || navigation !== useChatStore.getState().navigationVersion) return;
+          useMediaStore.getState().acceptUploaded(selected.session_id!, result.attachment, identity);
+          close();
+          if (useChatStore.getState().activeSessionId !== selected.session_id) useChatStore.getState().connectSession(selected.session_id!);
+          useWorkbenchStore.getState().setMobileView('chat');
+        }); }}>去原对话查看</Button>
+      )}
+      {!embedded && selected.run_id && !onPick && (
+        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => { close(); useWorkbenchStore.getState().openFiles(selected.run_id!); }}>
+          编辑
+        </Button>
+      )}
+    </>;
+  };
+
+  const renderPreviewBody = (isFullscreen: boolean) => {
+    if (!selected) return null;
+    const canEmbedRichPreview = !onPick && !!selected.reference && !isRasterEntry(selected) && !isVectorEntry(selected) && !isImageEntry(selected);
+    const previewTarget = selected.reference ? {
+      key: `${selected.reference.kind === 'artifact' ? 'artifact' : 'data'}:${selected.reference.id}:${selected.reference.sha256}`,
+      source: (selected.reference.kind === 'artifact' ? 'artifact' : 'data') as 'artifact' | 'data',
+      id: selected.reference.id,
+      sha256: selected.reference.sha256,
+      label: selected.name,
+      view: {},
+    } : null;
+
+    return <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto">
+      {!onPick && selected.reference && isRasterEntry(selected) ? (
+        <RasterAssetViewer
+          target={{
+            source: selected.reference.kind === 'artifact' ? 'artifact' : 'data',
+            id: selected.reference.id,
+            sha256: selected.reference.sha256,
+          }}
+          mapClassName={
+            isFullscreen
+              ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
+              : 'h-[360px] min-h-[260px] w-full rounded-lg border bg-muted'
+          }
+        />
+      ) : !onPick && selected.reference && isVectorEntry(selected) ? (
+        inlinePreviewLoading ? (
+          <Loading text="正在加载预览…" />
+        ) : inlinePreview?.kind === 'geojson' ? (
+          <VectorAssetViewer data={inlinePreview.data as unknown as GeoJsonObject} />
+        ) : inlinePreview?.kind === 'download' ? (
+          <p className="text-xs text-muted-foreground">{inlinePreview.reason || '该矢量文件暂无法直接预览，可下载后查看。'}</p>
+        ) : (
+          <Loading text="正在加载预览…" />
+        )
+      ) : (
+        reading ? <Loading text="加载中…" /> : document && <>
+          {document.text === null && isImageEntry(selected)
+            ? (imageError
+              ? <p className="text-xs text-destructive">{imageError}</p>
+              : <div className="overflow-auto rounded-md border bg-muted/20 p-2">
+                  <img
+                    src={fileBrowserUrl(sid, space, selected.path, 'content')}
+                    alt={selected.name}
+                    className={`mx-auto max-w-full rounded object-contain ${isFullscreen ? 'max-h-[80dvh]' : 'max-h-[60dvh]'}`}
+                    onError={() => setImageError('图片预览加载失败，可下载原文件查看。')}
+                  />
+                </div>)
+            : document.text === null
+              ? (canEmbedRichPreview && previewTarget
+                ? <ArtifactPreview
+                    key={previewTarget.key}
+                    target={previewTarget}
+                    epoch={0}
+                    embedded
+                    mapClassName={
+                      isFullscreen
+                        ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
+                        : 'h-[360px] min-h-[260px] w-full rounded-lg border bg-muted'
+                    }
+                  />
+                : <p className="text-xs text-muted-foreground">{document.reason}</p>)
+              : <pre className="max-h-[60dvh] overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 font-mono text-xs">{document.text}</pre>}
+          {document.truncated && <p role="status" className="text-xs text-muted-foreground">{document.reason}</p>}
+        </>
+      )}
+      {selected.attachment_id && !selected.session_id && <p className="text-xs text-muted-foreground">原对话已删除，仍可下载；如需引用请重新上传。</p>}
+    </div>;
+  };
+
+  return <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
+    {!hideTabs && <Tabs value={space} onValueChange={(value) => { setSpace(value as typeof space); navigate(''); }}><TabsList className="grid w-full grid-cols-2 shrink-0">
+      <TabsTrigger value="session">输入与输出</TabsTrigger><TabsTrigger value="uploads">上传记录</TabsTrigger>
+    </TabsList></Tabs>}
+    <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs">
+      <Button
+        size="sm"
+        variant={listCollapsed ? 'secondary' : 'outline'}
+        className="h-7 gap-1 px-2 text-xs"
+        aria-label={listCollapsed ? '展开文件列表' : '收起文件列表'}
+        onClick={() => setListCollapsed((prev) => !prev)}
+      >
+        {listCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
+        {listCollapsed ? '展开目录' : '收起目录'}
+      </Button>
+      {!rootPath && <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => { setListCollapsed(false); navigate(''); }}><FolderOpen className="size-3" />根目录</Button>}
+      <Button size="sm" variant="ghost" className="h-7 gap-1 px-2" disabled={path === rootPath || !path || space !== 'session'} onClick={() => {
+        const parent = path.split('/').slice(0, -1).join('/');
+        setListCollapsed(false);
+        navigate(rootPath && parent.length < rootPath.length ? rootPath : parent);
+      }}><ArrowLeft className="size-3" />上一级</Button>
+      <Button size="icon-sm" variant="ghost" className="h-7 w-7" aria-label="刷新文件" onClick={() => {
         listingRevision.current++; readingRevision.current++; setVersion((value) => value + 1);
         if (selected) { setDocument(null); setSelected({ ...selected }); }
         if (rid) run.refresh();
-      }}><RefreshCw /></Button>
-      <span className="min-w-0 break-all text-xs text-muted-foreground">{space === 'session' ? `会话 ${sid.slice(0, 8)} /${path}` : '本人全部上传资料；不随切换会话自动引用'}</span>
+      }}><RefreshCw className="size-3" /></Button>
+      <span className="min-w-0 truncate font-mono text-muted-foreground" title={pathDisplay}>{pathDisplay}</span>
     </div>
-    {space === 'session' && <form className="flex gap-2" onSubmit={(event) => { event.preventDefault(); navigate(location); }}>
-      <Input aria-label="会话相对目录" value={location} onChange={(event) => setLocation(event.target.value)} placeholder="例如 skill_inputs 或 skill_outputs/任务编号" />
+    {space === 'session' && !hideTabs && <form className="flex shrink-0 gap-2" onSubmit={(event) => { event.preventDefault(); navigate(location); }}>
+      <Input aria-label="目录路径" value={location} onChange={(event) => setLocation(event.target.value)} placeholder="输入目录路径" />
       <Button type="submit" variant="outline">打开目录</Button>
     </form>}
-    <ErrorNotice message={error} />
-    <div className="grid min-h-0 flex-1 gap-3 overflow-auto lg:grid-cols-2">
-      <section className="min-w-0 space-y-2" aria-label="会话文件列表">
-        {loading ? <Loading text="读取文件目录…" /> : listing?.entries.length === 0 ? <EmptyState>该目录尚无文件。</EmptyState> : listing?.entries.map((entry) => <button key={entry.path} type="button"
-          className={`flex w-full min-w-0 items-center gap-2 rounded-lg border p-3 text-left text-xs ${selected?.path === entry.path ? 'bg-accent' : 'hover:bg-muted/50'}`}
-          data-session-file-path={entry.path} onClick={() => choose(entry)}>
-          <FileIcon filename={entry.name} isDirectory={entry.kind === 'directory'} className="size-4 shrink-0" />
-          <span className="min-w-0 flex-1 break-all"><strong>{entry.name}</strong><span className="mt-1 block text-muted-foreground">{sourceNames[entry.source]} · {entry.kind === 'directory' ? '目录' : sizes(entry.size_bytes)}</span></span>
-        </button>)}
-        {listing?.truncated && <p className="text-xs text-muted-foreground">列表超过500项，只展示前500项；请缩小目录或使用原任务／工件索引查找，未删除其他文件。</p>}
-      </section>
-      <section className="min-w-0 space-y-3 rounded-lg border p-3" aria-label="会话文件预览">
-        {!selected ? <EmptyState>选择文件预览、下载或明确引用。工作文件须先发布为不可变结果，才能作为版本输入引用。</EmptyState> : <>
-          <h3 className="break-all text-sm font-semibold">{selected.name}</h3>
-          <p className="text-xs text-muted-foreground">{sourceNames[selected.source]} · {sizes(selected.size_bytes)}；此浏览器只读，不会执行文件。</p>
-          {reading ? <Loading text="核对版本并读取预览…" /> : document && <>
-            {document.text === null ? <p className="text-xs text-muted-foreground">{document.reason}</p> : <pre className="max-h-[30dvh] overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 font-mono text-xs">{document.text}</pre>}
-            {document.truncated && <p role="status" className="text-xs text-muted-foreground">{document.reason}</p>}
-            {document.sha256 && <p className="break-all font-mono text-[10px] text-muted-foreground">完整文件 SHA-256：{document.sha256}</p>}
-          </>}
-          <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="outline" asChild><a href={fileBrowserUrl(sid, space, selected.path, 'download')}>下载原文件</a></Button>
-            {selected.reference && onPick && <Button size="sm" disabled={busy || reading || !document} onClick={() => onPick(selected)}>加入地图导入清单</Button>}
-            {selected.reference && !onPick && <Button size="sm" disabled={busy || reading || !document} onClick={() => {
-              if (useReferenceStore.getState().add(sid, selected.reference!, selected.name, selected.size_bytes ?? 0)) {
-                close(); useWorkbenchStore.getState().setMobileView('chat');
-                requestAnimationFrame(() => documentGlobalFocus());
-              } else setError(useReferenceStore.getState().error);
-            }}>引用到本轮对话</Button>}
-            {selected.attachment_id && !onPick && <Button size="sm" variant="outline" disabled={busy || !selected.session_id} onClick={() => { void act(async (signal) => {
-              const navigation = useChatStore.getState().navigationVersion;
-              const result = await apiRequest<{ attachment: AttachmentInfo }>(`/api/attachments/${encodeURIComponent(selected.attachment_id!)}/metadata`, { signal });
-              if (result.attachment.id !== selected.attachment_id || result.attachment.session_id !== selected.session_id) throw new Error('附件所属会话已变化。');
-              if (signal.aborted || identity !== useChatStore.getState().identityVersion || navigation !== useChatStore.getState().navigationVersion) return;
-              useMediaStore.getState().acceptUploaded(selected.session_id!, result.attachment, identity);
-              close();
-              if (useChatStore.getState().activeSessionId !== selected.session_id) useChatStore.getState().connectSession(selected.session_id!);
-              useWorkbenchStore.getState().setMobileView('chat');
-            }); }}>回所属会话校对／引用</Button>}
-            {selected.reference && !onPick && <Button size="sm" variant="ghost" onClick={() => {
-              const reference = selected.reference!;
-              if (useWorkbenchStore.getState().openPreview(reference.kind === 'artifact' ? 'artifact' : 'data', reference.id, reference.sha256, selected.name)) close();
-              else setError(useWorkbenchStore.getState().previewError);
-            }}>{selected.artifact_id ? '用工件查看器打开' : '在预览标签中打开'}</Button>}
-            {selected.run_id && !onPick && <Button size="sm" variant="ghost" onClick={() => { close(); useWorkbenchStore.getState().openFiles(selected.run_id!); }}>到任务编辑／发布</Button>}
+    {error && <div className="shrink-0"><ErrorNotice message={error} /></div>}
+    <div className={`grid min-h-0 flex-1 gap-2 ${listCollapsed ? 'grid-cols-1' : 'md:grid-cols-[minmax(150px,196px)_minmax(0,1fr)]'}`}>
+      {!listCollapsed && <section className="min-h-0 max-h-60 space-y-1 overflow-y-auto rounded-lg border p-2 md:h-full md:max-h-none" aria-label="文件列表">
+        {loading ? <Loading text="加载中…" /> : visibleEntries.length === 0 ? <EmptyState>{emptyText}</EmptyState> : visibleEntries.map((entry) => {
+          const rootMeta = isSessionRoot ? rootFolderDisplay[entry.path] : undefined;
+          const canQuickOpenMap = !onPick && entry.kind === 'file' && !!entry.reference && isSpatialFilename(entry.name);
+          const isRowOpening = openingEntryPath === entry.path;
+          return <div key={entry.path} className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors ${selected?.path === entry.path ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60 text-foreground/85'}`}>
+            <button type="button"
+              className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1 text-left"
+              data-session-file-path={entry.path}
+              title={rootMeta ? `${rootMeta.label} - ${rootMeta.hint}` : `${entry.name} (${sourceNames[entry.source]})`}
+              onClick={() => choose(entry)}>
+              <FileIcon filename={entry.name} isDirectory={entry.kind === 'directory'} className="size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1 truncate">{rootMeta?.label ?? entry.name}</span>
+              {!rootMeta && <span className="shrink-0 text-[11px] text-muted-foreground">
+                {entry.kind === 'directory' ? '目录' : sizes(entry.size_bytes)}
+              </span>}
+            </button>
+            {canQuickOpenMap && (
+              <Button
+                type="button"
+                size="icon"
+                variant="ghost"
+                className="h-6 w-6 shrink-0 text-muted-foreground hover:text-seal"
+                aria-label={`在地图中打开 ${entry.name}`}
+                title="直接在地图中打开"
+                disabled={busy || isRowOpening}
+                onClick={() => void handleOpenEntryInMap(entry, selected?.path === entry.path && inlinePreview?.kind === 'geojson' ? inlinePreview.data : undefined)}
+              >
+                {isRowOpening ? <Loader2 className="size-3.5 animate-spin" /> : <MapPin className="size-3.5" />}
+              </Button>
+            )}
+          </div>;
+        })}
+        {listing?.truncated && <p className="px-2 py-1 text-[11px] text-muted-foreground">目录条目过多，仅展示前 500 项。</p>}
+      </section>}
+      <section className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-lg border p-2.5" aria-label="文件预览">
+        {!selected ? <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">点击左侧文件可预览、下载或引用到对话。</div> : <>
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-1.5">
+            <div className="min-w-0 flex-1">
+              <h3 className="truncate text-sm font-medium" title={selected.name}>{selected.name}</h3>
+              <p className="text-[11px] text-muted-foreground">{sourceNames[selected.source]} · {sizes(selected.size_bytes)}</p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {renderActionButtons()}
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1 px-2 text-xs"
+                aria-label="全屏查看文件"
+                onClick={() => setPreviewFullscreen(true)}
+              >
+                <Maximize2 className="size-3.5" />
+                全屏查看
+              </Button>
+            </div>
           </div>
-          {selected.reference && selected.name.toLowerCase().endsWith('.viz') && <p className="text-xs text-muted-foreground">.viz查看器使用发布时固定的依赖包；本轮文件引用仍只交付原始声明，不会隐式把全部依赖发送给Agent。需要计算时请明确提供数据文件。</p>}
-          {selected.attachment_id && <p className="text-xs text-muted-foreground">这里仅展示原附件，不以普通资料引用绕过校对要求。{!selected.session_id && '原会话已删除，仍可下载；如需重新引用，请上传到当前会话并按原规则处理。'}</p>}
-          {selected.reference && !onPick && <section className="space-y-2 rounded-lg border p-2 text-xs">
-            <p>可复制为当前已结束任务的工作文件，原上传／工件不变；复制不运行脚本，不覆盖同名文件。</p>
-            {run.data && <p className="text-muted-foreground">目标任务：{run.data.title} · {run.data.id.slice(0, 8)}</p>}
-            <Input aria-label="复制后的任务相对路径" value={copyPath} onChange={(event) => setCopyPath(event.target.value)} />
-            <Button size="sm" variant="outline" disabled={!canCopy || busy || !copyPath.trim()} onClick={() => { void act(async (signal) => {
-              const current = useChatStore.getState(), navigation = current.navigationVersion;
-              const local = useFileStore.getState().documents[fileKey(sid, rid!, copyPath.trim())];
-              if (local && draftDirty(local)) throw new Error('目标路径有未保存草稿，请先保存或另选名称；没有覆盖草稿。');
-              const result = await fileRequest<FileImportReply>(`/api/session-files/${encodeURIComponent(sid)}/import/${encodeURIComponent(rid!)}`, {
-                method: 'POST', signal, body: JSON.stringify({ reference: selected.reference, path: copyPath.trim() }),
-              });
-              if (!('saved' in result) || !result.saved) throw new Error('复制尚未确认。');
-              if (signal.aborted || current.identityVersion !== useChatStore.getState().identityVersion || navigation !== useChatStore.getState().navigationVersion) return;
-              await useFileStore.getState().open(sid, rid!, result.path);
-              if (signal.aborted || navigation !== useChatStore.getState().navigationVersion) return;
-              close(); useWorkbenchStore.getState().openFiles(rid!);
-            }); }}>复制到当前任务</Button>
-            {!canCopy && <p className="text-muted-foreground">先在文件工作区选择同一会话中已结束且可编辑的任务；也可直接引用，让Agent按需读取。</p>}
+          {previewFullscreen ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-muted-foreground">
+              <p>正在全屏弹窗中查看 {selected.name}</p>
+              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setPreviewFullscreen(false)}>
+                退出全屏查看
+              </Button>
+            </div>
+          ) : (
+            renderPreviewBody(false)
+          )}
+          {!embedded && selected.reference && !onPick && <section className="shrink-0 space-y-1.5 rounded-lg border bg-muted/20 p-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium">复制到当前任务工作目录</span>
+              {run.data ? (
+                <span className="truncate text-muted-foreground">目标任务：{run.data.title} · {run.data.id.slice(0, 8)}</span>
+              ) : (
+                <span className="text-muted-foreground">请先选择一个当前对话的可编辑任务目录。</span>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <Input className="h-7 flex-1 text-xs" aria-label="复制后的任务相对路径" value={copyPath} onChange={(event) => setCopyPath(event.target.value)} />
+              <Button size="sm" variant="outline" className="h-7 shrink-0 px-2 text-xs" disabled={!canCopy || busy || !copyPath.trim()} onClick={() => { void act(async (signal) => {
+                const current = useChatStore.getState(), navigation = current.navigationVersion;
+                const local = useFileStore.getState().documents[fileKey(sid, rid!, copyPath.trim())];
+                if (local && draftDirty(local)) throw new Error('该路径已有未保存草稿，请先保存或换个名称。');
+                const result = await fileRequest<FileImportReply>(`/api/session-files/${encodeURIComponent(sid)}/import/${encodeURIComponent(rid!)}`, {
+                  method: 'POST', signal, body: JSON.stringify({ reference: selected.reference, path: copyPath.trim() }),
+                });
+                if (!('saved' in result) || !result.saved) throw new Error('复制未确认，请重试。');
+                if (signal.aborted || current.identityVersion !== useChatStore.getState().identityVersion || navigation !== useChatStore.getState().navigationVersion) return;
+                await useFileStore.getState().open(sid, rid!, result.path);
+                if (signal.aborted || navigation !== useChatStore.getState().navigationVersion) return;
+                close(); useWorkbenchStore.getState().openFiles(rid!);
+              }); }}>复制到当前任务</Button>
+            </div>
           </section>}
         </>}
       </section>
     </div>
+    {previewFullscreen && selected && (
+      <Dialog open onOpenChange={setPreviewFullscreen}>
+        <DialogContent className="flex h-[94dvh] w-[95vw] max-w-none flex-col gap-2 overflow-hidden p-4 sm:max-w-none">
+          <DialogHeader className="shrink-0 border-b pb-2 pr-8">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <DialogTitle className="break-all text-sm font-semibold">{selected.name}</DialogTitle>
+                <DialogDescription className="sr-only">全屏查看会话文件</DialogDescription>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {renderActionButtons()}
+              </div>
+            </div>
+          </DialogHeader>
+          {renderPreviewBody(true)}
+        </DialogContent>
+      </Dialog>
+    )}
   </div>;
 }
 function documentGlobalFocus() { document.getElementById('prompt-input')?.focus(); }
@@ -194,14 +539,14 @@ export function SessionFileBrowserDialog() {
   useEffect(() => {
     const controller = new AbortController();
     if (open) setError(null);
-    if (open && !sid) void ensureSession().catch((cause) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法建立文件会话。'); });
+    if (open && !sid) void ensureSession().catch((cause) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : '无法打开文件列表，请重试。'); });
     return () => controller.abort();
   }, [open, sid, ensureSession, identity]);
   return <Dialog open={open} onOpenChange={(value) => useWorkbenchStore.getState().setFilesBrowserOpen(value)}>
     <DialogContent className="flex h-[85dvh] w-[95vw] max-w-none flex-col overflow-hidden sm:max-w-5xl">
-      <DialogHeader><DialogTitle>会话与上传文件</DialogTitle><DialogDescription>输入按版本保存，输出按任务隔离，工件为不可变快照。引用并发送后，读取内容可能交给当前云端模型；历史JSONL不含私有model_content字段。</DialogDescription></DialogHeader>
+      <DialogHeader><DialogTitle>对话与上传文件</DialogTitle><DialogDescription>浏览输入、输出或历史上传文件，支持预览、下载与引用。</DialogDescription></DialogHeader>
       <ErrorNotice message={error} />
-      {sid ? <SessionFileBrowserBody key={`${identity}:${sid}:${initialSpace}`} sid={sid} initialSpace={initialSpace} /> : <Loading text="建立文件会话…" />}
+      {sid ? <SessionFileBrowserBody key={`${identity}:${sid}:${initialSpace}`} sid={sid} initialSpace={initialSpace} /> : <Loading text="加载中…" />}
     </DialogContent>
   </Dialog>;
 }

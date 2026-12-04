@@ -9,6 +9,19 @@
           "title": "Color Interpretation",
           "type": "string"
         },
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 120,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
         "dtype": {
           "maxLength": 32,
           "minLength": 1,
@@ -20,6 +33,30 @@
           "minimum": 1,
           "title": "Index",
           "type": "integer"
+        },
+        "max_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Value"
+        },
+        "min_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Value"
         },
         "nodata": {
           "anyOf": [
@@ -42,6 +79,30 @@
           "title": "Offset",
           "type": "number"
         },
+        "p2": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "P2"
+        },
+        "p98": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "P98"
+        },
         "scale": {
           "title": "Scale",
           "type": "number"
@@ -58,6 +119,19 @@
           ],
           "default": null,
           "title": "Unit"
+        },
+        "valid_pixels": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Valid Pixels"
         }
       },
       "required": [
@@ -150,7 +224,7 @@
       "type": "integer"
     },
     "pixel_count": {
-      "maximum": 250000000,
+      "maximum": 4000000000,
       "minimum": 1,
       "title": "Pixel Count",
       "type": "integer"

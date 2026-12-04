@@ -1,41 +1,220 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useChatStore } from '@/store/useChatStore';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { ScrollArea } from '@/components/ui/scroll-area';
+import { Input } from '@/components/ui/input';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import {
-  Clock,
-  RotateCw,
-  Cpu,
-  Wrench,
-  ShieldAlert,
+  Check,
   ChevronDown,
   ChevronRight,
-  User,
+  Clock,
+  Copy,
+  Cpu,
+  RotateCw,
+  Search,
+  ShieldAlert,
   Sparkles,
+  User,
+  Wrench,
+  X,
 } from 'lucide-react';
 
 import type { TrajectorySnapshot } from '@/generated/protocol';
 import { parseTrajectory } from '@/lib/trajectoryProtocol';
-export type { TrajectoryRecord, TrajectoryTurn, TrajectorySnapshot } from '@/generated/protocol';
+import {
+  buildWaterfall,
+  enrichTurns,
+  formatDuration,
+  toMs,
+  type BadgeTone,
+  type EnrichedRecord,
+} from './enrichTrajectory';
 
-export function TrajectoryView() {
+export type { TrajectoryRecord, TrajectoryTurn, TrajectorySnapshot } from '@/generated/protocol';
+export { formatDuration } from './enrichTrajectory';
+
+function barColorClass(tone: BadgeTone, approvalStatus?: string | null): string {
+  if (tone === 'user') return 'bg-blue-500/85 hover:bg-blue-600';
+  if (tone === 'assistant') return 'bg-purple-500/85 hover:bg-purple-600';
+  if (tone === 'approval') {
+    return approvalStatus === 'granted'
+      ? 'bg-emerald-600 hover:bg-emerald-700'
+      : 'bg-rose-500 hover:bg-rose-600';
+  }
+  if (tone === 'error') return 'bg-destructive hover:bg-destructive/90';
+  return 'bg-amber-500/85 hover:bg-amber-600';
+}
+
+function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      className="h-5 gap-1 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+      onClick={(e) => {
+        e.stopPropagation();
+        void navigator.clipboard?.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }}
+    >
+      {copied ? <Check className="size-3 text-emerald-600" /> : <Copy className="size-3" />}
+      <span>{copied ? '已复制' : label}</span>
+    </Button>
+  );
+}
+
+function ScrollablePayloadBox({
+  title,
+  text,
+  mono = false,
+  tone = 'default',
+  maxHeightClass = 'max-h-60',
+  suffix,
+}: {
+  title: string;
+  text: string;
+  mono?: boolean;
+  tone?: 'default' | 'purple';
+  maxHeightClass?: string;
+  suffix?: string;
+}) {
+  const [expandedFull, setExpandedFull] = useState(false);
+
+  const lineCount = useMemo(() => (text ? text.split('\n').length : 0), [text]);
+  const charCount = text.length;
+  const collapsible = lineCount > 12 || charCount > 600;
+  const displayText = suffix ? `${text}\n${suffix}` : text;
+
+  const borderTone = tone === 'purple' ? 'border-purple-500/25' : 'border-border';
+  const titleTone = tone === 'purple' ? 'text-purple-600 dark:text-purple-400' : 'text-muted-foreground';
+  const textTone = tone === 'purple' ? 'text-muted-foreground' : 'text-foreground';
+
+  return (
+    <div className={`min-w-0 max-w-full overflow-hidden rounded border ${borderTone} bg-background/85`}>
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/30 px-2.5 py-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <span className={`text-[11px] font-medium ${titleTone}`}>{title}</span>
+          <span className="font-mono text-[10px] text-muted-foreground">
+            {lineCount} 行 · {charCount.toLocaleString()} 字符
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {collapsible && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-5 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+              onClick={(e) => {
+                e.stopPropagation();
+                setExpandedFull((prev) => !prev);
+              }}
+            >
+              {expandedFull ? '收起' : '展开全部'}
+            </Button>
+          )}
+          <CopyButton text={text} />
+        </div>
+      </div>
+
+      <pre
+        className={`trajectory-scrollbox w-full max-w-full whitespace-pre-wrap break-words [overflow-wrap:anywhere] p-2.5 leading-relaxed ${
+          mono ? 'font-mono text-[11px]' : 'font-sans text-xs'
+        } ${textTone} ${expandedFull ? 'overflow-x-hidden' : `${maxHeightClass} overflow-y-auto overflow-x-hidden`}`}
+      >
+        {displayText}
+      </pre>
+    </div>
+  );
+}
+
+function RecordBadge({ item }: { item: EnrichedRecord }) {
+  const { badgeTone, badgeLabel } = item;
+  if (badgeTone === 'user') {
+    return (
+      <Badge className="w-12 shrink-0 justify-center gap-1 bg-blue-600 px-1.5 py-0 text-[10px] text-white hover:bg-blue-700">
+        <User className="size-2.5" /> {badgeLabel}
+      </Badge>
+    );
+  }
+  if (badgeTone === 'assistant') {
+    return (
+      <Badge className="w-12 shrink-0 justify-center gap-1 bg-purple-600 px-1.5 py-0 text-[10px] text-white hover:bg-purple-700">
+        <Cpu className="size-2.5" /> {badgeLabel}
+      </Badge>
+    );
+  }
+  if (badgeTone === 'approval') {
+    return (
+      <Badge className="w-12 shrink-0 justify-center gap-1 bg-rose-600 px-1.5 py-0 text-[10px] text-white hover:bg-rose-700">
+        <ShieldAlert className="size-2.5" /> {badgeLabel}
+      </Badge>
+    );
+  }
+  if (badgeTone === 'error') {
+    return (
+      <Badge variant="destructive" className="w-12 shrink-0 justify-center gap-1 px-1.5 py-0 text-[10px]">
+        <Wrench className="size-2.5" /> {badgeLabel}
+      </Badge>
+    );
+  }
+  if (badgeTone === 'context' || badgeTone === 'compaction' || badgeTone === 'system') {
+    return (
+      <Badge variant="secondary" className="w-12 shrink-0 justify-center px-1.5 py-0 text-[10px]">
+        {badgeLabel}
+      </Badge>
+    );
+  }
+  return (
+    <Badge className="w-12 shrink-0 justify-center gap-1 bg-amber-600 px-1.5 py-0 text-[10px] text-white hover:bg-amber-700">
+      <Wrench className="size-2.5" /> {badgeLabel}
+    </Badge>
+  );
+}
+
+export function TrajectoryView({
+  embedded = false,
+  focusTimestamp,
+}: {
+  embedded?: boolean;
+  focusTimestamp?: number;
+} = {}) {
   const activeSessionId = useChatStore((s) => s.activeSessionId);
+  const session = useChatStore((s) => (activeSessionId ? s.sessions[activeSessionId] : undefined));
+  const sessionWatch = session
+    ? `${session.messages.length}:${session.state?.busy ? 1 : 0}:${session.resourceVersion}`
+    : undefined;
+
   const query = useOwnedQuery<TrajectorySnapshot>(
     activeSessionId ? `/api/session/${encodeURIComponent(activeSessionId)}/trajectory` : null,
-    { parse: (raw) => parseTrajectory(raw, activeSessionId) },
+    {
+      parse: (raw) => parseTrajectory(raw, activeSessionId),
+      watch: sessionWatch,
+    },
   );
   const { data, loading, error, refresh: fetchTrajectory } = query;
+
   const [selectedLane, setSelectedLane] = useState<'all' | 0 | 1 | 2>('all');
+  const [searchQuery, setSearchQuery] = useState('');
   const [expandedTurns, setExpandedTurns] = useState<Record<number, boolean>>({});
   const [expandedRecords, setExpandedRecords] = useState<Record<string, boolean>>({});
+  const [selectedRecordId, setSelectedRecordId] = useState<string | null>(null);
+  const [showAllTurns, setShowAllTurns] = useState(false);
+
+  const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
     setExpandedTurns({});
     setExpandedRecords({});
+    setSelectedRecordId(null);
     setSelectedLane('all');
-  }, [query.scope]);
+    setSearchQuery('');
+    setShowAllTurns(false);
+  }, [query.scope, focusTimestamp]);
 
   const toggleTurn = (turnNum: number) => {
     setExpandedTurns((prev) => ({ ...prev, [turnNum]: !prev[turnNum] }));
@@ -43,12 +222,51 @@ export function TrajectoryView() {
 
   const toggleRecord = (recId: string) => {
     setExpandedRecords((prev) => ({ ...prev, [recId]: !prev[recId] }));
+    setSelectedRecordId(recId);
   };
+
+  const rawTurns = data?.turns || [];
+  let matchedTurn: number | null = null;
+  if (focusTimestamp !== undefined && rawTurns.length > 0) {
+    const targetMs = toMs(focusTimestamp);
+    let bestDiff = Infinity;
+    for (const t of rawTurns) {
+      const diff = Math.abs(toMs(t.started_at) - targetMs);
+      if (diff <= 15_000 && diff < bestDiff) {
+        bestDiff = diff;
+        matchedTurn = t.turn;
+      }
+    }
+  }
+
+  const enrichedAllTurns = useMemo(
+    () =>
+      enrichTurns(
+        rawTurns,
+        session?.messages ?? [],
+        session
+          ? {
+              busy: !!session.state?.busy,
+              streamingContent: session.streamingContent,
+              streamingThinking: session.streamingThinking,
+              toolCalls: session.toolCalls,
+            }
+          : undefined,
+      ),
+    [
+      rawTurns,
+      session?.messages,
+      session?.state?.busy,
+      session?.streamingContent,
+      session?.streamingThinking,
+      session?.toolCalls,
+    ],
+  );
 
   if (!activeSessionId) {
     return (
       <div className="flex h-full items-center justify-center p-6 text-sm text-muted-foreground">
-        请先选择或新建一个对话以查看执行轨迹
+        请选择或新建对话查看过程记录。
       </div>
     );
   }
@@ -62,65 +280,119 @@ export function TrajectoryView() {
     approvals: { total: 0, pending: 0, approved: 0, rejected: 0 },
   };
 
-  const allRecords = (data?.turns || []).flatMap((t) => t.records);
+  const visibleTurns =
+    matchedTurn !== null && !showAllTurns
+      ? enrichedAllTurns.filter((et) => et.turn.turn === matchedTurn)
+      : enrichedAllTurns;
+
+  const visibleRecords = visibleTurns.flatMap((et) => et.records);
+  const waterfallBars = buildWaterfall(visibleRecords);
+  const needle = searchQuery.trim().toLowerCase();
+  const totalDurationLabel = formatDuration(stats.total_duration_ms) || '0ms';
+  const totalTokens = stats.tokens.input + stats.tokens.output;
+
+  const focusFromWaterfall = (bar: { recordId: string; turn: number }) => {
+    setSelectedLane('all');
+    setSearchQuery('');
+    setExpandedTurns((prev) => ({ ...prev, [bar.turn]: true }));
+    setExpandedRecords((prev) => ({ ...prev, [bar.recordId]: true }));
+    setSelectedRecordId(bar.recordId);
+    requestAnimationFrame(() => {
+      rowRefs.current[bar.recordId]?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+    });
+  };
 
   return (
-    <div className="flex h-full flex-col bg-background text-foreground">
-      {/* 1. Top Toolbar (DeepSeek-Harness Timeline Overview) */}
-      <div className="border-b bg-card/60 px-4 py-2.5 backdrop-blur-sm">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Badge variant="outline" className="gap-1 px-2.5 py-1 text-xs">
+    <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-background text-foreground">
+      {/* Top Toolbar */}
+      <div className={`${embedded ? 'rounded-lg border' : 'border-b'} shrink-0 bg-card/60 px-3 py-2.5 backdrop-blur-sm`}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge
+              variant="outline"
+              className="gap-1 px-2 py-0.5 text-xs"
+              title="各轮次实际执行耗时累计（不含轮次间等待时间）"
+            >
               <Clock className="size-3 text-muted-foreground" />
-              Duration: {(stats.total_duration_ms / 1000).toFixed(2)}s
+              耗时 {totalDurationLabel}
             </Badge>
-            <Badge variant="outline" className="gap-1 px-2.5 py-1 text-xs">
+            <Badge variant="outline" className="gap-1 px-2 py-0.5 text-xs">
               <RotateCw className="size-3 text-muted-foreground" />
-              Turns: {stats.total_turns}
+              轮次 {stats.total_turns}
             </Badge>
-            <Badge variant="outline" className="gap-1 px-2.5 py-1 text-xs">
+            <Badge variant="outline" className="gap-1 px-2 py-0.5 text-xs">
               <Wrench className="size-3 text-muted-foreground" />
-              Calls: {stats.total_tool_calls}
+              工具调用 {stats.total_tool_calls}
             </Badge>
+            {totalTokens > 0 && (
+              <Badge variant="outline" className="gap-1 px-2 py-0.5 text-xs">
+                Token {totalTokens.toLocaleString()}
+              </Badge>
+            )}
             {stats.tokens.reasoning > 0 && (
-              <Badge variant="secondary" className="gap-1 px-2.5 py-1 text-xs text-purple-600 dark:text-purple-400">
+              <Badge variant="secondary" className="gap-1 px-2 py-0.5 text-xs text-purple-600 dark:text-purple-400">
                 <Sparkles className="size-3" />
-                Think Tokens: {stats.tokens.reasoning}
+                思考 {stats.tokens.reasoning} Tokens
               </Badge>
             )}
             {stats.approvals.pending > 0 && (
-              <Badge variant="destructive" className="animate-pulse gap-1 px-2.5 py-1 text-xs">
+              <Badge variant="destructive" className="animate-pulse gap-1 px-2 py-0.5 text-xs">
                 <ShieldAlert className="size-3" />
-                待审批: {stats.approvals.pending}
+                待确认 {stats.approvals.pending}
               </Badge>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2 size-3 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="筛选工具、内容…"
+                aria-label="筛选执行轨迹"
+                className="h-7 w-36 pr-6 pl-6 text-xs sm:w-44"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  aria-label="清除筛选"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute top-1/2 right-1.5 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                >
+                  <X className="size-3" />
+                </button>
+              )}
+            </div>
+
             <div className="flex rounded-md border p-0.5 text-xs">
               <button
-                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 'all' ? 'bg-primary text-primary-foreground font-medium' : 'text-muted-foreground hover:text-foreground'}`}
+                type="button"
+                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 'all' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'}`}
                 onClick={() => setSelectedLane('all')}
               >
-                全车道
+                全部
               </button>
               <button
-                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 0 ? 'bg-blue-600 text-white font-medium' : 'text-muted-foreground hover:text-foreground'}`}
+                type="button"
+                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 0 ? 'bg-blue-600 font-medium text-white' : 'text-muted-foreground hover:text-foreground'}`}
                 onClick={() => setSelectedLane(0)}
               >
-                Input
+                输入
               </button>
               <button
-                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 1 ? 'bg-purple-600 text-white font-medium' : 'text-muted-foreground hover:text-foreground'}`}
+                type="button"
+                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 1 ? 'bg-purple-600 font-medium text-white' : 'text-muted-foreground hover:text-foreground'}`}
                 onClick={() => setSelectedLane(1)}
               >
-                Model
+                模型
               </button>
               <button
-                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 2 ? 'bg-amber-600 text-white font-medium' : 'text-muted-foreground hover:text-foreground'}`}
+                type="button"
+                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 2 ? 'bg-amber-600 font-medium text-white' : 'text-muted-foreground hover:text-foreground'}`}
                 onClick={() => setSelectedLane(2)}
               >
-                Tools
+                工具
               </button>
             </div>
             <Button variant="ghost" size="icon" className="size-7" onClick={fetchTrajectory} disabled={loading} title="刷新轨迹">
@@ -129,184 +401,277 @@ export function TrajectoryView() {
           </div>
         </div>
 
-        {/* 2. 3-Lane Gantt Visual Preview (Mirroring DeepSeek-Harness timeline.ts) */}
-        <div className="mt-2.5 rounded border bg-background/80 p-2 font-mono text-[10px]">
-          <div className="grid grid-cols-12 gap-1.5 items-center">
-            <span className="col-span-1 text-muted-foreground font-semibold">Input</span>
-            <div className="col-span-11 flex h-4 items-center gap-1 rounded bg-muted/40 px-1 overflow-hidden">
-              {allRecords.filter((r) => r.lane === 0).map((r, i) => (
-                <div
-                  key={i}
-                  className="h-2.5 rounded bg-blue-500/80 px-1 text-[9px] text-white flex items-center justify-center min-w-[20px] max-w-[120px] truncate cursor-pointer hover:bg-blue-600"
-                  title={`${r.title}: ${r.summary}`}
-                  onClick={() => toggleRecord(r.record_id)}
-                >
-                  #{r.index}
+        {/* 3-Lane Proportional Chronological Waterfall */}
+        <div className="mt-2 space-y-1 rounded border bg-background/80 p-2 font-mono text-[11px]">
+          {([
+            [0, 'Input'],
+            [1, 'Model'],
+            [2, 'Tools'],
+          ] as const).map(([lane, label]) => {
+            const bars = waterfallBars.filter((b) => b.lane === lane);
+            return (
+              <div key={lane} className="grid grid-cols-12 items-center gap-1.5">
+                <span className="col-span-2 font-semibold text-muted-foreground sm:col-span-1">{label}</span>
+                <div className="relative col-span-10 h-4 overflow-hidden rounded bg-muted/40 sm:col-span-11">
+                  {bars.map((bar) => {
+                    const isSelected = selectedRecordId === bar.recordId;
+                    const rec = visibleRecords.find((er) => er.record.record_id === bar.recordId);
+                    return (
+                      <button
+                        key={bar.recordId}
+                        type="button"
+                        data-waterfall-id={bar.recordId}
+                        title={bar.tooltip}
+                        aria-label={bar.tooltip}
+                        onClick={() => focusFromWaterfall(bar)}
+                        style={{ left: `${bar.leftPct}%`, width: `${bar.widthPct}%` }}
+                        className={`absolute top-0.5 bottom-0.5 rounded-xs transition-opacity ${barColorClass(
+                          bar.tone,
+                          rec?.record.approval_status,
+                        )} ${isSelected ? 'ring-1 ring-foreground ring-offset-1' : 'opacity-90 hover:opacity-100'}`}
+                      />
+                    );
+                  })}
                 </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-12 gap-1.5 items-center mt-1">
-            <span className="col-span-1 text-muted-foreground font-semibold">Model</span>
-            <div className="col-span-11 flex h-4 items-center gap-1 rounded bg-muted/40 px-1 overflow-hidden">
-              {allRecords.filter((r) => r.lane === 1).map((r, i) => (
-                <div
-                  key={i}
-                  className="h-2.5 rounded bg-purple-500/80 px-1 text-[9px] text-white flex items-center justify-center min-w-[24px] max-w-[150px] truncate cursor-pointer hover:bg-purple-600"
-                  title={`${r.title} (${r.duration_ms}ms): ${r.summary}`}
-                  onClick={() => toggleRecord(r.record_id)}
-                >
-                  #{r.index} {r.metrics?.reasoning_tokens ? `💭${r.metrics.reasoning_tokens}` : ''}
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-12 gap-1.5 items-center mt-1">
-            <span className="col-span-1 text-muted-foreground font-semibold">Tools</span>
-            <div className="col-span-11 flex h-4 items-center gap-1 rounded bg-muted/40 px-1 overflow-hidden">
-              {allRecords.filter((r) => r.lane === 2).map((r, i) => {
-                const isAppr = r.kind === 'approval';
-                const bg = isAppr ? (r.approval_status === 'granted' ? 'bg-emerald-600' : 'bg-rose-500') : (r.is_error ? 'bg-destructive' : 'bg-amber-500/80 hover:bg-amber-600');
-                return (
-                  <div
-                    key={i}
-                    className={`h-2.5 rounded px-1 text-[9px] text-white flex items-center justify-center min-w-[28px] max-w-[160px] truncate cursor-pointer ${bg}`}
-                    title={`${r.title} (${r.duration_ms}ms): ${r.summary}`}
-                    onClick={() => toggleRecord(r.record_id)}
-                  >
-                    #{r.index} {r.title.replace('ToolCall: ', '')} {r.duration_ms ? `${r.duration_ms}ms` : ''}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+              </div>
+            );
+          })}
         </div>
+
+        {matchedTurn !== null && (
+          <div className="mt-2 flex items-center justify-between text-xs text-muted-foreground">
+            <span>{showAllTurns ? '显示全部轮次' : `当前任务 · 第 ${matchedTurn} 轮`}</span>
+            <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={() => setShowAllTurns((v) => !v)}>
+              {showAllTurns ? '仅看当前轮次' : '查看全部轮次'}
+            </Button>
+          </div>
+        )}
       </div>
 
-      {/* 3. Event Record List */}
-      <ScrollArea className="flex-1 p-3">
+      {/* Event Record List */}
+      <div className={`trajectory-scrollbox min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden ${embedded ? 'mt-2.5 pr-1' : 'p-3'}`}>
         {loading && !data && (
-          <div className="flex h-32 items-center justify-center text-xs text-muted-foreground">加载中...</div>
+          <div className="flex h-32 items-center justify-center text-xs text-muted-foreground">加载中…</div>
         )}
         {error && (
-          <div className="m-3 rounded border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive">
+          <div className="m-2 rounded border border-destructive/50 bg-destructive/10 p-3 text-xs text-destructive">
             {error}
           </div>
         )}
-
         {data?.recording_error && (
-          <div className="m-3 rounded border p-3 text-xs text-muted-foreground">
-            轨迹记录不可用或已达到容量上限；下方记录可能不完整，任务状态请以聊天和任务面板为准。
+          <div className="mb-2 rounded border p-3 text-xs text-muted-foreground">
+            部分历史记录已省略。
           </div>
         )}
-        <p className="px-3 py-1 text-xs text-muted-foreground">仅记录执行元数据，不保存输入正文、思维链或工具载荷。</p>
-        {data?.turns.map((t) => {
-          const isTurnOpen = expandedTurns[t.turn] ?? t.turn === data.turns[data.turns.length - 1]?.turn;
-          const filteredRecords = selectedLane === 'all' ? t.records : t.records.filter((r) => r.lane === selectedLane);
-
+        {visibleTurns.map((et) => {
+          const t = et.turn;
+          const defaultOpen = matchedTurn === t.turn || t.turn === visibleTurns[visibleTurns.length - 1]?.turn.turn;
+          const isTurnOpen = needle ? true : (expandedTurns[t.turn] ?? defaultOpen);
+          const filteredRecords = et.records.filter((item) => {
+            if (selectedLane !== 'all' && item.record.lane !== selectedLane) return false;
+            if (needle && !item.searchHaystack.includes(needle)) return false;
+            return true;
+          });
           if (filteredRecords.length === 0) return null;
+          const turnDur = formatDuration(et.durationMs);
 
           return (
-            <div key={t.turn} className="mb-3 rounded-lg border bg-card/40 shadow-sm overflow-hidden">
-              {/* Turn Header */}
+            <div key={t.turn} className="mb-2.5 w-full min-w-0 overflow-hidden rounded-lg border bg-card/40 shadow-2xs">
               <div
-                className="flex items-center justify-between border-b bg-muted/30 px-3 py-2 cursor-pointer hover:bg-muted/50 transition-colors"
+                className="flex cursor-pointer items-center justify-between gap-2 border-b bg-muted/30 px-3 py-1.5 transition-colors hover:bg-muted/50"
                 onClick={() => toggleTurn(t.turn)}
               >
-                <div className="flex items-center gap-2">
-                  {isTurnOpen ? <ChevronDown className="size-4" /> : <ChevronRight className="size-4" />}
-                  <span className="font-semibold text-xs">Turn #{t.turn}</span>
-                  <Badge variant="outline" className="text-[10px] py-0 px-1.5">
-                    {filteredRecords.length} records
+                <div className="flex min-w-0 items-center gap-2">
+                  {isTurnOpen ? <ChevronDown className="size-3.5 shrink-0" /> : <ChevronRight className="size-3.5 shrink-0" />}
+                  <span className="shrink-0 text-xs font-semibold">第 {t.turn} 轮</span>
+                  <Badge variant="outline" className="shrink-0 px-1.5 py-0 text-[10px]">
+                    {filteredRecords.length} 条
                   </Badge>
+                  {turnDur && (
+                    <span className="truncate font-mono text-[11px] text-muted-foreground">{turnDur}</span>
+                  )}
                 </div>
-                <span className="text-[11px] text-muted-foreground">
-                  {new Date(t.started_at).toLocaleTimeString()}
+                <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+                  {new Date(toMs(t.started_at)).toLocaleTimeString()}
                 </span>
               </div>
 
-              {/* Turn Records */}
               {isTurnOpen && (
-                <div className="divide-y divide-border/50">
-                  {filteredRecords.map((r) => {
+                <div className="min-w-0 divide-y divide-border/50">
+                  {filteredRecords.map((item) => {
+                    const r = item.record;
                     const isOpen = expandedRecords[r.record_id] ?? false;
+                    const isSelected = selectedRecordId === r.record_id;
                     const isAppr = r.kind === 'approval';
+                    const dur = formatDuration(r.duration_ms);
+                    const stepTokens = (r.metrics?.input_tokens ?? 0) + (r.metrics?.output_tokens ?? 0);
+                    const legacyTruncationSuffix =
+                      item.toolOutput &&
+                      item.traceOutputChars != null &&
+                      item.toolOutput.length < item.traceOutputChars &&
+                      !item.toolOutput.includes('已截断') &&
+                      !item.toolOutput.includes('truncated')
+                        ? `[... 已截断，仅保留前 ${item.toolOutput.length.toLocaleString()} / ${item.traceOutputChars.toLocaleString()} 字符]`
+                        : undefined;
 
                     return (
-                      <div key={r.record_id} className="p-2.5 text-xs hover:bg-muted/20 transition-colors">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono text-muted-foreground text-[11px]">#{r.index}</span>
+                      <div
+                        key={r.record_id}
+                        ref={(el) => { rowRefs.current[r.record_id] = el; }}
+                        className={`min-w-0 max-w-full overflow-hidden px-2.5 py-1.5 text-xs transition-colors ${isSelected ? 'bg-muted/35' : 'hover:bg-muted/20'}`}
+                      >
+                        <div
+                          className="flex min-w-0 cursor-pointer items-center gap-2"
+                          onClick={() => toggleRecord(r.record_id)}
+                        >
+                          <span className="w-6 shrink-0 font-mono text-[11px] text-muted-foreground">#{r.index}</span>
+                          <RecordBadge item={item} />
 
-                            {r.lane === 0 && (
-                              <Badge className="bg-blue-600 hover:bg-blue-700 text-white text-[10px] py-0 px-1.5 gap-1">
-                                <User className="size-2.5" /> USER
-                              </Badge>
+                          {/* Dense single-line ReAct summary */}
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
+                            {r.kind === 'tool' ? (
+                              <>
+                                <span className="shrink-0 font-mono font-semibold text-foreground">
+                                  {item.toolName}
+                                </span>
+                                {item.toolInputPreview ? (
+                                  <span className="min-w-0 truncate font-mono text-[11px] text-muted-foreground">
+                                    {item.toolInputPreview}
+                                  </span>
+                                ) : (
+                                  item.cleanSummary && (
+                                    <span className="min-w-0 truncate text-[11px] text-muted-foreground">
+                                      {item.cleanSummary}
+                                    </span>
+                                  )
+                                )}
+                                {item.toolOutputPreview && (
+                                  <>
+                                    <span className="shrink-0 text-muted-foreground/70">→</span>
+                                    <span className="min-w-0 truncate text-[11px] text-foreground/80">
+                                      {item.toolOutputPreview}
+                                    </span>
+                                  </>
+                                )}
+                              </>
+                            ) : (
+                              <>
+                                {item.inlineTag && (
+                                  <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px] text-purple-600 dark:text-purple-400">
+                                    {item.inlineTag}
+                                  </Badge>
+                                )}
+                                <span className="min-w-0 truncate text-foreground/90">
+                                  {item.inlineText}
+                                </span>
+                              </>
                             )}
-                            {r.lane === 1 && (
-                              <Badge className="bg-purple-600 hover:bg-purple-700 text-white text-[10px] py-0 px-1.5 gap-1">
-                                <Cpu className="size-2.5" /> ASSISTANT
-                              </Badge>
-                            )}
-                            {r.lane === 2 && !isAppr && (
-                              <Badge className="bg-amber-600 hover:bg-amber-700 text-white text-[10px] py-0 px-1.5 gap-1">
-                                <Wrench className="size-2.5" /> TOOL
-                              </Badge>
-                            )}
-                            {isAppr && (
-                              <Badge className="bg-rose-600 hover:bg-rose-700 text-white text-[10px] py-0 px-1.5 gap-1">
-                                <ShieldAlert className="size-2.5" /> APPROVAL
-                              </Badge>
-                            )}
-
-                            <span className="font-medium truncate max-w-[200px]" title={r.title}>
-                              {r.title}
-                            </span>
                           </div>
 
-                          <div className="flex items-center gap-2">
-                            {r.duration_ms > 0 && (
-                              <span className="font-mono text-[10px] text-muted-foreground">
-                                {r.duration_ms}ms
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {stepTokens > 0 && (
+                              <span className="hidden font-mono text-[10px] text-muted-foreground sm:inline">
+                                {stepTokens.toLocaleString()} tok
+                              </span>
+                            )}
+                            {dur && (
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                {dur}
                               </span>
                             )}
                             {r.details.exit_code != null && (
-                              <Badge variant={r.details.exit_code === 0 ? 'outline' : 'destructive'} className="text-[10px] py-0 px-1">
-                                exit: {r.details.exit_code}
+                              <Badge variant={r.details.exit_code === 0 ? 'outline' : 'destructive'} className="px-1 py-0 text-[10px]">
+                                退出 {r.details.exit_code}
                               </Badge>
                             )}
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              className="size-5 text-muted-foreground hover:text-foreground"
-                              onClick={() => toggleRecord(r.record_id)}
-                            >
-                              {isOpen ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
-                            </Button>
+                            <span className="text-muted-foreground">
+                              {isOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                            </span>
                           </div>
                         </div>
 
-                        {/* Summary Line */}
-                        <div
-                          className="mt-1 text-muted-foreground truncate cursor-pointer hover:text-foreground"
-                          onClick={() => toggleRecord(r.record_id)}
-                        >
-                          {r.summary}
-                        </div>
-
-                        {/* Approval Action Banner */}
                         {isAppr && r.approval_status === 'pending' && (
-                          <div className="mt-2 rounded border border-rose-500/40 bg-rose-500/10 p-2 text-xs">
-                            审批以聊天中的当前权限卡为准；历史轨迹不提供执行授权。
+                          <div className="mt-1.5 rounded border border-rose-500/40 bg-rose-500/10 p-2 text-xs">
+                            请在对话中确认此操作。
                           </div>
                         )}
 
-                        {/* Expanded Details Drawer */}
                         {isOpen && (
-                          <div className="mt-2 space-y-2 rounded border bg-muted/30 p-2 font-mono text-[11px]">
-                            输入和输出载荷未存入轨迹；此处仅展示执行元数据。
+                          <div className="mt-2 min-w-0 max-w-full space-y-2 overflow-hidden rounded-md border bg-muted/25 p-2.5 text-xs">
+                            {r.kind === 'user' && (
+                              <ScrollablePayloadBox
+                                title="用户输入"
+                                text={item.fullText || item.inlineText}
+                              />
+                            )}
+
+                            {r.kind === 'message' && (
+                              <>
+                                {item.fullThinking && (
+                                  <ScrollablePayloadBox
+                                    title="思考过程"
+                                    text={item.fullThinking}
+                                    tone="purple"
+                                  />
+                                )}
+                                {item.fullText && (
+                                  <ScrollablePayloadBox
+                                    title="回复内容"
+                                    text={item.fullText}
+                                  />
+                                )}
+                                {!item.fullThinking && !item.fullText && (
+                                  <div className="text-foreground break-words [overflow-wrap:anywhere]">{item.inlineText}</div>
+                                )}
+                              </>
+                            )}
+
+                            {r.kind === 'tool' && (
+                              <>
+                                {item.toolInputs !== undefined && (
+                                  <ScrollablePayloadBox
+                                    title="输入参数 (JSON)"
+                                    text={JSON.stringify(item.toolInputs, null, 2)}
+                                    mono
+                                    maxHeightClass="max-h-48"
+                                  />
+                                )}
+                                {item.toolOutput !== undefined && item.toolOutput !== '' ? (
+                                  <ScrollablePayloadBox
+                                    title="输出结果"
+                                    text={item.toolOutput}
+                                    mono
+                                    maxHeightClass="max-h-72"
+                                    suffix={legacyTruncationSuffix}
+                                  />
+                                ) : (
+                                  item.toolInputs === undefined && (
+                                    <div className="text-foreground break-words [overflow-wrap:anywhere]">{item.cleanSummary || item.toolName}</div>
+                                  )
+                                )}
+                              </>
+                            )}
+
+                            {r.kind !== 'user' && r.kind !== 'message' && r.kind !== 'tool' && (
+                              <div className="text-foreground break-words [overflow-wrap:anywhere]">
+                                {item.cleanSummary || item.inlineText}
+                              </div>
+                            )}
+
+                            <div className="flex flex-wrap gap-x-3 gap-y-1 border-t border-border/50 pt-1.5 font-mono text-[11px] text-muted-foreground">
+                              <span>轮次 #{r.turn}.{r.step}</span>
+                              {dur && <span>耗时 {dur}</span>}
+                              {r.metrics?.ttft_ms != null && r.metrics.ttft_ms > 0 && (
+                                <span>首字 {formatDuration(r.metrics.ttft_ms)}</span>
+                              )}
+                              {r.details.exit_code != null && <span>退出码 {r.details.exit_code}</span>}
+                              {r.approval_status && <span>确认：{r.approval_status}</span>}
+                              {r.metrics?.input_tokens != null && <span>输入 {r.metrics.input_tokens}</span>}
+                              {r.metrics?.output_tokens != null && <span>输出 {r.metrics.output_tokens}</span>}
+                              {r.metrics?.reasoning_tokens != null && r.metrics.reasoning_tokens > 0 && (
+                                <span>思考 {r.metrics.reasoning_tokens}</span>
+                              )}
+                            </div>
                           </div>
                         )}
                       </div>
@@ -317,7 +682,7 @@ export function TrajectoryView() {
             </div>
           );
         })}
-      </ScrollArea>
+      </div>
     </div>
   );
 }

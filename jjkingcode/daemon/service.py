@@ -16,16 +16,13 @@ DEFAULT_RUN_DIR = DEFAULT_DATA_DIR / "run"
 DEFAULT_UNIX_SOCKET = DEFAULT_RUN_DIR / "daemon.sock"
 DEFAULT_TOKEN_PATH = DEFAULT_DATA_DIR / "daemon_token"
 DEFAULT_PID_FILE = DEFAULT_RUN_DIR / "daemon.pid"
-F9_SERVE_BUDGET_DEFAULTS = {
-    "session_token_budget": 200_000,
-    "session_cost_budget": 2.0,
-    "daily_token_budget": 2_000_000,
-    "daily_cost_budget": 20.0,
+DEFAULT_SERVE_LIMITS = {
+    "max_model_requests_per_run": 50,
 }
 
 
 def apply_serve_defaults(config: dict) -> dict:
-    for key, default in F9_SERVE_BUDGET_DEFAULTS.items():
+    for key, default in DEFAULT_SERVE_LIMITS.items():
         if config.get(key) is None:
             config[key] = default
     return config

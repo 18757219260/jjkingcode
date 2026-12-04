@@ -25,8 +25,8 @@ describe('official SDK loading is explicit and bound to one page configuration',
     await expect(pending).resolves.toBe(sdk);
     await expect(loadAmap(launch)).resolves.toBe(sdk);
     expect(document.querySelectorAll('script[data-amap-official-sdk]')).toHaveLength(1);
-    await expect(loadAmap({ ...launch, public_key: 'ANOTHER_PUBLIC_KEY' })).rejects.toThrow('不能安全热切换');
-    await expect(loadAmap({ ...launch, revision: 'b'.repeat(32) })).rejects.toThrow('不能安全热切换');
+    await expect(loadAmap({ ...launch, public_key: 'ANOTHER_PUBLIC_KEY' })).rejects.toThrow('刷新页面');
+    await expect(loadAmap({ ...launch, revision: 'b'.repeat(32) })).rejects.toThrow('刷新页面');
     expect(document.querySelectorAll('script[data-amap-official-sdk]')).toHaveLength(1);
   });
   it('refuses to overwrite a pre-existing SDK or global security configuration', async () => {

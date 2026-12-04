@@ -36,6 +36,32 @@
           "title": "Group",
           "type": "string"
         },
+        "provenance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PublicationProvenance"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "scope_key": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Scope Key"
+        },
         "title": {
           "default": "",
           "maxLength": 200,
@@ -47,6 +73,66 @@
         "file_path"
       ],
       "title": "PublicationItem",
+      "type": "object"
+    },
+    "PublicationProvenance": {
+      "additionalProperties": false,
+      "description": "Public labels/versions and processing parameters, never credentials or private URLs.",
+      "properties": {
+        "input_versions": {
+          "items": {
+            "maxLength": 120,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f/\\\\?#=@]+$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "title": "Input Versions",
+          "type": "array"
+        },
+        "inputs": {
+          "items": {
+            "maxLength": 120,
+            "minLength": 1,
+            "pattern": "^[^\\x00-\\x1f\\x7f/\\\\?#=@]+$",
+            "type": "string"
+          },
+          "maxItems": 20,
+          "title": "Inputs",
+          "type": "array"
+        },
+        "parameters": {
+          "maxProperties": 20,
+          "patternProperties": {
+            "^[^\\x00-\\x1f\\x7f/\\\\?#=@]+$": {
+              "anyOf": [
+                {
+                  "maxLength": 120,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00-\\x1f\\x7f/\\\\?#=@]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "boolean"
+                }
+              ]
+            }
+          },
+          "propertyNames": {
+            "maxLength": 120,
+            "minLength": 1
+          },
+          "title": "Parameters",
+          "type": "object"
+        }
+      },
+      "title": "PublicationProvenance",
       "type": "object"
     }
   },
@@ -83,6 +169,32 @@
       ],
       "default": null,
       "title": "Items"
+    },
+    "provenance": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PublicationProvenance"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "scope_key": {
+      "anyOf": [
+        {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Scope Key"
     },
     "title": {
       "default": "",

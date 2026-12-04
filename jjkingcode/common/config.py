@@ -13,52 +13,9 @@ SESSION_HIST_FILE = SESSIONS_DIR / "history.json" # master: all sessions ever
 # kept for backward-compat (/resume still reads from here)
 MR_SESSION_DIR = SESSIONS_DIR / "mr_sessions"
 
-_dotenv_loaded = False
-
-
-def _load_dotenv_safe(force: bool = False) -> None:
-    """Safely load environment variables from .env if present."""
-    global _dotenv_loaded
-    if os.environ.get("PYTHON_DOTENV_DISABLED", "").strip().lower() in {"1", "true", "yes", "on", "t", "y"}:
-        return
-    if _dotenv_loaded and not force:
-        return
-    _dotenv_loaded = True
-    env_paths = [
-        Path.cwd() / ".env",
-        Path(__file__).resolve().parent / ".env",
-        Path(__file__).resolve().parent.parent / ".env",
-        Path(__file__).resolve().parents[2] / ".env",
-        CONFIG_DIR / ".env",
-    ]
-    custom_env = os.environ.get("JJKINGCODE_ENV_FILE")
-    if custom_env:
-        env_paths.insert(0, Path(custom_env).expanduser().resolve())
-
-    for p in env_paths:
-        if p.is_file():
-            try:
-                from dotenv import load_dotenv
-                load_dotenv(p, override=False)
-                break
-            except Exception:
-                try:
-                    for line in p.read_text(encoding="utf-8").splitlines():
-                        line = line.strip()
-                        if not line or line.startswith("#") or "=" not in line:
-                            continue
-                        k, v = line.split("=", 1)
-                        k, v = k.strip(), v.strip().strip("'\"")
-                        if k and k not in os.environ:
-                            os.environ[k] = v
-                    break
-                except Exception:
-                    pass
-
 
 def get_default_model(config: dict | None = None) -> str:
     """Use an explicitly selected model; a credential never selects a provider."""
-    _load_dotenv_safe()
     for env_var in ("JJKINGCODE_MODEL", "LLM_MODEL", "DEFAULT_MODEL"):
         val = os.environ.get(env_var)
         if val and val.strip():
@@ -69,7 +26,6 @@ def get_default_model(config: dict | None = None) -> str:
         return selected.strip()
     return "ollama/gemma4:e4b"
 
-_load_dotenv_safe()
 
 DEFAULTS = {
     "model":            get_default_model(),
@@ -92,10 +48,8 @@ DEFAULTS = {
     # filesystem sandbox and credential-path denylist still apply, and the
     # `manual` / `plan` permission modes still override it.
     "auto_approve":     True,
-    # Permission signatures approved for good — "Bash:pytest", "Bash:git push",
-    # "Edit:/repo/app.py". Answering "!" at a prompt appends one, so a command
-    # you have already vouched for never prompts again in any future session.
-    # Inspect with `/permissions`, drop with `/permissions forget <sig|all>`.
+    # Reusable grants use literal Bash digests or scoped tool keys. The Web
+    # workbench manages them with /permissions for the current session.
     "always_allow":     [],
     # Extra program names to treat as read-only in the Bash auto-approval
     # check (tools/security.py). Use for a project's own reporting/query
@@ -109,8 +63,7 @@ DEFAULTS = {
     # (.git/, .github/, .env) still prompt. Set False to review every write.
     "auto_create_files": True,
     "voice_coding_keyterms": False,
-    "optional_features": [],    # proactive | theme | input_suggest
-    "verbose":          False,
+    "optional_features": [],    # proactive | theme
     # Render a Markdown `---` separator as a full-width horizontal rule.
     # Models use `---` freely to divide sections, and the rule then lands
     # mid-turn — between two tool-summary lines, say — where it reads like
@@ -199,15 +152,9 @@ DEFAULTS = {
     "circuit_window_seconds": 60,
     # circuit_cooldown_seconds: how long to stay OPEN before probing again.
     "circuit_cooldown_seconds": 120,
-    # ── Quota / budget control ─────────────────────────────────────────────
-    # Token/cost limits are unlimited by default; request attempts are bounded.
+    # ── Request guard & per-model limits ───────────────────────────────────
     "max_model_requests_per_run": 50,
-    "model_pricing": {},  # full model ID -> input/output USD per million (estimate)
     "model_limits": {},  # full model ID -> explicit context/output limits
-    "session_token_budget": None,  # max tokens (in+out) per session
-    "session_cost_budget":  None,  # max USD per session
-    "daily_token_budget":   None,  # max tokens today (all sessions)
-    "daily_cost_budget":    None,  # max USD today (all sessions)
     # ── Auto-fanout for oversize tool outputs ─────────────────────────────
     # When a single tool output (e.g. Read on a 6.6 MB PDF) is bigger than
     # auto_fanout_threshold * model_context_window, instead of letting the
@@ -231,11 +178,6 @@ DEFAULTS = {
     # REPL behaviour is unchanged; daemon code paths can opt in
     # explicitly. The JJKINGCODE_ENABLE_F4 env var also enables it.
     "agent_runner_subprocess":              False,
-    # ── Input ghost text ───────────────────────────────────────────────────
-    # After each turn the auxiliary model drafts the line you are most likely
-    # to type next; it shows dim at the prompt and Tab accepts it in full.
-    # See ui/suggest.py. Also switchable per-run with JJKING_SUGGEST=0.
-    "input_suggest":                        True,
     # Per-provider API keys (optional; env vars take priority)
     # "anthropic_api_key": "sk-ant-..."
     # "openai_api_key":    "sk-..."
@@ -323,15 +265,38 @@ def load_config() -> dict:
     # Backward-compat: legacy single api_key → anthropic_api_key
     if cfg.get("api_key") and not cfg.get("anthropic_api_key"):
         cfg["anthropic_api_key"] = cfg.pop("api_key")
-    # Also accept ANTHROPIC_API_KEY env for backward-compat
-    if not cfg.get("anthropic_api_key"):
-        cfg["anthropic_api_key"] = os.environ.get("ANTHROPIC_API_KEY", "")
     # Env var always wins over persisted value so .env changes take effect immediately
     if os.environ.get("ANTHROPIC_ENDPOINT"):
         cfg["anthropic_endpoint"] = os.environ["ANTHROPIC_ENDPOINT"]
     elif not cfg.get("anthropic_endpoint"):
         cfg["anthropic_endpoint"] = "https://api.anthropic.com"
     return cfg
+
+
+def load_project_config(project_root: str | Path, *,
+                        allowed_keys: set[str] | frozenset[str] | None = None) -> dict:
+    """Load non-secret project overrides from <project_root>/.jjkingcode/config.json."""
+    if not project_root:
+        return {}
+    path = Path(project_root) / ".jjkingcode" / "config.json"
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    result = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or key.startswith("_"):
+            continue
+        if key in {"allowed_root", "api_key"} or key.endswith("_api_key"):
+            continue
+        if allowed_keys is not None and key not in allowed_keys:
+            continue
+        result[key] = value
+    return result
 
 
 def save_config(cfg: dict):

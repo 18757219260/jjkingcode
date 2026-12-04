@@ -23,7 +23,27 @@ def _publication_path(value: str) -> str:
     return relative_path(value)
 
 
-class PublicationItem(PublicModel):
+ScopeKey = Annotated[str, Field(min_length=1, max_length=160, pattern=r'^[A-Za-z0-9][A-Za-z0-9_.:-]*$')]
+Label = Annotated[str, Field(min_length=1, max_length=120, pattern=r'^[^\x00-\x1f\x7f/\\?#=@]+$')]
+
+
+class PublicationProvenance(PublicModel):
+    """Public labels/versions and processing parameters, never credentials or private URLs."""
+    model_config = ConfigDict(allow_inf_nan=False)
+    inputs: list[Label] = Field(default_factory=list, max_length=20)
+    input_versions: list[Label] = Field(default_factory=list, max_length=20)
+    parameters: dict[Label, Label | int | float | bool] = Field(default_factory=dict, max_length=20)
+
+
+class PublicationScope(PublicModel):
+    scope_key: ScopeKey | None = None
+    provenance: PublicationProvenance | None = None
+
+    def publish_options(self):
+        return self.model_dump(include={'scope_key', 'provenance'}, exclude_none=True, exclude_unset=True)
+
+
+class PublicationItem(PublicationScope):
     file_path: str = Field(min_length=1, max_length=1024)
     title: str = Field(default='', max_length=200)
     group: str = Field(default='', max_length=120)
@@ -41,7 +61,7 @@ class PublicationItem(PublicModel):
         return self
 
 
-class PublicationRequest(PublicModel):
+class PublicationRequest(PublicationScope):
     file_path: str | None = Field(default=None, min_length=1, max_length=1024)
     title: str = Field(default='', max_length=200)
     items: list[PublicationItem] | None = Field(default=None, min_length=1, max_length=20)
@@ -87,6 +107,9 @@ class ArtifactPublication(PublicModel):
 
 
 class ArtifactRecord(PublicModel):
+    # Unscoped records from legacy clients and databases remain valid.
+    model_config = ConfigDict(json_schema_serialization_defaults_required=False)
+    scope_key: ScopeKey | None = None
     id: Identifier
     run_id: Identifier
     session_id: Identifier

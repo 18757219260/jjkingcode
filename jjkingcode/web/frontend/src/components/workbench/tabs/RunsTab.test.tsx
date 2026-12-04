@@ -1,80 +1,93 @@
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as api from '@/lib/api';
 import { emptySession } from '@/store/chatReducer';
 import { useChatStore } from '@/store/useChatStore';
+import { useConfigStore } from '@/store/useConfigStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
-import { RunPicker, RunsTab } from './RunsTab';
+import { RunsTab } from './RunsTab';
 
 afterEach(() => {
   cleanup();
   useChatStore.getState().bindUser(null);
-  vi.useRealTimers();
+  useConfigStore.getState().reset();
+  useWorkbenchStore.getState().reset();
   vi.restoreAllMocks();
 });
 
-it('refreshes subscribed runs on coalesced events and falls back to polling after disconnect', async () => {
-  vi.useFakeTimers();
+const trajectoryFixture = {
+  session_id: 's',
+  created_at: 1,
+  status: 'active',
+  stats: {
+    total_duration_ms: 903.198,
+    total_turns: 1,
+    total_steps: 1,
+    total_tool_calls: 1,
+    tokens: { input: 1, output: 1, reasoning: 0, cache_read: 0 },
+    approvals: { total: 0, pending: 0, approved: 0, rejected: 0 },
+  },
+  turns: [{
+    turn: 1,
+    started_at: 1,
+    completed_at: 1,
+    records: [{
+      record_id: 'r1',
+      index: 1,
+      lane: 2,
+      kind: 'tool',
+      turn: 1,
+      step: 1,
+      title: 'ToolCall: Bash',
+      summary: 'ok',
+      started_at: 1,
+      duration_ms: 903.198,
+      details: {},
+    }],
+  }],
+};
+
+it('renders trajectory timeline directly without legacy task list, file viewer, retry, or plan tab when no plan exists', async () => {
   useChatStore.getState().bindUser(1);
-  useWorkbenchStore.setState({ scope: 'session' });
-  const sid = 'owned-session';
-  const now = () => useChatStore.getState().sessions[sid];
-  const setSession = (changes: Partial<ReturnType<typeof emptySession>>) =>
-    useChatStore.setState({ activeSessionId: sid, sessions: { [sid]: { ...now(), ...changes } } });
-  setSession({ ...emptySession(), connected: true, ready: true, eventStream: 'test-stream' });
-  const request = vi.spyOn(api, 'apiRequest').mockResolvedValue({ runs: [] });
-  await act(async () => { render(<RunPicker onSelect={() => {}} />); });
-  expect(screen.getByText('暂无任务。')).toBeTruthy();
-  expect(request).toHaveBeenCalledTimes(1);
-  await act(async () => { await vi.advanceTimersByTimeAsync(7500); });
-  expect(request).toHaveBeenCalledTimes(1);
+  useChatStore.setState({ activeSessionId: 's', sessions: { s: emptySession() } });
+  vi.spyOn(api, 'apiRequest').mockImplementation(async (path) => {
+    if (path.includes('/plan')) {
+      return { exists: false, active: false, content: '', updated_at: null };
+    }
+    if (path.includes('/trajectory')) {
+      return trajectoryFixture;
+    }
+    return {};
+  });
 
-  act(() => setSession({ resourceVersion: 1 }));
-  await act(async () => { await vi.advanceTimersByTimeAsync(30); });
-  act(() => setSession({ resourceVersion: 2 }));
-  await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-  expect(request).toHaveBeenCalledTimes(2);
-
-  await act(async () => setSession({ connected: false, ready: false }));
-  expect(request).toHaveBeenCalledTimes(3);
-  await act(async () => { await vi.advanceTimersByTimeAsync(2600); });
-  expect(request).toHaveBeenCalledTimes(4);
-  await act(async () => setSession({ connected: true, ready: true }));
-  expect(request).toHaveBeenCalledTimes(5);
-  await act(async () => { await vi.advanceTimersByTimeAsync(7500); });
-  expect(request).toHaveBeenCalledTimes(5);
+  await act(async () => { render(<RunsTab />); });
+  await screen.findByText('Bash');
+  expect(screen.getAllByText(/903ms/).length).toBeGreaterThan(0);
+  expect(screen.queryByRole('tab', { name: '执行计划' })).toBeNull();
+  expect(screen.queryByText('任务列表')).toBeNull();
+  expect(screen.queryByRole('button', { name: '查看文件' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '重跑' })).toBeNull();
 });
 
-it('refreshes current run detail but does not treat a process exit as the run ending', async () => {
-  vi.useFakeTimers();
+it('shows 执行计划 tab when session has a plan and renders markdown content', async () => {
   useChatStore.getState().bindUser(1);
-  const sid = 'owned-session';
-  const rid = 'run';
-  const view = { ...emptySession(), connected: true, ready: true, eventStream: 'test-stream',
-    state: { session_id: sid, run_id: rid, busy: true, pending_permission: null, event_stream: 'test-stream',
-      event_cursor: 1, replay_after: 0, replay_truncated: false, run_status: 'running' as const,
-      run_sequence: 1, request_key: null } };
-  useChatStore.setState({ activeSessionId: sid, sessions: { [sid]: view } });
-  useWorkbenchStore.setState({ selectedRunId: rid, scope: 'session' });
-  let status = 'running';
-  const request = vi.spyOn(api, 'apiRequest').mockImplementation(async (path) => path === `/api/runs/${rid}`
-    ? { id: rid, session_id: sid, title: 'Example run', status, events: [], artifacts: [] }
-    : { entries: [], cursor: 0, more: false, truncated: false });
-  const detailRequests = () => request.mock.calls.filter(([path]) => path === `/api/runs/${rid}`).length;
+  useChatStore.setState({ activeSessionId: 's', sessions: { s: emptySession() } });
+  useConfigStore.setState({ bySession: { s: { permission_mode: 'plan', api_keys_configured: {} } } });
+  vi.spyOn(api, 'apiRequest').mockImplementation(async (path) => {
+    if (path.includes('/plan')) {
+      return { exists: true, active: true, content: '# Plan: 联合改造\n\n- 步骤一：完成计划渲染', updated_at: 1700000000 };
+    }
+    if (path.includes('/trajectory')) {
+      return trajectoryFixture;
+    }
+    return {};
+  });
+
   await act(async () => { render(<RunsTab />); });
-  expect(screen.getByRole('button', { name: '停止此任务' })).toBeTruthy();
-  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-  expect(detailRequests()).toBe(1);
+  await screen.findByText('Bash');
+  expect(screen.getByText('规划中')).toBeTruthy();
 
-  act(() => useChatStore.setState({ sessions: { [sid]: { ...view, resourceVersion: 1 } } }));
-  await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-  expect(detailRequests()).toBe(2);
-  expect(screen.getByRole('button', { name: '停止此任务' })).toBeTruthy();
-
-  status = 'completed';
-  act(() => useChatStore.setState({ sessions: { [sid]: { ...view, resourceVersion: 2,
-    state: { ...view.state, busy: false, run_status: 'completed' } } } }));
-  await act(async () => { await vi.advanceTimersByTimeAsync(200); });
-  expect(detailRequests()).toBe(3);
-  expect(screen.queryByRole('button', { name: '停止此任务' })).toBeNull();
+  const planTab = screen.getByRole('tab', { name: '执行计划' });
+  fireEvent.click(planTab);
+  await screen.findByText(/步骤一：完成计划渲染/);
 });

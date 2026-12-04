@@ -1,7 +1,6 @@
 # ==========================================
 # 1. 运行时与临时开发工具状态
 # ==========================================
-tests
 .jjkingcode/
 .claude/
 .codex/
@@ -39,6 +38,11 @@ farming.db
 *.sqlite
 *.sqlite3
 data/
+# The built-in agriculture lookups read these two static reference datasets.
+!/jjkingcode/domains/agri_structed/tools/data/
+/jjkingcode/domains/agri_structed/tools/data/*
+!/jjkingcode/domains/agri_structed/tools/data/districts_local.json
+!/jjkingcode/domains/agri_structed/tools/data/varieties.json
 storage/
 
 # ==========================================
@@ -50,7 +54,8 @@ htmlcov/
 eval_results/
 tmp/
 skill_outputs/
-
+/tests
+/inputs
 
 # ==========================================
 # 6. 本地实验与个人研究笔记（按需保留）
@@ -59,7 +64,7 @@ pcse_learning/
 learning/
 plot/
 uv.lock
-*.lock
+!jjkingcode/web/frontend/package-lock.json
 课题.md
 rea_antigravity
 geo_data/

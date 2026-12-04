@@ -13,13 +13,13 @@ from jjkingcode.common.media import MediaError
 from .pcm import SAMPLE_RATE, CHANNELS, BYTES_PER_SAMPLE
 
 MAX_AUDIO_SECONDS = 900
-MAX_AUDIO_BYTES = 8 * 1024 * 1024
+MAX_AUDIO_FILE_BYTES = 8 * 1024 * 1024
 _PCM_BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE
 
 
 def _audio_file_to_pcm(audio_bytes: bytes, suffix: str = ".ogg") -> bytes:
     """Decode only the supplied bytes, with no external media references."""
-    if not audio_bytes or len(audio_bytes) > MAX_AUDIO_BYTES:
+    if not audio_bytes or len(audio_bytes) > MAX_AUDIO_FILE_BYTES:
         raise MediaError("音频大小须在 1 字节至 8 MiB 之间。", code="invalid_audio", status=413)
     suffix = suffix.lower()
     if suffix == ".wav":
@@ -97,6 +97,7 @@ def get_stt_backend_name(local_files_only: bool = True, config: dict | None = No
 def transcribe(pcm_bytes: bytes, keyterms=None, language: str = "auto",
                local_files_only: bool = True, config: dict | None = None) -> str:
     """Transcribe PCM locally; legacy hint arguments never select a cloud route."""
+    del keyterms, language, local_files_only, config  # Retained only for signature compatibility.
     from .xasr import transcribe_pcm
 
     return "\n".join(item["raw"] for item in transcribe_pcm(pcm_bytes)) if pcm_bytes else ""
@@ -106,6 +107,7 @@ def transcribe_audio_file(audio_bytes: bytes, suffix: str = ".ogg", language: st
                           local_files_only: bool = True, max_duration_seconds: int = MAX_AUDIO_SECONDS,
                           keyterms=None, config: dict | None = None) -> str:
     """Decode bounded audio and recognize locally, with no network fallback."""
+    del language, local_files_only, keyterms, config  # Retained only for signature compatibility.
     if type(max_duration_seconds) is not int or max_duration_seconds <= 0:
         raise ValueError("max_duration_seconds must be a positive integer")
     try:

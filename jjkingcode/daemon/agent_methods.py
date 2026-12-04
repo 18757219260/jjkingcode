@@ -171,10 +171,7 @@ def register(registry: RpcRegistry, daemon_state: "DaemonState") -> None:
             raise TypeError(
                 "agent.resume: 'budget_overrides' must be an object")
         allowed = {
-            "session_token_budget": int,
-            "session_cost_budget":  float,
-            "daily_token_budget":   int,
-            "daily_cost_budget":    float,
+            "max_model_requests_per_run": int,
         }
         for k, v in overrides.items():
             if k not in allowed:
@@ -182,14 +179,19 @@ def register(registry: RpcRegistry, daemon_state: "DaemonState") -> None:
                     f"agent.resume: unknown budget key {k!r}; allowed: "
                     f"{sorted(allowed)}")
             if v is None:
-                daemon_state.config[k] = None  # unlimited
+                daemon_state.config[k] = 50
                 continue
+            if isinstance(v, bool):
+                raise TypeError(f"agent.resume: {k}={v!r} must be an integer 1..500")
             try:
-                daemon_state.config[k] = allowed[k](v)
+                coerced = int(v)
             except (TypeError, ValueError) as e:
                 raise TypeError(
                     f"agent.resume: {k}={v!r} not coercible to "
                     f"{allowed[k].__name__}: {e}")
+            if not 1 <= coerced <= 500:
+                raise ValueError(f"agent.resume: {k} must be between 1 and 500")
+            daemon_state.config[k] = coerced
 
         # Optional per-runner wake-up.
         resumed: Optional[bool] = None

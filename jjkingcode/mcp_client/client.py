@@ -84,6 +84,7 @@ class StdioTransport:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
+            **({'cwd': self._config.approval.root} if self._config.approval else {}),
         )
         self._running = True
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
@@ -165,7 +166,11 @@ class StdioTransport:
         if self._process:
             try:
                 self._process.terminate()
-                self._process.wait(timeout=3)
+                try:
+                    self._process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    self._process.kill()
+                    self._process.wait(timeout=2)
             except Exception:
                 pass
             self._process = None
@@ -308,6 +313,9 @@ class HttpTransport:
                                     pass
             except Exception as e:
                 endpoint_holder["error"] = str(e)
+            finally:
+                self._running = False
+                self._session_url = None
                 endpoint_event.set()
 
         self._sse_thread = threading.Thread(target=_sse_reader, daemon=True)
@@ -386,7 +394,9 @@ class HttpTransport:
 
     @property
     def alive(self) -> bool:
-        return self._session_url is not None or self._config.transport == MCPTransport.HTTP
+        if self._config.transport == MCPTransport.HTTP:
+            return True
+        return bool(self._running and self._session_url is not None)
 
 
 # ── High-level MCP client ─────────────────────────────────────────────────────
@@ -412,7 +422,15 @@ class MCPClient:
 
     # ── Connection ────────────────────────────────────────────────────────────
 
+    def _require_project_approval(self) -> None:
+        try:
+            self.config.require_project_approval()
+        except PermissionError:
+            self.disconnect()
+            raise
+
     def connect(self) -> None:
+        self._require_project_approval()
         if self.state == MCPServerState.CONNECTED:
             return
         self.state = MCPServerState.CONNECTING
@@ -423,6 +441,10 @@ class MCPClient:
             self._handshake()
             self.state = MCPServerState.CONNECTED
         except Exception as e:
+            try:
+                self.disconnect()
+            except Exception:
+                pass
             self.state = MCPServerState.ERROR
             self._error = str(e)
             raise
@@ -463,6 +485,7 @@ class MCPClient:
 
     def list_tools(self) -> List[MCPTool]:
         """Fetch tool list from server and cache as MCPTool objects."""
+        self._require_project_approval()
         if self.state != MCPServerState.CONNECTED:
             raise RuntimeError(f"MCP server '{self.config.name}' is not connected")
 
@@ -505,6 +528,7 @@ class MCPClient:
 
         Returns the text content from the response, or an error string.
         """
+        self._require_project_approval()
         if self.state != MCPServerState.CONNECTED:
             raise RuntimeError(f"MCP server '{self.config.name}' is not connected")
 
@@ -578,6 +602,11 @@ class MCPManager:
         self._clients[key] = client
         return client
 
+    def remove_server(self, name: str) -> None:
+        client = self._clients.pop(self._sanitize_name(name), None)
+        if client is not None:
+            client.disconnect()
+
     def connect_all(self) -> Dict[str, Optional[str]]:
         """Connect to all registered servers. Returns {name: error_or_None}."""
         errors: Dict[str, Optional[str]] = {}
@@ -613,12 +642,22 @@ class MCPManager:
 
     def call_tool(self, qualified_name: str, arguments: dict) -> str:
         """Dispatch a tool call by qualified name (mcp__server__tool)."""
-        # Parse server and tool name from qualified name
-        parts = qualified_name.split("__", 2)
-        if len(parts) != 3 or parts[0] != "mcp":
-            raise ValueError(f"Invalid MCP tool name: {qualified_name}")
-        server_name = parts[1]
-        tool_name = parts[2]
+        # Match known server keys longest-first to support server names containing '__'.
+        server_name: str | None = None
+        tool_name: str | None = None
+        if qualified_name.startswith("mcp__"):
+            for candidate in sorted(self._clients.keys(), key=len, reverse=True):
+                prefix = f"mcp__{candidate}__"
+                if qualified_name.startswith(prefix) and len(qualified_name) > len(prefix):
+                    server_name = candidate
+                    tool_name = qualified_name[len(prefix):]
+                    break
+        if server_name is None:
+            parts = qualified_name.split("__", 2)
+            if len(parts) != 3 or parts[0] != "mcp":
+                raise ValueError(f"Invalid MCP tool name: {qualified_name}")
+            server_name = parts[1]
+            tool_name = parts[2]
 
         client = self._clients.get(server_name)
         if client is None:

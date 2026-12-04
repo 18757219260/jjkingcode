@@ -10,7 +10,7 @@ export interface FileDraft {
 }
 export interface ExecutionSpec {
   path: string; runtime: 'python' | 'node' | 'shell'; args: string[];
-  include_paths: string[]; sha256: string; timeout: number;
+  include_paths: string[]; sha256: string; timeout: number; review_file?: string;
 }
 interface ExecutionReply { accepted: boolean; run_id: string; session_id: string }
 interface State {
@@ -32,7 +32,7 @@ export const draftDirty = (draft: FileDraft) => draft.baseSha === null || draft.
 export const fileKey = (sid: string, rid: string, path: string) => JSON.stringify([sid, rid, path]);
 function requireCapacity(documents: Record<string, FileDraft>, current?: FileDraft) {
   if (!current || !draftDirty(current)) {
-    if (Object.values(documents).filter(draftDirty).length >= 20) throw new Error('最多保留20份未保存草稿，请先保存或明确放弃部分草稿。');
+    if (Object.values(documents).filter(draftDirty).length >= 20) throw new Error('最多保留 20 份未保存草稿，请先保存或关闭部分文件。');
   }
 }
 function put(draft: FileDraft, activate = true) {
@@ -66,7 +66,7 @@ export const useFileStore = create<State>((set, get) => ({
         || navigation !== useChatStore.getState().navigationVersion) return key;
     const current = get().documents[key];
     if (current && current.revision !== before && draftDirty(current)) {
-      update(key, (value) => ({ ...value, error: '读取期间出现了新编辑，未覆盖本地草稿。' })); return key;
+      update(key, (value) => ({ ...value, error: '读取期间你有新编辑，已保留你的修改。' })); return key;
     }
     put({ key, sid, rid, path, text: document.text ?? '', baseText: document.text ?? '', baseSha: document.sha256,
       revision: 0, document, saving: false, error: null, conflict: false },
@@ -75,7 +75,7 @@ export const useFileStore = create<State>((set, get) => ({
   },
   create(sid, rid, path) {
     if (!path || path.length > 1024 || path.startsWith('/') || path.includes('\\') || path.split('/').some((part) => !part || part === '.' || part === '..')) {
-      throw new Error('请输入工作目录中的有效相对文件路径。');
+      throw new Error('请输入有效的相对文件路径。');
     }
     const key = fileKey(sid, rid, path);
     if (get().documents[key]) { set({ activeBySession: { ...get().activeBySession, [sid]: key } }); return key; }
@@ -89,7 +89,7 @@ export const useFileStore = create<State>((set, get) => ({
     if (!draft || text === draft.text) return;
     if (draft.baseSha === null || text !== draft.baseText) requireCapacity(get().documents, draft);
     if (text.length > maxBytes || (text.length > maxBytes / 4 && new TextEncoder().encode(text).byteLength > maxBytes)) {
-      throw new Error('编辑文本不能超过1 MiB，未丢弃已有草稿。');
+      throw new Error('文本不能超过 1 MB，原内容已保留。');
     }
     update(key, (value) => ({ ...value, text, revision: value.revision + 1 }));
   },
@@ -108,7 +108,7 @@ export const useFileStore = create<State>((set, get) => ({
     } catch (cause) {
       if (identity === useChatStore.getState().identityVersion) update(key, (value) => ({ ...value,
         conflict: cause instanceof ApiError && cause.status === 409,
-        error: cause instanceof Error ? cause.message : '保存未确认；草稿保留。' }));
+        error: cause instanceof Error ? cause.message : '保存未确认，草稿已保留。' }));
     } finally { if (identity === useChatStore.getState().identityVersion) update(key, (value) => ({ ...value, saving: false })); }
   },
   closeDraft(key) {
@@ -119,7 +119,7 @@ export const useFileStore = create<State>((set, get) => ({
   },
   async publish(key) {
     const draft = get().documents[key];
-    if (!draft || draftDirty(draft) || !draft.baseSha) throw new Error('请先保存并核对稳定版本，再发布结果。');
+    if (!draft || draftDirty(draft) || !draft.baseSha) throw new Error('请先保存文件再发布结果。');
     const identity = useChatStore.getState().identityVersion;
     const result = await apiRequest<ArtifactItem>(`/api/runs/${encodeURIComponent(draft.rid)}/publish`, {
       method: 'POST', body: JSON.stringify({ path: draft.path, sha256: draft.baseSha }),
@@ -129,7 +129,7 @@ export const useFileStore = create<State>((set, get) => ({
   async execute(rid, spec) {
     const signature = JSON.stringify([rid, spec]);
     const old = get().executionRequests[signature];
-    if (old?.state === 'sending') throw new Error('该运行请求正在发送，请勿重复点击。');
+    if (old?.state === 'sending') throw new Error('正在运行中，请勿重复点击。');
     const key = old?.state === 'unknown' ? old.key : crypto.randomUUID();
     const identity = useChatStore.getState().identityVersion;
     set({ executionRequests: { ...get().executionRequests, [signature]: { key, state: 'sending' } } });

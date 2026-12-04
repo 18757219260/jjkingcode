@@ -37,7 +37,7 @@ describe('media consent UI parity', () => {
     useMediaStore.getState().selectAttachment('s', info.id);
     render(<ChatInputArea />);
 
-    expect(screen.getByRole('button', { name: '移除附件：fixture.pdf' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: '移除：fixture.pdf' })).toBeTruthy();
     expect(screen.getByRole('button', { name: '发送' }).hasAttribute('disabled')).toBe(false);
     expect(screen.getAllByRole('button', { name: '上传文件' })).toHaveLength(1);
     expect(document.querySelectorAll('#media-file-input')).toHaveLength(1);
@@ -51,7 +51,7 @@ describe('media consent UI parity', () => {
         ? response({ ...info, text: 'recognized text', status: kind === 'audio' ? 'transcribed_unreviewed' : 'vision_unreviewed', metadata: { review_required: true } })
         : kind === 'audio' ? recordingOptions() : { ok: true, status: 200, json: async () => ({ target }), headers: new Headers({ 'Content-Type': 'application/json' }) } as Response);
       render(<MediaPanel />);
-      const button = screen.getByRole('button', { name: kind === 'audio' ? '录音转写' : '备用模型识图' });
+      const button = screen.getByRole('button', { name: kind === 'audio' ? '录音转写' : '云端识图' });
       fireEvent.click(button);
       expect((await screen.findByRole('alertdialog')).textContent).toContain(kind === 'audio' ? '阿里云' : target);
       fireEvent.click(screen.getByRole('button', { name: '取消' }));
@@ -59,13 +59,13 @@ describe('media consent UI parity', () => {
       expect(button.hasAttribute('disabled')).toBe(false);
       fireEvent.click(button);
       fireEvent.click(await screen.findByRole('button', { name: '同意并识别' }));
-      await waitFor(() => expect(screen.getByLabelText(`${info.filename}校对文本`)).toHaveProperty('value', 'recognized text'));
+      await waitFor(() => expect(screen.getByLabelText(`${info.filename} 文本内容`)).toHaveProperty('value', 'recognized text'));
       expect(seenPosts()).toHaveLength(1);
       expect(JSON.parse(String(seenPosts()[0][1]?.body))).toEqual({ cloud_consent: true, ...(kind === 'image' ? { vision_target: target } : { backend: 'dashscope' }) });
       expect(useMediaStore.getState().sessions.s.selected).toEqual({});
-      expect(screen.getByRole('button', { name: '引用到聊天' }).hasAttribute('disabled')).toBe(true);
-      fireEvent.click(screen.getByRole('button', { name: '撤销本次识别填入' }));
-      expect(screen.getByLabelText(`${info.filename}校对文本`)).toHaveProperty('value', '');
+      expect(screen.getByRole('button', { name: '引用到对话' }).hasAttribute('disabled')).toBe(true);
+      fireEvent.click(screen.getByRole('button', { name: '撤销填入' }));
+      expect(screen.getByLabelText(`${info.filename} 文本内容`)).toHaveProperty('value', '');
       expect(seenPosts()).toHaveLength(1);
       expect(useMediaStore.getState().sessions.s.attachments[0].text).toBe('recognized text');
     });
@@ -74,8 +74,8 @@ describe('media consent UI parity', () => {
     const info = seed('document');
     vi.mocked(fetch).mockResolvedValue(response({ ...info, text: '本地PDF文字', status: 'text_extracted' }));
     render(<MediaPanel />);
-    fireEvent.click(screen.getByRole('button', { name: '本地提取文字' }));
-    await waitFor(() => expect(screen.getByLabelText('fixture.pdf校对文本')).toHaveProperty('value', '本地PDF文字'));
+    fireEvent.click(screen.getByRole('button', { name: '提取文字' }));
+    await waitFor(() => expect(screen.getByLabelText('fixture.pdf 文本内容')).toHaveProperty('value', '本地PDF文字'));
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body)).cloud_consent).toBe(false);
@@ -87,7 +87,7 @@ describe('media consent UI parity', () => {
     fireEvent.click(screen.getByRole('button', { name: '录音转写' }));
     fireEvent.click(await screen.findByRole('button', { name: '同意并识别' }));
     await screen.findByText('云端不可用');
-    expect(screen.getByLabelText('fixture.wav校对文本')).toHaveProperty('value', '');
+    expect(screen.getByLabelText('fixture.wav 文本内容')).toHaveProperty('value', '');
     expect(screen.getByRole('button', { name: '录音转写' }).hasAttribute('disabled')).toBe(false);
     expect(useMediaStore.getState().sessions.s.attachments).toHaveLength(1);
   });
@@ -108,10 +108,10 @@ describe('media consent UI parity', () => {
     });
     render(<MediaPanel />);
     fireEvent.click(screen.getByRole('button', { name: '录音转写' }));
-    const fallback = await screen.findByRole('button', { name: '用本地转写' });
+    const fallback = await screen.findByRole('button', { name: '本地转写' });
     expect(vi.mocked(fetch).mock.calls.every(([, options]) => options?.method !== 'POST')).toBe(true);
     fireEvent.click(fallback);
-    await waitFor(() => expect(screen.getByLabelText('fixture.wav校对文本')).toHaveProperty('value', '本地转写结果'));
+    await waitFor(() => expect(screen.getByLabelText('fixture.wav 文本内容')).toHaveProperty('value', '本地转写结果'));
     const post = vi.mocked(fetch).mock.calls.find(([, options]) => options?.method === 'POST');
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ cloud_consent: false, backend: 'fixture_local' });
   });

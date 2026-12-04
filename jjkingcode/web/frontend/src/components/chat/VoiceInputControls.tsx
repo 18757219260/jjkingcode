@@ -30,22 +30,22 @@ export function VoiceInputControls({ field }: { field: RefObject<HTMLTextAreaEle
     ? (voice.error.includes('识别失败') ? voice.error : `识别失败：${voice.error}`)
     : null;
 
-  const status = voice.phase === 'preparing' ? '正在打开麦克风…'
-    : voice.phase === 'connecting' ? (voice.buffering ? '已开始收音，可以说话。识别引擎启动中…' : '正在连接语音服务…')
-      : voice.phase === 'stopping' ? '正在结束识别…' : null;
+  const status = voice.phase === 'preparing' ? '打开麦克风中…'
+    : voice.phase === 'connecting' ? (voice.buffering ? '请说话，语音识别启动中…' : '连接语音服务中…')
+      : voice.phase === 'stopping' ? '结束识别中…' : null;
   const show = !!status || voice.canUndo || !!errorMessage || voice.replacement !== null;
   if (!show) return null;
 
   return <div className="space-y-2">
     {status && <p role="status" className="text-xs text-muted-foreground">{status}</p>}
     {voice.canUndo && <div className="flex flex-wrap items-center gap-2 text-xs">
-      <Button type="button" size="sm" variant="ghost" onClick={voice.undo}><Undo2 />撤销本次语音填入</Button>
+      <Button type="button" size="sm" variant="ghost" onClick={voice.undo}><Undo2 />撤销语音填入</Button>
     </div>}
     <ErrorNotice message={errorMessage} onClose={() => useVoiceInputStore.setState({ error: null })} />
     {voice.replacement !== null && <section className="space-y-2 rounded-lg border p-2 text-xs">
-      <p>已保留你的手动编辑。以下为本次完整识别文本，未继续覆盖草稿；插入前请注意避免重复。</p>
+      <p>你已手动修改内容，下方为完整识别文本，可按需插入：</p>
       <pre className="max-h-28 overflow-auto whitespace-pre-wrap">{voice.replacement || '等待识别结果…'}</pre>
-      <Button type="button" size="sm" variant="outline" disabled={!voice.replacement} onClick={() => voice.insertRecognition(before())}>在光标处插入本次识别</Button>
+      <Button type="button" size="sm" variant="outline" disabled={!voice.replacement} onClick={() => voice.insertRecognition(before())}>插入到光标处</Button>
     </section>}
   </div>;
 }
