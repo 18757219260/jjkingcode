@@ -1,0 +1,215 @@
+{
+  "$defs": {
+    "VectorFieldInfo": {
+      "additionalProperties": false,
+      "properties": {
+        "distinct_count": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Distinct Count",
+          "type": "integer"
+        },
+        "kind": {
+          "enum": [
+            "categorical",
+            "numeric",
+            "text"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "legend": {
+          "items": {
+            "$ref": "#/$defs/VectorFieldLegendItem"
+          },
+          "maxItems": 20,
+          "title": "Legend",
+          "type": "array"
+        },
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "kind"
+      ],
+      "title": "VectorFieldInfo",
+      "type": "object"
+    },
+    "VectorFieldLegendItem": {
+      "additionalProperties": false,
+      "properties": {
+        "color": {
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "title": "Color",
+          "type": "string"
+        },
+        "count": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Count"
+        },
+        "label": {
+          "maxLength": 120,
+          "title": "Label",
+          "type": "string"
+        },
+        "max_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Value"
+        },
+        "min_value": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Value"
+        }
+      },
+      "required": [
+        "label",
+        "color"
+      ],
+      "title": "VectorFieldLegendItem",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "bounds_wgs84": {
+      "items": {
+        "type": "number"
+      },
+      "maxItems": 4,
+      "minItems": 4,
+      "title": "Bounds Wgs84",
+      "type": "array"
+    },
+    "feature_count": {
+      "minimum": 0,
+      "title": "Feature Count",
+      "type": "integer"
+    },
+    "fields": {
+      "items": {
+        "$ref": "#/$defs/VectorFieldInfo"
+      },
+      "maxItems": 64,
+      "title": "Fields",
+      "type": "array"
+    },
+    "filename": {
+      "title": "Filename",
+      "type": "string"
+    },
+    "format": {
+      "title": "Format",
+      "type": "string"
+    },
+    "geometry_types": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Geometry Types",
+      "type": "array"
+    },
+    "layers": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Layers",
+      "type": "array"
+    },
+    "outline_min_zoom": {
+      "default": 13,
+      "title": "Outline Min Zoom",
+      "type": "integer"
+    },
+    "point_url": {
+      "title": "Point Url",
+      "type": "string"
+    },
+    "selected_layer": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Selected Layer"
+    },
+    "source_crs": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Source Crs"
+    },
+    "tile_id": {
+      "pattern": "^[a-f0-9]{16,64}$",
+      "title": "Tile Id",
+      "type": "string"
+    },
+    "tile_url": {
+      "title": "Tile Url",
+      "type": "string"
+    },
+    "vertex_count": {
+      "minimum": 0,
+      "title": "Vertex Count",
+      "type": "integer"
+    },
+    "warnings": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Warnings",
+      "type": "array"
+    }
+  },
+  "required": [
+    "tile_id",
+    "filename",
+    "format",
+    "bounds_wgs84",
+    "feature_count",
+    "vertex_count",
+    "tile_url",
+    "point_url"
+  ],
+  "title": "VectorTileInfo",
+  "type": "object"
+}

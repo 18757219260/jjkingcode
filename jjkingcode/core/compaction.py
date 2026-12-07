@@ -779,6 +779,7 @@ def maybe_compact(state, config: dict, *, system_prompt=None, tool_schemas=(), f
         _check_cancel(config)
         state.messages = messages
         state._compaction_usage = None
+        state._compaction_seq = int(getattr(state, "_compaction_seq", 0)) + 1
         return True
 
     from jjkingcode.common.auxiliary import get_auxiliary_model
@@ -803,6 +804,7 @@ def maybe_compact(state, config: dict, *, system_prompt=None, tool_schemas=(), f
     _check_cancel(config)
     state.messages = messages
     state._compaction_usage = None
+    state._compaction_seq = int(getattr(state, "_compaction_seq", 0)) + 1
     return True
 
 

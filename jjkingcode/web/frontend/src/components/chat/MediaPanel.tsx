@@ -31,7 +31,7 @@ function AttachmentCard({ info, sid }: { info: AttachmentInfo; sid: string }) {
   const [error, setError] = useState<string | null>(null);
   const audio = info.content_type.startsWith('audio/') || info.content_type.startsWith('video/');
   const image = info.content_type.startsWith('image/');
-  const document = info.content_type === 'application/pdf' || info.filename.toLowerCase().endsWith('.xlsx');
+  const document = info.content_type === 'application/pdf' || /\.(pdf|xlsx|xls|docx|pptx)$/i.test(info.filename);
   const busy = editor?.processing || editor?.saving;
   const before = (): TextSnapshot => ({ value: field.current?.value ?? editor?.draft ?? info.text ?? '',
     start: field.current?.selectionStart ?? 0, end: field.current?.selectionEnd ?? 0,

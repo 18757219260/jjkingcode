@@ -12,7 +12,7 @@ MAX_RASTER_PIXELS = 4_000_000_000
 
 FAST_FILE_HASH_THRESHOLD = 64 * 1024 * 1024
 
-RASTER_SUFFIXES = frozenset({".tif", ".tiff"})
+RASTER_SUFFIXES = frozenset({".tif", ".tiff", ".geotiff", ".dem"})
 SHP_SIDECAR_SUFFIXES = frozenset({".shx", ".dbf", ".prj", ".cpg"})
 SHP_ALL_SUFFIXES = frozenset({".shp"}) | SHP_SIDECAR_SUFFIXES
 VECTOR_PREVIEW_SUFFIXES = frozenset({".geojson", ".shp", ".kml", ".gpx", ".gpkg"})

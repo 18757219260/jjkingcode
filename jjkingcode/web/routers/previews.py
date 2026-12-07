@@ -3,7 +3,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
-from jjkingcode.web.file_responses import download_file
+from jjkingcode.web.file_responses import download_file, stream_media_range
 from jjkingcode.web.gis_constants import MAX_MAP_ZOOM, MAX_TILE_AXIS
 from jjkingcode.web.workspace import Workspace
 from jjkingcode.web.artifact_protocol import PreviewResponse
@@ -11,13 +11,15 @@ from jjkingcode.web.artifact_preview import PREVIEW_BYTES, describe, static_repo
 from jjkingcode.web.platform_routes import _HTML_CSP
 from jjkingcode.web.preview_service import DOCUMENT_BYTES, PreviewService
 from jjkingcode.web.raster_protocol import RasterInfo, RasterPointInfo
+from jjkingcode.web.vector_tile_protocol import VectorTileInfo
 from jjkingcode.web.security import require_user
 from jjkingcode.web.uploads import UploadService
 
 router = APIRouter(tags=["previews"])
 AssetId = Annotated[str, Path(pattern=r"^[a-f0-9]{32}$")]
 Version = Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")]
-Page = Annotated[int, Query(ge=1, le=50)]
+Page = Annotated[int, Query(ge=1, le=500)]
+PdfDpi = Annotated[int, Query(ge=72, le=220)]
 Sheet = Annotated[str, Query(min_length=1, max_length=100)]
 TileZoom = Annotated[int, Path(ge=0, le=MAX_MAP_ZOOM)]
 TileAxis = Annotated[int, Path(ge=0, le=MAX_TILE_AXIS)]
@@ -33,15 +35,85 @@ Latitude = Annotated[float, Query(ge=-90, le=90)]
 
 
 @router.get("/api/artifacts/{aid}/preview", response_model=PreviewResponse)
-def artifact_preview(aid: AssetId, sha256: Version | None = None, page: Page = 1,
+def artifact_preview(aid: AssetId, request: Request, sha256: Version | None = None, page: Page = 1,
                      sheet: Sheet | None = None, uid: int = Depends(require_user)):
-    return PreviewService().artifact(uid, aid, sha256=sha256, page=page, sheet=sheet)
+    return PreviewService().artifact(
+        uid, aid, sha256=sha256, page=page, sheet=sheet,
+        vector_tiles=getattr(request.app.state, "vector_tiles", None),
+    )
 
 
 @router.get("/api/data-assets/{aid}/preview", response_model=PreviewResponse)
-def data_preview(aid: AssetId, sha256: Version, page: Page = 1,
+def data_preview(aid: AssetId, sha256: Version, request: Request, page: Page = 1,
                  sheet: Sheet | None = None, uid: int = Depends(require_user)):
-    return PreviewService().data(uid, aid, sha256=sha256, page=page, sheet=sheet)
+    return PreviewService().data(
+        uid, aid, sha256=sha256, page=page, sheet=sheet,
+        vector_tiles=getattr(request.app.state, "vector_tiles", None),
+    )
+
+
+@router.get("/api/artifacts/{aid}/vector-info", response_model=VectorTileInfo)
+def artifact_vector_info(aid: AssetId, sha256: Version, request: Request,
+                         layer: str | None = Query(default=None, min_length=1, max_length=200),
+                         crs: str | None = Query(default=None, max_length=64),
+                         override_crs: bool = False,
+                         encoding: str = Query(default="UTF-8", max_length=32),
+                         uid: int = Depends(require_user)):
+    return request.app.state.vector_tiles.asset_info(
+        uid, "artifact", aid, sha256, layer=layer, crs=crs, override_crs=override_crs, encoding=encoding,
+    )
+
+
+@router.get("/api/data-assets/{aid}/vector-info", response_model=VectorTileInfo)
+def data_vector_info(aid: AssetId, sha256: Version, request: Request,
+                     layer: str | None = Query(default=None, min_length=1, max_length=200),
+                     crs: str | None = Query(default=None, max_length=64),
+                     override_crs: bool = False,
+                     encoding: str = Query(default="UTF-8", max_length=32),
+                     uid: int = Depends(require_user)):
+    return request.app.state.vector_tiles.asset_info(
+        uid, "data", aid, sha256, layer=layer, crs=crs, override_crs=override_crs, encoding=encoding,
+    )
+
+
+@router.get("/api/artifacts/{aid}/pdf-page")
+def artifact_pdf_page(aid: AssetId, sha256: Version | None = None, page: Page = 1,
+                      dpi: PdfDpi = 150, uid: int = Depends(require_user)):
+    png = PreviewService().artifact_pdf_page(uid, aid, sha256=sha256, page=page, dpi=dpi)
+    return _tile_response(png)
+
+
+@router.get("/api/data-assets/{aid}/pdf-page")
+def data_pdf_page(aid: AssetId, sha256: Version, page: Page = 1,
+                  dpi: PdfDpi = 150, uid: int = Depends(require_user)):
+    png = PreviewService().data_pdf_page(uid, aid, sha256=sha256, page=page, dpi=dpi)
+    return _tile_response(png)
+
+
+@router.get("/api/artifacts/{aid}/media")
+def artifact_media(aid: AssetId, request: Request, sha256: Version | None = None,
+                   uid: int = Depends(require_user)):
+    meta, source = PreviewService().open_audio_artifact(uid, aid, sha256=sha256)
+    return stream_media_range(
+        source,
+        size_bytes=meta["size_bytes"],
+        media_type=meta["media_type"],
+        sha256=meta["sha256"],
+        range_header=request.headers.get("range"),
+    )
+
+
+@router.get("/api/data-assets/{aid}/media")
+def data_media(aid: AssetId, request: Request, sha256: Version | None = None,
+               uid: int = Depends(require_user)):
+    meta, source = PreviewService().open_audio_data(uid, aid, sha256=sha256)
+    return stream_media_range(
+        source,
+        size_bytes=meta["size_bytes"],
+        media_type=meta["media_type"],
+        sha256=meta["sha256"],
+        range_header=request.headers.get("range"),
+    )
 
 
 @router.get("/api/artifacts/{aid}/raster-info", response_model=RasterInfo)

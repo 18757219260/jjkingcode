@@ -38,7 +38,7 @@ _SUMMARIZE_MIN_CHUNK_TOKENS = 2000
 
 # First layer: formats handled directly by dedicated internal readers
 _RASTER_EXTS = frozenset({".tif", ".tiff", ".geotiff", ".dem"})
-_VECTOR_EXTS = frozenset({".shp", ".gpkg", ".geojson", ".gdb"})
+_VECTOR_EXTS = frozenset({".shp", ".gpkg", ".geojson", ".gdb", ".kml", ".gpx"})
 _SPREADSHEET_EXTS = frozenset({".xlsx", ".xls", ".csv", ".tsv"})
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
 
@@ -46,14 +46,14 @@ _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
 _PURE_BINARY_EXTS = {
     # Shapefile ancillary indices & attributes
     ".shx", ".dbf",
-    # Multidimensional scientific grids
-    ".nc", ".hdf", ".h5", ".parquet", ".feather", ".npy", ".npz",
+    # Remaining columnar format without built-in reader
+    ".feather",
     # Databases
     ".db", ".sqlite", ".sqlite3",
-    # Archives
-    ".zip", ".tar", ".gz", ".tgz", ".7z", ".bz2", ".rar", ".xz",
-    # Legacy office binaries & documents
-    ".docx", ".doc", ".pptx", ".ppt",
+    # Non-zip archives
+    ".tar", ".gz", ".tgz", ".7z", ".bz2", ".rar", ".xz",
+    # Legacy office binaries
+    ".doc", ".ppt",
     # Audio / video & icons
     ".ico", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".mp4", ".mov", ".avi", ".mkv",
     # Bytecode, compiled binaries & serialization risks
@@ -95,9 +95,12 @@ def _actionable_binary_error(p: Path, /, **_) -> ToolOutcome:
     if ext in (".db", ".sqlite", ".sqlite3"):
         hint = f"Use `Bash` with `sqlite3 \"{p}\" \".tables\"` or `sqlite3 \"{p}\" \".schema\"` to inspect tables."
     elif ext in (".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar"):
-        hint = f"Use `Bash` with `unzip -l \"{p}\"` or `tar -tvf \"{p}\"` to list archive contents."
-    elif ext in (".parquet", ".feather", ".npy", ".npz"):
-        hint = "Use `Bash` to run a one-line Python script (pandas/pyarrow/numpy) to inspect schema and shapes."
+        hint = f"Use `Bash` with `tar -tvf \"{p}\"` (or `unzip -l` / `7z l`) to list archive contents."
+    elif ext in (".doc", ".ppt"):
+        target_ext = ".docx" if ext == ".doc" else ".pptx"
+        hint = f"Legacy {ext} binary requires conversion; use `Bash` with `libreoffice --headless --convert-to {target_ext.lstrip('.')} \"{p}\"` or Python tools."
+    elif ext in (".parquet", ".feather"):
+        hint = "Use `Bash` to run a one-line Python script (pandas/pyarrow) to inspect schema and shapes."
     elif ext in (".nc", ".hdf", ".h5"):
         hint = f"Use `Bash` with `ncdump -h \"{p}\"` or Python (`xarray`/`h5py`/`netCDF4`) to inspect dimensions and variables."
     elif ext in (".shx", ".dbf"):
@@ -696,6 +699,106 @@ def _read_xlsx_file(
     return table_str
 
 
+def _read_xls_file(
+    path: Path,
+    sheet: str | None,
+    max_rows: int,
+    mode: str = "auto",
+    max_col_width: int = 200,
+    max_output_chars: int = 50_000,
+) -> str:
+    """Read a legacy .xls file via xlrd with bounded row scanning."""
+    import xlrd
+
+    wb = xlrd.open_workbook(str(path), on_demand=True)
+    try:
+        sheet_names = wb.sheet_names()
+        if sheet and sheet in sheet_names:
+            ws = wb.sheet_by_name(sheet)
+        elif sheet and sheet.isdigit():
+            idx = int(sheet) - 1
+            if 0 <= idx < len(sheet_names):
+                ws = wb.sheet_by_index(idx)
+            else:
+                return f"Sheet index {sheet} out of range. Available: {', '.join(sheet_names)}"
+        elif sheet:
+            return f"Sheet '{sheet}' not found. Available: {', '.join(sheet_names)}"
+        else:
+            ws = wb.sheet_by_index(0)
+
+        scan_limit = 20001 if mode in ("summary", "stats", "both", "auto") else max_rows + 1
+        has_more = ws.nrows > scan_limit
+        rows = []
+        for r_idx in range(min(ws.nrows, scan_limit)):
+            row_vals = []
+            for cell in ws.row(r_idx):
+                if cell.ctype in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                    row_vals.append("")
+                elif cell.ctype == xlrd.XL_CELL_DATE:
+                    try:
+                        row_vals.append(xlrd.xldate_as_datetime(cell.value, wb.datemode).isoformat())
+                    except Exception:
+                        row_vals.append(str(cell.value))
+                elif cell.ctype == xlrd.XL_CELL_BOOLEAN:
+                    row_vals.append(str(bool(cell.value)))
+                elif cell.ctype == xlrd.XL_CELL_ERROR:
+                    row_vals.append(xlrd.error_text_from_code.get(cell.value, "#ERR"))
+                elif cell.ctype == xlrd.XL_CELL_NUMBER and isinstance(cell.value, float) and cell.value.is_integer():
+                    row_vals.append(str(int(cell.value)))
+                else:
+                    row_vals.append(str(cell.value))
+            rows.append(row_vals)
+        ws_name = ws.name
+    finally:
+        wb.release_resources()
+
+    if not rows:
+        return f"Empty sheet: {ws_name}"
+    total_count = max(0, len(rows) - 1)
+
+    header = f"Excel (.xls): {path.name}, sheet: {ws_name}"
+    if len(sheet_names) > 1:
+        header += f" (sheets: {', '.join(sheet_names)})"
+
+    if mode in ("summary", "stats"):
+        return _compute_table_stats(rows, header, total_rows=total_count)
+
+    data_rows = rows[:max_rows + 1]
+    shown = max(0, len(data_rows) - 1)
+    if has_more:
+        total_hint = f"showing {shown} of {max(total_count, shown)}+ rows"
+    elif total_count > shown:
+        total_hint = f"showing {shown} of {total_count} rows"
+    else:
+        total_hint = f"showing {shown} rows"
+    table_str = _format_table(data_rows, header, total_hint=total_hint, max_col_width=max_col_width, max_output_chars=max_output_chars)
+
+    if mode == "both":
+        summary_str = _compute_table_stats(rows, header, total_rows=total_count)
+        return f"{summary_str}\n\n{table_str}"
+
+    if mode == "auto":
+        if total_count <= 300 and not has_more:
+            return table_str
+        summary_str = _compute_table_stats(rows, header, total_rows=total_count)
+        head_preview = rows[:min(26, len(rows))]
+        preview_hint = (
+            f"first 25 of {total_count}+ rows; specify max_rows={total_count} or mode='data' for full dump"
+            if has_more
+            else f"first 25 of {total_count} rows; specify max_rows={total_count} or mode='data' for full dump"
+        )
+        preview_table = _format_table(
+            head_preview,
+            f"{header} Preview",
+            total_hint=preview_hint,
+            max_col_width=max_col_width,
+            max_output_chars=max_output_chars,
+        )
+        return f"{summary_str}\n\n{preview_table}"
+
+    return table_str
+
+
 def _read_excel(params: dict, config: dict) -> str:
     """Read data from an Excel (.xlsx/.xls) or CSV/TSV file."""
     file_path = params.get("file_path", "")
@@ -725,7 +828,22 @@ def _read_excel(params: dict, config: dict) -> str:
                 max_col_width=max_col_width,
                 max_output_chars=max_output_chars,
             )
-        elif ext in (".xlsx", ".xls"):
+        elif ext == ".xls":
+            import importlib.util
+            if importlib.util.find_spec("xlrd") is None:
+                return (
+                    "Error: legacy .xls files require xlrd (not installed in this environment). "
+                    "Install xlrd or convert the workbook to .xlsx."
+                )
+            return _read_xls_file(
+                p,
+                sheet=sheet,
+                max_rows=max_rows,
+                mode=mode,
+                max_col_width=max_col_width,
+                max_output_chars=max_output_chars,
+            )
+        elif ext == ".xlsx":
             return _read_xlsx_file(
                 p,
                 sheet=sheet,
@@ -795,7 +913,7 @@ def understand_image(data: bytes, config: dict) -> dict:
     model = config.get("image_vision_model")
     if not vision_readiness(config)["available"]:
         raise MediaError("备用识图模型未配置或图片输入能力未确认", code="vision_not_ready", status=409)
-    png = normalize_image(data, allowed_formats={"PNG", "JPEG"})
+    png = normalize_image(data, allowed_formats={"PNG", "JPEG", "WEBP", "GIF", "BMP"})
     instruction = ("提取图片可直接看见的文字、数字、单位和画面信息。模糊处标记不清楚；"
                    "不推断日期、地点、品种或确定诊断。只返回待人工校对的描述。")
     messages = [{"role": "user", "content": instruction, "images": [base64.b64encode(png).decode("ascii")]}]
@@ -925,7 +1043,7 @@ def _parse_page_range(spec: str, total: int, max_pages: int | None = None) -> li
 def _read_pdf(params: dict, config: dict) -> str:
     """Read text content from a PDF file."""
     try:
-        import fitz  # pymupdf
+        import pymupdf as fitz
     except ImportError:
         return (
             "PDF reading requires pymupdf. Install with:\n"
@@ -967,8 +1085,14 @@ def _read_pdf(params: dict, config: dict) -> str:
             )
 
         doc = fitz.open(str(p))
+        toc = []
         try:
             total = len(doc)
+            if not pages or total > 5:
+                try:
+                    toc = doc.get_toc(simple=True) or []
+                except Exception:
+                    toc = []
             if pages:
                 page_list, page_range_truncated = _parse_page_range_capped(
                     pages, total, max_pages=page_cap,
@@ -1004,16 +1128,30 @@ def _read_pdf(params: dict, config: dict) -> str:
         finally:
             doc.close()
 
+        toc_block = ""
+        if toc:
+            toc_lines = ["Table of Contents:"]
+            for level, title, page_num in toc[:40]:
+                indent = "  " * max(0, int(level) - 1)
+                clean_title = " ".join(str(title).split())
+                toc_lines.append(f"{indent}- {clean_title} (p. {page_num})")
+            if len(toc) > 40:
+                toc_lines.append(f"... ({len(toc) - 40} more TOC entries)")
+            toc_block = "\n".join(toc_lines) + "\n\n"
+
         if not text_parts:
-            message = f"PDF has {total} pages but no extractable text (may be scanned/image-only)."
+            message = (
+                f"PDF has {total} pages but no extractable text (may be scanned/image-only). "
+                "Use the workbench PDF page viewer or render pages / OCR to inspect visually."
+            )
             if source_truncated:
                 message += (
                     f" Extraction also stopped at {char_cap:,} characters or "
                     f"{page_cap} pages; use a narrower `pages` range."
                 )
-            return message
+            return f"{toc_block}{message}" if toc_block else message
 
-        header = f"PDF: {p.name} ({total} pages, showing {len(text_parts)})\n\n"
+        header = f"PDF: {p.name} ({total} pages, showing {len(text_parts)})\n\n{toc_block}"
         content = "\n\n".join(text_parts)
         full_text = header + content
 
@@ -1034,6 +1172,92 @@ def _read_pdf(params: dict, config: dict) -> str:
 
     except Exception as e:
         return f"Error reading PDF: {type(e).__name__}: {e}"
+
+
+def _read_office_doc(params: dict, config: dict) -> str:
+    """Read structured text content from a .docx or .pptx file."""
+    from jjkingcode.tools.documents import extract_docx_pages, extract_pptx_slides
+
+    file_path = params["file_path"]
+    pages_spec = params.get("pages")
+    p = Path(file_path)
+    if not p.exists():
+        return f"Error: file not found: {file_path}"
+    ext = p.suffix.lower()
+    if ext not in (".docx", ".pptx"):
+        return f"Error: unsupported office document format: {ext}"
+
+    try:
+        char_cap = max(1_000, int(config.get("pdf_extract_max_chars", 50_000)))
+    except (TypeError, ValueError):
+        char_cap = 50_000
+    try:
+        byte_cap = max(1_024, int(config.get("pdf_extract_max_file_bytes", _DEFAULT_PDF_MAX_FILE_BYTES)))
+    except (TypeError, ValueError):
+        byte_cap = _DEFAULT_PDF_MAX_FILE_BYTES
+
+    try:
+        if p.stat().st_size > byte_cap:
+            return f"Error: {ext} file exceeds the {byte_cap:,}-byte extraction limit."
+        raw = p.read_bytes()
+        if ext == ".docx":
+            units = extract_docx_pages(raw)
+            unit_label = "sections"
+            item_prefix = "Section"
+        else:
+            slides = extract_pptx_slides(raw)
+            units = [s["text"] for s in slides]
+            unit_label = "slides"
+            item_prefix = "Slide"
+
+        total = len(units)
+        if not units:
+            return f"{ext.lstrip('.').upper()}: {p.name} (empty document)"
+
+        if pages_spec:
+            selected, truncated = _parse_page_range_capped(pages_spec, total, max_pages=200)
+        else:
+            selected = list(range(total))
+            truncated = False
+
+        parts: list[str] = []
+        used = 0
+        for idx in selected:
+            if not (0 <= idx < total):
+                continue
+            chunk = units[idx].strip()
+            if not chunk:
+                continue
+            remaining = char_cap - used
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+                truncated = True
+            header_line = "" if ext == ".pptx" else f"--- {item_prefix} {idx + 1} ---\n"
+            parts.append(f"{header_line}{chunk}")
+            used += len(chunk)
+            if used >= char_cap:
+                truncated = True
+                break
+
+        header = f"{ext.lstrip('.').upper()}: {p.name} ({total} {unit_label}, showing {len(parts)})\n\n"
+        content = "\n\n".join(parts) if parts else "(empty document)"
+        full_text = header + content
+        redirect = None if config.get("_skip_summary_redirect") else _maybe_redirect_to_summarize(
+            full_text, str(p), config,
+        )
+        if redirect:
+            return redirect
+        if truncated:
+            content += (
+                f"\n\n[... Output stopped at {char_cap:,} chars or page limit; "
+                "use a narrower `pages` range or SummarizeLargeFile for complete coverage ...]"
+            )
+        return header + content
+    except Exception as e:
+        return f"Error reading {ext} file: {type(e).__name__}: {e}"
 
 
 # ── Large File Summarization (Map-Reduce) ──────────────────────────────────
@@ -1138,6 +1362,13 @@ def _read_file_for_summary(file_path: str, config: dict) -> str:
         internal = {**config, "_skip_summary_redirect": True}
         content = _read_pdf({"file_path": str(p)}, internal)
         marker_index = content.find("\n\n[... ReadPDF stopped")
+        if marker_index != -1:
+            content = content[:marker_index]
+        return content
+    if suffix in (".docx", ".pptx"):
+        internal = {**config, "_skip_summary_redirect": True}
+        content = _read_office_doc({"file_path": str(p)}, internal)
+        marker_index = content.find("\n\n[... Output stopped")
         if marker_index != -1:
             content = content[:marker_index]
         return content
@@ -1384,6 +1615,221 @@ def _route_pdf(p: Path, /, *, config: dict, pages=None, **_):
     return _read_pdf({"file_path": str(p), "pages": pages}, config)
 
 
+def _route_docx(p: Path, /, *, config: dict, pages=None, **_):
+    return _read_office_doc({"file_path": str(p), "pages": pages}, config)
+
+
+def _summarize_ndarray(name: str, arr, *, np) -> list[str]:
+    lines = [f"- `{name}`: shape={tuple(arr.shape)}, dtype={arr.dtype}, ndim={arr.ndim}, size={arr.size:,}"]
+    if arr.size == 0:
+        lines.append("  stats: (empty array)")
+        return lines
+
+    flat = arr.reshape(-1)
+    sampled = False
+    if arr.size > 1_000_000:
+        step = max(1, arr.size // 200_000)
+        sample = np.asarray(flat[::step])
+        sampled = True
+    else:
+        sample = np.asarray(flat)
+
+    if np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.complexfloating):
+        sample_f = sample.astype(np.float64, copy=False)
+        nan_count = int(np.isnan(sample_f).sum())
+        inf_count = int(np.isinf(sample_f).sum())
+        finite = sample_f[np.isfinite(sample_f)]
+        scope_tag = f"sampled {sample.size:,}/{arr.size:,}" if sampled else "exact"
+        if finite.size > 0:
+            lines.append(
+                f"  stats ({scope_tag}): min={float(finite.min()):.6g}, max={float(finite.max()):.6g}, "
+                f"mean={float(finite.mean()):.6g}, std={float(finite.std()):.6g}, "
+                f"nan={nan_count:,}, inf={inf_count:,}"
+            )
+        else:
+            lines.append(f"  stats ({scope_tag}): no finite values (nan={nan_count:,}, inf={inf_count:,})")
+    elif np.issubdtype(arr.dtype, np.bool_):
+        true_count = int(sample.sum())
+        scope_tag = f"sampled {sample.size:,}/{arr.size:,}" if sampled else "exact"
+        lines.append(f"  stats ({scope_tag}): True={true_count:,}, False={sample.size - true_count:,}")
+
+    preview_items = []
+    for v in flat[:16]:
+        py_v = v.item() if hasattr(v, "item") else v
+        preview_items.append(repr(py_v))
+    suffix = ", ..." if arr.size > 16 else ""
+    lines.append(f"  sample (first {min(16, arr.size)}): [{', '.join(preview_items)}{suffix}]")
+    return lines
+
+
+def _route_numpy(p: Path, /, *, max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS, **_) -> str | ToolOutcome:
+    """Safely inspect .npy/.npz metadata, statistics, and bounded samples with allow_pickle=False."""
+    try:
+        import numpy as np
+    except ImportError:
+        return ToolOutcome("NumPy reading requires numpy.", "error", "missing_dependency")
+
+    ext = p.suffix.lower()
+    cap = max(1, int(max_output_chars or _DEFAULT_READ_MAX_OUTPUT_CHARS))
+    try:
+        size_bytes = p.stat().st_size
+        if ext == ".npy":
+            try:
+                arr = np.load(str(p), mmap_mode="r", allow_pickle=False)
+            except ValueError as exc:
+                lower = str(exc).lower()
+                if "pickle" in lower or "object arrays" in lower or "python objects" in lower:
+                    return ToolOutcome(
+                        f"Error: '{p.name}' contains Python object/pickle data which is blocked for security (allow_pickle=False).",
+                        "error",
+                        "unsafe_pickle_array",
+                    )
+                raise
+            try:
+                lines = [f"NumPy Array: {p.name} ({size_bytes:,} bytes)", *_summarize_ndarray("array", arr, np=np)]
+            finally:
+                del arr
+            return "\n".join(lines)[:cap]
+
+        import zipfile
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > 500 or sum(i.file_size for i in infos) > 256 * 1024 * 1024:
+                    return ToolOutcome(
+                        f"Error: '{p.name}' exceeds .npz inspection safety budget (>500 arrays or >256 MiB uncompressed).",
+                        "error",
+                        "archive_budget_exceeded",
+                    )
+                if any(i.flag_bits & 1 for i in infos):
+                    return ToolOutcome(f"Error: '{p.name}' contains encrypted entries.", "error", "encrypted_document")
+        except zipfile.BadZipFile:
+            return ToolOutcome(f"Error: '{p.name}' is not a valid .npz archive.", "error", "invalid_zip")
+
+        with np.load(str(p), allow_pickle=False) as archive:
+            keys = list(archive.files)
+            lines = [f"NumPy Archive (.npz): {p.name} ({size_bytes:,} bytes, {len(keys)} arrays)"]
+            for key in keys[:50]:
+                try:
+                    arr = archive[key]
+                except ValueError as exc:
+                    if "pickle" in str(exc).lower() or "object arrays" in str(exc).lower():
+                        lines.append(f"- `{key}`: [blocked: contains Python object/pickle data (allow_pickle=False)]")
+                        continue
+                    lines.append(f"- `{key}`: [error: {type(exc).__name__}: {exc}]")
+                    continue
+                lines.extend(_summarize_ndarray(key, arr, np=np))
+                del arr
+                if sum(len(line) + 1 for line in lines) > cap:
+                    lines.append("... [output truncated to protect context budget]")
+                    break
+            if len(keys) > 50:
+                lines.append(f"... ({len(keys) - 50} more arrays omitted)")
+            return "\n".join(lines)[:cap]
+    except Exception as exc:
+        return ToolOutcome(f"Error reading {ext} file {p.name}: {type(exc).__name__}: {exc}", "error", "numpy_read_error")
+
+
+def _route_zip(p: Path, /, *, limit=None, max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS, **_) -> str | ToolOutcome:
+    """Safely list and classify contents of a ZIP archive without extracting."""
+    import zipfile
+
+    cap = max(1, int(max_output_chars or _DEFAULT_READ_MAX_OUTPUT_CHARS))
+    max_entries = max(1, min(int(limit), 500)) if limit is not None else 200
+    try:
+        file_size = p.stat().st_size
+        with zipfile.ZipFile(p, "r") as zf:
+            infos = zf.infolist()
+    except zipfile.BadZipFile:
+        return ToolOutcome(
+            f"Error: '{p.name}' is not a valid ZIP archive. Use `Bash` with `file` or `unzip -l` to inspect.",
+            "error",
+            "invalid_zip",
+        )
+    except Exception as exc:
+        return ToolOutcome(f"Error inspecting ZIP {p.name}: {type(exc).__name__}: {exc}", "error", "zip_read_error")
+
+    files = [i for i in infos if not i.is_dir()]
+    dirs = len(infos) - len(files)
+    total_uncompressed = sum(i.file_size for i in files)
+    total_compressed = sum(i.compress_size for i in files)
+    encrypted = sum(1 for i in infos if i.flag_bits & 1)
+    suspicious_paths = [
+        i.filename for i in infos
+        if i.filename.startswith(("/", "\\")) or ".." in Path(i.filename).parts
+    ]
+
+    categories: dict[str, int] = {}
+    for item in files:
+        suf = Path(item.filename).suffix.lower()
+        if suf in {".shp", ".shx", ".dbf", ".prj", ".cpg", ".geojson", ".kml", ".gpx", ".gpkg"}:
+            categories["GIS Vector"] = categories.get("GIS Vector", 0) + 1
+        elif suf in {".tif", ".tiff", ".geotiff", ".dem"}:
+            categories["Raster"] = categories.get("Raster", 0) + 1
+        elif suf in {".csv", ".tsv", ".xlsx", ".xls", ".parquet"}:
+            categories["Tabular"] = categories.get("Tabular", 0) + 1
+        elif suf in {".pdf", ".docx", ".pptx", ".md", ".txt"}:
+            categories["Document/Text"] = categories.get("Document/Text", 0) + 1
+        elif suf in {".npy", ".npz", ".nc", ".h5", ".hdf"}:
+            categories["Scientific Array"] = categories.get("Scientific Array", 0) + 1
+
+    lines = [
+        f"ZIP Archive (read-only listing): {p.name} ({file_size:,} bytes)",
+        f"Entries: {len(files)} files, {dirs} dirs | Compressed: {total_compressed:,} B | Uncompressed: {total_uncompressed:,} B",
+    ]
+    if categories:
+        lines.append("Detected content types: " + ", ".join(f"{k} ({v})" for k, v in sorted(categories.items())))
+    if encrypted:
+        lines.append(f"Warning: {encrypted} encrypted entry/entries present.")
+    if total_compressed > 0 and total_uncompressed / max(1, total_compressed) > 100 and total_uncompressed > 16 * 1024 * 1024:
+        lines.append("Warning: high compression ratio (>100x); inspect sizes carefully before extracting.")
+    if suspicious_paths:
+        lines.append(f"Security warning: {len(suspicious_paths)} path(s) contain leading '/' or '..' traversal segments.")
+
+    lines.append("")
+    lines.append(f"Contents (showing up to {min(max_entries, len(infos))} of {len(infos)}):")
+    for item in infos[:max_entries]:
+        kind_tag = "[DIR]" if item.is_dir() else f"{item.file_size:,} B (comp {item.compress_size:,} B)"
+        enc_tag = " [ENC]" if item.flag_bits & 1 else ""
+        lines.append(f"  {item.filename}  —  {kind_tag}{enc_tag}")
+    if len(infos) > max_entries:
+        lines.append(f"  ... ({len(infos) - max_entries} more entries; pass higher `limit` up to 500 or use `Bash` `unzip -l`)")
+
+    out = "\n".join(lines)
+    return out[:cap]
+
+
+def _route_scientific(p: Path, /, *, max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS, **_):
+    from jjkingcode.tools.scientific import inspect_hdf5, inspect_netcdf
+
+    if p.suffix.lower() == ".nc":
+        return inspect_netcdf(p, max_output_chars=max_output_chars)
+    return inspect_hdf5(p, max_output_chars=max_output_chars)
+
+
+def _route_parquet(
+    p: Path,
+    /,
+    *,
+    limit=None,
+    max_rows=None,
+    mode=None,
+    max_col_width: int = 200,
+    max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS,
+    **_,
+):
+    from jjkingcode.tools.scientific import inspect_parquet
+
+    row_limit = limit if limit is not None else max_rows if max_rows is not None else 25
+    return inspect_parquet(
+        p,
+        max_rows=int(row_limit),
+        mode=mode or "auto",
+        max_col_width=int(max_col_width or 200),
+        max_output_chars=int(max_output_chars or _DEFAULT_READ_MAX_OUTPUT_CHARS),
+    )
+
+
 _READ_ROUTERS = {
     **dict.fromkeys(_PURE_BINARY_EXTS, _actionable_binary_error),
     **dict.fromkeys(_RASTER_EXTS, _route_raster),
@@ -1391,8 +1837,17 @@ _READ_ROUTERS = {
     **dict.fromkeys(_SPREADSHEET_EXTS, _route_spreadsheet),
     **dict.fromkeys(_IMAGE_EXTS, _route_image),
     ".pdf": _route_pdf,
+    ".docx": _route_docx,
+    ".pptx": _route_docx,
+    ".npy": _route_numpy,
+    ".npz": _route_numpy,
+    ".zip": _route_zip,
+    ".nc": _route_scientific,
+    ".h5": _route_scientific,
+    ".hdf": _route_scientific,
+    ".parquet": _route_parquet,
 }
-_TEXT_OVERRIDE_EXTS = {".csv", ".tsv", ".geojson"}
+_TEXT_OVERRIDE_EXTS = {".csv", ".tsv", ".geojson", ".kml", ".gpx"}
 _STRUCTURED_SUMMARY_EXTS = frozenset({".json", ".yaml", ".yml", ".xml", ".sql"})
 _GLOB_SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__"})
 

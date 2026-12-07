@@ -13,7 +13,7 @@ MODEL_LIMIT_CONFIG_KEYS = frozenset({
 })
 BUDGET_CONFIG_KEYS = MODEL_LIMIT_CONFIG_KEYS
 SAFE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SPEECH_CONFIG_KEYS | frozenset({
-    'model', 'permission_mode', 'max_tokens', 'thinking',
+    'model', 'permission_mode', 'max_tokens', 'thinking', 'show_thinking',
     'thinking_budget', 'reasoning_effort', 'max_tool_output', 'max_agent_depth',
     'shell_policy', 'log_level', 'optional_features',
     'ollama_base_url', 'always_allow', 'image_vision_model', 'custom_image_input',
@@ -26,7 +26,7 @@ SECRET_KEYS = frozenset({
     'amap_key', 'amap_security_key', 'tianditu_key',
 })
 WRITABLE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SPEECH_CONFIG_KEYS | SECRET_KEYS | frozenset({
-    'model', 'permission_mode', 'thinking',
+    'model', 'permission_mode', 'thinking', 'show_thinking',
     'thinking_budget', 'reasoning_effort', 'max_tokens', 'optional_features',
     'custom_base_url', 'ollama_base_url', 'image_vision_model', 'custom_image_input',
     'custom_vision_declaration',

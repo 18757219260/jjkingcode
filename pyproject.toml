@@ -56,6 +56,14 @@ agent-web-media = [
     "Pillow>=10.0",
     "defusedxml>=0.7",
 ]
+agent-web-scientific = [
+    "netCDF4>=1.6",
+    "h5py>=3.10",
+    "pyarrow>=15.0",
+    "xlrd>=2.0",
+    "python-docx>=1.1",
+    "python-pptx>=1.0",
+]
 
 [tool.setuptools]
 # MANIFEST.in also describes the source distribution; it must not add the

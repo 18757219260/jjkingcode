@@ -10,7 +10,7 @@ export type ArtifactReadyData = { "artifact_id": string; "filename": string; "ki
 
 export type ArtifactReadyEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "artifact_ready"; "data": ArtifactReadyData };
 
-export type ArtifactRecord = { "scope_key"?: (string | null); "id": string; "run_id": string; "session_id": string; "skill_name"?: (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz"; "size_bytes": number; "sha256": string; "metadata"?: Record<string, JsonValue>; "created_at": number };
+export type ArtifactRecord = { "scope_key"?: (string | null); "id": string; "run_id": string; "session_id": string; "skill_name"?: (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "audio" | "download" | "document" | "workbook" | "raster" | "viz" | "vector_tiles"; "size_bytes": number; "sha256": string; "metadata"?: Record<string, JsonValue>; "created_at": number };
 
 export type ArtifactVizFile = { "type": "artifact"; "asset_id": string; "sha256": string };
 
@@ -40,7 +40,7 @@ export type CommandResultData = { "command": string; "output": string };
 
 export type CommandResultEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "command_result"; "data": CommandResultData };
 
-export type ContentPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "html" | "image" | "download" };
+export type ContentPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "html" | "image" | "audio" | "download" };
 
 export type DataAssetIndex = { "assets": Array<DataAssetInfo> };
 
@@ -48,7 +48,7 @@ export type DataAssetInfo = { "id": string; "session_id": string; "filename": st
 
 export type DateRangeRule = { "type": "date_range"; "start": string; "end": string; "max_days": (number | null) };
 
-export type DocumentPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "document"; "page": number; "page_count": number; "text": string; "status": "text_extracted" | "needs_ocr" };
+export type DocumentPreview = { "asset": PreviewAsset; "artifact"?: (ArtifactRecord | null); "truncated"?: boolean; "reason"?: string; "kind": "document"; "page": number; "page_count": number; "text": string; "status": "text_extracted" | "needs_ocr" | "empty_document"; "renderable"?: boolean };
 
 export type EmptyData = Record<string, unknown>;
 
@@ -64,7 +64,7 @@ export type FixedRasterDisplay = { "mode": "fixed"; "bands": Array<number>; "ran
 
 export type FrozenVizFile = { "type": "resource"; "asset_id": string; "sha256": string };
 
-export type GatewayModelView = { "id": string; "context_window": (number | null); "max_output_tokens": (number | null); "image_input": (boolean | null); "with_tools": (boolean | null); "source": "gateway" };
+export type GatewayModelView = { "id": string; "context_window": (number | null); "max_output_tokens": (number | null); "image_input": (boolean | null); "with_tools": (boolean | null); "supports_reasoning": (boolean | null); "supported_efforts": (Array<string> | null); "source": "gateway" };
 
 export type GeoJsonPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "geojson"; "data": Record<string, JsonValue>; "metadata": Record<string, JsonValue> };
 
@@ -142,7 +142,7 @@ export type PermissionResponseData = { "granted": boolean; "request_id": string 
 
 export type PermissionResponseEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "permission_response"; "data": PermissionResponseData };
 
-export type PreviewAsset = { "source": "artifact" | "data"; "id": string; "run_id": (string | null); "session_id": string; "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz"; "size_bytes": number; "sha256": string; "metadata": Record<string, JsonValue> };
+export type PreviewAsset = { "source": "artifact" | "data"; "id": string; "run_id": (string | null); "session_id": string; "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "audio" | "download" | "document" | "workbook" | "raster" | "viz" | "vector_tiles"; "size_bytes": number; "sha256": string; "metadata": Record<string, JsonValue> };
 
 export type PreviewChartData = { "type": "chart"; "chart_type": "line" | "bar" | "scatter"; "title"?: string; "x_label"?: string; "y_label"?: string; "x": Array<(string | number)>; "series": Array<VizChartSeries> };
 
@@ -272,9 +272,21 @@ export type UserInteractionData = { "interaction": InteractionView };
 
 export type UserInteractionEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "user_interaction"; "data": UserInteractionData };
 
+export type VectorFieldInfo = { "name": string; "kind": "categorical" | "numeric" | "text"; "distinct_count"?: number; "legend"?: Array<VectorFieldLegendItem> };
+
+export type VectorFieldLegendItem = { "label": string; "color": string; "min_value"?: (number | null); "max_value"?: (number | null); "count"?: (number | null) };
+
+export type VectorFieldStatsItem = { "label": string; "count": number; "area_mu": number; "share": number; "color": string };
+
 export type VectorLayer = { "id": string; "title": string; "visible": boolean; "opacity": number; "type": "vector"; "source": (InlineVector | LocalVizFile | ArtifactVizFile | FrozenVizFile); "style": VectorStyle; "popup_fields": Array<string> };
 
+export type VectorSearchItem = { "fid": number; "label": string; "area_mu"?: (number | null); "bounds_wgs84": Array<number>; "properties"?: Record<string, JsonValue> };
+
 export type VectorStyle = { "color": string; "fill_color": string; "weight": number; "radius": number; "fill_opacity": number };
+
+export type VectorTileInfo = { "tile_id": string; "filename": string; "format": string; "source_crs"?: (string | null); "bounds_wgs84": Array<number>; "feature_count": number; "vertex_count": number; "geometry_types"?: Array<string>; "layers"?: Array<string>; "selected_layer"?: (string | null); "fields"?: Array<VectorFieldInfo>; "outline_min_zoom"?: number; "tile_url": string; "point_url": string; "warnings"?: Array<string> };
+
+export type VectorTilesPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "vector_tiles"; "info": VectorTileInfo };
 
 export type VectorViz = { "kind": "viz.gis.vector"; "version": 1; "payload": VectorLayer };
 
@@ -284,7 +296,7 @@ export type VizChartSeries = { "name": string; "values": Array<(number | null)> 
 
 export type VizPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "viz"; "data": (ChartViz | MapViz | VectorViz | RasterViz); "resources": Array<VizResource>; "bundle_sha256": (string | null) };
 
-export type VizResource = { "asset_id": string; "filename": string; "sha256": string; "size_bytes": number; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz" };
+export type VizResource = { "asset_id": string; "filename": string; "sha256": string; "size_bytes": number; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "audio" | "download" | "document" | "workbook" | "raster" | "viz" | "vector_tiles" };
 
 export type WatermarkData = { "head_cursor": number };
 
@@ -314,9 +326,9 @@ export type FileBrowserResponse = (BrowserListing | BrowserDocument | FileImport
 
 export type FileImportRequest = { "reference": FileReference; "path": string };
 
-export type PreviewResponse = (ChartPreview | GeoJsonPreview | TablePreview | TextPreview | ContentPreview | DocumentPreview | WorkbookPreview | RasterPreview | VizPreview);
+export type PreviewResponse = (ChartPreview | GeoJsonPreview | TablePreview | TextPreview | ContentPreview | DocumentPreview | WorkbookPreview | RasterPreview | VectorTilesPreview | VizPreview);
 
-export type PublishedArtifact = { "scope_key"?: (string | null); "id": string; "run_id": string; "session_id": string; "skill_name"?: (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "download" | "document" | "workbook" | "raster" | "viz"; "size_bytes": number; "sha256": string; "metadata"?: Record<string, JsonValue>; "created_at": number };
+export type PublishedArtifact = { "scope_key"?: (string | null); "id": string; "run_id": string; "session_id": string; "skill_name"?: (string | null); "filename": string; "content_type": string; "kind": "chart" | "geojson" | "table" | "text" | "json" | "html" | "image" | "audio" | "download" | "document" | "workbook" | "raster" | "viz" | "vector_tiles"; "size_bytes": number; "sha256": string; "metadata"?: Record<string, JsonValue>; "created_at": number };
 
 export type ArtifactPublication = { "version": 1; "status": "published" | "partial" | "error"; "artifacts": Array<PublicationReceipt>; "errors": Array<PublicationFailure> };
 
@@ -345,6 +357,12 @@ export type AmapLaunch = { "session_id": string; "provider": "amap-vector" | "am
 export type RasterInfo = { "asset_id": string; "filename": string; "sha256": string; "driver": string; "width": number; "height": number; "pixel_count": number; "crs": (string | null); "bounds": Array<number>; "bounds_wgs84": (Array<number> | null); "transform": Array<number>; "bands": Array<RasterBandInfo> };
 
 export type RasterPointInfo = { "asset_id": string; "filename": string; "sha256": string; "longitude": number; "latitude": number; "crs": (string | null); "inside": boolean; "column": (number | null); "row": (number | null); "bands": Array<RasterBandValue> };
+
+export type VectorPointInfo = { "tile_id": string; "found": boolean; "longitude": number; "latitude": number; "fid"?: (number | null); "label"?: string; "area_mu"?: (number | null); "geometry"?: (Record<string, JsonValue> | null); "properties"?: Record<string, JsonValue> };
+
+export type VectorFieldStats = { "tile_id": string; "field": string; "total_features": number; "total_area_mu": number; "items"?: Array<VectorFieldStatsItem> };
+
+export type VectorSearchResult = { "tile_id": string; "query": string; "items"?: Array<VectorSearchItem> };
 
 export type GatewayCatalogue = { "provider": "requesty" | "runcrate"; "models": Array<GatewayModelView>; "source": "gateway"; "fetched_at": number; "cached": boolean; "inference_verified": false };
 

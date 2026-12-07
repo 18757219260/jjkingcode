@@ -16,7 +16,7 @@ import time
 
 from jjkingcode.common.media import MediaError
 
-_slots = threading.BoundedSemaphore(2)
+_slots = threading.BoundedSemaphore(4)
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
 _WORKER_POOL_LOCK = threading.Lock()
 _WORKER_POOL: queue.LifoQueue | None = None
@@ -156,7 +156,7 @@ def run_raster_worker(path: Path, request: dict) -> dict:
     try:
         with _WORKER_POOL_LOCK:
             if _WORKER_POOL is None:
-                _WORKER_POOL = queue.LifoQueue(maxsize=2)
+                _WORKER_POOL = queue.LifoQueue(maxsize=4)
             pool = _WORKER_POOL
         while True:
             try:

@@ -47,7 +47,7 @@ PROVIDERS: dict[str, dict] = {
         "api_key_env": "ANTHROPIC_API_KEY",
         "context_limit": 1000000,
         "models": [
-            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+            "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
             "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5-20251001",
         ],
     },
@@ -69,8 +69,8 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://generativelanguage.googleapis.com/v1beta/openai/",
         "context_limit": 2000000,
         "models": [
-            "gemini-4-carbon", "gemini-4-neon",
-            "gemini-3.8-flash", "gemini-2.5-pro", "gemini-2.5-flash",
+            "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen",
+            "gemini-3.8-flash", "gemini-2.5-flash",
         ],
     },
     "kimi": {
@@ -89,7 +89,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "context_limit": 1000000,
         "models": [
-            "qwen4-max", "qwen3.8-max", "qwen3.8-flash", "qwen3.8-omni-flash",
+            "qwen4-max", "qwen4-35b-a3b", "qwen3.8-max", "qwen3.8-flash", "qwen3.8-omni-flash",
             "qwen3.5-plus", "qwen3.5-flash", "qwen3-vl-plus",
         ],
     },
@@ -99,7 +99,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://open.bigmodel.cn/api/paas/v4/",
         "context_limit": 32768,  # Unlisted models use the same conservative fallback as an unknown gateway.
         "models": [
-            "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx",
+            "glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx",
             "glm-5v-turbo", "glm-4.6v", "glm-4.6v-flash",
         ],
     },
@@ -109,8 +109,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://api.deepseek.com/v1",
         "context_limit": 1000000,
         "models": [
-            "deepseek-v4-flash", "deepseek-v4-pro",
-            "deepseek-chat", "deepseek-reasoner",
+            "deepseek-flash", "deepseek-v4-pro",
         ],
     },
     # OpenRouter — 400+ models from many vendors behind one OpenAI-compatible
@@ -132,7 +131,6 @@ PROVIDERS: dict[str, dict] = {
             "deepseek/deepseek-v4.1-flash-1017",
             "deepseek/deepseek-v4-pro",
             "deepseek/deepseek-v4-flash",
-            "deepseek/deepseek-chat",
             "anthropic/claude-fable-5.2",
             "anthropic/claude-opus-5.5",
             "anthropic/claude-sonnet-5.5",
@@ -150,15 +148,17 @@ PROVIDERS: dict[str, dict] = {
             "google/gemini-4-neon",
             "google/gemini-4-argon",
             "google/gemini-4-hydrogen",
-            "google/gemini-2.5-pro",
             "google/gemini-2.5-flash",
             "google/gemini-3.8-flash",
             "qwen/qwen4-max",
+            "qwen/qwen4-35b-a3b",
             "qwen/qwen3.8-max-prime",
             "qwen/qwen3.8-omni-flash",
             "qwen/qwen3.8-flash",
             "moonshotai/kimi-k3.1-pro",
+            "minimax/minimax-m4",
             "minimax/minimax-m3.1-flash",
+            "z-ai/glm-5.4",
             "z-ai/glm-5.3-prime",
             "z-ai/glm-5.3-flashx",
             "x-ai/grok-4.7",
@@ -186,7 +186,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://api.minimax.cn/v1",
         "context_limit": 4194304,
         "models": [
-            "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed",
+            "MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed",
         ],
     },
     "ollama": {
@@ -196,6 +196,7 @@ PROVIDERS: dict[str, dict] = {
         "api_key":    "ollama",
         "context_limit": 128000,
         "models": [
+            "qwen4:35b-a3b",
             "gemma4:e4b",
         ],
     },
@@ -239,9 +240,9 @@ PROVIDERS: dict[str, dict] = {
         # Curated starting set for the /model picker. LiteLLM supports
         # ~1000 model strings; any valid string works regardless of this list.
         "models": [
-            "openrouter/anthropic/claude-3-5-sonnet",
+            "openrouter/anthropic/claude-sonnet-4.6",
             "openrouter/openai/gpt-4o",
-            "openrouter/google/gemini-pro-1.5",
+            "openrouter/google/gemini-2.5-flash",
             "openrouter/meta-llama/llama-3.3-70b-instruct",
             "openrouter/x-ai/grok-2-1212",
             "groq/llama-3.3-70b-versatile",
@@ -331,6 +332,7 @@ COSTS = {
     "moonshot-v1-128k":         (8.0,  24.0),
     "qwen3.8-max-prime":        (4.0,  12.0),
     "qwen3.8-omni-flash":       (0.15,  0.47),
+    "qwen4-35b-a3b":            (0.06,  0.36),
     "qwen4-max-preview":        (2.4,   9.6),
     "qwen-max":                 (2.4,   9.6),
     "qwen-plus":                (0.4,   1.2),
@@ -343,10 +345,12 @@ COSTS = {
     # DeepSeek v4 — pricing placeholder (matches v3 tiers; verify before billing UX)
     "deepseek-v4-flash":        (0.27,  1.1),
     "deepseek-v4-pro":          (0.55,  2.19),
+    "glm-5.4":                  (1.4,   4.4),
     "glm-5.3-prime":            (1.68,  5.28),
     "glm-5.3":                  (1.0,   1.0),
     "llama-4-maverick":         (0.35,  1.0),
     "llama-4-scout":            (0.1,   0.3),
+    "MiniMax-M4":               (0.8,   3.1),
     "MiniMax-Text-01":          (0.7,   2.1),
     "MiniMax-M3.1-Flash":       (0.1,   0.1),
     "abab6.5s-chat":            (0.1,   0.1),
@@ -544,8 +548,11 @@ _MODEL_OUTPUT_LIMITS: dict[str, int] = {
     "o4-mini":      100000,
     # Gemini
     "gemini-4-carbon":              65536,
+    "gemini-4-neon":                65536,
     "gemini-4-argon":               65536,
+    "gemini-4-hydrogen":            65536,
     "gemini-3.8-flash":             65536,
+    "gemini-2.5-flash":             65536,
     "gemini-2.5-pro":               65536,
     "gemini-2.5-pro-preview-03-25": 65536,
     "gemini-2.0-flash":             8192,
@@ -558,14 +565,17 @@ _MODEL_OUTPUT_LIMITS: dict[str, int] = {
     "deepseek-v4-pro":     131072,
     # Qwen & Zhipu & Kimi & MiniMax
     "qwen4-max":           131072,
+    "qwen4-35b-a3b":       131072,
     "qwen3.8-max-prime":   131072,
     "qwen3.8-omni-flash":  131072,
     "qwen4-max-preview":   131072,
+    "glm-5.4":             131072,
     "glm-5.3-prime":       131072,
     "glm-5.3":             131072,
     "llama-4-maverick":    32768,
     "llama-4-scout":       16384,
     "kimi-k3.1-pro":       131072,
+    "MiniMax-M4":          262144,
     "MiniMax-Text-01":     245760,
 }
 
@@ -586,7 +596,9 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "qwen2.5-coder-32b-instruct":  131072,
     "qwen2.5-7b-instruct-1m":      1048576,
     # Qwen 3 / 4 family
+    "qwen4":                       1048576,
     "qwen4-max":                   1000000,
+    "qwen4-35b-a3b":               1000000,
     "qwen4-max-preview":           1048576,
     "qwen-plus":                   1048576,
     "qwen-flash":                  1048576,
@@ -635,6 +647,7 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     # Llava (vision)
     "llava":                       4096,
     # Current GLM entries only; unlisted routes can declare model_limits.
+    "glm-5.4":                     1048576,
     "glm-5.3-prime":               1000000,
     "glm-5.3":                     1048576,
     "glm-5":                       1048576,
@@ -642,6 +655,7 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "kimi-k3.1-pro":               1048576,
     "kimi-k3":                     1048576,
     # MiniMax
+    "MiniMax-M4":                  1000000,
     "MiniMax-Text-01":             4194304,
     "MiniMax-M3.1-Flash":          1000000,
     # Anthropic & OpenAI
@@ -1226,6 +1240,11 @@ def messages_to_anthropic(messages: list) -> list:
 
         elif role == "assistant":
             blocks = []
+            # Anthropic adaptive/extended thinking requires unmodified thinking
+            # and redacted_thinking blocks before text/tool_use on tool turns.
+            for tb in m.get("thinking_blocks", ()) or ():
+                if isinstance(tb, dict) and tb.get("type") in ("thinking", "redacted_thinking"):
+                    blocks.append(tb)
             text = m.get("content", "")
             if text:
                 blocks.append({"type": "text", "text": text})
@@ -1351,7 +1370,7 @@ class AssistantTurn:
     """
     def __init__(self, text, tool_calls, in_tokens, out_tokens,
                  cache_read_tokens=0, cache_write_tokens=0,
-                 reasoning_content=""):
+                 reasoning_content="", thinking_blocks=None):
         self.text                 = text
         self.tool_calls           = tool_calls   # list of {id, name, input}
         self.in_tokens            = in_tokens
@@ -1359,6 +1378,7 @@ class AssistantTurn:
         self.cache_read_tokens    = cache_read_tokens
         self.cache_write_tokens = cache_write_tokens
         self.reasoning_content    = reasoning_content
+        self.thinking_blocks      = thinking_blocks
 
 
 # ── SDK client reuse ───────────────────────────────────────────────────────
@@ -1647,11 +1667,14 @@ def stream_anthropic(
         "messages":   messages_to_anthropic(messages),
         "tools":      [] if config.get('no_tools') else tool_schemas,
     }
-    if config.get("thinking"):
-        kwargs["thinking"] = {
-            "type":          "enabled",
-            "budget_tokens": config.get("thinking_budget", 10000),
-        }
+    from jjkingcode.core.thinking_capabilities import apply_anthropic_thinking_params
+    apply_anthropic_thinking_params(
+        kwargs,
+        config,
+        max_tokens=_mt,
+        model=model,
+        endpoint=base_url,
+    )
 
     use_cache = is_prompt_cache_active(config)
     attempts = ([_apply_anthropic_cache_control(kwargs), kwargs]
@@ -1686,6 +1709,7 @@ def stream_anthropic(
                                 yield ThinkingChunk(delta.thinking)
 
                     final = stream.get_final_message()
+                    thinking_blocks = []
                     for block in final.content:
                         if block.type == "tool_use":
                             tool_calls.append({
@@ -1693,6 +1717,22 @@ def stream_anthropic(
                                 "name":  block.name,
                                 "input": block.input,
                             })
+                        elif block.type == "thinking":
+                            tb_entry = {
+                                "type": "thinking",
+                                "thinking": getattr(block, "thinking", "") or "",
+                            }
+                            sig = getattr(block, "signature", None)
+                            if sig is not None:
+                                tb_entry["signature"] = sig
+                            thinking_blocks.append(tb_entry)
+                        elif block.type == "redacted_thinking":
+                            data = getattr(block, "data", None)
+                            if data is not None:
+                                thinking_blocks.append({
+                                    "type": "redacted_thinking",
+                                    "data": data,
+                                })
 
                     cache_r, cache_w = _anthropic_cache_tokens(final.usage)
                     config['_request_budget'].usage_received = True
@@ -1702,6 +1742,7 @@ def stream_anthropic(
                         final.usage.output_tokens,
                         cache_read_tokens=cache_r,
                         cache_write_tokens=cache_w,
+                        thinking_blocks=thinking_blocks or None,
                     )
                 return
 
@@ -1752,6 +1793,36 @@ def _openai_cached_read_tokens(usage) -> int:
     return int(getattr(details, "cached_tokens", 0) or 0)
 
 
+def _extract_openai_reasoning_delta(delta) -> str:
+    """Extract streamed thinking text across OpenAI-compatible dialects."""
+    rc = getattr(delta, "reasoning_content", None)
+    if isinstance(rc, str) and rc:
+        return rc
+    r = getattr(delta, "reasoning", None)
+    if isinstance(r, str) and r:
+        return r
+    details = getattr(delta, "reasoning_details", None)
+    if isinstance(details, list):
+        parts = []
+        for item in details:
+            if isinstance(item, dict):
+                txt = item.get("text") or item.get("summary")
+            else:
+                txt = getattr(item, "text", None) or getattr(item, "summary", None)
+            if isinstance(txt, str) and txt:
+                parts.append(txt)
+        if parts:
+            return "".join(parts)
+    extra = getattr(delta, "extra_content", None)
+    if isinstance(extra, dict):
+        google = extra.get("google")
+        if isinstance(google, dict):
+            thought = google.get("thought")
+            if isinstance(thought, str) and thought:
+                return thought
+    return ""
+
+
 @accounted_adapter('openai')
 def stream_openai_compat(
     api_key: str,
@@ -1798,23 +1869,14 @@ def stream_openai_compat(
     # stays the fallback for direct callers (tests, embedders).
     _prov = config.get("_provider_name") or detect_provider(model)
 
-    # DeepSeek v4: thinking is ON by default and controlled via extra_body.
-    # `thinking` is tri-state in DEFAULTS (config.py): None = unset (let
-    # provider default stand → ON for v4), True = explicit ON (also default),
-    # False = explicit OFF (user toggled via /thinking).  Only the explicit-OFF
-    # case injects the disable toggle.  `is False` is intentional: distinguishes
-    # explicit False from None.
-    if _prov == "deepseek":
-        if config.get("thinking") is False:
-            kwargs.setdefault("extra_body", {})["thinking"] = {"type": "disabled"}
-        eff = config.get("reasoning_effort")
-        if eff in ("low", "medium", "high"):
-            kwargs["reasoning_effort"] = eff
-    elif _prov == "openai":
-        eff = config.get("reasoning_effort")
-        bare = model.split("/", 1)[-1].lower()
-        if eff in ("low", "medium", "high") and bare.startswith(("o1", "o3", "o4", "gpt-5")):
-            kwargs["reasoning_effort"] = eff
+    from jjkingcode.core.thinking_capabilities import apply_openai_compat_thinking_params
+    apply_openai_compat_thinking_params(
+        kwargs,
+        config,
+        provider=_prov,
+        model=model,
+        endpoint=base_url,
+    )
     _effective_mt = resolve_max_tokens(config, _prov, model, base_url, api_key)
     if _effective_mt:
         # Further cap by provider-level max_completion_tokens if present
@@ -1888,11 +1950,12 @@ def stream_openai_compat(
             choice = chunk.choices[0]
             delta  = choice.delta
 
-            # Some providers (DeepSeek v4, Kimi K2 Thinking, GLM-4.6) stream
-            # chain-of-thought on a sibling `reasoning_content` field before any
-            # visible content.  Surface it as ThinkingChunk so the UI renders it
-            # consistently with Anthropic extended-thinking / Ollama thinking.
-            reasoning_delta = getattr(delta, "reasoning_content", None)
+            # Surface reasoning deltas across OpenAI-compat providers:
+            # - reasoning_content (DeepSeek, Qwen, GLM, Kimi, MiniMax M3.1+, NIM, Requesty)
+            # - reasoning (OpenRouter Chat Completions)
+            # - reasoning_details (MiniMax M2.5/M2.7 reasoning_split)
+            # - extra_content.google.thought (Gemini OpenAI-compat fallback)
+            reasoning_delta = _extract_openai_reasoning_delta(delta)
             if reasoning_delta:
                 reasoning_text += reasoning_delta
                 yield ThinkingChunk(reasoning_delta)
@@ -2058,6 +2121,9 @@ def stream_ollama(
     
     if tool_schemas and not config.get("no_tools"):
         payload["tools"] = tools_to_openai(tool_schemas)
+
+    from jjkingcode.core.thinking_capabilities import apply_ollama_thinking_params
+    apply_ollama_thinking_params(payload, config, model=model, endpoint=base_url)
 
     def _make_request(p):
         return urllib.request.Request(
@@ -2237,6 +2303,9 @@ def stream_litellm(
         if not config.get("disable_tool_choice"):
             kwargs["tool_choice"] = "auto"
 
+    from jjkingcode.core.thinking_capabilities import apply_litellm_thinking_params
+    apply_litellm_thinking_params(kwargs, config, model=model)
+
     _effective_mt = resolve_max_tokens(config, "litellm", model)
     if _effective_mt:
         prov_cap = PROVIDERS["litellm"].get("max_completion_tokens")
@@ -2249,6 +2318,7 @@ def stream_litellm(
         kwargs["max_tokens"] = val
 
     text = ""
+    reasoning_text = ""
     tool_buf: dict = {}
     in_tok = out_tok = cache_read_tok = 0
     finished = False
@@ -2269,6 +2339,10 @@ def stream_litellm(
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
+            reasoning_delta = _extract_openai_reasoning_delta(delta)
+            if reasoning_delta:
+                reasoning_text += reasoning_delta
+                yield ThinkingChunk(reasoning_delta)
             if getattr(delta, 'content', None):
                 text += delta.content
                 yield TextChunk(delta.content)
@@ -2310,7 +2384,10 @@ def stream_litellm(
             {"id": v["id"] or f"call_{idx}", "name": v["name"], "input": inp}
         )
 
-    yield AssistantTurn(text, tool_calls, max(0, in_tok - cache_read_tok), out_tok, cache_read_tok)
+    yield AssistantTurn(
+        text, tool_calls, max(0, in_tok - cache_read_tok), out_tok, cache_read_tok,
+        reasoning_content=reasoning_text,
+    )
 
 
 def provider_endpoint(provider: str, config: dict) -> str:

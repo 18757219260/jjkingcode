@@ -1,3 +1,5 @@
+import type { VectorTileInfo } from '@/generated/protocol';
+
 export interface Project {
   id: string;
   name: string;
@@ -41,7 +43,7 @@ export interface ProjectFileListing {
 export interface ProjectFileDocument {
   path: string;
   name: string;
-  kind: 'text' | 'image' | 'raster' | 'geojson' | 'table' | 'document' | 'workbook' | 'download' | 'html' | 'json';
+  kind: 'text' | 'image' | 'audio' | 'raster' | 'geojson' | 'vector_tiles' | 'table' | 'document' | 'workbook' | 'download' | 'html' | 'json';
   content_type: string;
   size_bytes: number;
   sha256: string | null;
@@ -50,6 +52,7 @@ export interface ProjectFileDocument {
   truncated: boolean;
   reason?: string;
   data?: Record<string, unknown>;
+  vector_tile?: VectorTileInfo;
   vector_meta?: {
     format?: string;
     source_crs?: string;
@@ -64,6 +67,8 @@ export interface ProjectFileDocument {
   pages?: Array<{ page: number; text: string }>;
   page?: number;
   page_count?: number;
+  status?: string;
+  renderable?: boolean;
   sheets?: string[];
   sheet?: string;
 }

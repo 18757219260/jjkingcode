@@ -6,9 +6,10 @@ from typing import Annotated, Literal
 from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, field_validator, model_serializer, model_validator
 
 from .protocol import Identifier, PublicModel
+from .vector_tile_protocol import VectorTileInfo
 from .viz_protocol import Digest, VizChartData, VizDocument
 
-ArtifactKind = Literal["chart", "geojson", "table", "text", "json", "html", "image", "download", "document", "workbook", "raster", "viz"]
+ArtifactKind = Literal["chart", "geojson", "table", "text", "json", "html", "image", "audio", "download", "document", "workbook", "raster", "viz", "vector_tiles"]
 PublicationAction = Literal["preview", "download"]
 
 
@@ -179,15 +180,17 @@ class TextPreview(PreviewBase):
 
 
 class ContentPreview(PreviewBase):
-    kind: Literal["html", "image", "download"]
+    kind: Literal["html", "image", "audio", "download"]
 
 
 class DocumentPreview(PreviewBase):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=False)
     kind: Literal["document"]
-    page: int = Field(ge=1, le=50)
-    page_count: int = Field(ge=0, le=50)
+    page: int = Field(ge=1, le=500)
+    page_count: int = Field(ge=0, le=500)
     text: str
-    status: Literal["text_extracted", "needs_ocr"]
+    status: Literal["text_extracted", "needs_ocr", "empty_document"]
+    renderable: bool = False
 
 
 class WorkbookPreview(PreviewBase):
@@ -201,6 +204,11 @@ class WorkbookPreview(PreviewBase):
 class RasterPreview(PreviewBase):
     kind: Literal["raster"]
     reason: str = "TIFF签名已识别；空间元数据、瓦片与像元查询由可选栅格服务核验，未定义CRS时不会猜测位置。"
+
+
+class VectorTilesPreview(PreviewBase):
+    kind: Literal["vector_tiles"]
+    info: VectorTileInfo
 
 
 class VizResource(PublicModel):
@@ -220,6 +228,6 @@ class VizPreview(PreviewBase):
 
 
 PreviewResponse = Annotated[ChartPreview | GeoJsonPreview | TablePreview | TextPreview | ContentPreview |
-    DocumentPreview | WorkbookPreview | RasterPreview | VizPreview, Field(discriminator="kind")]
+    DocumentPreview | WorkbookPreview | RasterPreview | VectorTilesPreview | VizPreview, Field(discriminator="kind")]
 PREVIEW_RESPONSE = TypeAdapter(PreviewResponse)
 ARTIFACT_RECORD = TypeAdapter(ArtifactRecord)

@@ -368,4 +368,157 @@ describe('explicit, immutable map references', () => {
     expect(store().sessions.s.layers[0].data.features[0].properties?.name).toBeUndefined();
     expect(store().sessions.s.layers[0].data.features[1].properties?.name).toBe('东区对比田');
   });
+
+  it('auto-assigns distinct colors and manages tiled vector layers with identify highlight state', () => {
+    const poly = { type: 'Polygon' as const, coordinates: [[[120, 31], [120.001, 31], [120.001, 31.001], [120, 31.001], [120, 31]]] };
+    expect(store().addVectorTileLayer('s', {
+      id: 'vtile_1',
+      tileId: 'a'.repeat(32),
+      label: '全县耕地.gpkg',
+      tileUrl: '/api/vector-tiles/aaaa/{z}/{x}/{y}.png',
+      pointUrl: '/api/vector-tiles/aaaa/point',
+      bounds: [119.5, 32.1, 119.6, 32.2],
+      opacity: 1,
+      visible: true,
+      zIndex: 350,
+      styleField: null,
+      featureCount: 30000,
+      vertexCount: 150000,
+      format: 'gpkg',
+      outlineMinZoom: 13,
+      fields: [{ name: 'crop', kind: 'categorical', distinct_count: 2, legend: [] }],
+      sourceRefs: [],
+    })).toBe(true);
+    expect(store().addVectorTileLayer('s', {
+      id: 'vtile_2',
+      tileId: 'b'.repeat(32),
+      label: '乡镇边界.gpkg',
+      tileUrl: '/api/vector-tiles/bbbb/{z}/{x}/{y}.png',
+      pointUrl: '/api/vector-tiles/bbbb/point',
+      bounds: [119.5, 32.1, 119.6, 32.2],
+      opacity: 1,
+      visible: true,
+      zIndex: 350,
+      styleField: null,
+      featureCount: 1500,
+      vertexCount: 12000,
+      format: 'gpkg',
+      outlineMinZoom: 13,
+      fields: [],
+      sourceRefs: [],
+    })).toBe(true);
+    const tileLayers = store().sessions.s.vectorTileLayers ?? [];
+    expect(tileLayers).toHaveLength(2);
+    expect(tileLayers[0].color).toBeTruthy();
+    expect(tileLayers[1].color).toBeTruthy();
+    expect(tileLayers[0].color).not.toBe(tileLayers[1].color);
+
+    store().setVectorTileStyle('s', 'vtile_1', 'crop');
+    expect(store().sessions.s.vectorTileLayers?.[0].styleField).toBe('crop');
+
+    store().setIdentifiedTileFeature('s', {
+      layerId: 'vtile_1',
+      layerLabel: '全县耕地.gpkg',
+      tileId: 'a'.repeat(32),
+      fid: 12,
+      label: '12号田',
+      properties: { name: '12号田', crop: '水稻' },
+      areaMu: 3.25,
+      geometry: poly,
+      longitude: 119.55,
+      latitude: 32.15,
+    });
+    expect(store().sessions.s.identifiedTileFeature?.fid).toBe(12);
+    expect(selectedMapFeatures(store().sessions.s).data.features).toHaveLength(1);
+
+    // Selecting an inline GeoJSON feature clears identifiedTileFeature
+    expect(store().addLayer('s', {
+      id: 'layer_a',
+      label: 'A',
+      visible: true,
+      sourceRefs: [],
+      data: { type: 'FeatureCollection', features: [{ type: 'Feature', properties: {}, geometry: poly }] },
+    })).toBe(true);
+    store().selectOnlyFeature('s', 'layer_a:0');
+    expect(store().sessions.s.identifiedTileFeature).toBeNull();
+  });
+
+  it('supports raster style updates, vector tile filtering, and raster pixel identification state', () => {
+    const baseUrl = '/api/projects/p1/raster-tiles/{z}/{x}/{y}.png?path=dem.tif';
+    expect(store().addRasterLayer('s', {
+      id: 'ras1',
+      label: 'dem.tif',
+      source: 'data',
+      assetId: 'p1',
+      sha256: 'a'.repeat(64),
+      url: `${baseUrl}&mode=singleband&band=1&vmin=0&vmax=100&palette=viridis`,
+      tileUrlBase: baseUrl,
+      pointUrl: '/api/projects/p1/raster-point?path=dem.tif',
+      bounds: [120, 31, 121, 32],
+      opacity: 1,
+      visible: true,
+      zIndex: 300,
+      mode: 'singleband',
+      band: 1,
+      vmin: 0,
+      vmax: 100,
+      palette: 'viridis',
+      rgbBands: [1, 2, 3],
+      bandDetails: [
+        { index: 1, dtype: 'float32', color_interpretation: 'gray', unit: null, scale: 1, offset: 0, nodata: null, nodata_is_nan: false, p2: 5, p98: 95, valid_pixels: 100 },
+        { index: 2, dtype: 'float32', color_interpretation: 'gray', unit: null, scale: 1, offset: 0, nodata: null, nodata_is_nan: false, p2: 10, p98: 220, valid_pixels: 100 },
+        { index: 3, dtype: 'float32', color_interpretation: 'gray', unit: null, scale: 1, offset: 0, nodata: null, nodata_is_nan: false, p2: 1, p98: 2, valid_pixels: 100 },
+      ],
+    })).toBe(true);
+
+    store().updateRasterStyle('s', 'ras1', { band: 2, palette: 'RdYlGn' });
+    const updatedRaster = store().sessions.s.rasterLayers[0];
+    expect(updatedRaster.band).toBe(2);
+    expect(updatedRaster.vmin).toBe(10);
+    expect(updatedRaster.vmax).toBe(220);
+    expect(updatedRaster.url).toContain('palette=RdYlGn');
+    expect(updatedRaster.url).toContain('band=2');
+
+    store().updateRasterStyle('s', 'ras1', { mode: 'rgb', rgbBands: [3, 2, 1] });
+    expect(store().sessions.s.rasterLayers[0].url).toContain('mode=rgb');
+    expect(store().sessions.s.rasterLayers[0].url).toContain('bands=3%2C2%2C1');
+
+    expect(store().addVectorTileLayer('s', {
+      id: 'vt1',
+      tileId: 'c'.repeat(32),
+      label: 'plots.gpkg',
+      tileUrl: '/api/vector-tiles/cccc/{z}/{x}/{y}.png',
+      pointUrl: '/api/vector-tiles/cccc/point',
+      bounds: [120, 31, 121, 32],
+      opacity: 1,
+      visible: true,
+      zIndex: 350,
+      styleField: 'crop',
+      featureCount: 3000,
+      vertexCount: 15000,
+      format: 'gpkg',
+      outlineMinZoom: 13,
+      fields: [],
+    })).toBe(true);
+
+    store().setVectorTileFilter('s', 'vt1', 'crop', '水稻');
+    expect(store().sessions.s.vectorTileLayers?.[0].filterField).toBe('crop');
+    expect(store().sessions.s.vectorTileLayers?.[0].filterValue).toBe('水稻');
+
+    store().setIdentifiedRasterPoint('s', {
+      layerId: 'ras1',
+      layerLabel: 'dem.tif',
+      longitude: 120.5,
+      latitude: 31.5,
+      crs: 'EPSG:4326',
+      column: 10,
+      row: 20,
+      bands: [{ band: 1, raw_value: 42, physical_value: 42, unit: 'm', is_nodata: false }],
+    });
+    expect(store().sessions.s.identifiedRasterPoint?.column).toBe(10);
+    expect(store().sessions.s.identifiedTileFeature).toBeNull();
+
+    store().setRasterVisible('s', 'ras1', false);
+    expect(store().sessions.s.identifiedRasterPoint).toBeNull();
+  });
 });

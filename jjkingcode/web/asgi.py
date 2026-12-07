@@ -21,11 +21,12 @@ from jjkingcode.common.config import load_config
 from jjkingcode.common.media import MediaError
 from jjkingcode.web import api, db
 from jjkingcode.web.api import shutdown_runtime
-from jjkingcode.web.routers import auth, chat, interactions, maps, platform, previews, projects, session_files, sessions, speech, uploads, trajectory
+from jjkingcode.web.routers import auth, chat, interactions, maps, platform, previews, projects, session_files, sessions, speech, uploads, trajectory, vector_tiles
 from jjkingcode.web.uploads import reap_uploads
 from jjkingcode.web.security import SecurityMiddleware
 from jjkingcode.web.gis_service import GisService
 from jjkingcode.web.raster_service import RasterService
+from jjkingcode.web.vector_tiles import VectorTileService
 from jjkingcode.web.frontend_assets import read_build_metadata
 
 WEB_DIR = Path(__file__).resolve().parent
@@ -49,6 +50,7 @@ async def runtime_lifespan(app: FastAPI):
     app.state.base_config = copy.deepcopy(config)
     await asyncio.to_thread(bootstrap, config)
     app.state.raster = RasterService()
+    app.state.vector_tiles = VectorTileService()
     await asyncio.to_thread(api.initialize_web_tools)
     await asyncio.to_thread(db.repo.ensure_default_project)
     async def reaper():
@@ -82,6 +84,9 @@ async def runtime_lifespan(app: FastAPI):
         if app.state.raster is not None:
             app.state.raster.close()
             app.state.raster = None
+        if app.state.vector_tiles is not None:
+            app.state.vector_tiles.close()
+            app.state.vector_tiles = None
         await asyncio.to_thread(shutdown_runtime)
 
 
@@ -95,6 +100,7 @@ def create_app(*, base_config: dict | None = None,
     app.state.speech_runtime = speech.SpeechRuntime()
     app.state.gis = GisService()
     app.state.raster = None
+    app.state.vector_tiles = None
     app.add_middleware(SecurityMiddleware)
 
     @app.exception_handler(HTTPException)
@@ -138,7 +144,7 @@ def create_app(*, base_config: dict | None = None,
             lines.extend([f"# TYPE jjkingcode_{name} counter", f"jjkingcode_{name} {value}"])
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
-    for router in (auth.router, projects.router, sessions.router, session_files.router, chat.router, interactions.router, maps.router, speech.router, uploads.router, previews.router, platform.router, trajectory.router):
+    for router in (auth.router, projects.router, sessions.router, session_files.router, chat.router, interactions.router, maps.router, speech.router, uploads.router, previews.router, platform.router, trajectory.router, vector_tiles.router):
         app.include_router(router)
 
     from jjkingcode.web.export_protocol import contract_fingerprint

@@ -14,6 +14,7 @@ export interface PreviewViewState {
   map?: MapPreviewState;
   tablePage?: number;
   page?: number;
+  pdfMode?: 'page' | 'text';
   sheet?: string;
   viz?: { order: string[]; visible: Record<string, boolean>; opacity: Record<string, number> };
 }

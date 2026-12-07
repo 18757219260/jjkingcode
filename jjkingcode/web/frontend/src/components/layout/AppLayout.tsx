@@ -31,10 +31,25 @@ export function AppLayout() {
         {mobileView === 'workbench' && <Workbench key={scope} />}
       </div>}
     </main>
-    {!desktop && <nav className="grid shrink-0 grid-cols-3 border-t bg-card pb-[env(safe-area-inset-bottom)]" aria-label="工作台导航">
-      {([['sessions', PanelLeft, '对话列表'], ['chat', MessageSquare, '对话'], ['workbench', PanelRight, '工作台']] as const).map(([view, Icon, label]) =>
-        <Button key={view} variant={mobileView === view ? 'secondary' : 'ghost'} className="h-12 rounded-none" onClick={() => setMobileView(view)} aria-current={mobileView === view ? 'page' : undefined}>
-          <Icon />{label}</Button>)}
+    {!desktop && <nav className="grid shrink-0 grid-cols-3 border-t border-border/80 bg-card/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-sm" aria-label="工作台导航">
+      {([['sessions', PanelLeft, '对话列表'], ['chat', MessageSquare, '对话'], ['workbench', PanelRight, '工作台']] as const).map(([view, Icon, label]) => {
+        const active = mobileView === view;
+        return (
+          <Button
+            key={view}
+            variant="ghost"
+            className={`relative h-13 flex-col gap-0.5 rounded-none text-xs font-medium ${
+              active ? 'text-foreground' : 'text-muted-foreground hover:text-foreground'
+            }`}
+            onClick={() => setMobileView(view)}
+            aria-current={active ? 'page' : undefined}
+          >
+            {active && <span className="absolute top-0 inset-x-6 h-[2px] rounded-b-full bg-seal" aria-hidden="true" />}
+            <Icon className={`size-4 ${active ? 'text-seal' : ''}`} />
+            <span>{label}</span>
+          </Button>
+        );
+      })}
     </nav>}
     <SettingsDialog />
     <SessionFileBrowserDialog />

@@ -27,7 +27,8 @@ def to_fastapi_response(result: RouteResponse) -> Response:
     return response
 
 
-def dispatch(method: str, path: str, query: str, body: dict, uid: int, base_config: dict):
+def dispatch(method: str, path: str, query: str, body: dict, uid: int, base_config: dict,
+             *, range_header: str | None = None):
     def owned_config(owner, sid):
         chat = get_chat_session(sid, owner, base_config)
         return chat.config if chat else None
@@ -50,7 +51,8 @@ def dispatch(method: str, path: str, query: str, body: dict, uid: int, base_conf
             get_session_config=owned_config, base_config=base_config,
             cancel_run=cancel_owned_run, run_action=owned_run_action)
     if path == "/api/attachments" or path.startswith("/api/attachments/"):
-        return attachment_routes.route(method, path, query, body, uid, get_session_config=owned_config)
+        return attachment_routes.route(method, path, query, body, uid,
+                                       get_session_config=owned_config, range_header=range_header)
     if path == "/api/agri" or path.startswith("/api/agri/"):
         return agri_routes.route(method, path, query, body, uid, get_session_config=owned_config)
     from jjkingcode.web.responses import error as _error
@@ -72,7 +74,8 @@ async def endpoint(request: Request, uid: int = Depends(require_user)):
     if base is None:
         base = await run_in_threadpool(load_config)
     result = await run_in_threadpool(dispatch, request.method, request.url.path,
-                                    request.url.query, body, uid, base)
+                                    request.url.query, body, uid, base,
+                                    range_header=request.headers.get("range"))
     return to_fastapi_response(result)
 
 

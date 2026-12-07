@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from io import BytesIO
 import hashlib
+from pathlib import Path as FsPath
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
@@ -11,8 +12,8 @@ from fastapi.responses import StreamingResponse
 from jjkingcode.web.artifact_preview import describe
 from jjkingcode.web.attachment_routes import get_attachments
 from jjkingcode.web.file_protocol import BrowserDocument, BrowserListing, FileImportReply, ImportFile
-from jjkingcode.web.file_responses import download_file
-from jjkingcode.web.preview_service import DOCUMENT_BYTES
+from jjkingcode.web.file_responses import AUDIO_MIME_BY_SUFFIX, download_file, stream_media_range
+from jjkingcode.web.preview_service import DOCUMENT_BYTES, PreviewService
 from jjkingcode.web.security import require_user
 from jjkingcode.web.session_files import SessionFiles
 from .context import owned_chat
@@ -67,9 +68,59 @@ def read_content(sid: SessionId, path: FilePath, request: Request, space: Space 
     if file_kind != "image":
         raise HTTPException(415, "此文件不支持图片内联预览，请下载原文件")
     from jjkingcode.tools.file import normalize_image
-    png = normalize_image(data)
+    png = normalize_image(data, allowed_formats={"PNG", "JPEG", "WEBP", "GIF", "BMP"})
     return Response(png, media_type="image/png",
                     headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@router.get("/api/session-files/{sid}/media")
+def stream_session_media(sid: SessionId, path: FilePath, request: Request,
+                         space: Space = "session", uid: int = Depends(require_user)):
+    owned_chat(sid, uid, request)
+    files = SessionFiles()
+    kind, value = files.resolve(uid, sid, space, path)
+    range_header = request.headers.get("range")
+    if kind == "attachment":
+        attachment = get_attachments().read(str(uid), value["id"])
+        data = attachment["data"]
+        suffix = FsPath(value["filename"]).suffix.lower()
+        media_type = AUDIO_MIME_BY_SUFFIX.get(suffix) or value["content_type"]
+        if not (media_type.startswith("audio/") or suffix in AUDIO_MIME_BY_SUFFIX):
+            raise HTTPException(415, "此文件不支持音频播放")
+        return stream_media_range(
+            BytesIO(data),
+            size_bytes=len(data),
+            media_type=media_type,
+            sha256=hashlib.sha256(data).hexdigest(),
+            range_header=range_header,
+        )
+    if kind == "run":
+        filename = value[1].split("/")[-1]
+        suffix = FsPath(filename).suffix.lower()
+        if suffix not in AUDIO_MIME_BY_SUFFIX:
+            raise HTTPException(415, "此文件不支持音频播放")
+        result = files.workspace.read_file(uid, value[0], value[1], binary=True, max_bytes=PreviewService.MAX_AUDIO_PREVIEW_BYTES)
+        data = result["data"]
+        return stream_media_range(
+            BytesIO(data),
+            size_bytes=len(data),
+            media_type=AUDIO_MIME_BY_SUFFIX[suffix],
+            sha256=result["sha256"],
+            range_header=range_header,
+        )
+    if kind == "reference":
+        if value.kind == "artifact":
+            meta, source = PreviewService().open_audio_artifact(uid, value.id, sha256=value.sha256)
+        else:
+            meta, source = PreviewService().open_audio_data(uid, value.id, sha256=value.sha256)
+        return stream_media_range(
+            source,
+            size_bytes=meta["size_bytes"],
+            media_type=meta["media_type"],
+            sha256=meta["sha256"],
+            range_header=range_header,
+        )
+    raise HTTPException(415, "此文件不支持音频播放")
 
 
 @router.get("/api/session-files/{sid}/download")

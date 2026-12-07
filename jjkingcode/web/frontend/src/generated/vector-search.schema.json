@@ -1,0 +1,79 @@
+{
+  "$defs": {
+    "JsonValue": {},
+    "VectorSearchItem": {
+      "additionalProperties": false,
+      "properties": {
+        "area_mu": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Area Mu"
+        },
+        "bounds_wgs84": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "title": "Bounds Wgs84",
+          "type": "array"
+        },
+        "fid": {
+          "title": "Fid",
+          "type": "integer"
+        },
+        "label": {
+          "title": "Label",
+          "type": "string"
+        },
+        "properties": {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "title": "Properties",
+          "type": "object"
+        }
+      },
+      "required": [
+        "fid",
+        "label",
+        "bounds_wgs84"
+      ],
+      "title": "VectorSearchItem",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "#/$defs/VectorSearchItem"
+      },
+      "title": "Items",
+      "type": "array"
+    },
+    "query": {
+      "title": "Query",
+      "type": "string"
+    },
+    "tile_id": {
+      "pattern": "^[a-f0-9]{16,64}$",
+      "title": "Tile Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "tile_id",
+    "query"
+  ],
+  "title": "VectorSearchResult",
+  "type": "object"
+}

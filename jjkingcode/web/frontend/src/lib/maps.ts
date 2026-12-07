@@ -47,6 +47,19 @@ export function selectedMapFeatures(draft: MapDraft): { data: FeatureCollection;
     layer.data.features.forEach((feature, index) => { if (selectedSet.has(featureKey(layer.id, index))) { features.push(feature); used = true; } });
     if (used) for (const reference of layer.sourceRefs) sources.set(`${reference.kind}:${reference.id}`, { ...reference });
   }
+  if (!features.length && draft.identifiedTileFeature?.geometry) {
+    const identified = draft.identifiedTileFeature;
+    features.push({
+      type: 'Feature',
+      id: identified.fid,
+      properties: {
+        ...identified.properties,
+        layer: identified.layerLabel,
+        ...(identified.areaMu !== null ? { area_mu: identified.areaMu } : {}),
+      },
+      geometry: identified.geometry as Geometry,
+    });
+  }
   if (!features.length) throw new Error('请先在地图上选择要引用的区域或要素。');
   return { data: { type: 'FeatureCollection', features }, sources: [...sources.values()] };
 }
@@ -78,5 +91,5 @@ export function mapSummary(packet: MapPacketInfo): string {
 }
 export function mapLayerCollection(draft: MapDraft): GeoJsonObject {
   return { type: 'FeatureCollection', features: draft.layers.filter((layer) => layer.visible)
-    .flatMap((layer) => layer.data.features.map((feature, index) => ({ ...feature, __mapKey: featureKey(layer.id, index) }))) } as FeatureCollection;
+    .flatMap((layer) => layer.data.features.map((feature, index) => ({ ...feature, __mapKey: featureKey(layer.id, index), __layerId: layer.id }))) } as FeatureCollection;
 }

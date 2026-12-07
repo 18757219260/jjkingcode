@@ -288,17 +288,64 @@ class ChatSession:
         if existing:
             recent = _db.repo.list_runs(self.user_id, self.session_id, limit=1)
             self._last_run_id = recent[0]["id"] if recent else None
-            self._init_runtime(model_messages=_db.repo.get_model_messages(self.session_id, self.user_id))
+            self._hydrate_runtime_from_db()
         else:
             self._init_runtime()
 
-    def _init_runtime(self, *, model_messages=None):
+    def _hydrate_runtime_from_db(self) -> None:
+        from jjkingcode.web import db as _db
+        checkpoint = _db.repo.get_latest_compaction_checkpoint(self.session_id)
+        if checkpoint is not None:
+            tail = _db.repo.get_model_messages(
+                self.session_id,
+                self.user_id,
+                after_message_id=checkpoint["anchor_message_id"],
+            )
+            self._init_runtime(model_messages=tail, base_messages=checkpoint["messages"])
+        else:
+            self._init_runtime(model_messages=_db.repo.get_model_messages(self.session_id, self.user_id))
+
+    def _persist_compaction_checkpoint(self, *, anchor_message_id: int | None,
+                                       kind: str, focus: str = "") -> None:
+        if self._agent_state is None or not self._agent_state.messages:
+            return
+        if anchor_message_id is None:
+            with self._msg_lock:
+                for entry in reversed(self.messages):
+                    raw_id = entry.get("db_id")
+                    if isinstance(raw_id, int):
+                        anchor_message_id = raw_id
+                        break
+        if not isinstance(anchor_message_id, int):
+            return
+        try:
+            from jjkingcode.web import db as _db
+            _db.repo.save_compaction_checkpoint(
+                self.session_id,
+                anchor_message_id=anchor_message_id,
+                messages=self._agent_state.messages,
+                kind=kind,
+                focus=focus,
+            )
+        except Exception as exc:  # noqa: BLE001
+            from jjkingcode.web.logging_setup import get_logger
+            get_logger("api").exception(
+                "compaction checkpoint persist failed",
+                extra={"session_id": self.session_id, "err": str(exc)},
+            )
+
+    def _init_runtime(self, *, model_messages=None, base_messages=None):
         """Initialize RuntimeContext and AgentState."""
         from jjkingcode.core.agent import AgentState
         from jjkingcode.core import runtime
+        from jjkingcode.core.compaction import sanitize_history
 
         self._agent_state = AgentState()
-        converted = []
+        converted = (
+            sanitize_history(copy.deepcopy(base_messages))
+            if isinstance(base_messages, list)
+            else []
+        )
         history = model_messages if model_messages is not None else getattr(self, "messages", [])
         for m in history:
             role = m.get("role")
@@ -318,7 +365,8 @@ class ChatSession:
                 content = "\n".join(summaries)
             if content:
                 if (role == "assistant" and converted and converted[-1].get("role") == "assistant"
-                        and "images" not in m and "images" not in converted[-1]):
+                        and "images" not in m and "images" not in converted[-1]
+                        and "tool_calls" not in converted[-1]):
                     converted[-1]["content"] = f"{converted[-1]['content']}\n\n{content}"
                 else:
                     item = {"role": role, "content": content}
@@ -796,8 +844,8 @@ class ChatSession:
                     import base64
                     from jjkingcode.tools.file import normalize_image
                     pictures = [item['data'] for item in raw_attachments
-                                if item['attachment']['content_type'] in {'image/png', 'image/jpeg'}]
-                    images = [base64.b64encode(normalize_image(data, allowed_formats={'PNG', 'JPEG'})).decode('ascii')
+                                if item['attachment']['content_type'] in {'image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/bmp', 'image/x-ms-bmp'}]
+                    images = [base64.b64encode(normalize_image(data, allowed_formats={'PNG', 'JPEG', 'WEBP', 'GIF', 'BMP'})).decode('ascii')
                               for data in pictures]
                     if sum(map(len, images)) > 12 * 1024 * 1024:
                         raise MediaError('图片合计过大，请缩小后重试', code='image_too_large', status=413)
@@ -1132,6 +1180,7 @@ class ChatSession:
     def _handle_slash(self, line: str, *, request_key: str | None = None) -> bool:
         """Dispatch Web operations without redirecting process-global streams."""
         self._touch_runtime()
+        compaction_seq_before = int(getattr(self._agent_state, "_compaction_seq", 0))
         try:
             result = _web_handle_slash(line, self._agent_state, self.config, session=self)
         except Exception as exc:
@@ -1147,8 +1196,21 @@ class ChatSession:
             self.clear_messages()
         else:
             user_msg_id = self._append_msg({"role": "user", "content": display}, request_key=request_key)
-            if result.output:
+            assistant_msg_id = (
                 self._append_msg({"role": "assistant", "content": result.output})
+                if result.output
+                else None
+            )
+            compaction_seq_after = int(getattr(self._agent_state, "_compaction_seq", 0))
+            if compaction_seq_after > compaction_seq_before:
+                parts = line.strip().split(None, 1)
+                focus = parts[1].strip() if len(parts) > 1 else ""
+                anchor_id = assistant_msg_id if isinstance(assistant_msg_id, int) else user_msg_id
+                self._persist_compaction_checkpoint(
+                    anchor_message_id=anchor_id,
+                    kind="manual",
+                    focus=focus,
+                )
             if isinstance(user_msg_id, int):
                 try:
                     from jjkingcode.web.rollback import begin_turn_capture
@@ -1297,6 +1359,7 @@ class ChatSession:
         tool_calls: list[dict] = []
         self._turn_tool_calls = tool_calls
         state_start = len(self._agent_state.messages)
+        compaction_seq_before = int(getattr(self._agent_state, "_compaction_seq", 0))
         input_tokens = 0
         output_tokens = 0
         cache_read_tokens = 0
@@ -1420,7 +1483,7 @@ class ChatSession:
                 elif isinstance(event, ThinkingChunk):
                     if flushed_tool_count < len(tool_calls):
                         _flush_step_tools()
-                    if config.get("thinking") is not False and event.text:
+                    if config.get("show_thinking", True) is not False and config.get("thinking") is not False and event.text:
                         step_thinking_chunks.append(event.text)
                         self._broadcast(ChatEvent("thinking_chunk", {"text": event.text}))
 
@@ -1555,6 +1618,10 @@ class ChatSession:
                     db.repo.set_message_usage(target_db_id, turn_usage)
                 except Exception:
                     pass
+        compaction_seq_after = int(getattr(self._agent_state, "_compaction_seq", 0))
+        if (compaction_seq_after > compaction_seq_before
+                and error is None and not cancelled and self._agent_state is not None):
+            self._persist_compaction_checkpoint(anchor_message_id=None, kind="auto")
         self._current_text_chunks = []
 
         if cancelled:
@@ -1852,7 +1919,7 @@ class ChatSession:
         self._turn_tool_calls = []
         recent = _db.repo.list_runs(self.user_id, self.session_id, limit=1)
         self._last_run_id = recent[0]["id"] if recent else None
-        self._init_runtime(model_messages=_db.repo.get_model_messages(self.session_id, self.user_id))
+        self._hydrate_runtime_from_db()
 
     @_serialized_view
     def _broadcast_rollback_snapshot(self, *, other_active: list[dict] | None = None) -> None:
@@ -1952,6 +2019,15 @@ class ChatSession:
             }
         except Exception:
             pass
+        result.setdefault("show_thinking", True)
+        try:
+            from jjkingcode.core.thinking_capabilities import thinking_capability_payload
+            result["thinking_capability"] = thinking_capability_payload(
+                {**self.config, "_authenticated_user_id": self.user_id},
+                allow_local_probe=True,
+            )
+        except Exception:
+            pass
         return result
 
     def update_config(self, updates: dict) -> dict:
@@ -2015,10 +2091,13 @@ class ChatSession:
             normalize_permission_mode(updates["permission_mode"])
         if "thinking" in updates and not isinstance(updates["thinking"], bool):
             raise ValueError("thinking must be a boolean")
+        if "show_thinking" in updates and not isinstance(updates["show_thinking"], bool):
+            raise ValueError("show_thinking must be a boolean")
         if "reasoning_effort" in updates:
+            from jjkingcode.core.thinking_capabilities import VALID_EFFORT_INPUTS
             eff_raw = updates["reasoning_effort"]
-            if eff_raw is not None and (not isinstance(eff_raw, str) or eff_raw not in ("", "off", "low", "medium", "high")):
-                raise ValueError("reasoning_effort must be one of off, low, medium, high")
+            if eff_raw is not None and (not isinstance(eff_raw, str) or eff_raw not in VALID_EFFORT_INPUTS):
+                raise ValueError("reasoning_effort must be one of off, on, minimal, low, medium, high, xhigh, max")
         for key in ("max_tokens", "thinking_budget"):
             if key in updates:
                 value = updates[key]
@@ -2051,10 +2130,10 @@ class ChatSession:
                 if eff == "off":
                     candidate["reasoning_effort"] = "off"
                     candidate["thinking"] = False
-                elif eff in _effort_budgets:
+                elif isinstance(eff, str) and eff in ("on", "minimal", "low", "medium", "high", "xhigh", "max"):
                     candidate["reasoning_effort"] = eff
                     candidate["thinking"] = True
-                    if "thinking_budget" not in updates:
+                    if "thinking_budget" not in updates and eff in _effort_budgets:
                         candidate["thinking_budget"] = _effort_budgets[eff]
                 else:
                     candidate["reasoning_effort"] = ""

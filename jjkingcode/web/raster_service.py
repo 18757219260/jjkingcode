@@ -93,6 +93,13 @@ class RasterService:
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
                                opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256)) as path:
             result = run_raster_worker(path, {"mode": "info"})
+            if result.get("pixel_count", 0) > 4_000_000:
+                self.cache.ensure_overview(
+                    ["asset", identity],
+                    path,
+                    pixels=result["pixel_count"],
+                    sync=result["pixel_count"] <= 32_000_000,
+                )
         try:
             return RasterInfo.model_validate({
                 **result, "asset_id": asset_id, "filename": metadata["filename"], "sha256": sha256,
@@ -168,13 +175,16 @@ class RasterService:
         self._is_raster(kind, metadata)
         self._require_rasterio()
         identity = self._identity(uid, kind, asset_id, parent_id, metadata)
-        tile_key = hashlib.sha256(json.dumps([identity, z, x, y, rendering, datum], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        ovr_path = self.cache.get_overview(["asset", identity])
+        tile_key = hashlib.sha256(json.dumps([identity, z, x, y, rendering, datum, bool(ovr_path)], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
         cached = self.cache.tile(tile_key)
         if cached is not None:
             return cached
         payload = {"mode": "tile", "z": z, "x": x, "y": y, "rendering": rendering}
         if datum != "wgs84":
             payload["datum"] = datum
+        if ovr_path is not None:
+            payload["overview_path"] = str(ovr_path)
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
                                opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256)) as path:
             result = run_raster_worker(path, payload)
@@ -252,6 +262,13 @@ class RasterService:
         sha256 = self._resolve_project_sha(project_id, meta, fp)
         # Read validated local project GeoTIFFs in-place (zero-copy) so multi-GB rasters open immediately.
         result = run_raster_worker(meta["target"], {"mode": "info"})
+        if result.get("pixel_count", 0) > 4_000_000:
+            self.cache.ensure_overview(
+                ["project", list(fp)],
+                meta["target"],
+                pixels=result["pixel_count"],
+                sync=result["pixel_count"] <= 32_000_000,
+            )
         try:
             return RasterInfo.model_validate({
                 **result, "asset_id": project_id, "filename": meta["filename"], "sha256": sha256,
@@ -267,8 +284,9 @@ class RasterService:
         rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display)
         self._require_rasterio()
         meta, fp = self._project_stat_and_fingerprint(project_id, rel_path)
+        ovr_path = self.cache.get_overview(["project", list(fp)])
         stat_tile_key = hashlib.sha256(
-            json.dumps(["project_stat", list(fp), z, x, y, rendering, datum], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            json.dumps(["project_stat", list(fp), z, x, y, rendering, datum, bool(ovr_path)], sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
         ).hexdigest()
         cached = self.cache.tile(stat_tile_key)
         if cached is not None:
@@ -276,6 +294,8 @@ class RasterService:
         payload = {"mode": "tile", "z": z, "x": x, "y": y, "rendering": rendering}
         if datum != "wgs84":
             payload["datum"] = datum
+        if ovr_path is not None:
+            payload["overview_path"] = str(ovr_path)
         result = run_raster_worker(meta["target"], payload)
         image = self._decode_tile_png(result)
         self.cache.save_tile(stat_tile_key, image)

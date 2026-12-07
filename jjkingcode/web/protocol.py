@@ -230,6 +230,8 @@ class GatewayModelView(PublicModel):
     max_output_tokens: int | None = None
     image_input: bool | None = None
     with_tools: bool | None = None
+    supports_reasoning: bool | None = None
+    supported_efforts: list[str] | None = None
     source: Literal['gateway'] = 'gateway'
 
 

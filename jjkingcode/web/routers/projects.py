@@ -9,10 +9,11 @@ from fastapi import APIRouter, HTTPException, Path as ApiPath, Query, Request, R
 from pydantic import Field
 
 from jjkingcode.web import api, db
-from jjkingcode.web.file_responses import download_file
+from jjkingcode.web.file_responses import download_file, stream_media_range
 from jjkingcode.web.project_files import ProjectFiles
 from jjkingcode.web.protocol import PublicModel
 from jjkingcode.web.raster_protocol import RasterInfo, RasterPointInfo
+from jjkingcode.web.vector_tile_protocol import VectorTileInfo
 
 router = APIRouter(tags=["projects"])
 ProjectId = Annotated[str, ApiPath(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
@@ -161,12 +162,47 @@ def list_project_files(pid: ProjectId, path: str = ""):
 @router.get("/api/projects/{pid}/file")
 def read_project_file(
     pid: ProjectId,
+    request: Request,
     path: str = Query(min_length=1, max_length=1024),
-    page: int = Query(default=1, ge=1, le=50),
+    page: int = Query(default=1, ge=1, le=500),
     sheet: str | None = Query(default=None, min_length=1, max_length=100),
     layer: str | None = Query(default=None, min_length=1, max_length=200),
 ):
-    return ProjectFiles().read_file(pid, path, page=page, sheet=sheet, layer=layer)
+    return ProjectFiles().read_file(
+        pid, path, page=page, sheet=sheet, layer=layer,
+        vector_tiles=getattr(request.app.state, "vector_tiles", None),
+    )
+
+
+@router.get("/api/projects/{pid}/pdf-page")
+def read_project_pdf_page(
+    pid: ProjectId,
+    path: str = Query(min_length=1, max_length=1024),
+    page: int = Query(default=1, ge=1, le=500),
+    dpi: int = Query(default=150, ge=72, le=220),
+):
+    png = ProjectFiles().render_pdf_page_png(pid, path, page=page, dpi=dpi)
+    return Response(
+        png,
+        media_type="image/png",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.get("/api/projects/{pid}/media")
+def stream_project_media(
+    pid: ProjectId,
+    request: Request,
+    path: str = Query(min_length=1, max_length=1024),
+):
+    meta, source = ProjectFiles().open_audio(pid, path)
+    return stream_media_range(
+        source,
+        size_bytes=meta["size_bytes"],
+        media_type=meta["media_type"],
+        sha256=meta["sha256"],
+        range_header=request.headers.get("range"),
+    )
 
 
 @router.put("/api/projects/{pid}/file")
@@ -248,3 +284,18 @@ def project_raster_point(
     path: str = Query(min_length=1, max_length=1024),
 ):
     return request.app.state.raster.project_point(pid, path, longitude, latitude)
+
+
+@router.get("/api/projects/{pid}/vector-info", response_model=VectorTileInfo)
+def project_vector_info(
+    pid: ProjectId,
+    request: Request,
+    path: str = Query(min_length=1, max_length=1024),
+    layer: str | None = Query(default=None, min_length=1, max_length=200),
+    crs: str | None = Query(default=None, max_length=64),
+    override_crs: bool = False,
+    encoding: str = Query(default="UTF-8", max_length=32),
+):
+    return request.app.state.vector_tiles.project_info(
+        pid, path, layer=layer, crs=crs, override_crs=override_crs, encoding=encoding,
+    )

@@ -94,7 +94,11 @@ function mimeFor(file: File): string {
   const suffix = file.name.toLowerCase().split('.').pop() ?? '';
   const known: Record<string, string> = { txt: 'text/plain', csv: 'text/csv', json: 'application/json',
     pdf: 'application/pdf', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webm: 'audio/webm', ogg: 'audio/ogg',
+    xls: 'application/vnd.ms-excel',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp',
+    webm: 'audio/webm', ogg: 'audio/ogg',
     wav: 'audio/wav', mp3: 'audio/mpeg', m4a: 'audio/mp4', mp4: 'video/mp4' };
   if (!known[suffix]) throw new Error('不支持该附件格式。');
   return file.type.split(';')[0] || known[suffix];

@@ -1,12 +1,13 @@
 import type { Feature, FeatureCollection } from 'geojson';
-import type { FileReference, RasterInfo } from '@/generated/protocol';
+import type { FileReference, RasterInfo, VectorTileInfo } from '@/generated/protocol';
 import type { ProjectFileDocument } from '@/types/project';
 import { apiRequest } from './api';
 import { RASTER_EXT_RE, VECTOR_PREVIEW_EXT_RE } from './mapConstants';
 import { computeBoundsCenterAndZoom, computeGeoJsonCenterAndZoom } from './mapCoordinates';
-import { parsePreview } from './previews';
+import { parsePreview, parseVectorTileInfo } from './previews';
+import { buildRasterLayerUrl, defaultBandRange } from './vectorStyling';
 import { useChatStore } from '@/store/useChatStore';
-import { useMapStore } from '@/store/useMapStore';
+import { useMapStore, wouldExceedInlineBudget } from '@/store/useMapStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 
 export function isRasterFilename(name: string): boolean {
@@ -47,62 +48,59 @@ function buildRasterTileSpec(
   baseUrl: string,
   qs: URLSearchParams,
   info: RasterInfo,
-): { tileUrl: string; mode: 'singleband' | 'rgb'; bounds: [number, number, number, number] | null } {
+): {
+  tileUrl: string;
+  tileUrlBase: string;
+  pointUrl: string;
+  mode: 'singleband' | 'rgb';
+  bounds: [number, number, number, number] | null;
+  band: number;
+  vmin: number;
+  vmax: number;
+  palette: 'viridis';
+  rgbBands: [number, number, number];
+} {
+  const tileUrlBase = `${baseUrl}/raster-tiles/{z}/{x}/{y}.png?${qs}`;
+  const pointUrl = `${baseUrl}/raster-point?${qs}`;
   const bounds = info.bounds_wgs84 && info.bounds_wgs84.length === 4
     ? (info.bounds_wgs84 as [number, number, number, number])
     : null;
+  const firstBand = info.bands.find((b) => (b.valid_pixels ?? 1) > 0) ?? info.bands[0];
+  const [vmin, vmax] = defaultBandRange(firstBand);
+  const bandIndex = firstBand?.index ?? 1;
+  const rgbBands: [number, number, number] = [1, 2, 3];
   const isRgb = (info.bands?.length ?? 0) >= 3 && info.bands.slice(0, 3).every((b) => (b.valid_pixels ?? 1) > 0);
   if (isRgb) {
     return {
       mode: 'rgb',
-      tileUrl: `${baseUrl}/raster-tiles/{z}/{x}/{y}.png?${qs}&mode=rgb&bands=1,2,3`,
+      tileUrl: buildRasterLayerUrl(tileUrlBase, { mode: 'rgb', rgbBands }),
+      tileUrlBase,
+      pointUrl,
       bounds,
+      band: bandIndex,
+      vmin,
+      vmax,
+      palette: 'viridis',
+      rgbBands,
     };
   }
-  const integerRanges: Record<string, [number, number]> = {
-    uint8: [0, 255],
-    int8: [-128, 127],
-    uint16: [0, 65535],
-    int16: [-32768, 32767],
-    uint32: [0, 4294967295],
-    int32: [-2147483648, 2147483647],
-  };
-  const firstBand = info.bands.find((b) => (b.valid_pixels ?? 1) > 0) ?? info.bands[0];
-  let vmin = 0;
-  let vmax = 1;
-  if (
-    firstBand?.p2 != null &&
-    firstBand?.p98 != null &&
-    Number.isFinite(firstBand.p2) &&
-    Number.isFinite(firstBand.p98) &&
-    firstBand.p2 < firstBand.p98
-  ) {
-    vmin = firstBand.p2;
-    vmax = firstBand.p98;
-  } else if (
-    firstBand?.min_value != null &&
-    firstBand?.max_value != null &&
-    Number.isFinite(firstBand.min_value) &&
-    Number.isFinite(firstBand.max_value)
-  ) {
-    vmin = firstBand.min_value < firstBand.max_value ? firstBand.min_value : firstBand.min_value - 1;
-    vmax = firstBand.min_value < firstBand.max_value ? firstBand.max_value : firstBand.max_value + 1;
-  } else if (firstBand && integerRanges[firstBand.dtype]) {
-    const limits = integerRanges[firstBand.dtype];
-    const scale = firstBand.scale ?? 1;
-    const offset = firstBand.offset ?? 0;
-    const a = limits[0] * scale + offset;
-    const b = limits[1] * scale + offset;
-    if (Number.isFinite(a) && Number.isFinite(b) && b > a) {
-      vmin = a;
-      vmax = b;
-    }
-  }
-  const bandIndex = firstBand?.index ?? 1;
   return {
     mode: 'singleband',
-    tileUrl: `${baseUrl}/raster-tiles/{z}/{x}/{y}.png?${qs}&mode=singleband&band=${bandIndex}&vmin=${vmin}&vmax=${vmax}&palette=viridis`,
+    tileUrl: buildRasterLayerUrl(tileUrlBase, {
+      mode: 'singleband',
+      band: bandIndex,
+      vmin,
+      vmax,
+      palette: 'viridis',
+    }),
+    tileUrlBase,
+    pointUrl,
     bounds,
+    band: bandIndex,
+    vmin,
+    vmax,
+    palette: 'viridis',
+    rgbBands,
   };
 }
 
@@ -117,23 +115,31 @@ function addRasterToMap(
   qs: URLSearchParams,
   info: RasterInfo,
 ) {
-  const { tileUrl, mode, bounds } = buildRasterTileSpec(baseUrl, qs, info);
+  const spec = buildRasterTileSpec(baseUrl, qs, info);
   useMapStore.getState().addRasterLayer(sid, {
     id,
     label: label.slice(0, 100),
     source,
     assetId,
     sha256,
-    url: tileUrl,
-    bounds,
+    url: spec.tileUrl,
+    tileUrlBase: spec.tileUrlBase,
+    pointUrl: spec.pointUrl,
+    bounds: spec.bounds,
     opacity: 1,
     visible: true,
     zIndex: 300,
     bands: info.bands.map((b) => ({ index: b.index, dtype: b.dtype })),
-    mode,
+    bandDetails: info.bands,
+    mode: spec.mode,
+    band: spec.band,
+    vmin: spec.vmin,
+    vmax: spec.vmax,
+    palette: spec.palette,
+    rgbBands: spec.rgbBands,
   });
-  if (bounds) {
-    const focused = computeBoundsCenterAndZoom(bounds);
+  if (spec.bounds) {
+    const focused = computeBoundsCenterAndZoom(spec.bounds);
     if (focused) {
       useMapStore.getState().focus(sid, focused.center[0], focused.center[1], focused.zoom);
     }
@@ -144,10 +150,9 @@ function addRasterToMap(
 function addVectorCollectionToMap(
   sid: string,
   label: string,
-  rawData: unknown,
+  data: FeatureCollection,
   sourceRefs: FileReference[],
 ) {
-  const data = normalizeCollection(rawData);
   const added = useMapStore.getState().addLayer(sid, {
     id: crypto.randomUUID(),
     label: label.slice(0, 100),
@@ -165,17 +170,84 @@ function addVectorCollectionToMap(
   useWorkbenchStore.getState().setActiveTab('map');
 }
 
+function addVectorTileToMap(
+  sid: string,
+  id: string,
+  label: string,
+  info: VectorTileInfo,
+  sourceRefs: FileReference[] = [],
+) {
+  const bounds = info.bounds_wgs84 && info.bounds_wgs84.length === 4
+    ? (info.bounds_wgs84 as [number, number, number, number])
+    : null;
+  useMapStore.getState().addVectorTileLayer(sid, {
+    id,
+    tileId: info.tile_id,
+    label: label.slice(0, 100),
+    tileUrl: info.tile_url,
+    pointUrl: info.point_url,
+    bounds,
+    opacity: 1,
+    visible: true,
+    zIndex: 350,
+    styleField: null,
+    featureCount: info.feature_count,
+    vertexCount: info.vertex_count,
+    sourceCrs: info.source_crs ?? null,
+    format: info.format,
+    outlineMinZoom: info.outline_min_zoom ?? 13,
+    fields: info.fields ?? [],
+    sourceRefs,
+  });
+  if (bounds) {
+    const focused = computeBoundsCenterAndZoom(bounds);
+    if (focused) {
+      useMapStore.getState().focus(sid, focused.center[0], focused.center[1], focused.zoom);
+    }
+  }
+  useWorkbenchStore.getState().setActiveTab('map');
+}
+
+async function addVectorCollectionOrTiledToMap(
+  sid: string,
+  tiledLayerId: string,
+  label: string,
+  rawData: unknown,
+  sourceRefs: FileReference[],
+  fetchTiledInfo: () => Promise<VectorTileInfo>,
+) {
+  const data = normalizeCollection(rawData);
+  const draft = useMapStore.getState().sessions[sid];
+  if (wouldExceedInlineBudget(draft, data)) {
+    const info = await fetchTiledInfo();
+    addVectorTileToMap(sid, tiledLayerId, label, info, sourceRefs);
+    return;
+  }
+  addVectorCollectionToMap(sid, label, data, sourceRefs);
+}
+
 export async function openProjectSpatialInMap(
   projectId: string,
   path: string,
   filename: string,
-  existingDoc?: Pick<ProjectFileDocument, 'kind' | 'sha256' | 'data'> | null,
+  existingDoc?: Pick<ProjectFileDocument, 'kind' | 'sha256' | 'data' | 'vector_tile'> | null,
 ): Promise<void> {
   const sid = await resolveSessionId();
   if (!sid) return;
 
+  const tiledLayerId = `vtile_project_${projectId}_${path}`;
+  const fetchProjectVectorInfo = async () =>
+    parseVectorTileInfo(
+      await apiRequest<unknown>(`/api/projects/${encodeURIComponent(projectId)}/vector-info?path=${encodeURIComponent(path)}`),
+    );
+
+  if (existingDoc?.kind === 'vector_tiles' && existingDoc.vector_tile) {
+    addVectorTileToMap(sid, tiledLayerId, filename, existingDoc.vector_tile);
+    return;
+  }
+
   if (existingDoc?.kind === 'geojson' && existingDoc.data) {
-    addVectorCollectionToMap(sid, filename, existingDoc.data, []);
+    await addVectorCollectionOrTiledToMap(sid, tiledLayerId, filename, existingDoc.data, [], fetchProjectVectorInfo);
     return;
   }
 
@@ -202,8 +274,12 @@ export async function openProjectSpatialInMap(
     const doc = await apiRequest<ProjectFileDocument>(
       `/api/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
     );
+    if (doc.kind === 'vector_tiles' && doc.vector_tile) {
+      addVectorTileToMap(sid, tiledLayerId, doc.name || filename, doc.vector_tile);
+      return;
+    }
     if (doc.kind === 'geojson' && doc.data) {
-      addVectorCollectionToMap(sid, doc.name || filename, doc.data, []);
+      await addVectorCollectionOrTiledToMap(sid, tiledLayerId, doc.name || filename, doc.data, [], fetchProjectVectorInfo);
       return;
     }
     throw new Error(doc.reason || '该矢量文件暂无法直接打开到地图。');
@@ -216,8 +292,9 @@ export async function openAssetSpatialInMap(params: {
   assetId: string;
   sha256: string;
   filename: string;
-  kindHint?: 'raster' | 'geojson';
+  kindHint?: 'raster' | 'geojson' | 'vector_tiles';
   existingGeoJson?: unknown;
+  existingVectorTile?: VectorTileInfo;
 }): Promise<void> {
   const sid = await resolveSessionId(params.sid);
   if (!sid) return;
@@ -226,6 +303,10 @@ export async function openAssetSpatialInMap(params: {
     ? `/api/artifacts/${encodeURIComponent(params.assetId)}`
     : `/api/data-assets/${encodeURIComponent(params.assetId)}`;
   const qs = new URLSearchParams({ sha256: params.sha256 });
+  const sourceRefs: FileReference[] = [{ kind: params.source, id: params.assetId, sha256: params.sha256 }];
+  const tiledLayerId = `vtile_${params.source}_${params.assetId}`;
+  const fetchAssetVectorInfo = async () =>
+    parseVectorTileInfo(await apiRequest<unknown>(`${base}/vector-info?${qs}`));
 
   if (params.kindHint === 'raster' || (!params.kindHint && isRasterFilename(params.filename))) {
     const info = await apiRequest<RasterInfo>(`${base}/raster-info?${qs}`);
@@ -243,19 +324,34 @@ export async function openAssetSpatialInMap(params: {
     return;
   }
 
+  if (params.kindHint === 'vector_tiles') {
+    const info = params.existingVectorTile ?? (await fetchAssetVectorInfo());
+    addVectorTileToMap(sid, tiledLayerId, params.filename, info, sourceRefs);
+    return;
+  }
+
   if (params.existingGeoJson) {
-    addVectorCollectionToMap(sid, params.filename, params.existingGeoJson, [
-      { kind: params.source, id: params.assetId, sha256: params.sha256 },
-    ]);
+    await addVectorCollectionOrTiledToMap(sid, tiledLayerId, params.filename, params.existingGeoJson, sourceRefs, fetchAssetVectorInfo);
     return;
   }
 
   const rawPreview = await apiRequest<unknown>(`${base}/preview?${qs}`);
   const preview = parsePreview(rawPreview);
-  if (preview.kind === 'geojson') {
-    addVectorCollectionToMap(sid, params.filename, preview.data, [
+  if (preview.kind === 'vector_tiles') {
+    addVectorTileToMap(sid, tiledLayerId, params.filename, preview.info, [
       { kind: params.source, id: params.assetId, sha256: preview.asset.sha256 },
     ]);
+    return;
+  }
+  if (preview.kind === 'geojson') {
+    await addVectorCollectionOrTiledToMap(
+      sid,
+      tiledLayerId,
+      params.filename,
+      preview.data,
+      [{ kind: params.source, id: params.assetId, sha256: preview.asset.sha256 }],
+      fetchAssetVectorInfo,
+    );
     return;
   }
   throw new Error(preview.reason || '该矢量文件暂无法直接打开到地图。');

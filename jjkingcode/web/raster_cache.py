@@ -26,16 +26,23 @@ def _format_limit(limit_bytes: int) -> str:
 
 
 class RasterCache:
-    def __init__(self, *, max_source_bytes=MAX_RASTER_CACHE_BYTES, max_tile_bytes=MAX_RASTER_TILE_CACHE_BYTES):
+    def __init__(self, *, max_source_bytes=MAX_RASTER_CACHE_BYTES, max_tile_bytes=MAX_RASTER_TILE_CACHE_BYTES, max_overview_bytes=256 * 1024 * 1024):
         self._temporary = tempfile.TemporaryDirectory(prefix="jjkingcode-raster-cache-")
         self.root = Path(self._temporary.name)
         os.chmod(self.root, 0o700)
+        self.overviews_dir = self.root / "overviews"
+        self.overviews_dir.mkdir(exist_ok=True)
+        os.chmod(self.overviews_dir, 0o700)
         self.max_source_bytes = max_source_bytes
         self.max_tile_bytes = max_tile_bytes
+        self.max_overview_bytes = max_overview_bytes
         self._sources = OrderedDict()
         self._source_bytes = 0
         self._tiles = OrderedDict()
         self._tile_bytes = 0
+        self._overviews: OrderedDict[str, dict] = OrderedDict()
+        self._overview_bytes = 0
+        self._overviews_building: set[str] = set()
         self._lock = threading.RLock()
 
     @staticmethod
@@ -166,9 +173,130 @@ class RasterCache:
             self._tiles[key] = data
             self._tile_bytes += len(data)
 
+    def get_overview(self, key) -> Path | None:
+        token = self._token(["ovr", key])
+        with self._lock:
+            entry = self._overviews.get(token)
+            if entry is not None and entry["path"].is_file():
+                self._overviews.move_to_end(token)
+                return entry["path"]
+            if entry is not None:
+                self._overviews.pop(token, None)
+                self._overview_bytes -= entry["size"]
+            return None
+
+    def _build_overview_file(self, token: str, source_path: Path, pixels: int) -> Path | None:
+        try:
+            import rasterio
+            from rasterio.enums import Resampling
+            from rasterio.transform import from_bounds
+        except ImportError:
+            with self._lock:
+                self._overviews_building.discard(token)
+            return None
+
+        staging = self.overviews_dir / f".{token}.{uuid.uuid4().hex[:8]}.part.tif"
+        final_path = self.overviews_dir / f"{token}.ovr.tif"
+        try:
+            with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_PAM_ENABLED="NO", PROJ_NETWORK="OFF"):
+                with rasterio.open(source_path, "r", sharing=False) as ds:
+                    if ds.crs is None or all(bool(ds.overviews(b)) for b in range(1, ds.count + 1)):
+                        return None
+                    if not (ds.transform.b == 0 and ds.transform.d == 0 and ds.transform.e < 0):
+                        return None
+                    max_dim = 2048 if pixels <= 100_000_000 else 1024
+                    scale = min(1.0, max_dim / max(ds.width, ds.height))
+                    if scale >= 0.9:
+                        return None
+                    ow = max(1, int(round(ds.width * scale)))
+                    oh = max(1, int(round(ds.height * scale)))
+                    is_discrete = ds.dtypes[0] in {"uint8", "int8"} and ds.count == 1
+                    try:
+                        if bool(ds.colormap(1)):
+                            is_discrete = True
+                    except Exception:
+                        pass
+                    resamp = Resampling.nearest if is_discrete else Resampling.average
+                    data = ds.read(out_shape=(ds.count, oh, ow), resampling=resamp)
+                    prof = {
+                        "driver": "GTiff",
+                        "tiled": True,
+                        "blockxsize": min(256, max(16, (ow + 15) // 16 * 16)),
+                        "blockysize": min(256, max(16, (oh + 15) // 16 * 16)),
+                        "compress": "DEFLATE",
+                        "width": ow,
+                        "height": oh,
+                        "count": ds.count,
+                        "dtype": ds.dtypes[0],
+                        "crs": ds.crs,
+                        "transform": from_bounds(*ds.bounds, ow, oh),
+                        "nodata": ds.nodata,
+                    }
+                    with rasterio.open(staging, "w", **prof) as dst:
+                        dst.write(data)
+                        dst.scales = ds.scales
+                        dst.offsets = ds.offsets
+                        levels = [lv for lv in (2, 4, 8) if ow // lv >= 16 and oh // lv >= 16]
+                        if levels:
+                            dst.build_overviews(levels, resamp)
+            os.chmod(staging, 0o444)
+            os.replace(staging, final_path)
+            ovr_size = final_path.stat().st_size
+            with self._lock:
+                if not self.overviews_dir.exists():
+                    try:
+                        os.unlink(final_path)
+                    except FileNotFoundError:
+                        pass
+                    return None
+                while self._overviews and (self._overview_bytes + ovr_size > self.max_overview_bytes or len(self._overviews) >= 16):
+                    _, evicted = self._overviews.popitem(last=False)
+                    self._overview_bytes -= evicted["size"]
+                    try:
+                        os.unlink(evicted["path"])
+                    except FileNotFoundError:
+                        pass
+                self._overviews[token] = {"path": final_path, "size": ovr_size}
+                self._overview_bytes += ovr_size
+            return final_path
+        except Exception:
+            try:
+                os.unlink(staging)
+            except FileNotFoundError:
+                pass
+            return None
+        finally:
+            with self._lock:
+                self._overviews_building.discard(token)
+
+    def ensure_overview(self, key, source_path: Path, *, pixels: int, sync: bool = False) -> Path | None:
+        if pixels <= 4_000_000:
+            return None
+        token = self._token(["ovr", key])
+        with self._lock:
+            existing = self._overviews.get(token)
+            if existing is not None and existing["path"].is_file():
+                self._overviews.move_to_end(token)
+                return existing["path"]
+            if token in self._overviews_building:
+                return None
+            self._overviews_building.add(token)
+
+        if sync:
+            return self._build_overview_file(token, source_path, pixels)
+        thread = threading.Thread(
+            target=self._build_overview_file,
+            args=(token, source_path, pixels),
+            daemon=True,
+        )
+        thread.start()
+        return None
+
     def close(self):
         with self._lock:
             self._sources.clear()
             self._tiles.clear()
-            self._source_bytes = self._tile_bytes = 0
+            self._overviews.clear()
+            self._overviews_building.clear()
+            self._source_bytes = self._tile_bytes = self._overview_bytes = 0
             self._temporary.cleanup()

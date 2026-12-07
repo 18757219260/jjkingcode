@@ -360,13 +360,13 @@ function OutputsSection() {
       {!artifactPath ? (
         <EmptyState>请选择对话，或切换为“全部记录”查看输出文件。</EmptyState>
       ) : (
-        <div className={`grid min-h-0 flex-1 gap-2 ${listCollapsed ? 'grid-cols-1' : 'md:grid-cols-[minmax(150px,196px)_minmax(0,1fr)]'}`}>
+        <div className={`grid min-h-0 flex-1 gap-2.5 ${listCollapsed ? 'grid-cols-1' : 'md:grid-cols-[minmax(150px,196px)_minmax(0,1fr)]'}`}>
           {!listCollapsed && (
             <section
               aria-label="文件列表"
-              className="flex min-h-0 max-h-60 flex-col rounded-lg border p-2 md:h-full md:max-h-none"
+              className="flex min-h-0 max-h-60 flex-col rounded-lg border border-border/70 bg-background/60 p-1.5 md:h-full md:max-h-none"
             >
-              <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
+              <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto">
                 {isInitialLoading && <Loading text="加载中…" />}
                 {!isInitialLoading && !hasAnyOutput && <EmptyState>暂无输出文件。</EmptyState>}
 
@@ -379,19 +379,19 @@ function OutputsSection() {
                     <div
                       key={artifact.id}
                       data-artifact-id={artifact.id}
-                      className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors ${
-                        active ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60 text-foreground/85'
+                      className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors duration-150 ${
+                        active ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.05)] ring-1 ring-border/70 dark:shadow-none' : 'hover:bg-muted/70 text-foreground/85'
                       }`}
                     >
                       <button
                         type="button"
-                        className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1 text-left"
+                        className="flex min-w-0 flex-1 items-center gap-2 rounded px-1.5 py-1 text-left"
                         title={`${titleText} (${artifact.filename})`}
                         onClick={() => setSelected({ kind: 'artifact', id: artifact.id })}
                       >
                         <FileOutput className="size-3.5 shrink-0 text-seal" />
                         <span className="min-w-0 flex-1 truncate">{titleText}</span>
-                        <span className="shrink-0 text-[11px] text-muted-foreground">{formatBytes(artifact.size_bytes)}</span>
+                        <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">{formatBytes(artifact.size_bytes)}</span>
                       </button>
                       {isSpatial && (
                         <Button
@@ -453,10 +453,10 @@ function OutputsSection() {
 
           <section
             aria-label="文件预览"
-            className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-lg border p-2.5"
+            className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-lg border border-border/70 bg-background/40 p-3"
           >
             {!selectedArtifact && !selectedRunFile ? (
-              <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
+              <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
                 点击左侧文件可预览、下载或引用到对话。
               </div>
             ) : selectedArtifact ? (

@@ -6,7 +6,7 @@ export const SQM_PER_MU = 2000 / 3;
 export const MAX_TILE_PNG_BYTES = 512 * 1024;
 export const MAX_VECTOR_IMPORT_BYTES = 8 * 1024 * 1024;
 
-export const RASTER_EXT_RE = /\.(tif|tiff)$/i;
+export const RASTER_EXT_RE = /\.(tif|tiff|geotiff|dem)$/i;
 export const VECTOR_PREVIEW_EXT_RE = /\.(geojson|shp|kml|gpx|gpkg)$/i;
 export const VECTOR_UPLOAD_EXT_RE = /\.(geojson|json|kml|gpx|shp|gpkg|zip)$/i;
 export const VECTOR_IMPORT_PICK_EXT_RE = /\.(geojson|json|kml|gpx|shp|shx|dbf|prj|cpg|gpkg|zip)$/i;

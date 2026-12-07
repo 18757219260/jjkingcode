@@ -264,7 +264,7 @@ export function ChatInputArea() {
         </section>}
       </div>
       <ErrorNotice message={error} />
-      <div className="@container relative rounded-xl border border-border bg-card px-3 pt-2.5 pb-2 shadow-[0_2px_10px_-4px_rgba(31,29,26,0.08)] transition-all focus-within:border-foreground/30 focus-within:shadow-[0_4px_16px_-6px_rgba(31,29,26,0.14)]">
+      <div className="@container relative rounded-2xl border border-border/90 bg-card px-2.5 @sm:px-3.5 pt-2.5 @sm:pt-3 pb-2 @sm:pb-2.5 shadow-[0_2px_12px_-4px_rgba(25,24,21,0.08),0_1px_2px_rgba(25,24,21,0.04)] transition-[border-color,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] focus-within:border-foreground/30 focus-within:shadow-[0_10px_28px_-12px_rgba(25,24,21,0.16),0_1px_3px_rgba(25,24,21,0.06)] dark:shadow-[0_4px_20px_-8px_rgba(0,0,0,0.45)]">
         <SlashCommandMenu
           open={slashMenuOpen}
           loading={slashLoading}
@@ -310,7 +310,7 @@ export function ChatInputArea() {
               }
             }
           }} />
-        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1">
+        <div className="mt-2 flex items-center justify-between gap-1 border-t border-border/55 pt-2">
           <div className="flex shrink-0 items-center gap-0.5 @sm:gap-1">
             <UploadControls onError={setError} />
             <Button
@@ -343,7 +343,7 @@ export function ChatInputArea() {
                 setError(null); void chat.stopRun().catch((cause) => setError(cause instanceof Error ? cause.message : '停止失败，请重试。'));
               }}><Square className="size-3.5 fill-current" /></Button>
             ) : (
-              <Button id="send-btn" size="icon-sm" className="size-7 @sm:size-8 shrink-0 rounded-full disabled:bg-secondary disabled:text-muted-foreground disabled:opacity-100" disabled={chat.submitting || preparing || media.uploading > 0 || queuedMedia || mapWaiting || voicePhase === 'stopping' || (!chat.draft.trim() && !Object.keys(media.selected).length && !Object.keys(selectedFiles).length && !selectedMap && !chat.activeSkill && voicePhase !== 'listening')} aria-label="发送" onClick={() => { void submit(); }}><Send className="size-3.5" /></Button>
+              <Button id="send-btn" size="icon-sm" className="ink-primary-btn size-7 @sm:size-8 shrink-0 rounded-full disabled:bg-secondary disabled:text-muted-foreground disabled:shadow-none disabled:opacity-100" disabled={chat.submitting || preparing || media.uploading > 0 || queuedMedia || mapWaiting || voicePhase === 'stopping' || (!chat.draft.trim() && !Object.keys(media.selected).length && !Object.keys(selectedFiles).length && !selectedMap && !chat.activeSkill && voicePhase !== 'listening')} aria-label="发送" onClick={() => { void submit(); }}><Send className="size-3.5" /></Button>
             )}
           </div>
         </div>

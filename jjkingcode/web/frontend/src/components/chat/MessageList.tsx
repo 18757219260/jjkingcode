@@ -3,6 +3,7 @@ import { X } from 'lucide-react';
 import type { InteractionView } from '@/generated/protocol';
 import { parsePersistedMessageId, type RollbackOptions, type RollbackPreview } from '@/lib/rollback';
 import { useActiveChat, type ChatMessage as ChatMessageType } from '@/store/useChatStore';
+import { useConfigStore } from '@/store/useConfigStore';
 
 function useRafThrottled<T>(value: T): T {
   const [shown, setShown] = useState(value);
@@ -35,16 +36,17 @@ function useRafThrottled<T>(value: T): T {
 }
 
 const StreamingAnswer = memo(function StreamingAnswer({
-  id, content, thinking, busy, continuation,
-}: { id: string; content: string; thinking: string; busy: boolean; continuation: boolean }) {
+  id, content, thinking, busy, continuation, showThinking,
+}: { id: string; content: string; thinking: string; busy: boolean; continuation: boolean; showThinking: boolean }) {
   const displayContent = useRafThrottled(content);
-  const displayThinking = useRafThrottled(thinking);
+  const displayThinking = useRafThrottled(showThinking ? thinking : '');
   if (!displayContent && !(busy && displayThinking)) return null;
   return (
     <ChatMessage
       message={{ id, role: 'assistant', content: displayContent, thinking: displayThinking, created_at: null, tool_calls: [] }}
       isStreaming={busy}
       continuation={continuation}
+      showThinking={showThinking}
     />
   );
 });
@@ -89,6 +91,9 @@ function findInteractionAnchor(messages: ChatMessageType[], interaction: Interac
 
 export function MessageList() {
   const chat = useActiveChat();
+  const showThinking = useConfigStore((state) =>
+    chat.activeSessionId ? state.bySession[chat.activeSessionId]?.show_thinking : undefined,
+  ) !== false;
   const host = useRef<HTMLDivElement>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
@@ -177,14 +182,14 @@ export function MessageList() {
     const element = host.current;
     if (element) nearBottom.current = element.scrollHeight - element.scrollTop - element.clientHeight < 100;
   }}>
-    <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-5 px-4 py-6 lg:px-6">
-      {!chat.messages.length && !chat.busy && !chat.submitting && <section className="my-auto flex flex-col items-center py-8 text-center">
-        <span className="moon pointer-events-none mb-5 size-44 select-none" aria-hidden="true"><img src="/static/jj_hero.png" alt="" className="w-[88%] translate-y-[4%]" /></span>
-        <h1 className="font-serif text-3xl font-bold tracking-[0.12em]">今天想处理什么？</h1>
-        <div className="my-4 flex items-center gap-3" aria-hidden="true">
-          <span className="h-px w-12 bg-gradient-to-r from-transparent to-foreground/35" />
-          <span className="size-1.5 rotate-45 bg-seal/80" />
-          <span className="h-px w-12 bg-gradient-to-l from-transparent to-foreground/35" />
+    <div className="mx-auto flex min-h-full max-w-3xl flex-col gap-6 px-4 py-7 lg:px-7">
+      {!chat.messages.length && !chat.busy && !chat.submitting && <section className="my-auto flex flex-col items-center py-10 text-center">
+        <span className="moon moon-hero pointer-events-none mb-7 size-44 select-none" aria-hidden="true"><img src="/static/jj_hero.png" alt="" className="w-[88%] translate-y-[4%]" /></span>
+        <h1 className="font-serif text-[2rem] leading-tight font-bold tracking-[-0.02em] text-foreground">今天想处理什么？</h1>
+        <div className="mt-5 flex items-center gap-3.5" aria-hidden="true">
+          <span className="h-px w-14 bg-gradient-to-r from-transparent to-border" />
+          <span className="size-1.5 rotate-45 bg-seal" />
+          <span className="h-px w-14 bg-gradient-to-l from-transparent to-border" />
         </div>
       </section>}
       {anchoredBeforeFirst.map(renderInteraction)}
@@ -193,6 +198,7 @@ export function MessageList() {
           <ChatMessage
             message={message}
             continuation={message.role === 'assistant' && index > 0 && chat.messages[index - 1].role === 'assistant'}
+            showThinking={showThinking}
             canRollback={!chat.busy && !chat.submitting}
             onRollback={message.role === 'user' ? openRollback : undefined}
           />
@@ -204,13 +210,14 @@ export function MessageList() {
         {pending.delivery !== 'sending' && <Alert><AlertDescription className="space-y-2"><p>{pending.delivery === 'unknown' ? '发送结果未确认，可能已在处理。' : '发送失败，草稿已保留。'}</p><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={chat.busy} onClick={() => { void action(() => chat.retryPrompt(key)); }}>重试</Button><Button size="sm" variant="ghost" onClick={() => setDiscard(key)}>关闭提示</Button></div></AlertDescription></Alert>}
       </div>)}
       {liveTools.map((tool) => <ToolCallCard key={tool.tool_call_id} tool={tool} />)}
-      {(chat.streamingContent || (chat.busy && chat.streamingThinking)) && (
+      {(chat.streamingContent || (showThinking && chat.busy && chat.streamingThinking)) && (
         <StreamingAnswer
           id={chat.streamingMessageId ?? 'live-answer'}
           content={chat.streamingContent}
           thinking={chat.streamingThinking}
           busy={chat.busy}
           continuation={chat.messages.at(-1)?.role === 'assistant' || liveTools.length > 0}
+          showThinking={showThinking}
         />
       )}
       {chat.pendingPermission && <ApprovalCard key={chat.pendingPermission.request_id} permission={chat.pendingPermission} onRespond={chat.respondPermission} />}

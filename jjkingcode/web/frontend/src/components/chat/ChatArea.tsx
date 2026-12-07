@@ -21,7 +21,7 @@ export function ChatArea() {
       <Button
         variant="ghost"
         size="icon"
-        className="absolute left-3 top-3 z-10 h-8 w-8 rounded-lg bg-card/80 border shadow-xs backdrop-blur-sm hover:bg-card"
+        className="absolute left-3.5 top-3 z-10 h-8 w-8 rounded-lg border border-border/80 bg-card/90 text-muted-foreground shadow-[0_2px_8px_-3px_rgba(25,24,21,0.12)] backdrop-blur-sm hover:bg-card hover:text-foreground"
         aria-label="展开侧栏"
         title="展开侧栏"
         onClick={() => setSidebarOpen(true)}
@@ -33,12 +33,12 @@ export function ChatArea() {
       <Button
         variant="ghost"
         size="sm"
-        className="absolute right-3 top-3 z-10 h-8 gap-1.5 rounded-lg bg-card/80 border px-2.5 text-xs shadow-xs backdrop-blur-sm hover:bg-card"
+        className="absolute right-3.5 top-3 z-10 h-8 gap-1.5 rounded-lg border border-border/80 bg-card/90 px-2.5 text-xs font-medium text-foreground/85 shadow-[0_2px_8px_-3px_rgba(25,24,21,0.12)] backdrop-blur-sm hover:bg-card hover:text-foreground"
         aria-label="展开工作台"
         title="展开工作台"
         onClick={() => setIsOpen(true)}
       >
-        <PanelRight className="size-4" />
+        <PanelRight className="size-4 text-seal" />
         <span className="hidden sm:inline">工作台</span>
       </Button>
     )}

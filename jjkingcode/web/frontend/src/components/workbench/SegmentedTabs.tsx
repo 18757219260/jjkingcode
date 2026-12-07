@@ -28,7 +28,7 @@ export function SegmentedTabs<T extends string>({
       role="tablist"
       aria-label={ariaLabel}
       className={cn(
-        'inline-flex flex-wrap items-center gap-1',
+        'inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-border/60 bg-muted/75 p-0.5',
         className,
       )}
     >
@@ -42,11 +42,11 @@ export function SegmentedTabs<T extends string>({
             aria-selected={active}
             onClick={() => onChange(option.id)}
             className={cn(
-              'inline-flex items-center justify-center gap-1.5 font-medium whitespace-nowrap transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
-              size === 'sm' ? 'h-7 rounded-md px-2.5 text-xs' : 'h-8 rounded-lg px-3 text-[13px]',
+              'inline-flex items-center justify-center gap-1.5 font-medium whitespace-nowrap transition-[color,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+              size === 'sm' ? 'h-7 rounded-md px-2.5 text-xs' : 'h-7.5 rounded-md px-3 text-xs',
               active
-                ? 'bg-secondary text-foreground'
-                : 'text-foreground/75 hover:bg-muted/70 hover:text-foreground',
+                ? 'bg-card text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.06)] dark:shadow-none'
+                : 'text-muted-foreground hover:text-foreground',
             )}
           >
             {option.icon && (

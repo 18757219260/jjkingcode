@@ -49,7 +49,7 @@ function computeCombinedRasterCenterZoom(
 }
 
 function withGcj02Datum(url: string): string {
-  if (!url.includes('/raster-tiles/') || /[?&]datum=/.test(url)) return url;
+  if (!/\/(raster|vector)-tiles\//.test(url) || /[?&]datum=/.test(url)) return url;
   return `${url}${url.includes('?') ? '&' : '?'}datum=gcj02`;
 }
 

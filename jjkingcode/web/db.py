@@ -43,7 +43,8 @@ from jjkingcode.common import logging_utils
 
 from jjkingcode.web.models import (
     ApiCredential, Artifact, ArtifactResource, Base, ChatSessionRow, Folder, Message,
-    Project, RunEvent, SchemaMeta, UserInteraction, WebPreference, WebRun, PendingApproval, WebTurnCheckpoint,
+    Project, RunEvent, SchemaMeta, UserInteraction, WebCompactionCheckpoint,
+    WebPreference, WebRun, PendingApproval, WebTurnCheckpoint,
 )
 from jjkingcode.web.upload_repository import UploadRepository
 from jjkingcode.web.map_repository import MapRepository
@@ -291,6 +292,29 @@ def is_blocked_project_path(path: Path) -> bool:
 
 def _canonical_project_path(root_path: str | Path) -> Path:
     return Path(root_path).expanduser().resolve()
+
+
+_COMPACTION_MESSAGE_OPTIONAL_KEYS = ("tool_calls", "tool_call_id", "name", "thinking")
+
+
+def _serialize_compaction_messages(messages: list) -> list[dict]:
+    """Keep JSON-safe model context messages and enforce tool pairing."""
+    import copy
+    from jjkingcode.core.compaction import sanitize_history
+
+    cleaned: list[dict] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role not in ("user", "assistant", "tool"):
+            continue
+        item: dict = {"role": role, "content": copy.deepcopy(msg.get("content", ""))}
+        for key in _COMPACTION_MESSAGE_OPTIONAL_KEYS:
+            if key in msg and msg[key] is not None:
+                item[key] = copy.deepcopy(msg[key])
+        cleaned.append(item)
+    return sanitize_history(cleaned)
 
 
 def _project_dict(row: Project, session_count: int = 0) -> dict:
@@ -664,9 +688,13 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 row.usage_json = payload
 
     @staticmethod
-    def _messages(db: Session, session_id: str, *, for_model: bool = False) -> list[dict]:
+    def _messages(db: Session, session_id: str, *, for_model: bool = False,
+                  after_message_id: int | None = None) -> list[dict]:
         from .message_content import ATTACHMENT_CONTEXT, legacy_attachment_text
-        query = select(Message).where(Message.session_id == session_id).order_by(Message.id)
+        query = select(Message).where(Message.session_id == session_id)
+        if after_message_id is not None:
+            query = query.where(Message.id > after_message_id)
+        query = query.order_by(Message.id)
         rows = db.scalars(query).all()
         legacy = []
         if not for_model and any(row.role == "user" and row.model_content is None
@@ -722,9 +750,63 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return repo._messages(db, session_id)
 
     @staticmethod
-    def get_model_messages(session_id: str, user_id: int = 1) -> list[dict]:
+    def get_model_messages(session_id: str, user_id: int = 1, *,
+                           after_message_id: int | None = None) -> list[dict]:
         with session_scope() as db:
-            return repo._messages(db, session_id, for_model=True)
+            return repo._messages(db, session_id, for_model=True, after_message_id=after_message_id)
+
+    @staticmethod
+    def save_compaction_checkpoint(
+        session_id: str,
+        *,
+        anchor_message_id: int,
+        messages: list[dict],
+        kind: str = "auto",
+        focus: str = "",
+    ) -> int | None:
+        if not isinstance(anchor_message_id, int) or anchor_message_id <= 0:
+            return None
+        cleaned = _serialize_compaction_messages(messages)
+        if not cleaned:
+            return None
+        payload = json.dumps(cleaned, ensure_ascii=False, allow_nan=False)
+        with session_scope() as db:
+            row = WebCompactionCheckpoint(
+                session_id=session_id,
+                anchor_message_id=anchor_message_id,
+                messages_json=payload,
+                kind=(kind or "auto")[:24],
+                focus=(focus or "")[:1000],
+            )
+            db.add(row)
+            db.flush()
+            return row.id
+
+    @staticmethod
+    def get_latest_compaction_checkpoint(session_id: str) -> Optional[dict]:
+        with session_scope() as db:
+            row = db.scalar(
+                select(WebCompactionCheckpoint)
+                .where(WebCompactionCheckpoint.session_id == session_id)
+                .order_by(desc(WebCompactionCheckpoint.anchor_message_id), desc(WebCompactionCheckpoint.id))
+                .limit(1)
+            )
+            if row is None:
+                return None
+            try:
+                parsed = json.loads(row.messages_json)
+            except (ValueError, TypeError):
+                return None
+            if not isinstance(parsed, list) or not parsed or not all(isinstance(m, dict) for m in parsed):
+                return None
+            return {
+                "id": row.id,
+                "anchor_message_id": row.anchor_message_id,
+                "messages": parsed,
+                "kind": row.kind,
+                "focus": row.focus,
+                "created_at": row.created_at,
+            }
 
     @staticmethod
     def clear_messages(session_id: str, user_id: int = 1) -> bool:
@@ -734,6 +816,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 return False
             db.execute(delete(Message).where(Message.session_id == session_id))
             db.execute(delete(WebTurnCheckpoint).where(WebTurnCheckpoint.session_id == session_id))
+            db.execute(delete(WebCompactionCheckpoint).where(WebCompactionCheckpoint.session_id == session_id))
             return True
 
     @staticmethod
@@ -979,6 +1062,12 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 delete(WebTurnCheckpoint).where(
                     WebTurnCheckpoint.session_id == session_id,
                     WebTurnCheckpoint.user_message_id >= message_id,
+                )
+            )
+            db.execute(
+                delete(WebCompactionCheckpoint).where(
+                    WebCompactionCheckpoint.session_id == session_id,
+                    WebCompactionCheckpoint.anchor_message_id >= message_id,
                 )
             )
             return {

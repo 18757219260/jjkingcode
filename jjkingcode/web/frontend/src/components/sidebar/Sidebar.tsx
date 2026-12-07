@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import {
-  Plus, FolderPlus, FolderOpen, FolderCode, FolderInput, Download, MoreHorizontal, Search, Settings, Sparkles, Activity, Files,
+  Plus, FolderPlus, FolderOpen, FolderCode, FolderInput, Download, MoreHorizontal, Search, Settings, Sparkles, Clock, Files,
   Sprout, MapPin, PanelLeft, ChevronDown, ChevronRight, ChevronsUpDown, Check, Folder, ListChecks, X,
   Moon, Sun, RefreshCw, ArrowLeft, Pencil, Trash2
 } from 'lucide-react';
@@ -173,7 +173,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
   };
   const navigation = [
     ['files', Files, '文件'],
-    ['runs', Activity, '任务'],
+    ['runs', Clock, '时间线'],
     ['map', MapPin, '地图'],
     ['agri', Sprout, '农事'],
     ['skills', Sparkles, '技能'],
@@ -199,12 +199,12 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         data-session-id={item.id}
         data-session-running={isRunning ? 'true' : undefined}
         aria-current={active === item.id ? 'page' : undefined}
-        className={`group relative flex items-center justify-between rounded-lg px-2.5 py-1.5 text-[13.5px] leading-snug transition-colors cursor-pointer select-none ${
+        className={`group relative flex items-center justify-between rounded-lg px-2.5 py-2 text-sm leading-snug transition-colors duration-150 cursor-pointer select-none ${
           selectionMode && isSelected
-            ? 'bg-primary/15 text-primary font-medium'
+            ? 'bg-primary/12 text-foreground font-medium'
             : (active === item.id || isMenuOpen)
-            ? 'bg-secondary/95 font-medium text-foreground shadow-[inset_0_0_0_1px_rgba(31,29,26,0.06)] dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]'
-            : 'text-foreground/85 hover:bg-muted/75 hover:text-foreground'
+            ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.05)] ring-1 ring-border/70 dark:shadow-none'
+            : 'text-foreground/80 hover:bg-card/60 hover:text-foreground'
         }`}
         onClick={() => {
           if (selectionMode) {
@@ -231,7 +231,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-1" title={isRunning ? '正在运行' : undefined}>
-          <span className={`flex items-center text-[11px] text-muted-foreground/85 ${!selectionMode && isMenuOpen ? 'hidden' : !selectionMode ? 'group-hover:hidden' : ''}`}>
+          <span className={`flex items-center text-xs tabular-nums text-muted-foreground/80 ${!selectionMode && isMenuOpen ? 'hidden' : !selectionMode ? 'group-hover:hidden' : ''}`}>
             {isRunning ? <RunningDotsSpinner /> : formatRelativeTime(item.last_active || item.created_at)}
           </span>
           {!selectionMode && (
@@ -277,18 +277,18 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
   };
 
   return <aside id="sidebar" className="sidebar-panel flex h-full min-w-0 flex-col" aria-label="侧栏导航">
-    <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/60 px-3.5">
+    <div className="flex h-14 shrink-0 items-center justify-between border-b border-border/80 px-3.5">
       <div className="flex items-center gap-2.5 min-w-0">
         <span className="moon size-9 shrink-0"><img src="/static/favicon.png" alt="jjkingcode" className="size-8 object-contain" /></span>
-        <div className="min-w-0 leading-tight">
-          <div className="font-serif text-[18px] font-bold tracking-wider truncate">jjkingcode</div>
-          <div className="mt-0.5 text-[11px] tracking-[0.16em] text-muted-foreground truncate">智农 AGENT</div>
+        <div className="min-w-0">
+          <div className="font-serif text-[18px] leading-[1.25] font-bold tracking-[-0.02em] text-foreground truncate">jjkingcode</div>
+          <div className="text-xs leading-tight font-medium text-muted-foreground truncate">智农 AGENT</div>
         </div>
       </div>
       <Button
         size="icon"
         variant="ghost"
-        className="h-7 w-7 shrink-0"
+        className="h-8 w-8 shrink-0 text-muted-foreground hover:text-foreground"
         aria-label="收起侧栏"
         title="收起侧栏"
         onClick={() => workbench.setSidebarOpen(false)}
@@ -296,29 +296,27 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         <PanelLeft className="size-4" />
       </Button>
     </div>
-    <div className="shrink-0 border-b border-border/60 px-3 py-2.5">
+    <div className="shrink-0 border-b border-border/70 px-3 py-2.5">
       <DropdownMenu open={projectMenuOpen} onOpenChange={setProjectMenuOpen}>
         <DropdownMenuTrigger asChild>
           <Button
             variant="ghost"
             size="sm"
             aria-label="切换当前项目"
-            className="h-auto w-full justify-between rounded-lg border border-border/65 bg-[#f8f5ee]/90 px-2.5 py-2 text-left transition-colors hover:border-border hover:bg-[#fbfaf6] dark:bg-muted/50 dark:hover:bg-muted/80"
+            className="h-auto w-full justify-between rounded-lg border border-border/75 bg-card/85 px-2.5 py-2 text-left transition-[background-color,border-color] duration-150 hover:border-border hover:bg-card"
           >
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-seal/10 text-seal">
-                <FolderCode className="size-3.5" />
-              </span>
+            <div className="flex min-w-0 items-center gap-2.5">
+              <FolderCode className="size-4 shrink-0 text-seal" />
               <div className="min-w-0">
-                <div className="truncate text-[13px] font-semibold leading-tight text-foreground">
+                <div className="truncate text-sm font-semibold leading-tight text-foreground">
                   {activeProject?.name ?? '选择项目目录'}
                 </div>
-                <div className="mt-0.5 truncate text-[11px] font-mono text-muted-foreground/80" title={activeProject?.root_path ?? ''}>
+                <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground" title={activeProject?.root_path ?? ''}>
                   {activeProject?.root_path ?? '点击选择本地工作目录'}
                 </div>
               </div>
             </div>
-            <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground/70" />
+            <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground/75" />
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="start" className="w-72">
@@ -385,14 +383,19 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         </DropdownMenuContent>
       </DropdownMenu>
     </div>
-    <nav className="grid shrink-0 grid-cols-2 gap-1 border-b border-border/60 p-2.5" aria-label="研究工作区">
+    <nav className="grid shrink-0 grid-cols-2 gap-1 border-b border-border/70 p-2.5" aria-label="研究工作区">
       {navigation.map(([tab, Icon, label]) => {
         const isCurrent = workbench.isOpen && workbench.activeTab === tab;
+        const spanFull = tab === 'skills';
         return (
           <Button
             key={tab}
             variant="ghost"
-            className={`h-9 justify-start gap-2 px-2.5 text-[14px] ${isCurrent ? 'bg-secondary font-medium text-foreground' : 'text-foreground/80 hover:text-foreground'}`}
+            className={`h-8.5 justify-start gap-2 rounded-lg px-2.5 text-sm ${spanFull ? 'col-span-2' : ''} ${
+              isCurrent
+                ? 'bg-card font-semibold text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.06)] ring-1 ring-border/75 hover:bg-card dark:shadow-none'
+                : 'text-foreground/75 hover:bg-card/65 hover:text-foreground'
+            }`}
             data-platform-open={tab}
             data-agri-open={tab === 'agri' ? 'records' : undefined}
             onClick={() => {
@@ -408,7 +411,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
     </nav>
     <div className="shrink-0 space-y-2 px-3 pt-3 pb-1.5">
       <Button
-        className="new-btn seal-btn h-9 w-full rounded-lg text-[13px] font-medium tracking-wider"
+        className="new-btn ink-primary-btn h-9 w-full rounded-lg text-sm font-medium tracking-wide"
         disabled={pending}
         onClick={() => { void act(async () => { await meta.createSession(); onCloseMobile?.(); workbench.setMobileView('chat'); }); }}
       >
@@ -434,7 +437,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
           data-1p-ignore="true"
           aria-label="搜索对话"
           placeholder="搜索对话"
-          className="h-8 rounded-lg border-border/75 bg-[#f8f5ee]/85 pl-8 pr-8 text-[13px] focus-visible:border-foreground/40 dark:bg-muted/55"
+          className="h-8.5 rounded-lg border-border/80 bg-card/85 pl-8 pr-8 text-xs shadow-none focus-visible:border-foreground/35 focus-visible:bg-card"
           value={meta.searchQuery}
           onChange={(event) => meta.setSearchQuery(event.target.value)}
         />
@@ -451,10 +454,10 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         )}
       </form>
     </div>
-    <div className="flex shrink-0 items-center justify-between gap-1 px-3.5 pt-2 pb-1">
-      <div className="flex items-center gap-1.5 font-medium text-foreground">
-        <span className="font-serif text-[14px] font-semibold tracking-wider text-foreground">全部对话</span>
-        <span className="text-xs text-muted-foreground">({meta.sessions.length})</span>
+    <div className="flex shrink-0 items-center justify-between gap-1 px-3.5 pt-2.5 pb-1">
+      <div className="flex items-baseline gap-1.5 text-foreground">
+        <span className="font-serif text-sm font-semibold tracking-tight text-foreground">全部对话</span>
+        <span className="text-xs tabular-nums text-muted-foreground">({meta.sessions.length})</span>
       </div>
       <div className="flex shrink-0 items-center gap-0.5">
         {!selectionMode ? (
@@ -638,14 +641,14 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         </>
       )}
     </div>
-    <footer className="flex shrink-0 items-center justify-between gap-1.5 border-t border-border/60 px-3 py-2 text-xs text-muted-foreground">
-      <div className="flex items-center gap-1.5 min-w-0">
-        <Badge variant="outline" className="gap-1.5 bg-[#f8f5ee]/70 px-2 py-0.5 text-[11px] font-normal shrink-0 dark:bg-muted/50">
-          <span className={`size-2 rounded-full ${connected && ready ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-          {active ? (connected && ready ? statusNames[runStatus] ?? runStatus : '同步中') : '就绪'}
-        </Badge>
+    <footer className="flex shrink-0 items-center justify-between gap-1.5 border-t border-border/70 px-3.5 py-2 text-xs text-muted-foreground">
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground shrink-0">
+          <span className={`size-2 rounded-full ${connected && ready ? 'bg-agri' : 'bg-ochre'}`} />
+          <span>{active ? (connected && ready ? statusNames[runStatus] ?? runStatus : '同步中') : '就绪'}</span>
+        </span>
         {pendingPermission && (
-          <Button size="xs" variant="destructive" className="h-6 px-1.5 text-xs" onClick={() => { onCloseMobile?.(); workbench.setMobileView('chat'); }}>
+          <Button size="xs" variant="destructive" className="h-6 px-2 text-xs" onClick={() => { onCloseMobile?.(); workbench.setMobileView('chat'); }}>
             待确认
           </Button>
         )}

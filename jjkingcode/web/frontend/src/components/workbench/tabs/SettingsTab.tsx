@@ -343,22 +343,21 @@ function SettingsForm({ sid }: { sid: string }) {
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden divide-x divide-border">
       {/* Left Navigation Sidebar */}
-      <aside className="w-36 sm:w-44 shrink-0 bg-muted/20 p-3 space-y-1 select-none overflow-y-auto">
-        <div className="px-3 py-2 text-sm font-bold text-foreground">设置</div>
+      <aside className="w-36 sm:w-44 shrink-0 bg-background/85 p-3 space-y-1 select-none overflow-y-auto">
         {navItems.map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             type="button"
             onClick={() => setActiveTab(id)}
-            className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors duration-150 cursor-pointer ${
               activeTab === id
-                ? 'bg-accent font-semibold text-accent-foreground shadow-2xs'
-                : 'text-muted-foreground hover:bg-muted/60 hover:text-foreground'
+                ? 'bg-card font-semibold text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.06)] ring-1 ring-border/75 dark:shadow-none'
+                : 'text-muted-foreground hover:bg-card/60 hover:text-foreground'
             }`}
           >
             <Icon
               className={`size-4 shrink-0 ${
-                activeTab === id ? 'text-primary' : 'text-muted-foreground'
+                activeTab === id ? 'text-seal' : 'text-muted-foreground'
               }`}
             />
             <span className="truncate">{label}</span>
@@ -367,13 +366,13 @@ function SettingsForm({ sid }: { sid: string }) {
       </aside>
 
       {/* Right Content Area */}
-      <main className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
+      <main className="flex-1 overflow-y-auto bg-card p-5 sm:p-6 space-y-5">
         <ErrorNotice message={error ?? localError ?? capabilities.error} />
 
         {/* Header Bar */}
-        <div className="flex items-start justify-between gap-4 border-b pb-3">
+        <div className="flex items-start justify-between gap-4 border-b border-border/80 pb-3.5">
           <div>
-            <h3 className="text-base font-bold text-foreground">
+            <h3 className="font-serif text-lg font-bold tracking-tight text-foreground">
               {navItems.find((item) => item.id === activeTab)?.label ?? '基础配置'}
             </h3>
             <p className="text-xs text-muted-foreground mt-0.5">
@@ -387,7 +386,7 @@ function SettingsForm({ sid }: { sid: string }) {
             variant="outline"
             size="sm"
             onClick={() => setConfigViewerOpen(true)}
-            className="h-7 text-xs rounded-lg text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
+            className="h-8 text-xs rounded-lg shadow-none text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
           >
             查看配置
           </Button>
@@ -398,9 +397,9 @@ function SettingsForm({ sid }: { sid: string }) {
         <div className="space-y-4">
           {/* Active Model Indicator if set */}
           {model && (
-            <div className="flex items-center justify-between rounded-xl bg-muted/30 px-3.5 py-2 text-xs border border-border/50">
-              <span className="text-muted-foreground">当前使用模型：</span>
-              <span className="font-mono font-semibold text-foreground bg-background px-2 py-0.5 rounded border border-border/40 text-xs">
+            <div className="flex items-center justify-between rounded-lg bg-background/85 px-3.5 py-2.5 text-xs border border-border/75">
+              <span className="text-muted-foreground">当前使用模型</span>
+              <span className="font-mono font-semibold text-foreground text-xs">
                 {model}
               </span>
             </div>
@@ -436,8 +435,8 @@ function SettingsForm({ sid }: { sid: string }) {
 
                     <div className="space-y-2">
                       {configured && (
-                        <div className="flex items-center gap-2 rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-700 dark:text-emerald-400">
-                          <span className="inline-block size-2 rounded-full bg-emerald-500" />
+                        <div className="flex items-center gap-2 rounded-lg bg-agri/10 px-2.5 py-1.5 text-xs text-agri">
+                          <span className="inline-block size-2 rounded-full bg-agri" />
                           <span>已配置 API 密钥（留空保持不变）</span>
                         </div>
                       )}
@@ -474,7 +473,7 @@ function SettingsForm({ sid }: { sid: string }) {
                               key={m}
                               type="button"
                               onClick={() => setEditModel(m)}
-                              className={`px-2 py-0.5 text-[11px] rounded transition-all cursor-pointer ${
+                              className={`px-2 py-0.5 text-[11px] rounded transition-colors duration-150 cursor-pointer ${
                                 editModel === m
                                   ? 'bg-primary text-primary-foreground font-medium'
                                   : 'bg-muted/70 text-foreground hover:bg-muted'
@@ -531,34 +530,34 @@ function SettingsForm({ sid }: { sid: string }) {
               return (
                 <div
                   key={p}
-                  className="flex items-center justify-between gap-2 rounded-xl border bg-card px-4 py-3 sm:py-3.5 shadow-2xs hover:border-border transition-all"
+                  className="flex items-center justify-between gap-2 rounded-xl border border-border/80 bg-background/55 px-4 py-3 transition-colors duration-150 hover:border-border"
                 >
                   <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                     <span className="font-semibold text-sm text-foreground">
                       {p === 'custom' && customProviderLabel ? customProviderLabel : (preset?.name ?? p)}
                     </span>
-                    <span className={`inline-block size-2 rounded-full ${configured ? 'bg-emerald-500' : 'bg-muted-foreground'}`} />
+                    <span className={`inline-block size-2 rounded-full ${configured ? 'bg-agri' : 'bg-muted-foreground'}`} />
                     <span className="text-xs text-muted-foreground font-medium">
                       {configured ? '已配置' : '未配置'}
                     </span>
                     {isCurrentModelProvider && (
-                      <span className="text-xs font-mono bg-muted text-muted-foreground px-2 py-0.5 rounded">
+                      <span className="text-xs font-mono text-muted-foreground">
                         {model}
                       </span>
                     )}
                     {checkResult && (
                       <span
-                        className={`text-xs px-2 py-0.5 rounded ${
+                        className={`text-xs font-medium tabular-nums ${
                           checkResult.ok
-                            ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
-                            : 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                            ? 'text-agri'
+                            : 'text-destructive'
                         }`}
                       >
                         {checkResult.ok ? `连通 · ${checkResult.latency_ms}ms` : checkResult.message}
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     {configured && (
                       <Button
                         type="button"
@@ -566,7 +565,7 @@ function SettingsForm({ sid }: { sid: string }) {
                         size="sm"
                         disabled={isChecking || saving}
                         onClick={() => void handleCheckProvider(p)}
-                        className="h-7 px-3 text-xs rounded-lg text-muted-foreground hover:text-foreground cursor-pointer"
+                        className="h-7 px-2.5 text-xs rounded-lg shadow-none text-muted-foreground hover:text-foreground cursor-pointer"
                       >
                         {isChecking ? '检测中…' : '测连通'}
                       </Button>
@@ -576,7 +575,7 @@ function SettingsForm({ sid }: { sid: string }) {
                       variant="outline"
                       size="sm"
                       onClick={() => handleStartEdit(p)}
-                      className="h-7 px-3 text-xs rounded-lg text-muted-foreground hover:text-foreground cursor-pointer"
+                      className="h-7 px-2.5 text-xs rounded-lg shadow-none text-muted-foreground hover:text-foreground cursor-pointer"
                     >
                       编辑
                     </Button>
@@ -585,7 +584,7 @@ function SettingsForm({ sid }: { sid: string }) {
                       variant="ghost"
                       size="sm"
                       onClick={() => void handleRemoveProvider(p)}
-                      className="h-7 px-3 text-xs rounded-lg text-rose-500 hover:text-rose-600 hover:bg-rose-500/10 cursor-pointer"
+                      className="h-7 px-2.5 text-xs rounded-lg text-destructive hover:text-destructive hover:bg-destructive/10 cursor-pointer"
                     >
                       删除
                     </Button>
@@ -680,7 +679,7 @@ function SettingsForm({ sid }: { sid: string }) {
                         key={m}
                         type="button"
                         onClick={() => setAddModel(m)}
-                        className={`px-2 py-0.5 text-[11px] rounded transition-all cursor-pointer ${
+                        className={`px-2 py-0.5 text-[11px] rounded transition-colors duration-150 cursor-pointer ${
                           addModel === m
                             ? 'bg-primary text-primary-foreground font-medium'
                             : 'bg-muted/70 text-foreground hover:bg-muted'
@@ -739,9 +738,9 @@ function SettingsForm({ sid }: { sid: string }) {
                   setAddBaseUrl('');
                   setIsAdding(true);
                 }}
-                className="w-full rounded-xl border-2 border-dashed border-border/80 hover:border-primary/60 hover:bg-primary/5 py-3.5 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-all cursor-pointer group shadow-2xs"
+                className="w-full rounded-xl border border-dashed border-border hover:border-foreground/40 hover:bg-background/80 py-3 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-[color,background-color,border-color] duration-150 cursor-pointer group"
               >
-                <Plus className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
+                <Plus className="size-4 text-muted-foreground group-hover:text-seal transition-colors duration-150" />
                 <span>添加模型提供商</span>
               </button>
               <button
@@ -754,21 +753,21 @@ function SettingsForm({ sid }: { sid: string }) {
                   setAddBaseUrl('');
                   setIsAdding(true);
                 }}
-                className="w-full rounded-xl border-2 border-dashed border-border/80 hover:border-primary/60 hover:bg-primary/5 py-3.5 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-all cursor-pointer group shadow-2xs"
+                className="w-full rounded-xl border border-dashed border-border hover:border-foreground/40 hover:bg-background/80 py-3 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-[color,background-color,border-color] duration-150 cursor-pointer group"
               >
-                <Plus className="size-4 text-muted-foreground group-hover:text-primary transition-colors" />
+                <Plus className="size-4 text-muted-foreground group-hover:text-seal transition-colors duration-150" />
                 <span>添加自定义提供商</span>
               </button>
             </div>
           )}
-          <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
+          <div className="rounded-xl border border-border/80 bg-background/55 p-4 space-y-3">
             <h4 className="font-semibold text-sm text-foreground">对话与输出偏好</h4>
-            <label className="flex items-center gap-2.5 rounded-lg border p-2.5 text-xs hover:bg-muted/40 cursor-pointer transition-colors">
+            <label className="flex items-center gap-2.5 py-1 text-xs cursor-pointer">
               <Checkbox
-                checked={config.thinking !== false}
+                checked={config.show_thinking !== false}
                 disabled={saving}
                 onCheckedChange={(value) => {
-                  void update('thinking', value === true);
+                  void update('show_thinking', value === true);
                 }}
               />
               <span className="font-medium text-foreground">展示思考过程</span>
@@ -804,7 +803,7 @@ function SettingsForm({ sid }: { sid: string }) {
 
           <ModelLimitsSettings sid={sid} config={config} />
 
-          <details className="group space-y-3 rounded-xl border bg-card p-4">
+          <details className="group space-y-3 rounded-xl border border-border/80 bg-background/55 p-4">
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
               <span className="flex items-center gap-1.5">
                 <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
@@ -923,7 +922,7 @@ function SettingsForm({ sid }: { sid: string }) {
             <p className="text-xs text-muted-foreground">当前模型不支持看图时，可指定备用识图模型。</p>
           </details>
 
-          <details className="group space-y-3 rounded-xl border bg-card p-4">
+          <details className="group space-y-3 rounded-xl border border-border/80 bg-background/55 p-4">
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
               <span className="flex items-center gap-1.5">
                 <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
@@ -933,7 +932,7 @@ function SettingsForm({ sid }: { sid: string }) {
             <SpeechSettings sid={sid} watch={JSON.stringify(config)} saving={saving} update={update} />
           </details>
 
-          <details className="group space-y-3 rounded-xl border bg-card p-4">
+          <details className="group space-y-3 rounded-xl border border-border/80 bg-background/55 p-4">
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
               <span className="flex items-center gap-1.5">
                 <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
@@ -1193,12 +1192,12 @@ export function SettingsDialog() {
 
   return (
     <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
-      <DialogContent className="max-h-[85vh] sm:max-w-4xl p-0 gap-0 overflow-hidden flex flex-col rounded-2xl">
-        <DialogHeader className="border-b px-5 py-3">
+      <DialogContent className="max-h-[85vh] sm:max-w-4xl p-0 gap-0 overflow-hidden flex flex-col rounded-2xl bg-card">
+        <DialogHeader className="border-b border-border/80 px-5 py-3.5">
           <div className="flex items-center justify-between">
             <div>
-              <DialogTitle className="text-base font-bold flex items-center gap-2">
-                <Settings className="size-4 text-primary" />
+              <DialogTitle className="font-serif text-lg font-bold tracking-tight flex items-center gap-2">
+                <Settings className="size-4 text-seal" />
                 系统设置
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground mt-0.5">

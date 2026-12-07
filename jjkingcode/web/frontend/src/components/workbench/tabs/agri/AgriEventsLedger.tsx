@@ -62,10 +62,10 @@ export function AgriEventsLedger({
   onDeleteEvent,
 }: AgriEventsLedgerProps) {
   return (
-    <div className="overflow-x-auto rounded-xl border border-border/80 bg-background/70">
+    <div className="overflow-x-auto rounded-xl border border-border/80 bg-background/60">
       <table className="w-full text-xs">
         <thead>
-          <tr className="border-b border-border/70 bg-muted/50 text-[11px] font-medium text-muted-foreground">
+          <tr className="border-b border-border/70 bg-muted/45 text-xs font-medium text-muted-foreground">
             <th className="px-3 py-2 text-left">时间 / 时期</th>
             <th className="px-3 py-2 text-left">农事操作</th>
             <th className="px-3 py-2 text-right">用量 / 金额</th>

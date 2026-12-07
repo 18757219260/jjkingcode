@@ -7,8 +7,11 @@ import os
 from pathlib import Path
 from urllib.parse import unquote
 
+from fastapi import HTTPException
+
 from jjkingcode.tools.registry import clear_tool_cache
 from .attachments import MAX_BYTES, AttachmentStore
+from .file_responses import slice_media_bytes
 from .responses import RouteResponse, json_response as _json_response, error as _error, valid_id as _valid_id, failure as _failure
 
 
@@ -19,7 +22,8 @@ def get_attachments() -> AttachmentStore:
     return AttachmentStore(directory / "agri.sqlite3")
 
 
-def route(method: str, path: str, query: str, body: object, uid: int, *, get_session_config) -> RouteResponse:
+def route(method: str, path: str, query: str, body: object, uid: int, *,
+          get_session_config, range_header: str | None = None) -> RouteResponse:
     """Base64 JSON 上传、用户所属附件读取及明确同意后的处理。"""
     parts = path.rstrip("/").split("/")
     if parts[:3] != ["", "api", "attachments"]:
@@ -54,7 +58,15 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
         aid = tail[0]
         if len(tail) == 1 and method == "GET":
             result = store.read(str(uid), aid)
-            return RouteResponse(200, result["attachment"]["content_type"], result["data"], "X-Content-Type-Options: nosniff\r\n")
+            content_type = result["attachment"]["content_type"]
+            try:
+                status_code, headers, chunk = slice_media_bytes(
+                    result["data"], media_type=content_type, range_header=range_header,
+                )
+            except HTTPException as exc:
+                extra = "".join(f"{k}: {v}\r\n" for k, v in (exc.headers or {}).items())
+                return RouteResponse(exc.status_code, "text/plain; charset=utf-8", str(exc.detail).encode(), extra)
+            return RouteResponse(status_code, content_type, chunk, headers)
         if tail[1:] == ["metadata"] and method == "GET":
             return _json_response(store.metadata(str(uid), aid))
         if tail[1:] == ["image-options"] and method == "GET":

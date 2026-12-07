@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  BarChart3,
   Check,
+  ChevronDown,
   Eye,
   EyeOff,
   FileUp,
@@ -10,6 +12,7 @@ import {
   Map as MapIcon,
   Pencil,
   PenTool,
+  Search,
   SlidersHorizontal,
   Sprout,
   Trash2,
@@ -18,15 +21,30 @@ import {
   X,
 } from 'lucide-react';
 import type { Geometry } from 'geojson';
-import type { MapLayer } from '@/types/map';
+import type { VectorFieldStats, VectorSearchItem, VectorSearchResult } from '@/generated/protocol';
+import type { MapLayer, MapVectorTileLayer } from '@/types/map';
 import { apiRequest } from '@/lib/api';
 import { extractAgriPlotId, isAgriLayerId } from '@/lib/mapConstants';
 import { useMapStore } from '@/store/useMapStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { computeBoundsCenterAndZoom, computeFeatureCollectionAreaMu, computeGeometryAreaMu, extractFeatureDisplayName } from '@/lib/mapCoordinates';
+import { parseVectorFieldStats, parseVectorPoint, parseVectorSearchResult } from '@/lib/previews';
+import {
+  defaultBandRange,
+  extractIdentifiedFeatureName,
+  extractLayerFields,
+  resolveLayerColor,
+  type RasterPalette,
+} from '@/lib/vectorStyling';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
+
+export interface InitialLinkTarget {
+  layerId: string;
+  featureIndex?: number;
+  customGeometry?: { name: string; geometry: Geometry; areaMu?: number | null };
+}
 
 interface MapLayersPanelProps {
   sid: string;
@@ -37,7 +55,7 @@ interface MapLayersPanelProps {
   onDeleteAgriLayer?: (layerId: string) => void | Promise<void>;
   onStartDraw?: () => void;
   onRequestUpload?: () => void;
-  initialLinkTarget?: { layerId: string; featureIndex?: number } | null;
+  initialLinkTarget?: InitialLinkTarget | null;
   onConsumeInitialLink?: () => void;
 }
 
@@ -64,6 +82,7 @@ export function MapLayersPanel({
 
   const vectorLayers = draft?.layers ?? [];
   const rasterLayers = draft?.rasterLayers ?? [];
+  const vectorTileLayers = draft?.vectorTileLayers ?? [];
   const drawingVisible = draft?.drawingVisible !== false;
 
   const agriPlotLayers = useMemo(() => vectorLayers.filter((l) => isAgriLayerId(l.id)), [vectorLayers]);
@@ -76,7 +95,7 @@ export function MapLayersPanel({
 
   const [renamingLayerId, setRenamingLayerId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
-  const [linkingTarget, setLinkingTarget] = useState<{ layerId: string; featureIndex?: number } | null>(null);
+  const [linkingTarget, setLinkingTarget] = useState<InitialLinkTarget | null>(null);
   const linkingLayerId = linkingTarget?.layerId ?? null;
   const [linkMode, setLinkMode] = useState<'new' | 'existing'>('new');
   const [linkBoundaryName, setLinkBoundaryName] = useState('');
@@ -87,14 +106,26 @@ export function MapLayersPanel({
   const [availablePlots, setAvailablePlots] = useState<AgriPlotOption[]>([]);
   const [linkSaving, setLinkSaving] = useState(false);
   const [linkError, setLinkError] = useState<string | null>(null);
+  const [tileStatsOpen, setTileStatsOpen] = useState<Record<string, boolean>>({});
+  const [tileStatsData, setTileStatsData] = useState<Record<string, { field: string; stats: VectorFieldStats }>>({});
+  const [tileStatsLoading, setTileStatsLoading] = useState<Record<string, boolean>>({});
+  const [tileSearchQuery, setTileSearchQuery] = useState<Record<string, string>>({});
+  const [tileSearchData, setTileSearchData] = useState<Record<string, VectorSearchResult>>({});
+  const [tileSearchLoading, setTileSearchLoading] = useState<Record<string, boolean>>({});
+  const [rasterControlsOpen, setRasterControlsOpen] = useState<Record<string, boolean>>({});
 
   const totalCount =
     (hasDraft ? 1 : 0) +
     vectorLayers.length +
+    vectorTileLayers.length +
     rasterLayers.length;
 
   const handleFocusVector = (layerId: string) => {
     useMapStore.getState().focusLayer(sid, layerId);
+  };
+
+  const handleZoomToVectorTile = (tileLayerId: string) => {
+    useMapStore.getState().focusVectorTileLayer(sid, tileLayerId);
   };
 
   const handleZoomToRaster = (rasterId: string) => {
@@ -106,26 +137,7 @@ export function MapLayersPanel({
     }
   };
 
-  const openLinkPanel = (layer: MapLayer, forceOpen = false, featureIndex?: number) => {
-    const sameTarget =
-      linkingTarget?.layerId === layer.id && linkingTarget?.featureIndex === featureIndex;
-    if (!forceOpen && sameTarget) {
-      setLinkingTarget(null);
-      return;
-    }
-    const targetFeat = featureIndex !== undefined ? layer.data.features[featureIndex] : undefined;
-    const defaultLabel = targetFeat
-      ? extractFeatureDisplayName(targetFeat, layer.label, featureIndex!, layer.data.features.length)
-      : layer.label;
-    const estMu = targetFeat
-      ? computeGeometryAreaMu(targetFeat.geometry)
-      : computeFeatureCollectionAreaMu(layer.data.features);
-    setLinkingTarget({ layerId: layer.id, featureIndex });
-    setLinkMode('new');
-    setLinkBoundaryName(defaultLabel);
-    setLinkPlotName(defaultLabel);
-    setLinkPlotArea(estMu !== null ? String(estMu) : '');
-    setLinkError(null);
+  const loadAvailablePlots = () => {
     void apiRequest<{ plots?: AgriPlotOption[] }>('/api/agri/context')
       .then((res) => {
         const plots = res?.plots ?? [];
@@ -144,14 +156,104 @@ export function MapLayersPanel({
       });
   };
 
+  const openLinkPanel = (layer: MapLayer, forceOpen = false, featureIndex?: number) => {
+    const sameTarget =
+      linkingTarget?.layerId === layer.id && linkingTarget?.featureIndex === featureIndex && !linkingTarget?.customGeometry;
+    if (!forceOpen && sameTarget) {
+      setLinkingTarget(null);
+      return;
+    }
+    const targetFeat = featureIndex !== undefined ? layer.data.features[featureIndex] : undefined;
+    const defaultLabel = targetFeat
+      ? extractFeatureDisplayName(targetFeat, layer.label, featureIndex!, layer.data.features.length)
+      : layer.label;
+    const estMu = targetFeat
+      ? computeGeometryAreaMu(targetFeat.geometry)
+      : computeFeatureCollectionAreaMu(layer.data.features);
+    setLinkingTarget({ layerId: layer.id, featureIndex });
+    setLinkMode('new');
+    setLinkBoundaryName(defaultLabel);
+    setLinkPlotName(defaultLabel);
+    setLinkPlotArea(estMu !== null ? String(estMu) : '');
+    setLinkError(null);
+    loadAvailablePlots();
+  };
+
   useEffect(() => {
     if (!isOpen || !initialLinkTarget) return;
+    if (initialLinkTarget.customGeometry) {
+      const { name, areaMu } = initialLinkTarget.customGeometry;
+      setLinkingTarget(initialLinkTarget);
+      setLinkMode('new');
+      setLinkBoundaryName(name);
+      setLinkPlotName(name);
+      setLinkPlotArea(areaMu !== null && areaMu !== undefined ? String(areaMu) : '');
+      setLinkError(null);
+      loadAvailablePlots();
+      onConsumeInitialLink?.();
+      return;
+    }
     const target = vectorLayers.find((l) => l.id === initialLinkTarget.layerId);
     if (target) {
       openLinkPanel(target, true, initialLinkTarget.featureIndex);
     }
     onConsumeInitialLink?.();
   }, [isOpen, initialLinkTarget]);
+
+  const submitGeometryLink = async (
+    geom: Geometry,
+    defaultLabel: string,
+    source: string,
+    approximate: boolean,
+    afterSave?: () => void,
+  ) => {
+    setLinkSaving(true);
+    setLinkError(null);
+    const boundaryName = linkBoundaryName.trim() || defaultLabel;
+    try {
+      if (linkMode === 'new') {
+        const cleanName = linkPlotName.trim();
+        if (!cleanName) throw new Error('请输入新地块名称。');
+        let parsedArea: number | null = null;
+        if (linkPlotArea.trim()) {
+          const val = Number(linkPlotArea.trim());
+          if (!Number.isFinite(val) || val <= 0) throw new Error('面积须为正数。');
+          parsedArea = val;
+        }
+        await apiRequest('/api/agri/plots', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: cleanName,
+            area_mu: parsedArea,
+            geometry: geom,
+            geometry_name: boundaryName,
+            source,
+            approximate,
+          }),
+        });
+      } else {
+        if (!linkTargetPlotId) throw new Error('请选择要关联的地块。');
+        await apiRequest(`/api/agri/plots/${encodeURIComponent(linkTargetPlotId)}/geometries`, {
+          method: 'POST',
+          body: JSON.stringify({
+            geometry: geom,
+            name: boundaryName,
+            source,
+            approximate,
+            apply_area_mu: linkApplyArea,
+          }),
+        });
+      }
+      afterSave?.();
+      setLinkingTarget(null);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      onRefreshAgriPlots?.();
+    } catch (cause) {
+      setLinkError(cause instanceof Error ? cause.message : '关联地块失败。');
+    } finally {
+      setLinkSaving(false);
+    }
+  };
 
   const submitLinkLayer = async (layer: MapLayer) => {
     let geom: Geometry | undefined;
@@ -178,55 +280,17 @@ export function MapLayersPanel({
       setLinkError('该图层没有可用的几何要素。');
       return;
     }
-    setLinkSaving(true);
-    setLinkError(null);
-    const source = layer.id.startsWith('draw_') ? 'map_draw' : 'vector_import';
-    const boundaryName = linkBoundaryName.trim() || layer.label;
-    try {
-      if (linkMode === 'new') {
-        const cleanName = linkPlotName.trim();
-        if (!cleanName) throw new Error('请输入新地块名称。');
-        let parsedArea: number | null = null;
-        if (linkPlotArea.trim()) {
-          const val = Number(linkPlotArea.trim());
-          if (!Number.isFinite(val) || val <= 0) throw new Error('面积须为正数。');
-          parsedArea = val;
+    await submitGeometryLink(
+      geom,
+      layer.label,
+      layer.id.startsWith('draw_') ? 'map_draw' : 'vector_import',
+      Boolean(layer.coordinateApproximate),
+      () => {
+        if (layer.id.startsWith('draw_')) {
+          useMapStore.getState().removeLayer(sid, layer.id);
         }
-        await apiRequest('/api/agri/plots', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: cleanName,
-            area_mu: parsedArea,
-            geometry: geom,
-            geometry_name: boundaryName,
-            source,
-            approximate: Boolean(layer.coordinateApproximate),
-          }),
-        });
-      } else {
-        if (!linkTargetPlotId) throw new Error('请选择要关联的地块。');
-        await apiRequest(`/api/agri/plots/${encodeURIComponent(linkTargetPlotId)}/geometries`, {
-          method: 'POST',
-          body: JSON.stringify({
-            geometry: geom,
-            name: boundaryName,
-            source,
-            approximate: Boolean(layer.coordinateApproximate),
-            apply_area_mu: linkApplyArea,
-          }),
-        });
-      }
-      if (layer.id.startsWith('draw_')) {
-        useMapStore.getState().removeLayer(sid, layer.id);
-      }
-      setLinkingTarget(null);
-      useWorkbenchStore.getState().bumpAgriDataVersion();
-      onRefreshAgriPlots?.();
-    } catch (cause) {
-      setLinkError(cause instanceof Error ? cause.message : '关联地块失败。');
-    } finally {
-      setLinkSaving(false);
-    }
+      },
+    );
   };
 
   const handleUnbindAgriPlot = async (plotId: string, geometryId?: string) => {
@@ -304,11 +368,128 @@ export function MapLayersPanel({
     setRenamingLayerId(null);
   };
 
+  const renderLinkSubform = (estMu: number | null, onSubmit: () => void, heading?: string) => {
+    const selectedPlot = availablePlots.find((p) => p.id === linkTargetPlotId);
+    return (
+      <div className="space-y-2 rounded-lg border border-dashed border-border bg-card p-2 text-[11px]">
+        {heading && <div className="font-medium text-foreground">{heading}</div>}
+        <Input
+          aria-label="地块边界名称"
+          className="h-7 text-xs"
+          placeholder="地图边界名称（如：东1号田）"
+          value={linkBoundaryName}
+          onChange={(e) => setLinkBoundaryName(e.target.value)}
+        />
+        <div className="flex gap-1">
+          <Button
+            type="button"
+            size="sm"
+            variant={linkMode === 'existing' ? 'default' : 'outline'}
+            className="h-6 flex-1 px-2 text-[11px]"
+            disabled={availablePlots.length === 0}
+            onClick={() => setLinkMode('existing')}
+          >
+            追加到已有地块
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant={linkMode === 'new' ? 'default' : 'outline'}
+            className="h-6 flex-1 px-2 text-[11px]"
+            onClick={() => setLinkMode('new')}
+          >
+            新建地块
+          </Button>
+        </div>
+
+        {linkMode === 'new' ? (
+          <div className="space-y-1.5">
+            <Input
+              aria-label="关联新地块名称"
+              className="h-7 text-xs"
+              placeholder="地块名称"
+              value={linkPlotName}
+              onChange={(e) => setLinkPlotName(e.target.value)}
+            />
+            <Input
+              type="number"
+              step="any"
+              min="0"
+              aria-label="关联新地块面积"
+              className="h-7 text-xs"
+              placeholder="面积（亩，选填）"
+              value={linkPlotArea}
+              onChange={(e) => setLinkPlotArea(e.target.value)}
+            />
+          </div>
+        ) : (
+          <div className="space-y-1.5">
+            <select
+              aria-label="选择已有地块"
+              className="h-7 w-full rounded-md border bg-background px-2 text-xs"
+              value={linkTargetPlotId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setLinkTargetPlotId(nextId);
+                const nextPlot = availablePlots.find((p) => p.id === nextId);
+                setLinkApplyArea(nextPlot ? nextPlot.area_mu === null : false);
+              }}
+            >
+              {availablePlots.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}{p.geometry_count ? `（已关联 ${p.geometry_count} 块）` : ''}
+                </option>
+              ))}
+            </select>
+            {estMu !== null && (
+              <label className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
+                <input
+                  type="checkbox"
+                  checked={linkApplyArea}
+                  onChange={(e) => setLinkApplyArea(e.target.checked)}
+                />
+                <span>
+                  同步更新地块面积
+                  {selectedPlot?.area_mu != null ? `（原 ${selectedPlot.area_mu} 亩）` : ''}
+                </span>
+              </label>
+            )}
+          </div>
+        )}
+
+        {linkError && <p className="text-destructive">{linkError}</p>}
+
+        <div className="flex justify-end gap-1.5">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-6 px-2 text-[11px]"
+            disabled={linkSaving}
+            onClick={() => setLinkingTarget(null)}
+          >
+            取消
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            className="h-6 px-2.5 text-[11px]"
+            disabled={linkSaving}
+            onClick={onSubmit}
+          >
+            {linkSaving ? '保存中…' : '确认关联'}
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
   const renderVectorLayerCard = (layer: MapLayer) => {
     const estMu = computeFeatureCollectionAreaMu(layer.data.features);
-    const isLinking = linkingLayerId === layer.id;
+    const isLinking = linkingLayerId === layer.id && !linkingTarget?.customGeometry;
     const isRenaming = renamingLayerId === layer.id;
-    const selectedPlot = availablePlots.find((p) => p.id === linkTargetPlotId);
+    const isUploaded = !isAgriLayerId(layer.id) && !layer.id.startsWith('draw_');
+    const styleFields = isUploaded ? extractLayerFields(layer.data) : [];
 
     return (
       <div
@@ -326,6 +507,11 @@ export function MapLayersPanel({
             >
               {layer.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
             </Button>
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15"
+              style={{ backgroundColor: isUploaded ? resolveLayerColor(uploadedVectorLayers, layer.id) : (layer.color ?? '#059669') }}
+              aria-hidden="true"
+            />
             {isRenaming ? (
               <div className="flex min-w-0 flex-1 items-center gap-1">
                 <Input
@@ -424,116 +610,391 @@ export function MapLayersPanel({
           )}
         </div>
 
-        {isLinking && (
-          <div className="space-y-2 rounded-lg border border-dashed border-border bg-card p-2 text-[11px]">
-            <Input
-              aria-label="地块边界名称"
-              className="h-7 text-xs"
-              placeholder="地图边界名称（如：东1号田）"
-              value={linkBoundaryName}
-              onChange={(e) => setLinkBoundaryName(e.target.value)}
-            />
-            <div className="flex gap-1">
-              <Button
-                type="button"
-                size="sm"
-                variant={linkMode === 'existing' ? 'default' : 'outline'}
-                className="h-6 flex-1 px-2 text-[11px]"
-                disabled={availablePlots.length === 0}
-                onClick={() => setLinkMode('existing')}
-              >
-                追加到已有地块
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={linkMode === 'new' ? 'default' : 'outline'}
-                className="h-6 flex-1 px-2 text-[11px]"
-                onClick={() => setLinkMode('new')}
-              >
-                新建地块
-              </Button>
-            </div>
+        {isUploaded && styleFields.length > 0 && (
+          <label className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+            <span className="shrink-0 text-muted-foreground">按属性着色</span>
+            <select
+              aria-label={`${layer.label} 着色字段`}
+              className="h-6 max-w-40 rounded border bg-background px-1.5 text-[11px]"
+              value={layer.styleField ?? ''}
+              onChange={(e) => useMapStore.getState().setLayerStyle(sid, layer.id, e.target.value || null)}
+            >
+              <option value="">默认单色</option>
+              {styleFields.map((field) => (
+                <option key={field.name} value={field.name}>
+                  {field.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
 
-            {linkMode === 'new' ? (
-              <div className="space-y-1.5">
-                <Input
-                  aria-label="关联新地块名称"
-                  className="h-7 text-xs"
-                  placeholder="地块名称"
-                  value={linkPlotName}
-                  onChange={(e) => setLinkPlotName(e.target.value)}
-                />
-                <Input
-                  type="number"
-                  step="any"
-                  min="0"
-                  aria-label="关联新地块面积"
-                  className="h-7 text-xs"
-                  placeholder="面积（亩，选填）"
-                  value={linkPlotArea}
-                  onChange={(e) => setLinkPlotArea(e.target.value)}
-                />
+        {isLinking && renderLinkSubform(estMu, () => void submitLinkLayer(layer))}
+      </div>
+    );
+  };
+
+  const renderVectorTileLayerCard = (tileLayer: MapVectorTileLayer) => {
+    const isCustomLinking = Boolean(linkingTarget?.customGeometry && linkingLayerId === tileLayer.id);
+    const catFields = (tileLayer.fields ?? []).filter((f) => f.kind === 'categorical' && (f.legend ?? []).length > 0);
+    const activeCatFieldObj =
+      catFields.find((f) => f.name === tileLayer.styleField) ??
+      catFields.find((f) => f.name === tileLayer.filterField) ??
+      catFields[0] ??
+      null;
+    const statsExpanded = Boolean(tileStatsOpen[tileLayer.id]);
+    const cachedStats = tileStatsData[tileLayer.id];
+    const searchResult = tileSearchData[tileLayer.id];
+
+    const toggleStats = async () => {
+      if (!activeCatFieldObj) return;
+      const nextOpen = !statsExpanded;
+      setTileStatsOpen((prev) => ({ ...prev, [tileLayer.id]: nextOpen }));
+      if (!nextOpen) return;
+      if (cachedStats && cachedStats.field === activeCatFieldObj.name) return;
+      setTileStatsLoading((prev) => ({ ...prev, [tileLayer.id]: true }));
+      try {
+        const raw = await apiRequest<unknown>(
+          `/api/vector-tiles/${encodeURIComponent(tileLayer.tileId)}/stats?field=${encodeURIComponent(activeCatFieldObj.name)}`,
+        );
+        const parsed = parseVectorFieldStats(raw);
+        setTileStatsData((prev) => ({ ...prev, [tileLayer.id]: { field: activeCatFieldObj.name, stats: parsed } }));
+      } catch {
+        // Ignore transient stats load errors in compact panel
+      } finally {
+        setTileStatsLoading((prev) => ({ ...prev, [tileLayer.id]: false }));
+      }
+    };
+
+    const runTileSearch = async () => {
+      const q = (tileSearchQuery[tileLayer.id] ?? '').trim();
+      if (!q) {
+        setTileSearchData((prev) => {
+          const copy = { ...prev };
+          delete copy[tileLayer.id];
+          return copy;
+        });
+        return;
+      }
+      setTileSearchLoading((prev) => ({ ...prev, [tileLayer.id]: true }));
+      try {
+        const raw = await apiRequest<unknown>(
+          `/api/vector-tiles/${encodeURIComponent(tileLayer.tileId)}/search?q=${encodeURIComponent(q)}&limit=10`,
+        );
+        const parsed = parseVectorSearchResult(raw);
+        setTileSearchData((prev) => ({ ...prev, [tileLayer.id]: parsed }));
+      } catch {
+        // Ignore transient search errors
+      } finally {
+        setTileSearchLoading((prev) => ({ ...prev, [tileLayer.id]: false }));
+      }
+    };
+
+    const locateSearchHit = async (item: VectorSearchItem) => {
+      const bounds = item.bounds_wgs84;
+      if (bounds.length === 4) {
+        const cx = (bounds[0] + bounds[2]) * 0.5;
+        const cy = (bounds[1] + bounds[3]) * 0.5;
+        const focused = computeBoundsCenterAndZoom([bounds[0], bounds[1], bounds[2], bounds[3]]);
+        if (focused) {
+          useMapStore.getState().focus(sid, focused.center[0], focused.center[1], Math.max(focused.zoom, 14));
+        } else {
+          useMapStore.getState().focus(sid, cy, cx, 15);
+        }
+        try {
+          const qs = new URLSearchParams({ longitude: String(cx), latitude: String(cy), zoom: '16' });
+          const sep = tileLayer.pointUrl.includes('?') ? '&' : '?';
+          const pt = parseVectorPoint(await apiRequest<unknown>(`${tileLayer.pointUrl}${sep}${qs}`));
+          if (pt.found) {
+            const props = (pt.properties as Record<string, unknown> | undefined) ?? item.properties ?? {};
+            useMapStore.getState().setIdentifiedTileFeature(sid, {
+              layerId: tileLayer.id,
+              layerLabel: tileLayer.label,
+              tileId: tileLayer.tileId,
+              fid: pt.fid ?? item.fid,
+              label: pt.label || item.label || extractIdentifiedFeatureName(props, item.fid),
+              properties: props,
+              areaMu: pt.area_mu ?? item.area_mu ?? null,
+              geometry: (pt.geometry as unknown as Geometry | null) ?? null,
+              longitude: cx,
+              latitude: cy,
+            });
+            return;
+          }
+        } catch {
+          // Fallback below when bbox midpoint is outside concave polygon
+        }
+        useMapStore.getState().setIdentifiedTileFeature(sid, {
+          layerId: tileLayer.id,
+          layerLabel: tileLayer.label,
+          tileId: tileLayer.tileId,
+          fid: item.fid,
+          label: item.label || extractIdentifiedFeatureName(item.properties, item.fid),
+          properties: (item.properties as Record<string, unknown>) ?? {},
+          areaMu: item.area_mu ?? null,
+          geometry: null,
+          longitude: cx,
+          latitude: cy,
+        });
+      }
+    };
+
+    return (
+      <div
+        key={tileLayer.id}
+        className="space-y-1.5 rounded-lg border border-border/75 bg-background/70 p-2 transition-colors hover:border-foreground/25 hover:bg-background"
+      >
+        <div className="flex items-center justify-between gap-1">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <Button
+              size="icon"
+              variant="ghost"
+              className={`h-6 w-6 shrink-0 rounded-md ${tileLayer.visible ? 'text-foreground' : 'text-muted-foreground/50'}`}
+              onClick={() => useMapStore.getState().setVectorTileVisible(sid, tileLayer.id, !tileLayer.visible)}
+              aria-label={tileLayer.visible ? `隐藏瓦片图层 ${tileLayer.label}` : `显示瓦片图层 ${tileLayer.label}`}
+            >
+              {tileLayer.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+            </Button>
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-full border border-black/15"
+              style={{ backgroundColor: tileLayer.color ?? '#2563eb' }}
+              aria-hidden="true"
+            />
+            <button
+              type="button"
+              className="min-w-0 flex-1 text-left"
+              onClick={() => handleZoomToVectorTile(tileLayer.id)}
+            >
+              <div className="flex items-center gap-1.5">
+                <span className="truncate font-medium text-foreground" title={tileLayer.label}>
+                  {tileLayer.label}
+                </span>
+                <span className="shrink-0 rounded bg-primary/10 px-1 py-0.5 text-[10px] font-medium text-foreground">
+                  瓦片
+                </span>
               </div>
-            ) : (
-              <div className="space-y-1.5">
+              <div className="truncate text-[11px] text-muted-foreground">
+                {tileLayer.featureCount.toLocaleString()} 个要素
+              </div>
+            </button>
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5">
+            {tileLayer.bounds && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-foreground"
+                    onClick={() => handleZoomToVectorTile(tileLayer.id)}
+                    aria-label={`定位到瓦片图层 ${tileLayer.label}`}
+                  >
+                    <Locate className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">定位范围</TooltipContent>
+              </Tooltip>
+            )}
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="h-6 w-6 rounded-md text-muted-foreground hover:text-destructive"
+                  onClick={() => useMapStore.getState().removeVectorTileLayer(sid, tileLayer.id)}
+                  aria-label={`移除瓦片图层 ${tileLayer.label}`}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top">移除</TooltipContent>
+            </Tooltip>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-border/40 px-1 pt-1.5">
+          <SlidersHorizontal className="h-3 w-3 shrink-0 text-muted-foreground" />
+          <span className="w-10 shrink-0 text-[11px] text-muted-foreground">透明度</span>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={Math.round((tileLayer.opacity ?? 1) * 100)}
+            onChange={(e) =>
+              useMapStore.getState().setVectorTileOpacity(sid, tileLayer.id, Number(e.target.value) / 100)
+            }
+            className="h-1.5 flex-1 cursor-pointer accent-primary"
+            aria-label={`${tileLayer.label} 不透明度滑块`}
+          />
+          <span className="w-7 text-right font-mono text-[11px] text-muted-foreground">
+            {Math.round((tileLayer.opacity ?? 1) * 100)}%
+          </span>
+        </div>
+
+        {tileLayer.fields.length > 0 && (
+          <label className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+            <span className="shrink-0 text-muted-foreground">按属性着色</span>
+            <select
+              aria-label={`${tileLayer.label} 着色字段`}
+              className="h-6 max-w-40 rounded border bg-background px-1.5 text-[11px]"
+              value={tileLayer.styleField ?? ''}
+              onChange={(e) => useMapStore.getState().setVectorTileStyle(sid, tileLayer.id, e.target.value || null)}
+            >
+              <option value="">默认单色</option>
+              {tileLayer.fields.map((field) => (
+                <option key={field.name} value={field.name}>
+                  {field.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {activeCatFieldObj && (
+          <div className="space-y-1.5 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+            <div className="flex items-center justify-between gap-1.5">
+              <label className="flex min-w-0 flex-1 items-center justify-between gap-1.5">
+                <span className="shrink-0 text-muted-foreground">筛选({activeCatFieldObj.name})</span>
                 <select
-                  aria-label="选择已有地块"
-                  className="h-7 w-full rounded-md border bg-background px-2 text-xs"
-                  value={linkTargetPlotId}
+                  aria-label={`${tileLayer.label} 筛选值`}
+                  className="h-6 max-w-32 rounded border bg-background px-1 text-[11px]"
+                  value={tileLayer.filterField === activeCatFieldObj.name ? (tileLayer.filterValue ?? '') : ''}
                   onChange={(e) => {
-                    const nextId = e.target.value;
-                    setLinkTargetPlotId(nextId);
-                    const nextPlot = availablePlots.find((p) => p.id === nextId);
-                    setLinkApplyArea(nextPlot ? nextPlot.area_mu === null : false);
+                    const val = e.target.value;
+                    useMapStore.getState().setVectorTileFilter(
+                      sid,
+                      tileLayer.id,
+                      val ? activeCatFieldObj.name : null,
+                      val || null,
+                    );
                   }}
                 >
-                  {availablePlots.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}{p.geometry_count ? `（已关联 ${p.geometry_count} 块）` : ''}
+                  <option value="">全部</option>
+                  {(activeCatFieldObj.legend ?? []).map((item) => (
+                    <option key={item.label} value={item.label}>
+                      {item.label}
                     </option>
                   ))}
                 </select>
-                {estMu !== null && (
-                  <label className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
-                    <input
-                      type="checkbox"
-                      checked={linkApplyArea}
-                      onChange={(e) => setLinkApplyArea(e.target.checked)}
-                    />
-                    <span>
-                      同步更新地块面积
-                      {selectedPlot?.area_mu != null ? `（原 ${selectedPlot.area_mu} 亩）` : ''}
-                    </span>
-                  </label>
-                )}
-              </div>
-            )}
-
-            {linkError && <p className="text-destructive">{linkError}</p>}
-
-            <div className="flex justify-end gap-1.5">
+              </label>
               <Button
                 type="button"
                 size="sm"
-                variant="ghost"
-                className="h-6 px-2 text-[11px]"
-                disabled={linkSaving}
-                onClick={() => setLinkingTarget(null)}
+                variant={statsExpanded ? 'secondary' : 'outline'}
+                className="h-6 shrink-0 gap-1 px-1.5 text-[10px]"
+                aria-expanded={statsExpanded}
+                onClick={() => { void toggleStats(); }}
               >
-                取消
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                className="h-6 px-2.5 text-[11px]"
-                disabled={linkSaving}
-                onClick={() => void submitLinkLayer(layer)}
-              >
-                {linkSaving ? '保存中…' : '确认关联'}
+                <BarChart3 className="h-3 w-3" />
+                统计
               </Button>
             </div>
+
+            {statsExpanded && (
+              <div className="space-y-1 rounded border border-border/60 bg-muted/25 p-1.5">
+                {tileStatsLoading[tileLayer.id] ? (
+                  <p className="text-[10px] text-muted-foreground">正在统计…</p>
+                ) : cachedStats && cachedStats.field === activeCatFieldObj.name ? (
+                  <>
+                    <div className="flex justify-between text-[10px] text-muted-foreground">
+                      <span>总计 {cachedStats.stats.total_features.toLocaleString()} 个</span>
+                      <span>约 {cachedStats.stats.total_area_mu.toLocaleString()} 亩</span>
+                    </div>
+                    <div className="max-h-32 space-y-1 overflow-y-auto">
+                      {(cachedStats.stats.items ?? []).map((item) => {
+                        const isFiltered =
+                          tileLayer.filterField === activeCatFieldObj.name && tileLayer.filterValue === item.label;
+                        return (
+                          <button
+                            key={item.label}
+                            type="button"
+                            className={`flex w-full items-center justify-between gap-1 rounded px-1 py-0.5 text-left transition-colors ${isFiltered ? 'bg-primary/15 font-semibold' : 'hover:bg-muted/60'}`}
+                            onClick={() =>
+                              useMapStore.getState().setVectorTileFilter(
+                                sid,
+                                tileLayer.id,
+                                isFiltered ? null : activeCatFieldObj.name,
+                                isFiltered ? null : item.label,
+                              )
+                            }
+                          >
+                            <span className="flex min-w-0 items-center gap-1">
+                              <span className="h-2 w-2 shrink-0 rounded-sm" style={{ backgroundColor: item.color }} />
+                              <span className="truncate">{item.label}</span>
+                            </span>
+                            <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                              {item.area_mu}亩 · {Math.round(item.share * 100)}%
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            )}
           </div>
+        )}
+
+        <div className="space-y-1 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+          <div className="flex items-center gap-1">
+            <Input
+              aria-label={`搜索要素 ${tileLayer.label}`}
+              className="h-6 flex-1 px-2 text-[11px]"
+              placeholder="按名称或属性搜索定位…"
+              value={tileSearchQuery[tileLayer.id] ?? ''}
+              onChange={(e) => setTileSearchQuery((prev) => ({ ...prev, [tileLayer.id]: e.target.value }))}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void runTileSearch();
+                }
+              }}
+            />
+            <Button
+              type="button"
+              size="icon"
+              variant="outline"
+              className="h-6 w-6 shrink-0"
+              aria-label={`执行搜索 ${tileLayer.label}`}
+              disabled={Boolean(tileSearchLoading[tileLayer.id])}
+              onClick={() => { void runTileSearch(); }}
+            >
+              <Search className="h-3 w-3" />
+            </Button>
+          </div>
+          {searchResult && (
+            <div className="max-h-28 space-y-0.5 overflow-y-auto rounded border border-border/60 bg-muted/20 p-1">
+              {(searchResult.items ?? []).length === 0 ? (
+                <p className="px-1 py-0.5 text-[10px] text-muted-foreground">未找到匹配要素</p>
+              ) : (
+                (searchResult.items ?? []).map((item) => (
+                  <button
+                    key={item.fid}
+                    type="button"
+                    className="flex w-full items-center justify-between gap-1 rounded px-1.5 py-0.5 text-left text-[10px] hover:bg-muted/70"
+                    onClick={() => { void locateSearchHit(item); }}
+                  >
+                    <span className="truncate font-medium text-foreground">{item.label}</span>
+                    {item.area_mu !== null && item.area_mu !== undefined && (
+                      <span className="shrink-0 text-muted-foreground">{item.area_mu}亩</span>
+                    )}
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+
+        {isCustomLinking && linkingTarget?.customGeometry && renderLinkSubform(
+          linkingTarget.customGeometry.areaMu ?? null,
+          () => void submitGeometryLink(
+            linkingTarget.customGeometry!.geometry,
+            linkingTarget.customGeometry!.name,
+            'vector_import',
+            false,
+          ),
+          `关联识别要素：${linkingTarget.customGeometry.name}`,
         )}
       </div>
     );
@@ -806,16 +1267,17 @@ export function MapLayersPanel({
               )}
 
               {/* 导入矢量 */}
-              {uploadedVectorLayers.length > 0 && (
+              {(uploadedVectorLayers.length > 0 || vectorTileLayers.length > 0) && (
                 <div className="space-y-2 p-3">
                   <div className="flex items-center justify-between">
                     <span className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
                       <FileUp className="h-3.5 w-3.5" />
-                      导入矢量 ({uploadedVectorLayers.length})
+                      导入矢量 ({uploadedVectorLayers.length + vectorTileLayers.length})
                     </span>
                   </div>
                   <div className="space-y-1.5">
                     {uploadedVectorLayers.map((layer) => renderVectorLayerCard(layer))}
+                    {vectorTileLayers.map((tileLayer) => renderVectorTileLayerCard(tileLayer))}
                   </div>
                 </div>
               )}
@@ -906,6 +1368,163 @@ export function MapLayersPanel({
                             {Math.round((raster.opacity ?? 1) * 100)}%
                           </span>
                         </div>
+
+                        {raster.tileUrlBase && raster.bandDetails && raster.bandDetails.length > 0 && (
+                          <div className="space-y-1.5 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+                            <button
+                              type="button"
+                              aria-expanded={Boolean(rasterControlsOpen[raster.id])}
+                              className="flex w-full items-center justify-between text-left text-muted-foreground hover:text-foreground"
+                              onClick={() =>
+                                setRasterControlsOpen((prev) => ({ ...prev, [raster.id]: !prev[raster.id] }))
+                              }
+                            >
+                              <span>
+                                渲染参数 · {raster.mode === 'rgb' ? `RGB(${(raster.rgbBands ?? [1, 2, 3]).join(',')})` : `波段 ${raster.band ?? 1} · ${raster.palette ?? 'viridis'}`}
+                              </span>
+                              <ChevronDown
+                                className={`h-3 w-3 transition-transform ${rasterControlsOpen[raster.id] ? 'rotate-180' : ''}`}
+                              />
+                            </button>
+
+                            {rasterControlsOpen[raster.id] && (
+                              <div className="space-y-1.5 rounded border border-border/60 bg-muted/20 p-1.5">
+                                <div className="flex items-center justify-between gap-1.5">
+                                  <span className="text-muted-foreground">渲染模式</span>
+                                  <select
+                                    aria-label={`${raster.label} 渲染模式`}
+                                    className="h-6 rounded border bg-background px-1.5 text-[11px]"
+                                    value={raster.mode ?? 'singleband'}
+                                    onChange={(e) =>
+                                      useMapStore.getState().updateRasterStyle(sid, raster.id, {
+                                        mode: e.target.value as 'singleband' | 'rgb',
+                                      })
+                                    }
+                                  >
+                                    <option value="singleband">单波段</option>
+                                    <option value="rgb" disabled={raster.bandDetails.length < 3}>
+                                      RGB真彩色
+                                    </option>
+                                  </select>
+                                </div>
+
+                                {(raster.mode ?? 'singleband') === 'singleband' ? (
+                                  <>
+                                    <label className="flex items-center justify-between gap-1.5">
+                                      <span className="shrink-0 text-muted-foreground">波段</span>
+                                      <select
+                                        aria-label={`${raster.label} 波段`}
+                                        className="h-6 max-w-40 rounded border bg-background px-1 text-[11px]"
+                                        value={raster.band ?? 1}
+                                        onChange={(e) =>
+                                          useMapStore.getState().updateRasterStyle(sid, raster.id, {
+                                            band: Number(e.target.value),
+                                          })
+                                        }
+                                      >
+                                        {raster.bandDetails.map((b) => (
+                                          <option key={b.index} value={b.index}>
+                                            波段 {b.index}{b.description ? ` (${b.description})` : ''}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        aria-label={`${raster.label} 最小值`}
+                                        className="h-6 w-20 rounded border bg-background px-1 text-[11px]"
+                                        value={raster.vmin ?? 0}
+                                        onChange={(e) => {
+                                          const num = Number(e.target.value);
+                                          if (Number.isFinite(num)) {
+                                            useMapStore.getState().updateRasterStyle(sid, raster.id, { vmin: num });
+                                          }
+                                        }}
+                                      />
+                                      <span className="text-muted-foreground">~</span>
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        aria-label={`${raster.label} 最大值`}
+                                        className="h-6 w-20 rounded border bg-background px-1 text-[11px]"
+                                        value={raster.vmax ?? 1}
+                                        onChange={(e) => {
+                                          const num = Number(e.target.value);
+                                          if (Number.isFinite(num)) {
+                                            useMapStore.getState().updateRasterStyle(sid, raster.id, { vmax: num });
+                                          }
+                                        }}
+                                      />
+                                      <Button
+                                        type="button"
+                                        size="sm"
+                                        variant="outline"
+                                        className="h-6 px-1.5 text-[10px]"
+                                        onClick={() => {
+                                          const detail = raster.bandDetails?.find((b) => b.index === (raster.band ?? 1));
+                                          const [lo, hi] = defaultBandRange(detail);
+                                          useMapStore.getState().updateRasterStyle(sid, raster.id, { vmin: lo, vmax: hi });
+                                        }}
+                                      >
+                                        P2-98
+                                      </Button>
+                                    </div>
+                                    <label className="flex items-center justify-between gap-1.5">
+                                      <span className="text-muted-foreground">色带</span>
+                                      <select
+                                        aria-label={`${raster.label} 色带`}
+                                        className="h-6 rounded border bg-background px-1.5 text-[11px]"
+                                        value={raster.palette ?? 'viridis'}
+                                        onChange={(e) =>
+                                          useMapStore.getState().updateRasterStyle(sid, raster.id, {
+                                            palette: e.target.value as RasterPalette,
+                                          })
+                                        }
+                                      >
+                                        {(['viridis', 'RdYlGn', 'terrain', 'hot', 'gray'] as const).map((pal) => (
+                                          <option key={pal} value={pal}>
+                                            {pal}
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </label>
+                                  </>
+                                ) : (
+                                  <div className="flex items-center justify-between gap-1">
+                                    {(['R', 'G', 'B'] as const).map((channelName, chIdx) => {
+                                      const curBands = raster.rgbBands ?? [1, 2, 3];
+                                      return (
+                                        <label key={channelName} className="flex items-center gap-0.5">
+                                          <span className="text-muted-foreground">{channelName}</span>
+                                          <select
+                                            aria-label={`${raster.label} ${channelName}波段`}
+                                            className="h-6 rounded border bg-background px-1 text-[11px]"
+                                            value={curBands[chIdx]}
+                                            onChange={(e) => {
+                                              const next: [number, number, number] = [...curBands] as [number, number, number];
+                                              next[chIdx] = Number(e.target.value);
+                                              if (new Set(next).size === 3) {
+                                                useMapStore.getState().updateRasterStyle(sid, raster.id, { rgbBands: next });
+                                              }
+                                            }}
+                                          >
+                                            {raster.bandDetails?.map((b) => (
+                                              <option key={b.index} value={b.index}>
+                                                B{b.index}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </label>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     ))}
                   </div>

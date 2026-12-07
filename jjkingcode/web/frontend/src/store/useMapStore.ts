@@ -1,7 +1,17 @@
 import { create } from 'zustand';
 import type { Feature, FeatureCollection, Geometry } from 'geojson';
 import type { GisProviderInfo, MapPacketRequest } from '@/generated/protocol';
-import type { MapDraft, MapLayer, MapLocation, MapRasterLayer, MapSelection, RemovedMapFeature } from '@/types/map';
+import type {
+  IdentifiedRasterPoint,
+  IdentifiedTileFeature,
+  MapDraft,
+  MapLayer,
+  MapLocation,
+  MapRasterLayer,
+  MapSelection,
+  MapVectorTileLayer,
+  RemovedMapFeature,
+} from '@/types/map';
 import type { MapPreviewState } from '@/types/preview';
 import { apiRequest } from '@/lib/api';
 import { featureKey, geometryVertices, mapSnapshot, parseMapInfo, validateMapCreate } from '@/lib/maps';
@@ -9,11 +19,12 @@ import { useChatStore } from './useChatStore';
 import { usableBasemap } from '@/lib/gis';
 import { isAgriLayerId, MAX_MAP_ZOOM } from '@/lib/mapConstants';
 import { drawingProperties } from '@/lib/mapDrawing';
-import { computeGeoJsonCenterAndZoom } from '@/lib/mapCoordinates';
+import { computeBoundsCenterAndZoom, computeGeoJsonCenterAndZoom } from '@/lib/mapCoordinates';
+import { buildRasterLayerUrl, defaultBandRange, pickDistinctLayerColor, type RasterPalette } from '@/lib/vectorStyling';
 
 const MAX_DRAFTS = 20;
 const blank = (): MapDraft => ({ label: '地图范围', view: { center: [0, 0], zoom: 2, geometry: null, points: [] }, focus: null, basemap: null,
-  layers: [], rasterLayers: [], drawingVisible: true, selected: [], selection: 'drawing', reference: null, references: [], pendingPlotBind: null, pending: null, creating: false, error: null });
+  layers: [], rasterLayers: [], vectorTileLayers: [], drawingVisible: true, selected: [], selection: 'drawing', identifiedTileFeature: null, identifiedRasterPoint: null, reference: null, references: [], pendingPlotBind: null, pending: null, creating: false, error: null });
 export const EMPTY_MAP_DRAFT = blank();
 const controllers = new Map<string, AbortController>();
 const sent = new Map<string, { sid: string; identity: number; selection: MapSelection }>();
@@ -61,10 +72,32 @@ interface State {
   setBasemap: (sid: string, provider: GisProviderInfo | null) => void;
   addLayer: (sid: string, layer: MapLayer) => boolean;
   removeLayer: (sid: string, id: string) => void;
+  setLayerStyle: (sid: string, id: string, styleField: string | null) => void;
   addRasterLayer: (sid: string, layer: MapRasterLayer) => boolean;
   removeRasterLayer: (sid: string, id: string) => void;
   setRasterVisible: (sid: string, id: string, visible: boolean) => void;
   setRasterOpacity: (sid: string, id: string, opacity: number) => void;
+  updateRasterStyle: (
+    sid: string,
+    id: string,
+    stylePatch: {
+      mode?: 'singleband' | 'rgb';
+      band?: number;
+      vmin?: number;
+      vmax?: number;
+      palette?: RasterPalette;
+      rgbBands?: [number, number, number];
+    },
+  ) => void;
+  addVectorTileLayer: (sid: string, layer: MapVectorTileLayer) => boolean;
+  removeVectorTileLayer: (sid: string, id: string) => void;
+  setVectorTileVisible: (sid: string, id: string, visible: boolean) => void;
+  setVectorTileOpacity: (sid: string, id: string, opacity: number) => void;
+  setVectorTileStyle: (sid: string, id: string, styleField: string | null) => void;
+  setVectorTileFilter: (sid: string, id: string, filterField: string | null, filterValue: string | null) => void;
+  focusVectorTileLayer: (sid: string, id: string) => boolean;
+  setIdentifiedTileFeature: (sid: string, feature: IdentifiedTileFeature | null) => void;
+  setIdentifiedRasterPoint: (sid: string, point: IdentifiedRasterPoint | null) => void;
   setDrawingVisible: (sid: string, visible: boolean) => void;
   setPendingPlotBind: (sid: string, target: { plotId: string; plotName: string } | null) => void;
   syncAgriPlotLayers: (sid: string, fc: FeatureCollection) => void;
@@ -96,16 +129,38 @@ interface State {
   markSent: (sid: string, key: string, selection: MapSelection | MapSelection[]) => void;
   reset: () => void;
 }
+export const MAX_INLINE_MAP_LAYERS = 20;
+export const MAX_INLINE_MAP_FEATURES = 5000;
+export const MAX_INLINE_MAP_VERTICES = 200000;
+export const MAX_INLINE_MAP_BYTES = 16 * 1024 * 1024;
+
 const exceedsLayerBudget = (layers: MapLayer[]): boolean => {
+  if (layers.length > MAX_INLINE_MAP_LAYERS) return true;
   const features = layers.flatMap((item) => item.data.features);
+  if (features.length > MAX_INLINE_MAP_FEATURES) return true;
   const vertices = features.reduce((sum, feature) => sum + geometryVertices(feature.geometry), 0);
   return (
-    layers.length > 20 ||
-    features.length > 1000 ||
-    vertices > 20000 ||
-    new TextEncoder().encode(JSON.stringify(layers)).length > 2 * 1024 * 1024
+    vertices > MAX_INLINE_MAP_VERTICES ||
+    new TextEncoder().encode(JSON.stringify(layers)).length > MAX_INLINE_MAP_BYTES
   );
 };
+
+export function wouldExceedInlineBudget(draft: MapDraft | undefined, incoming: FeatureCollection): boolean {
+  const incomingFeatures = incoming.features ?? [];
+  if (incomingFeatures.length > 1000) return true;
+  const incomingVertices = incomingFeatures.reduce((sum, feature) => sum + geometryVertices(feature.geometry), 0);
+  if (incomingVertices > 20000) return true;
+  const currentLayers = draft?.layers ?? [];
+  const synthetic: MapLayer = { id: '__incoming__', label: '', data: incoming, sourceRefs: [], visible: true };
+  return exceedsLayerBudget([...currentLayers, synthetic]);
+}
+
+function collectUsedColors(draft: MapDraft): Array<string | undefined> {
+  return [
+    ...draft.layers.map((item) => item.color),
+    ...(draft.vectorTileLayers ?? []).map((item) => item.color),
+  ];
+}
 export const useMapStore = create<State>((set, get) => {
   const patch = (sid: string, values: Partial<MapDraft>) => {
     const current = get().sessions[sid];
@@ -171,7 +226,7 @@ export const useMapStore = create<State>((set, get) => {
       const draft = get().sessions[sid]; if (!draft) return false;
       const layers = [...draft.layers, structuredClone(layer)];
       if (exceedsLayerBudget(layers)) {
-        patch(sid, { error: '地图已达上限（20 图层 / 1000 要素 / 2 MB），请先清理部分图层。' }); return false;
+        patch(sid, { error: '地图已达上限（20 图层 / 5000 要素 / 16 MB），请先清理部分图层。' }); return false;
       }
       patch(sid, { layers, error: null }); return true;
     },
@@ -352,21 +407,31 @@ export const useMapStore = create<State>((set, get) => {
     },
     selectFeature(sid, key, selected) {
       const draft = get().sessions[sid]; if (!draft) return;
-      if (draft.selection === 'features' && draft.selected.includes(key) === selected) return;
-      patch(sid, { selected: selected ? [...new Set([...draft.selected, key])] : draft.selected.filter((value) => value !== key), selection: 'features' });
+      if (draft.selection === 'features' && draft.selected.includes(key) === selected && !draft.identifiedTileFeature && !draft.identifiedRasterPoint) return;
+      patch(sid, {
+        selected: selected ? [...new Set([...draft.selected, key])] : draft.selected.filter((value) => value !== key),
+        selection: 'features',
+        ...(selected ? { identifiedTileFeature: null, identifiedRasterPoint: null } : {}),
+      });
     },
     selectOnlyFeature(sid, key) {
       const draft = get().sessions[sid]; if (!draft) return;
       const selected = key ? [key] : [];
-      if (draft.selection === 'features' && draft.view.selectedKey === key && JSON.stringify(draft.selected) === JSON.stringify(selected)) return;
+      if (draft.selection === 'features' && draft.view.selectedKey === key && JSON.stringify(draft.selected) === JSON.stringify(selected) && !draft.identifiedTileFeature && !draft.identifiedRasterPoint) return;
       patch(sid, {
         selected,
         selection: 'features',
+        identifiedTileFeature: null,
+        identifiedRasterPoint: null,
         view: { ...draft.view, selectedKey: key },
       });
     },
     setLayerVisible(sid, id, visible) {
       const draft = get().sessions[sid]; if (draft) patch(sid, { layers: draft.layers.map((item) => item.id === id ? { ...item, visible } : item) });
+    },
+    setLayerStyle(sid, id, styleField) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      patch(sid, { layers: draft.layers.map((item) => item.id === id ? { ...item, styleField } : item) });
     },
     removeLayer(sid, id) {
       const draft = get().sessions[sid]; if (!draft) return;
@@ -383,15 +448,159 @@ export const useMapStore = create<State>((set, get) => {
     },
     removeRasterLayer(sid, id) {
       const draft = get().sessions[sid]; if (!draft) return;
-      patch(sid, { rasterLayers: draft.rasterLayers.filter((l) => l.id !== id) });
+      const clearRasterPt = draft.identifiedRasterPoint?.layerId === id ? { identifiedRasterPoint: null } : {};
+      patch(sid, { rasterLayers: draft.rasterLayers.filter((l) => l.id !== id), ...clearRasterPt });
     },
     setRasterVisible(sid, id, visible) {
       const draft = get().sessions[sid]; if (!draft) return;
-      patch(sid, { rasterLayers: draft.rasterLayers.map((l) => l.id === id ? { ...l, visible } : l) });
+      const clearRasterPt = !visible && draft.identifiedRasterPoint?.layerId === id ? { identifiedRasterPoint: null } : {};
+      patch(sid, { rasterLayers: draft.rasterLayers.map((l) => l.id === id ? { ...l, visible } : l), ...clearRasterPt });
     },
     setRasterOpacity(sid, id, opacity) {
       const draft = get().sessions[sid]; if (!draft) return;
       patch(sid, { rasterLayers: draft.rasterLayers.map((l) => l.id === id ? { ...l, opacity: Math.max(0, Math.min(1, opacity)) } : l) });
+    },
+    updateRasterStyle(sid, id, stylePatch) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      patch(sid, {
+        rasterLayers: draft.rasterLayers.map((layer) => {
+          if (layer.id !== id) return layer;
+          const nextMode = stylePatch.mode ?? layer.mode ?? 'singleband';
+          const nextBand = stylePatch.band ?? layer.band ?? 1;
+          let nextVmin = stylePatch.vmin ?? layer.vmin ?? 0;
+          let nextVmax = stylePatch.vmax ?? layer.vmax ?? 1;
+          if (
+            stylePatch.band !== undefined &&
+            stylePatch.band !== layer.band &&
+            stylePatch.vmin === undefined &&
+            stylePatch.vmax === undefined
+          ) {
+            const detail = layer.bandDetails?.find((b) => b.index === nextBand);
+            if (detail) {
+              [nextVmin, nextVmax] = defaultBandRange(detail);
+            }
+          }
+          const nextPalette = stylePatch.palette ?? layer.palette ?? 'viridis';
+          const nextRgbBands = stylePatch.rgbBands ?? layer.rgbBands ?? [1, 2, 3];
+          const validSingleband = nextMode === 'singleband' && Number.isFinite(nextVmin) && Number.isFinite(nextVmax) && nextVmin < nextVmax;
+          const nextUrl =
+            layer.tileUrlBase && (nextMode === 'rgb' || validSingleband)
+              ? buildRasterLayerUrl(layer.tileUrlBase, {
+                  mode: nextMode,
+                  band: nextBand,
+                  vmin: nextVmin,
+                  vmax: nextVmax,
+                  palette: nextPalette,
+                  rgbBands: nextRgbBands,
+                })
+              : layer.url;
+          return {
+            ...layer,
+            mode: nextMode,
+            band: nextBand,
+            vmin: nextVmin,
+            vmax: nextVmax,
+            palette: nextPalette,
+            rgbBands: nextRgbBands,
+            url: nextUrl,
+          };
+        }),
+      });
+    },
+    addVectorTileLayer(sid, layer) {
+      const draft = get().sessions[sid]; if (!draft) return false;
+      const existing = draft.vectorTileLayers ?? [];
+      const cloned = structuredClone(layer);
+      if (!cloned.color) {
+        cloned.color = pickDistinctLayerColor(collectUsedColors(draft));
+      }
+      const filtered = existing.filter((l) => l.id !== cloned.id);
+      patch(sid, { vectorTileLayers: [...filtered, cloned], error: null });
+      return true;
+    },
+    removeVectorTileLayer(sid, id) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      const existing = draft.vectorTileLayers ?? [];
+      const clearIdentified = draft.identifiedTileFeature?.layerId === id ? { identifiedTileFeature: null } : {};
+      patch(sid, { vectorTileLayers: existing.filter((l) => l.id !== id), ...clearIdentified });
+    },
+    setVectorTileVisible(sid, id, visible) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      const existing = draft.vectorTileLayers ?? [];
+      const clearIdentified = !visible && draft.identifiedTileFeature?.layerId === id ? { identifiedTileFeature: null } : {};
+      patch(sid, {
+        vectorTileLayers: existing.map((l) => l.id === id ? { ...l, visible } : l),
+        ...clearIdentified,
+      });
+    },
+    setVectorTileOpacity(sid, id, opacity) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      const existing = draft.vectorTileLayers ?? [];
+      patch(sid, {
+        vectorTileLayers: existing.map((l) => l.id === id ? { ...l, opacity: Math.max(0, Math.min(1, opacity)) } : l),
+      });
+    },
+    setVectorTileStyle(sid, id, styleField) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      const existing = draft.vectorTileLayers ?? [];
+      patch(sid, {
+        vectorTileLayers: existing.map((l) => l.id === id ? { ...l, styleField } : l),
+      });
+    },
+    setVectorTileFilter(sid, id, filterField, filterValue) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      const existing = draft.vectorTileLayers ?? [];
+      const clearIdentified = draft.identifiedTileFeature?.layerId === id ? { identifiedTileFeature: null } : {};
+      patch(sid, {
+        vectorTileLayers: existing.map((l) =>
+          l.id === id ? { ...l, filterField, filterValue } : l,
+        ),
+        ...clearIdentified,
+      });
+    },
+    focusVectorTileLayer(sid, id) {
+      const draft = get().sessions[sid]; if (!draft) return false;
+      const existing = draft.vectorTileLayers ?? [];
+      const target = existing.find((l) => l.id === id);
+      if (!target) return false;
+      const updated = target.visible
+        ? existing
+        : existing.map((l) => (l.id === id ? { ...l, visible: true } : l));
+      const focusInfo = target.bounds ? computeBoundsCenterAndZoom(target.bounds) : null;
+      patch(sid, {
+        vectorTileLayers: updated,
+        ...(focusInfo ? { focus: { revision: ++revision, center: focusInfo.center, zoom: focusInfo.zoom } } : {}),
+      });
+      return true;
+    },
+    setIdentifiedTileFeature(sid, feature) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      if (feature) {
+        patch(sid, {
+          identifiedTileFeature: structuredClone(feature),
+          identifiedRasterPoint: null,
+          selected: [],
+          selection: 'features',
+          view: { ...draft.view, selectedKey: null },
+          error: null,
+        });
+      } else {
+        patch(sid, { identifiedTileFeature: null });
+      }
+    },
+    setIdentifiedRasterPoint(sid, point) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      if (point) {
+        patch(sid, {
+          identifiedRasterPoint: structuredClone(point),
+          identifiedTileFeature: null,
+          selected: [],
+          view: { ...draft.view, selectedKey: null },
+          error: null,
+        });
+      } else {
+        patch(sid, { identifiedRasterPoint: null });
+      }
     },
     setDrawingVisible(sid, visible) {
       patch(sid, { drawingVisible: visible });
@@ -530,7 +739,7 @@ export const useMapStore = create<State>((set, get) => {
         patch(sid, {
           layers: remainingLayers,
           ...remappedSelection,
-          error: '地图图层数量已达上限（20 图层 / 1000 要素 / 2 MB），无法再保留更多取消关联的图形。',
+          error: '地图图层数量已达上限（20 图层 / 5000 要素 / 16 MB），无法再保留更多取消关联的图形。',
         });
         return 0;
       }

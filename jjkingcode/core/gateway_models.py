@@ -68,6 +68,44 @@ def cached_image_capability(owner, provider, api_key, model) -> tuple[bool | Non
     return None
 
 
+def cached_thinking_capability(owner, provider, api_key, model) -> tuple[bool | None, list[str] | None] | None:
+    """Pure in-memory cache lookup for gateway model reasoning capabilities."""
+    if provider not in GATEWAYS or owner is None or not api_key:
+        return None
+    key = _key(owner, provider, api_key)
+    with _lock:
+        record = _cache.get(key)
+        if not record or record[0] <= time.monotonic() or record[1] is None:
+            return None
+        for entry in record[1]['models']:
+            if entry['id'] == model:
+                sr = entry.get('supports_reasoning')
+                efforts = entry.get('supported_efforts')
+                if sr is None and not efforts:
+                    return None
+                return sr, list(efforts) if isinstance(efforts, list) else None
+    return None
+
+
+def _parse_gateway_reasoning(provider: str, item: dict) -> tuple[bool | None, list[str] | None]:
+    supports_reasoning: bool | None = None
+    supported_efforts: list[str] | None = None
+    if provider == 'requesty':
+        sr = item.get('supports_reasoning')
+        if isinstance(sr, bool):
+            supports_reasoning = sr
+        reasoning = item.get('reasoning')
+        if isinstance(reasoning, dict):
+            raw_efforts = reasoning.get('supported_efforts')
+            if isinstance(raw_efforts, list):
+                cleaned = [e.strip().lower() for e in raw_efforts if isinstance(e, str) and e.strip()]
+                if cleaned:
+                    supported_efforts = cleaned
+                    if supports_reasoning is None:
+                        supports_reasoning = True
+    return supports_reasoning, supported_efforts
+
+
 def _parse_gateway_capabilities(provider: str, item: dict) -> tuple[bool | None, bool | None]:
     image_input: bool | None = None
     tools: bool | None = None
@@ -154,9 +192,13 @@ def _fetch(provider, api_key):
                         return value
                 return None
             image_input, with_tools = _parse_gateway_capabilities(provider, item)
+            supports_reasoning, supported_efforts = _parse_gateway_reasoning(provider, item)
             models.append({'id': ident, 'context_window': limit('context_window', 'context_length'),
                            'max_output_tokens': limit('max_output_tokens', 'max_completion_tokens'),
-                           'image_input': image_input, 'with_tools': with_tools, 'source': 'gateway'})
+                           'image_input': image_input, 'with_tools': with_tools,
+                           'supports_reasoning': supports_reasoning,
+                           'supported_efforts': supported_efforts,
+                           'source': 'gateway'})
         return {'provider': provider, 'models': models, 'source': 'gateway',
                 'fetched_at': time.time(), 'inference_verified': False}
     except MediaError:

@@ -67,6 +67,8 @@ describe('PermissionModePicker', () => {
     expect(within(dialog).getByRole('button', { name: /自动判断/ })).toBeTruthy();
     expect(within(dialog).getByRole('button', { name: /自动写文件/ })).toBeTruthy();
     expect(within(dialog).getByRole('button', { name: /完全放行/ })).toBeTruthy();
+    expect(within(dialog).queryByText('accept-edits')).toBeNull();
+    expect(within(dialog).queryByText(/只看文件、查信息和写计划/)).toBeNull();
 
     // Switch to accept-edits
     fireEvent.click(within(dialog).getByRole('button', { name: /自动写文件/ }));

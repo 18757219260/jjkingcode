@@ -112,6 +112,8 @@ describe('Sidebar unified layout and conversation controls', () => {
     for (const tab of ['files', 'runs', 'map', 'agri', 'skills']) {
       expect(nav.querySelector(`[data-platform-open="${tab}"]`)).toBeTruthy();
     }
+    expect(within(nav).getByText('时间线')).toBeTruthy();
+    expect(within(nav).queryByText('任务')).toBeNull();
     expect(nav.querySelector('[data-agri-open="records"]')).toBeTruthy();
 
     const newChatBtn = document.querySelector('button.new-btn') as HTMLElement | null;

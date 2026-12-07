@@ -33,6 +33,7 @@ VECTOR_OPTIONS_SCHEMA = {
 
 _JSON_BYTES = 8 * 1024 * 1024
 _SHP_BYTES = 32 * 1024 * 1024
+_STREAMING_META_BYTES = 256 * 1024 * 1024
 _FEATURE_BYTES = 1024 * 1024
 _VERTICES = 20_000
 _LAYERS = 128
@@ -240,9 +241,78 @@ def _check_layer(name, opts):
         raise VectorError(f"unknown layer {opts['layer']!r}; available layer is {name!r}", "invalid_vector_options")
 
 
+def _pyogrio_streaming_metadata(path: Path, opts: dict, data: dict, *, driver_label: str) -> None:
+    import pyogrio
+
+    raw_layers = pyogrio.list_layers(path)
+    layer_names = [str(name) for name, _ in raw_layers]
+    if not layer_names:
+        layer_names = [path.stem]
+    layers = [{"name": name, "type": str(geom) if geom is not None else "features"} for name, geom in raw_layers] or [
+        {"name": path.stem, "type": "features"}
+    ]
+    selected = opts.get("layer")
+    if selected is not None:
+        if selected not in layer_names:
+            raise VectorError(f"unknown layer {selected!r}; available layers: {layer_names!r}", "invalid_vector_options")
+    elif len(layer_names) == 1:
+        selected = layer_names[0]
+    else:
+        data["layers"] = layers
+        data["selection_required"] = True
+        data["warnings"].append("Multiple layers found; select vector.layer explicitly.")
+        return
+
+    meta = pyogrio.read_info(path, layer=selected)
+    raw_fields = list(meta.get("fields") if meta.get("fields") is not None else [])
+    raw_dtypes = list(meta.get("dtypes") if meta.get("dtypes") is not None else [])
+    fields = [
+        {
+            "name": str(fname),
+            "type": str(raw_dtypes[i]) if i < len(raw_dtypes) else "unknown",
+            "source": f"{driver_label} streaming metadata (pyogrio.read_info)",
+        }
+        for i, fname in enumerate(raw_fields)
+    ]
+    total = meta.get("features")
+    total_val = int(total) if isinstance(total, (int, float)) and int(total) >= 0 else None
+    crs_raw = meta.get("crs")
+    crs_info = _crs(str(crs_raw), f"{driver_label} metadata", data["warnings"]) if crs_raw else _crs(
+        None, f"{driver_label} metadata", data["warnings"]
+    )
+    tb = meta.get("total_bounds")
+    bounds_list = [float(v) for v in list(tb)[:4]] if tb is not None and len(tb) >= 4 else None
+    allow_wrap = crs_info.get("authority") in ("OGC:CRS84", "EPSG:4326")
+    data.update(
+        layers=layers,
+        selected_layer=selected,
+        declared_geometry=str(meta.get("geometry_type")) if meta.get("geometry_type") else None,
+        total_features={"value": total_val, "exact": total_val is not None, "source": f"{driver_label} streaming header (pyogrio.read_info)"},
+        crs=crs_info,
+        bounds=_bounds(bounds_list, f"{driver_label} streaming header extent", allow_wrap=allow_wrap),
+    )
+    _select_fields(fields[:_FIELDS], opts, data)
+    data["warnings"].append(
+        f"Dataset exceeds full-sample budget; metadata streamed via pyogrio.read_info (up to 256 MiB) with geometry/attribute rows omitted."
+    )
+
+
 def _geojson(path, opts, data, check):
     if "encoding" in opts:
         raise VectorError("vector.encoding applies only to SHP DBF; GeoJSON requires UTF-8", "invalid_vector_options")
+    if opts["view"] == "metadata":
+        if check:
+            denied = check(path)
+            if denied:
+                raise VectorError(str(denied), "path_denied")
+        if path.stat().st_size > _JSON_BYTES:
+            if path.stat().st_size > _STREAMING_META_BYTES:
+                raise VectorError(
+                    f"{path.name} exceeds {_STREAMING_META_BYTES:,}-byte metadata budget; use a dedicated GIS script",
+                    "vector_budget_exceeded",
+                )
+            _pyogrio_streaming_metadata(path, opts, data, driver_label="GeoJSON")
+            return
     def constant(value):
         raise ValueError(f"nonstandard JSON constant {value}")
     def pairs(items):
@@ -325,7 +395,7 @@ def _geojson(path, opts, data, check):
         data["warnings"].append("Sample coordinates exceed RFC 7946 longitude/latitude ranges; possible nonstandard CRS. No replacement CRS guessed.")
 
 
-def _sidecars(path, check):
+def _sidecars(path, check, *, max_bytes=_SHP_BYTES):
     found = {}
     for index, candidate in enumerate(path.parent.iterdir()):
         if index >= 4096:
@@ -342,8 +412,9 @@ def _sidecars(path, check):
     missing = {".shp", ".shx", ".dbf"} - set(found)
     if missing:
         raise VectorError(f"SHP inspection requires matching SHP/SHX/DBF; missing {sorted(missing)!r}")
-    if sum(p.stat().st_size for p in found.values()) > _SHP_BYTES:
-        raise VectorError("SHP dataset exceeds 32 MiB inspection budget; use a bounded GIS script", "vector_budget_exceeded")
+    if sum(p.stat().st_size for p in found.values()) > max_bytes:
+        limit_mb = max_bytes // (1024 * 1024)
+        raise VectorError(f"SHP dataset exceeds {limit_mb} MiB inspection budget; use a bounded GIS script", "vector_budget_exceeded")
     return found
 
 
@@ -390,7 +461,14 @@ def _shp_record_guard(shp, shx, index, remaining):
 
 def _shapefile(path, opts, data, check):
     import shapefile
-    parts = _sidecars(path, check)
+    parts = _sidecars(path, check, max_bytes=_STREAMING_META_BYTES if opts["view"] == "metadata" else _SHP_BYTES)
+    total_sidecar_bytes = sum(p.stat().st_size for p in parts.values())
+    if opts["view"] == "metadata" and total_sidecar_bytes > _SHP_BYTES:
+        cpg = _read_bytes(parts[".cpg"], 256, check).decode("ascii", errors="strict").strip() if ".cpg" in parts and "encoding" not in opts else None
+        encoding = _encoding(opts.get("encoding", cpg or "utf-8"))
+        data["encoding"] = {"name": encoding, "source": "explicit override" if "encoding" in opts else "CPG" if cpg else "tentative UTF-8, strict"}
+        _pyogrio_streaming_metadata(parts[".shp"], opts, data, driver_label="SHP")
+        return
     _check_layer(path.stem, opts)
     cpg = _read_bytes(parts[".cpg"], 256, check).decode("ascii", errors="strict").strip() if ".cpg" in parts and "encoding" not in opts else None
     encoding = _encoding(opts.get("encoding", cpg or "utf-8"))
@@ -605,6 +683,92 @@ def _gpkg(path, opts, data, check):
         data["warnings"].append("GeoPackage geometry parsing uses Shapely; topology and M ordinates are not validated. SQL samples are not random or spatially representative.")
 
 
+def _pyogrio_cell(value):
+    if value is None:
+        return None
+    if hasattr(value, "item"):
+        try:
+            value = value.item()
+        except Exception:
+            pass
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return None
+    if isinstance(value, (dt.date, dt.datetime)) and str(value) == "NaT":
+        return None
+    return _cell(value)
+
+
+def _inspect_pyogrio_layer(path, opts, data, selected: str, *, driver_label: str):
+    import pyogrio
+    import pyogrio.raw
+    import shapely
+
+    info = pyogrio.read_info(path, layer=selected)
+    raw_bounds = info.get("total_bounds")
+    bbox = [float(v) for v in raw_bounds] if raw_bounds is not None else None
+    data.update(selected_layer=selected, bounds=_bounds(bbox, f"{driver_label} declared layer extent"))
+    data["crs"] = _crs(info.get("crs"), f"{driver_label} layer metadata", data["warnings"])
+    data["declared_geometry"] = {
+        "type": info.get("geometry_type"),
+        "column": info.get("geometry_name") or "geometry",
+    }
+    raw_fields_val = info.get("fields")
+    raw_fields = list(raw_fields_val) if raw_fields_val is not None else []
+    ogr_types_val = info.get("ogr_types")
+    ogr_types = list(ogr_types_val) if ogr_types_val is not None else []
+    fields = [
+        {"name": str(name), "type": ogr_types[i] if i < len(ogr_types) else "unknown", "source": f"{driver_label} schema"}
+        for i, name in enumerate(raw_fields)
+    ]
+    chosen = _select_fields(fields, opts, data)
+    feat_count = info.get("features")
+    if opts["view"] == "metadata":
+        data["total_features"] = {
+            "value": int(feat_count) if isinstance(feat_count, int) and feat_count >= 0 else None,
+            "exact": isinstance(feat_count, int) and feat_count >= 0,
+            "source": f"{driver_label} layer metadata",
+        }
+        return
+
+    _, _, wkbs, col_arrays = pyogrio.raw.read(
+        path, layer=selected, columns=chosen or [], max_features=opts["limit"] + 1, read_geometry=True,
+    )
+    row_count = len(wkbs)
+    more = row_count > opts["limit"]
+    sample_n = min(row_count, opts["limit"])
+    vertex_budget = [_VERTICES]
+    sample_bytes = 0
+    for i in range(sample_n):
+        attrs = {}
+        for j, key in enumerate(chosen):
+            val = col_arrays[j][i] if j < len(col_arrays) else None
+            attrs[key] = _pyogrio_cell(val)
+        data["sample"].append({"sample_index": i, "attributes": attrs})
+        raw_wkb = wkbs[i]
+        if raw_wkb is not None and len(raw_wkb) > _FEATURE_BYTES:
+            raise VectorError(f"{driver_label} geometry exceeds 1 MiB per-feature budget", "vector_budget_exceeded")
+        sample_bytes += len(raw_wkb) if raw_wkb is not None else 0
+        if sample_bytes > _JSON_BYTES:
+            raise VectorError(f"{driver_label} sampled geometry exceeds 8 MiB cumulative budget; lower vector.limit", "vector_budget_exceeded")
+        try:
+            geom = shapely.from_wkb(bytes(raw_wkb)) if raw_wkb is not None else None
+            _merge(data["geometry_sample"], _shapely_observation(geom, vertex_budget[0], vertex_budget))
+        except (VectorError, ImportError):
+            raise
+        except Exception as exc:
+            summary = data["geometry_sample"]
+            summary["features_checked"] += 1
+            summary["invalid_geometries"] += 1
+            if summary["invalid_geometries"] <= 3:
+                data["warnings"].append(f"Sample feature {i}: {type(exc).__name__}: {str(exc)[:200]}; geometry excluded from sampled bounds.")
+    data["total_features"] = {
+        "value": int(feat_count) if isinstance(feat_count, int) and feat_count >= 0 else (sample_n if not more else None),
+        "exact": isinstance(feat_count, int) and feat_count >= 0 or not more,
+        "lower_bound": sample_n,
+        "source": f"{driver_label} layer metadata / bounded row read",
+    }
+
+
 def _gdb(path, opts, data, check):
     if "encoding" in opts:
         raise VectorError("vector.encoding applies only to SHP DBF", "invalid_vector_options")
@@ -618,8 +782,6 @@ def _gdb(path, opts, data, check):
             if denied:
                 raise VectorError(str(denied), "path_denied")
     import pyogrio
-    import pyogrio.raw
-    import shapely
 
     raw_layers = pyogrio.list_layers(path)
     layers = [
@@ -643,78 +805,95 @@ def _gdb(path, opts, data, check):
             return
         selected = candidates[0]["name"]
 
-    info = pyogrio.read_info(path, layer=selected)
-    raw_bounds = info.get("total_bounds")
-    bbox = [float(v) for v in raw_bounds] if raw_bounds is not None else None
-    data.update(selected_layer=selected, bounds=_bounds(bbox, "FileGDB declared layer extent"))
-    data["crs"] = _crs(info.get("crs"), "OpenFileGDB layer metadata", data["warnings"])
-    data["declared_geometry"] = {
-        "type": info.get("geometry_type"),
-        "column": info.get("geometry_name") or "SHAPE",
-    }
-    raw_fields_val = info.get("fields")
-    raw_fields = list(raw_fields_val) if raw_fields_val is not None else []
-    ogr_types_val = info.get("ogr_types")
-    ogr_types = list(ogr_types_val) if ogr_types_val is not None else []
-    fields = [
-        {"name": str(name), "type": ogr_types[i] if i < len(ogr_types) else "unknown", "source": "OpenFileGDB schema"}
-        for i, name in enumerate(raw_fields)
+    _inspect_pyogrio_layer(path, opts, data, selected, driver_label="OpenFileGDB")
+
+
+def _pyogrio_vector(path, opts, data, check, *, driver_label: str):
+    if "encoding" in opts:
+        raise VectorError("vector.encoding applies only to SHP DBF", "invalid_vector_options")
+    if check:
+        denied = check(path)
+        if denied:
+            raise VectorError(str(denied), "path_denied")
+    if path.stat().st_size > _SHP_BYTES:
+        raise VectorError(f"{path.name} exceeds {_SHP_BYTES:,}-byte inspection budget; use a dedicated bounded GIS script", "vector_budget_exceeded")
+
+    import pyogrio
+    import pyogrio.raw
+
+    raw_layers = pyogrio.list_layers(path)
+    layers = [
+        {"name": str(name), "type": "features" if geom is not None else "table",
+         **({"geometry_type": str(geom)} if geom is not None else {})}
+        for name, geom in raw_layers[:_LAYERS]
     ]
-    chosen = _select_fields(fields, opts, data)
-    feat_count = info.get("features")
-    if opts["view"] == "metadata":
-        data["total_features"] = {
-            "value": int(feat_count) if isinstance(feat_count, int) and feat_count >= 0 else None,
-            "exact": isinstance(feat_count, int) and feat_count >= 0,
-            "source": "OpenFileGDB layer metadata",
-        }
+    suffix = path.suffix.lower()
+    if suffix == ".gpx":
+        for item in layers:
+            try:
+                _, fids, _, _ = pyogrio.raw.read(
+                    path, layer=item["name"], columns=[], max_features=1,
+                    read_geometry=False, return_fids=True,
+                )
+                item["has_features"] = bool(fids is not None and len(fids) > 0)
+            except Exception:
+                item["has_features"] = False
+    data["layers"] = layers
+    if len(raw_layers) > _LAYERS:
+        data["warnings"].append(f"Layer listing truncated to {_LAYERS}; choose an exact vector.layer name.")
+
+    selected = opts.get("layer")
+    if selected is not None:
+        if not any(item["name"] == selected for item in layers):
+            raise VectorError(f"unknown or ambiguous layer {selected!r}", "invalid_vector_options")
+    elif not layers:
+        data["warnings"].append(f"No layers found in {driver_label}.")
+        return
+    elif len(layers) == 1 and len(raw_layers) <= _LAYERS:
+        selected = layers[0]["name"]
+    elif suffix == ".gpx":
+        nonempty_primary = [item["name"] for item in layers if item["name"] in ("tracks", "routes", "waypoints") and item.get("has_features")]
+        nonempty_all = [item["name"] for item in layers if item.get("has_features")]
+        if len(nonempty_primary) == 1:
+            selected = nonempty_primary[0]
+            others = [name for name in nonempty_all if name != selected]
+            if others:
+                data["warnings"].append(
+                    f"Auto-selected GPX layer {selected!r}; pass vector.layer explicitly to inspect other non-empty layers ({', '.join(others)})."
+                )
+        elif len(nonempty_primary) > 1 or len(nonempty_all) > 1:
+            data["selection_required"] = True
+            data["warnings"].append("Multiple non-empty GPX layers found; select vector.layer explicitly.")
+            return
+        elif len(nonempty_all) == 1:
+            selected = nonempty_all[0]
+        else:
+            selected = layers[0]["name"]
+    else:
+        data["selection_required"] = True
+        data["warnings"].append("Select vector.layer explicitly; no first-layer default.")
         return
 
-    _, _, wkbs, col_arrays = pyogrio.raw.read(
-        path, layer=selected, columns=chosen or [], max_features=opts["limit"] + 1, read_geometry=True,
-    )
-    row_count = len(wkbs)
-    more = row_count > opts["limit"]
-    sample_n = min(row_count, opts["limit"])
-    vertex_budget = [_VERTICES]
-    sample_bytes = 0
-    for i in range(sample_n):
-        attrs = {}
-        for j, key in enumerate(chosen):
-            val = col_arrays[j][i] if j < len(col_arrays) else None
-            if hasattr(val, "item"):
-                val = val.item()
-            if isinstance(val, float) and math.isnan(val):
-                val = None
-            attrs[key] = _cell(val)
-        data["sample"].append({"sample_index": i, "attributes": attrs})
-        raw_wkb = wkbs[i]
-        if raw_wkb is not None and len(raw_wkb) > _FEATURE_BYTES:
-            raise VectorError("FileGDB geometry exceeds 1 MiB per-feature budget", "vector_budget_exceeded")
-        sample_bytes += len(raw_wkb) if raw_wkb is not None else 0
-        if sample_bytes > _JSON_BYTES:
-            raise VectorError("FileGDB sampled geometry exceeds 8 MiB cumulative budget; lower vector.limit", "vector_budget_exceeded")
-        try:
-            geom = shapely.from_wkb(bytes(raw_wkb)) if raw_wkb is not None else None
-            _merge(data["geometry_sample"], _shapely_observation(geom, vertex_budget[0], vertex_budget))
-        except (VectorError, ImportError):
-            raise
-        except Exception as exc:
-            summary = data["geometry_sample"]
-            summary["features_checked"] += 1
-            summary["invalid_geometries"] += 1
-            if summary["invalid_geometries"] <= 3:
-                data["warnings"].append(f"Sample feature {i}: {type(exc).__name__}: {str(exc)[:200]}; geometry excluded from sampled bounds.")
-    data["total_features"] = {
-        "value": int(feat_count) if isinstance(feat_count, int) and feat_count >= 0 else (sample_n if not more else None),
-        "exact": isinstance(feat_count, int) and feat_count >= 0 or not more,
-        "lower_bound": sample_n,
-        "source": "OpenFileGDB layer metadata / bounded row read",
-    }
+    _inspect_pyogrio_layer(path, opts, data, selected, driver_label=driver_label)
+
+
+def _kml(path, opts, data, check):
+    _pyogrio_vector(path, opts, data, check, driver_label="KML")
+
+
+def _gpx(path, opts, data, check):
+    _pyogrio_vector(path, opts, data, check, driver_label="GPX")
 
 
 def _report(path, data, cap, error=None):
-    titles = {".shp": "Shapefile Vector", ".geojson": "GeoJSON Vector", ".gpkg": "GeoPackage Dataset", ".gdb": "FileGDB Dataset"}
+    titles = {
+        ".shp": "Shapefile Vector",
+        ".geojson": "GeoJSON Vector",
+        ".gpkg": "GeoPackage Dataset",
+        ".gdb": "FileGDB Dataset",
+        ".kml": "KML Vector",
+        ".gpx": "GPX Vector",
+    }
     lines = [f"{titles.get(path.suffix.lower(), 'Vector')}: {path.name}",
              "Read-only inspection: source CRS/coordinates retained; no reprojection, geometry repair or area calculation."]
     if error:
@@ -763,10 +942,10 @@ def inspect_vector(path: Path | str, *, options: dict | None = None, limit: int 
                 raise VectorError(f"not a FileGDB directory: {p}", "file_not_found")
         elif not p.is_file():
             raise VectorError(f"not a regular file: {p}", "file_not_found")
-        readers = {".shp": _shapefile, ".geojson": _geojson, ".gpkg": _gpkg, ".gdb": _gdb}
+        readers = {".shp": _shapefile, ".geojson": _geojson, ".gpkg": _gpkg, ".gdb": _gdb, ".kml": _kml, ".gpx": _gpx}
         reader = readers.get(p.suffix.lower())
         if reader is None:
-            raise VectorError("supported inspection formats are SHP, GeoPackage, FileGDB and GeoJSON; use a dedicated driver for other formats", "unsupported_vector_format")
+            raise VectorError("supported inspection formats are SHP, GeoPackage, FileGDB, GeoJSON, KML and GPX; use a dedicated driver for other formats", "unsupported_vector_format")
         reader(p, opts, data, check_path)
         return VectorInspection(_report(p, data, cap), data)
     except VectorError as exc:

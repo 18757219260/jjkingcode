@@ -10,6 +10,14 @@ import math
 from pathlib import Path
 
 from jjkingcode.common.media import MediaError
+from .file_responses import AUDIO_MIME_BY_SUFFIX
+from .gis_constants import RASTER_SUFFIXES
+
+_TIFF_MAGICS = (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_PARQUET_MAGIC = b"PAR1"
+_HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+_NETCDF_MAGICS = (b"CDF\x01", b"CDF\x02", b"CDF\x05", _HDF5_MAGIC)
 
 
 PREVIEW_BYTES = 2 * 1024 * 1024
@@ -17,6 +25,33 @@ TEXT_BYTES = 256 * 1024
 MAX_ROWS = 200
 MAX_COLUMNS = 32
 MAX_CHART_POINTS = 5000
+
+_TEXT_PREVIEW_SUFFIXES = frozenset({
+    ".txt", ".md", ".log", ".py", ".ts", ".tsx", ".js", ".jsx",
+    ".yaml", ".yml", ".toml", ".xml", ".sql", ".sh", ".r",
+    ".ini", ".cfg", ".css", ".ipynb", ".svg",
+})
+_IMAGE_PREVIEW_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_IMAGE_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+
+
+def decode_text_bytes(data: bytes, *, truncated: bool = False) -> str:
+    """Decode UTF-8 (BOM-safe) or GB18030 text strictly on non-truncated bodies."""
+    sample = data[:-4] if truncated and len(data) > 4 else data
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            sample.decode(encoding, errors="strict")
+            return data.decode(encoding, errors="strict" if not truncated else "ignore")
+        except UnicodeDecodeError:
+            continue
+    raise UnicodeDecodeError("utf-8", data, 0, 1, "neither UTF-8 nor GB18030")
 
 
 def _invalid(message: str):
@@ -238,21 +273,45 @@ def describe(filename: str, data: bytes) -> tuple[str, str, dict]:
         if not data.startswith(b"PK\x03\x04"):
             _invalid("XLSX扩展名与实际内容不符")
         return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "workbook", {}
-    if suffix in {".tif", ".tiff"}:
-        if not data.startswith((b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")):
-            _invalid("TIFF扩展名与实际内容不符")
-        return "image/tiff", "raster", {"spatial_metadata_verified": False}
-    if suffix in {".png", ".jpg", ".jpeg"}:
+    if suffix == ".xls":
+        if not data.startswith(_OLE2_MAGIC):
+            _invalid("XLS扩展名与实际内容不符")
+        return "application/vnd.ms-excel", "workbook", {}
+    if suffix == ".parquet":
+        if not data.startswith(_PARQUET_MAGIC):
+            _invalid("Parquet扩展名与实际内容不符")
+        return "application/vnd.apache.parquet", "table", {}
+    if suffix in {".nc", ".h5", ".hdf"}:
+        valid = data.startswith(_NETCDF_MAGICS) if suffix == ".nc" else data.startswith(_HDF5_MAGIC)
+        if not valid:
+            return "application/octet-stream", "download", {"reason": "此文件不是可在线解析的 NetCDF/HDF5 格式，请下载查看。"}
+        ctype = "application/x-netcdf" if suffix == ".nc" else "application/x-hdf5"
+        return ctype, "text", {"preview": "scientific_metadata"}
+    if suffix == ".docx":
+        if not data.startswith(b"PK\x03\x04"):
+            _invalid("DOCX扩展名与实际内容不符")
+        return "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "document", {"preview": "page_text"}
+    if suffix == ".pptx":
+        if not data.startswith(b"PK\x03\x04"):
+            _invalid("PPTX扩展名与实际内容不符")
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation", "document", {"preview": "page_text"}
+    if suffix in RASTER_SUFFIXES:
+        if data.startswith(_TIFF_MAGICS):
+            return "image/tiff", "raster", {"spatial_metadata_verified": False}
+        if suffix == ".dem":
+            return "application/octet-stream", "download", {"reason": "非 GeoTIFF 编码的 .dem 暂不支持地图直览；可下载或交由 Agent 读取分析。"}
+        _invalid("TIFF扩展名与实际内容不符")
+    if suffix in AUDIO_MIME_BY_SUFFIX:
+        return AUDIO_MIME_BY_SUFFIX[suffix], "audio", {}
+    if suffix in _IMAGE_PREVIEW_SUFFIXES:
         if len(data) > 8 * 1024 * 1024:
             return "application/octet-stream", "download", {"reason": "图片超过安全预览限制"}
-        if not (data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\xff\xd8\xff")):
-            _invalid("图片扩展名与实际内容不符")
         from jjkingcode.tools.file import normalize_image
-        normalize_image(data)
-        return ("image/png" if data.startswith(b"\x89PNG") else "image/jpeg"), "image", {}
+        normalize_image(data, allowed_formats={"PNG", "JPEG", "WEBP", "GIF", "BMP"})
+        return _IMAGE_MIME_BY_SUFFIX[suffix], "image", {}
     if suffix in {".csv", ".tsv"}:
         return "text/csv" if suffix == ".csv" else "text/tab-separated-values", "table", {}
-    if suffix in {".txt", ".md", ".log"}:
+    if suffix in _TEXT_PREVIEW_SUFFIXES:
         return "text/plain", "text", {}
     if suffix in {".html", ".htm"}:
         return "text/html", "html" if len(data) <= PREVIEW_BYTES else "download", {"scripts_disabled": True}
@@ -283,8 +342,14 @@ def preview(kind: str, filename: str, data: bytes) -> dict:
         text = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
         return {"kind": "text", "text": text[:TEXT_BYTES], "truncated": len(text) > TEXT_BYTES}
     if kind == "table":
+        if Path(filename).suffix.lower() == ".parquet":
+            from jjkingcode.tools.scientific import preview_parquet_table
+            try:
+                return preview_parquet_table(data)
+            except MediaError as exc:
+                return {"kind": "download", "reason": exc.message, "truncated": False}
         try:
-            text = data[:TEXT_BYTES].decode("utf-8-sig", errors="strict" if len(data) <= TEXT_BYTES else "ignore")
+            text = decode_text_bytes(data[:TEXT_BYTES], truncated=len(data) > TEXT_BYTES)
             reader = csv.reader(io.StringIO(text), delimiter="\t" if filename.lower().endswith(".tsv") else ",")
             rows = []
             truncated = len(data) > TEXT_BYTES
@@ -300,9 +365,15 @@ def preview(kind: str, filename: str, data: bytes) -> dict:
         except (UnicodeError, csv.Error) as exc:
             raise MediaError("表格无法安全预览，请下载原文件") from exc
     if kind == "text":
+        if Path(filename).suffix.lower() in {".nc", ".h5", ".hdf"}:
+            from jjkingcode.tools.scientific import preview_scientific_bytes
+            try:
+                return preview_scientific_bytes(filename, data)
+            except MediaError as exc:
+                return {"kind": "download", "reason": exc.message, "truncated": False}
         try:
-            text = data[:TEXT_BYTES].decode("utf-8-sig", errors="strict" if len(data) <= TEXT_BYTES else "ignore")
+            text = decode_text_bytes(data[:TEXT_BYTES], truncated=len(data) > TEXT_BYTES)
         except UnicodeError as exc:
-            raise MediaError("文本不是 UTF-8 编码，请下载原文件") from exc
+            raise MediaError("文本不是有效的 UTF-8 或 GB18030 编码，请下载原文件") from exc
         return {"kind": "text", "text": text, "truncated": len(data) > TEXT_BYTES}
     return {"kind": kind, "truncated": False}

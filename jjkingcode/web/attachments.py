@@ -19,7 +19,11 @@ ALLOWED_TYPES = {
     ".txt": {"text/plain"}, ".log": {"text/plain"}, ".csv": {"text/csv", "application/vnd.ms-excel"},
     ".json": {"application/json"}, ".pdf": {"application/pdf"},
     ".xlsx": {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+    ".xls": {"application/vnd.ms-excel"},
+    ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+    ".pptx": {"application/vnd.openxmlformats-officedocument.presentationml.presentation"},
     ".png": {"image/png"}, ".jpg": {"image/jpeg"}, ".jpeg": {"image/jpeg"},
+    ".webp": {"image/webp"}, ".gif": {"image/gif"}, ".bmp": {"image/bmp", "image/x-ms-bmp"},
     ".webm": {"audio/webm"}, ".ogg": {"audio/ogg", "audio/opus"}, ".wav": {"audio/wav", "audio/x-wav"},
     ".mp3": {"audio/mpeg"}, ".m4a": {"audio/mp4", "audio/x-m4a"}, ".mp4": {"audio/mp4", "video/mp4"},
 }
@@ -166,7 +170,7 @@ class AttachmentStore:
         except Exception:
             path.unlink(missing_ok=True)
             raise
-        if suffix in {".pdf", ".xlsx"}:
+        if suffix in {".pdf", ".xlsx", ".xls", ".docx", ".pptx"}:
             try:
                 return self.extract(uid, aid)
             except MediaError:
@@ -256,9 +260,16 @@ class AttachmentStore:
 
             return self._process(uid, row, "ocr_local", local_ocr)
         suffix = Path(row["filename"]).suffix.lower()
-        if suffix not in {".pdf", ".xlsx"}:
+        doc_processors = {
+            ".pdf": "pdf_local",
+            ".xlsx": "xlsx_local",
+            ".xls": "xls_local",
+            ".docx": "docx_local",
+            ".pptx": "pptx_local",
+        }
+        if suffix not in doc_processors:
             raise MediaError("该附件不支持文档或图片提取", code="unsupported_extraction", status=415)
-        return self._process(uid, row, "pdf_local" if suffix == ".pdf" else "xlsx_local",
+        return self._process(uid, row, doc_processors[suffix],
                              lambda data: file.extract_document(row["filename"], data))
 
     def set_transcript(self, uid, aid, text):
@@ -331,7 +342,7 @@ class AttachmentStore:
             for segment in segments:
                 sources.append({"kind": "attachment", "attachment_id": aid, "reviewed": reviewed,
                                 "processor": metadata.get("processor"), **{key: value for key, value in segment.items()
-                                if key in {"raw", "page", "sheet", "cell_range", "start_seconds", "end_seconds"}}})
+                                if key in {"raw", "page", "slide", "section", "sheet", "cell_range", "start_seconds", "end_seconds"}}})
             origin = metadata.get('processor')
             if is_image and row['text'] and origin in {'cloud_vision', 'ocr_local'}:
                 label = '备用模型描述' if origin == 'cloud_vision' else '本地 OCR（仅文字）'
@@ -347,10 +358,14 @@ class AttachmentStore:
         asr = next((item for item in recording['backends'] if item['id'] == recording['selected']), None)
         vision = file.vision_readiness(config)
         pdf, xlsx = documents.available(".pdf"), documents.available(".xlsx")
+        xls_ok = documents.available(".xls")
+        docx_ok, pptx_ok = documents.available(".docx"), documents.available(".pptx")
         return [
             {"id": "attachment_text", "name": "文本附件", "available": True, "description": "本地读取 TXT/CSV/JSON；上传不等于理解。"},
-            {"id": "pdf_xlsx", "name": "本地PDF/XLSX提取", "available": pdf and xlsx,
-             "pdf_available": pdf, "xlsx_available": xlsx, "description": "受限本地解析，不上传云端；扫描PDF仍需OCR或手工整理。"},
+            {"id": "pdf_xlsx", "name": "本地PDF/XLSX/Word/PPT提取", "available": pdf and xlsx,
+             "pdf_available": pdf, "xlsx_available": xlsx, "xls_available": xls_ok,
+             "docx_available": docx_ok, "pptx_available": pptx_ok,
+             "description": "受限本地解析，不上传云端；扫描PDF仍需OCR或手工整理。"},
             {"id": "asr", "name": "录音转写", "available": bool(asr and asr['ready']),
              "configured": bool(asr and asr['configured']), "sdk_available": bool(asr and asr['sdk_available']),
              "connection": "unverified", "selected": active.id if active else None, "recording": recording,

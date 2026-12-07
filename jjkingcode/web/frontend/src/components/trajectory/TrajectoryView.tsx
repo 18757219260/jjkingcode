@@ -35,15 +35,15 @@ export type { TrajectoryRecord, TrajectoryTurn, TrajectorySnapshot } from '@/gen
 export { formatDuration } from './enrichTrajectory';
 
 function barColorClass(tone: BadgeTone, approvalStatus?: string | null): string {
-  if (tone === 'user') return 'bg-blue-500/85 hover:bg-blue-600';
-  if (tone === 'assistant') return 'bg-purple-500/85 hover:bg-purple-600';
+  if (tone === 'user') return 'bg-mineral/85 hover:bg-mineral';
+  if (tone === 'assistant') return 'bg-[#5c4f73]/85 hover:bg-[#5c4f73] dark:bg-[#8d7eb0]/85 dark:hover:bg-[#8d7eb0]';
   if (tone === 'approval') {
     return approvalStatus === 'granted'
-      ? 'bg-emerald-600 hover:bg-emerald-700'
-      : 'bg-rose-500 hover:bg-rose-600';
+      ? 'bg-agri hover:bg-agri/90'
+      : 'bg-seal hover:bg-seal/90';
   }
   if (tone === 'error') return 'bg-destructive hover:bg-destructive/90';
-  return 'bg-amber-500/85 hover:bg-amber-600';
+  return 'bg-ochre/85 hover:bg-ochre';
 }
 
 function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
@@ -89,8 +89,8 @@ function ScrollablePayloadBox({
   const collapsible = lineCount > 12 || charCount > 600;
   const displayText = suffix ? `${text}\n${suffix}` : text;
 
-  const borderTone = tone === 'purple' ? 'border-purple-500/25' : 'border-border';
-  const titleTone = tone === 'purple' ? 'text-purple-600 dark:text-purple-400' : 'text-muted-foreground';
+  const borderTone = tone === 'purple' ? 'border-[#5c4f73]/30 dark:border-[#8d7eb0]/30' : 'border-border';
+  const titleTone = tone === 'purple' ? 'text-[#5c4f73] dark:text-[#a698c7]' : 'text-muted-foreground';
   const textTone = tone === 'purple' ? 'text-muted-foreground' : 'text-foreground';
 
   return (
@@ -136,41 +136,41 @@ function RecordBadge({ item }: { item: EnrichedRecord }) {
   const { badgeTone, badgeLabel } = item;
   if (badgeTone === 'user') {
     return (
-      <Badge className="w-12 shrink-0 justify-center gap-1 bg-blue-600 px-1.5 py-0 text-[10px] text-white hover:bg-blue-700">
+      <Badge className="w-12 shrink-0 justify-center gap-1 rounded-sm bg-mineral px-1.5 py-0 text-[10px] text-white hover:bg-mineral/90">
         <User className="size-2.5" /> {badgeLabel}
       </Badge>
     );
   }
   if (badgeTone === 'assistant') {
     return (
-      <Badge className="w-12 shrink-0 justify-center gap-1 bg-purple-600 px-1.5 py-0 text-[10px] text-white hover:bg-purple-700">
+      <Badge className="w-12 shrink-0 justify-center gap-1 rounded-sm bg-[#5c4f73] px-1.5 py-0 text-[10px] text-white hover:bg-[#5c4f73]/90 dark:bg-[#7b6c9b]">
         <Cpu className="size-2.5" /> {badgeLabel}
       </Badge>
     );
   }
   if (badgeTone === 'approval') {
     return (
-      <Badge className="w-12 shrink-0 justify-center gap-1 bg-rose-600 px-1.5 py-0 text-[10px] text-white hover:bg-rose-700">
+      <Badge className="w-12 shrink-0 justify-center gap-1 rounded-sm bg-seal px-1.5 py-0 text-[10px] text-white hover:bg-seal/90">
         <ShieldAlert className="size-2.5" /> {badgeLabel}
       </Badge>
     );
   }
   if (badgeTone === 'error') {
     return (
-      <Badge variant="destructive" className="w-12 shrink-0 justify-center gap-1 px-1.5 py-0 text-[10px]">
+      <Badge variant="destructive" className="w-12 shrink-0 justify-center gap-1 rounded-sm px-1.5 py-0 text-[10px]">
         <Wrench className="size-2.5" /> {badgeLabel}
       </Badge>
     );
   }
   if (badgeTone === 'context' || badgeTone === 'compaction' || badgeTone === 'system') {
     return (
-      <Badge variant="secondary" className="w-12 shrink-0 justify-center px-1.5 py-0 text-[10px]">
+      <Badge variant="secondary" className="w-12 shrink-0 justify-center rounded-sm px-1.5 py-0 text-[10px]">
         {badgeLabel}
       </Badge>
     );
   }
   return (
-    <Badge className="w-12 shrink-0 justify-center gap-1 bg-amber-600 px-1.5 py-0 text-[10px] text-white hover:bg-amber-700">
+    <Badge className="w-12 shrink-0 justify-center gap-1 rounded-sm bg-ochre px-1.5 py-0 text-[10px] text-white hover:bg-ochre/90">
       <Wrench className="size-2.5" /> {badgeLabel}
     </Badge>
   );
@@ -307,39 +307,36 @@ export function TrajectoryView({
       {/* Top Toolbar */}
       <div className={`${embedded ? 'rounded-lg border' : 'border-b'} shrink-0 bg-card/60 px-3 py-2.5 backdrop-blur-sm`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Badge
-              variant="outline"
-              className="gap-1 px-2 py-0.5 text-xs"
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums text-muted-foreground">
+            <span
+              className="inline-flex items-center gap-1"
               title="各轮次实际执行耗时累计（不含轮次间等待时间）"
             >
-              <Clock className="size-3 text-muted-foreground" />
-              耗时 {totalDurationLabel}
-            </Badge>
-            <Badge variant="outline" className="gap-1 px-2 py-0.5 text-xs">
+              <Clock className="size-3.5 text-muted-foreground" />
+              <span>耗时 <strong className="font-medium text-foreground">{totalDurationLabel}</strong></span>
+            </span>
+            <span className="inline-flex items-center gap-1">
               <RotateCw className="size-3 text-muted-foreground" />
-              轮次 {stats.total_turns}
-            </Badge>
-            <Badge variant="outline" className="gap-1 px-2 py-0.5 text-xs">
+              <span>轮次 <strong className="font-medium text-foreground">{stats.total_turns}</strong></span>
+            </span>
+            <span className="inline-flex items-center gap-1">
               <Wrench className="size-3 text-muted-foreground" />
-              工具调用 {stats.total_tool_calls}
-            </Badge>
+              <span>工具调用 <strong className="font-medium text-foreground">{stats.total_tool_calls}</strong></span>
+            </span>
             {totalTokens > 0 && (
-              <Badge variant="outline" className="gap-1 px-2 py-0.5 text-xs">
-                Token {totalTokens.toLocaleString()}
-              </Badge>
+              <span>Token <strong className="font-medium text-foreground">{totalTokens.toLocaleString()}</strong></span>
             )}
             {stats.tokens.reasoning > 0 && (
-              <Badge variant="secondary" className="gap-1 px-2 py-0.5 text-xs text-purple-600 dark:text-purple-400">
+              <span className="inline-flex items-center gap-1 font-medium text-[#5c4f73] dark:text-[#a698c7]">
                 <Sparkles className="size-3" />
                 思考 {stats.tokens.reasoning} Tokens
-              </Badge>
+              </span>
             )}
             {stats.approvals.pending > 0 && (
-              <Badge variant="destructive" className="animate-pulse gap-1 px-2 py-0.5 text-xs">
-                <ShieldAlert className="size-3" />
+              <span className="inline-flex items-center gap-1 font-medium text-destructive animate-pulse">
+                <ShieldAlert className="size-3.5" />
                 待确认 {stats.approvals.pending}
-              </Badge>
+              </span>
             )}
           </div>
 
@@ -365,31 +362,31 @@ export function TrajectoryView({
               )}
             </div>
 
-            <div className="flex rounded-md border p-0.5 text-xs">
+            <div className="flex rounded-lg border border-border/75 bg-muted/60 p-0.5 text-xs">
               <button
                 type="button"
-                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 'all' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'}`}
+                className={`rounded-md px-2 py-0.5 transition-colors duration-150 ${selectedLane === 'all' ? 'bg-primary font-medium text-primary-foreground' : 'text-muted-foreground hover:text-foreground'}`}
                 onClick={() => setSelectedLane('all')}
               >
                 全部
               </button>
               <button
                 type="button"
-                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 0 ? 'bg-blue-600 font-medium text-white' : 'text-muted-foreground hover:text-foreground'}`}
+                className={`rounded-md px-2 py-0.5 transition-colors duration-150 ${selectedLane === 0 ? 'bg-mineral font-medium text-white' : 'text-muted-foreground hover:text-foreground'}`}
                 onClick={() => setSelectedLane(0)}
               >
                 输入
               </button>
               <button
                 type="button"
-                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 1 ? 'bg-purple-600 font-medium text-white' : 'text-muted-foreground hover:text-foreground'}`}
+                className={`rounded-md px-2 py-0.5 transition-colors duration-150 ${selectedLane === 1 ? 'bg-[#5c4f73] font-medium text-white dark:bg-[#7b6c9b]' : 'text-muted-foreground hover:text-foreground'}`}
                 onClick={() => setSelectedLane(1)}
               >
                 模型
               </button>
               <button
                 type="button"
-                className={`rounded px-2 py-0.5 transition-colors ${selectedLane === 2 ? 'bg-amber-600 font-medium text-white' : 'text-muted-foreground hover:text-foreground'}`}
+                className={`rounded-md px-2 py-0.5 transition-colors duration-150 ${selectedLane === 2 ? 'bg-ochre font-medium text-white' : 'text-muted-foreground hover:text-foreground'}`}
                 onClick={() => setSelectedLane(2)}
               >
                 工具
@@ -557,7 +554,7 @@ export function TrajectoryView({
                             ) : (
                               <>
                                 {item.inlineTag && (
-                                  <Badge variant="outline" className="shrink-0 px-1 py-0 text-[10px] text-purple-600 dark:text-purple-400">
+                                  <Badge variant="outline" className="shrink-0 rounded-sm px-1 py-0 text-[10px] text-[#5c4f73] dark:text-[#a698c7]">
                                     {item.inlineTag}
                                   </Badge>
                                 )}
@@ -591,7 +588,7 @@ export function TrajectoryView({
                         </div>
 
                         {isAppr && r.approval_status === 'pending' && (
-                          <div className="mt-1.5 rounded border border-rose-500/40 bg-rose-500/10 p-2 text-xs">
+                          <div className="mt-1.5 rounded border border-seal/40 bg-seal/8 p-2 text-xs">
                             请在对话中确认此操作。
                           </div>
                         )}

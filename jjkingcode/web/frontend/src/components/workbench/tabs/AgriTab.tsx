@@ -884,7 +884,7 @@ export function AgriTab() {
                 className="h-7 gap-1 px-2.5 text-xs"
                 onClick={() => void handleLocatePlot(activePlot.id)}
               >
-                <Locate className="size-3.5 text-emerald-700 dark:text-emerald-400" />
+                <Locate className="size-3.5 text-agri" />
                 在地图查看
               </Button>
             )}
@@ -899,7 +899,7 @@ export function AgriTab() {
         {/* Zone 1: Plot Identity & Spatial Boundaries (clean, focused ONLY on the plot itself) */}
         <div
           data-plot-card={activePlot.id}
-          className="space-y-3 rounded-xl border border-border/80 bg-background/70 p-3.5 text-xs"
+          className="space-y-3 rounded-xl border border-border/80 bg-background/65 p-4 text-xs"
         >
           {editingPlotId === activePlot.id ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -1016,10 +1016,10 @@ export function AgriTab() {
                 setSeason('all');
                 setCategoryFilter('all');
               }}
-              className={`rounded-full border px-2.5 py-1 text-xs transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 ${
+              className={`rounded-lg border px-2.5 py-1 text-xs transition-[color,background-color,border-color] duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 ${
                 season === 'all'
                   ? 'border-primary bg-primary font-medium text-primary-foreground'
-                  : 'border-border bg-background/80 text-foreground hover:bg-muted/60'
+                  : 'border-border/80 bg-background/75 text-foreground hover:bg-muted/70'
               }`}
             >
               全部作季
@@ -1027,10 +1027,10 @@ export function AgriTab() {
             {plotSeasons.map((s) => (
               <div
                 key={s.id}
-                className={`inline-flex items-center rounded-full border transition-colors ${
+                className={`inline-flex items-center rounded-lg border transition-[color,background-color,border-color] duration-150 ${
                   season === s.id
                     ? 'border-primary bg-primary/10 font-medium text-foreground'
-                    : 'border-border bg-background/80 text-foreground hover:bg-muted/60'
+                    : 'border-border/80 bg-background/75 text-foreground hover:bg-muted/70'
                 }`}
               >
                 <button
@@ -1039,7 +1039,7 @@ export function AgriTab() {
                     setSeason(s.id);
                     setCategoryFilter('all');
                   }}
-                  className="rounded-l-full px-2.5 py-1 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                  className="rounded-l-lg px-2.5 py-1 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                 >
                   {s.label} · {cropDisplayLabel(s.crop_type, s.wheat_type)}
                 </button>
@@ -1052,7 +1052,7 @@ export function AgriTab() {
                     setSeasonLabelDraft(s.label);
                     setSeasonCropDraft(cropOptionValue(s.crop_type, s.wheat_type));
                   }}
-                  className="rounded-full p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                  className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                 >
                   <Pencil className="size-3" />
                 </button>
@@ -1062,7 +1062,7 @@ export function AgriTab() {
                   title="删除作季"
                   disabled={saving}
                   onClick={() => void handleDeleteSeason(s.id, s.label)}
-                  className="mr-1 rounded-full p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
+                  className="mr-0.5 rounded-md p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
                 >
                   <Trash2 className="size-3" />
                 </button>
@@ -1072,7 +1072,7 @@ export function AgriTab() {
               type="button"
               size="sm"
               variant="ghost"
-              className="h-7 rounded-full px-2 text-xs text-muted-foreground hover:text-foreground"
+              className="h-7 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground"
               disabled={saving}
               aria-label={`新增作季 ${activePlot.name}`}
               onClick={() => {
@@ -1198,11 +1198,11 @@ export function AgriTab() {
         {/* Zone 3: Farm Operations Ledger — with its actions RIGHT HERE where they belong */}
         <div className="space-y-2.5 pt-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h3 className="font-serif text-sm font-bold text-foreground">
+            <div className="flex items-baseline gap-2">
+              <h3 className="font-serif text-base font-bold tracking-tight text-foreground">
                 农事操作记录
               </h3>
-              <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+              <span className="text-xs tabular-nums text-muted-foreground">
                 {detailEventEntries.length} 条
               </span>
             </div>
@@ -1210,7 +1210,7 @@ export function AgriTab() {
               <Button
                 type="button"
                 size="sm"
-                className="seal-btn h-7 gap-1 px-2.5 text-xs"
+                className="ink-primary-btn h-7.5 gap-1.5 px-3 text-xs"
                 onClick={() => void goToChatAgri()}
               >
                 <MessageSquarePlus className="size-3.5" />
@@ -1220,7 +1220,7 @@ export function AgriTab() {
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-7 gap-1 px-2.5 text-xs"
+                className="h-7.5 gap-1 px-2.5 text-xs shadow-none"
                 onClick={openAddForm}
                 disabled={saving}
               >
@@ -1369,7 +1369,7 @@ export function AgriTab() {
       {/* Header with calm summary metrics */}
       <div className="flex items-start justify-between gap-2">
         <div>
-          <h2 className="font-serif text-base font-bold tracking-wide text-foreground">农事台账</h2>
+          <h2 className="font-serif text-lg font-bold tracking-tight text-foreground">农事台账</h2>
           {existingPlots.length > 0 && (
             <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">
               {existingPlots.length} 块农田
@@ -1378,21 +1378,21 @@ export function AgriTab() {
             </p>
           )}
         </div>
-        <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="刷新农事数据" onClick={refreshAll}>
-          <RefreshCw className="size-3.5" />
+        <Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground hover:text-foreground" aria-label="刷新农事数据" onClick={refreshAll}>
+          <RefreshCw className="size-4" />
         </Button>
       </div>
 
       {/* Clear Action Hierarchy: Primary AI Entry + Secondary Manual Actions */}
-      <div className="flex flex-wrap items-center gap-2">
-        <Button size="sm" className="seal-btn h-8 gap-1.5 px-3 text-xs" onClick={() => void goToChatAgri()}>
+      <div className="flex flex-wrap items-center gap-2 border-b border-border/70 pb-3.5">
+        <Button size="sm" className="ink-primary-btn h-8 gap-1.5 px-3 text-xs" onClick={() => void goToChatAgri()}>
           <Sprout className="size-3.5" />
           去聊天记农事
         </Button>
         <Button
           size="sm"
           variant="outline"
-          className="h-8 gap-1 px-2.5 text-xs"
+          className="h-8 gap-1 px-2.5 text-xs shadow-none"
           disabled={saving}
           onClick={() => {
             setActionError(null);
@@ -1494,21 +1494,21 @@ export function AgriTab() {
               <div
                 key={item.id}
                 data-plot-card={item.id}
-                className="group relative rounded-xl border border-border/80 bg-background/70 transition-all hover:border-foreground/30 hover:bg-background hover:shadow-xs"
+                className="group relative rounded-xl border border-border/80 bg-background/60 transition-[border-color,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-foreground/25 hover:bg-background hover:shadow-[0_2px_10px_-6px_rgba(25,24,21,0.14)]"
               >
                 <button
                   type="button"
                   aria-label={`进入地块 ${item.name}`}
                   onClick={() => enterPlot(item.id)}
-                  className="w-full space-y-2 p-3.5 text-left"
+                  className="w-full space-y-2.5 p-4 text-left"
                 >
-                  <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-baseline gap-2">
-                        <span className="font-serif text-[15px] font-bold text-foreground">
+                        <span className="font-serif text-base font-bold text-foreground">
                           {item.name}
                         </span>
-                        <span className="text-xs tabular-nums text-muted-foreground">
+                        <span className="text-xs font-medium tabular-nums text-muted-foreground">
                           {item.area_mu !== null ? `${item.area_mu} 亩` : '面积未记录'}
                         </span>
                       </div>
@@ -1527,39 +1527,40 @@ export function AgriTab() {
                       )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
+                    <div className="flex shrink-0 items-center gap-2 pt-0.5">
                       {geomCount > 0 ? (
-                        <span className="rounded-full bg-emerald-600/10 px-2 py-0.5 text-[11px] font-medium text-emerald-800 dark:text-emerald-400">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium tabular-nums text-agri">
+                          <span className="size-1.5 rounded-full bg-agri" aria-hidden="true" />
                           已关联 {geomCount} 块边界{totalMu ? ` · ${totalMu} 亩` : ''}
                         </span>
                       ) : (
-                        <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                        <span className="text-xs text-muted-foreground">
                           未画边界
                         </span>
                       )}
-                      <ChevronRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5" />
+                      <ChevronRight className="size-4 text-muted-foreground transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-foreground" />
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2 text-xs text-muted-foreground">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-xs text-muted-foreground">
                     <span>{seasonSummary}</span>
-                    <span className="font-medium tabular-nums text-foreground/80">
+                    <span className="font-medium tabular-nums text-foreground/85">
                       {eventCount} 条农事
                     </span>
                   </div>
                 </button>
 
                 {geomCount > 0 && (
-                  <div className="flex justify-end border-t border-border/40 px-3 py-1">
+                  <div className="flex justify-end border-t border-border/50 px-3.5 py-1.5">
                     <Button
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-6 gap-1 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/10 hover:text-emerald-800 dark:text-emerald-400"
+                      className="h-6.5 gap-1 px-2 text-xs text-agri hover:bg-agri/10 hover:text-agri"
                       aria-label={`在地图定位 ${item.name}`}
                       onClick={() => void handleLocatePlot(item.id)}
                     >
-                      <Locate className="size-3" />
+                      <Locate className="size-3.5" />
                       在地图定位
                     </Button>
                   </div>

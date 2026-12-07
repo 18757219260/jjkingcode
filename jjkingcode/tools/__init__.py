@@ -58,17 +58,20 @@ TOOL_SCHEMAS = [
         "description": (
             "Unified polymorphic file reader. Directly reads source code and plain text "
             "(with 6-digit line numbers and offset/limit slicing), spreadsheets (.xlsx, .xls, .csv, .tsv), "
-            "PDF documents (.pdf), images with OCR and multimodal vision (.png, .jpg, .webp, .bmp, .gif), "
+            "columnar tables (.parquet), documents (.pdf, .docx, .pptx), "
+            "images with OCR and multimodal vision (.png, .jpg, .webp, .bmp, .gif), "
             "agricultural remote sensing rasters (.tif, .tiff, .geotiff, .dem), "
-            "and GIS vector datasets (.shp, .gpkg, .geojson)."
+            "GIS vector datasets (.shp, .gpkg, .geojson, .kml, .gpx, .gdb), "
+            "scientific multidimensional arrays (.nc, .h5, .hdf, .npy, .npz), "
+            "and read-only ZIP archive listings (.zip)."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "file_path": {"type": "string", "description": "Absolute file path"},
-                "limit":     {"type": "integer", "description": "Max lines or records/rows to read"},
-                "offset":    {"type": "integer", "description": "Start line (0-indexed, forces raw line-numbered slice on .csv/.tsv/.geojson)"},
-                "pages":     {"type": "string", "description": "Page range for PDF files (e.g. '1-5', '3', '1,3,5-8')"},
+                "limit":     {"type": "integer", "description": "Max lines, records/rows, or archive entries to read"},
+                "offset":    {"type": "integer", "description": "Start line (0-indexed, forces raw line-numbered slice on .csv/.tsv/.geojson/.kml/.gpx)"},
+                "pages":     {"type": "string", "description": "Page/section/slide range for PDF, DOCX, or PPTX files (e.g. '1-5', '3', '1,3,5-8')"},
                 "sheet":     {"type": "string", "description": "Sheet name or 1-based index for Excel files (.xlsx/.xls)"},
                 "mode":      {"type": "string", "description": "Inspection mode: 'auto'/'data'/'summary'/'both' for spreadsheets, 'summary' for structured data (.json/.yaml/.yml/.xml/.sql), 'both'/'ocr'/'visual' for images, or 'raw' for raw text slice"},
                 "language":  {"type": "string", "description": "OCR language for images (default: 'chi_sim+eng')"},
@@ -84,7 +87,7 @@ TOOL_SCHEMAS = [
         "name": "SummarizeLargeFile",
         "description": (
             "Summarize a file that may be too large to fit in your context window. "
-            "Reads the file (PDF / txt / md / code), splits it into adaptive chunks, "
+            "Reads the file (PDF / DOCX / PPTX / txt / md / code), splits it into adaptive chunks, "
             "summarizes each chunk in parallel via sub-LLM calls, and merges into one unified summary."
         ),
         "input_schema": {

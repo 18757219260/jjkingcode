@@ -1,0 +1,84 @@
+{
+  "$defs": {
+    "VectorFieldStatsItem": {
+      "additionalProperties": false,
+      "properties": {
+        "area_mu": {
+          "minimum": 0.0,
+          "title": "Area Mu",
+          "type": "number"
+        },
+        "color": {
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "title": "Color",
+          "type": "string"
+        },
+        "count": {
+          "minimum": 0,
+          "title": "Count",
+          "type": "integer"
+        },
+        "label": {
+          "maxLength": 120,
+          "title": "Label",
+          "type": "string"
+        },
+        "share": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "title": "Share",
+          "type": "number"
+        }
+      },
+      "required": [
+        "label",
+        "count",
+        "area_mu",
+        "share",
+        "color"
+      ],
+      "title": "VectorFieldStatsItem",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "field": {
+      "maxLength": 128,
+      "minLength": 1,
+      "title": "Field",
+      "type": "string"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/VectorFieldStatsItem"
+      },
+      "title": "Items",
+      "type": "array"
+    },
+    "tile_id": {
+      "pattern": "^[a-f0-9]{16,64}$",
+      "title": "Tile Id",
+      "type": "string"
+    },
+    "total_area_mu": {
+      "minimum": 0.0,
+      "title": "Total Area Mu",
+      "type": "number"
+    },
+    "total_features": {
+      "minimum": 0,
+      "title": "Total Features",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "tile_id",
+    "field",
+    "total_features",
+    "total_area_mu"
+  ],
+  "title": "VectorFieldStats",
+  "type": "object"
+}

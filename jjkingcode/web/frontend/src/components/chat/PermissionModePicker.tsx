@@ -142,46 +142,44 @@ export function PermissionModePicker() {
         <div
           role="dialog"
           aria-label="权限模式"
-          className="absolute left-0 bottom-full z-50 mb-2 w-72 rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-lg"
+          className="absolute left-0 bottom-full z-50 mb-2 w-44 rounded-xl border border-border/90 bg-popover p-1.5 text-popover-foreground shadow-[0_10px_28px_-10px_rgba(25,24,21,0.18)]"
         >
-          <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+          <div className="px-2.5 py-1 text-xs font-medium text-muted-foreground">
             权限模式
           </div>
           <div className="flex flex-col gap-0.5">
             {PERMISSION_OPTIONS.map((option) => {
               const active = option.value === currentOption.value;
+              const isAcceptAll = option.value === 'accept-all';
               return (
                 <button
                   key={option.value}
                   type="button"
+                  title={option.description}
                   disabled={saving}
                   onClick={() => void handleSelect(option.value)}
-                  className={`flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-accent ${
-                    active ? 'bg-accent/70' : ''
+                  className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] transition-colors duration-150 ${
+                    active
+                      ? 'bg-secondary font-medium text-foreground'
+                      : isAcceptAll
+                      ? 'text-destructive hover:bg-destructive/10'
+                      : 'text-foreground/90 hover:bg-muted/75 hover:text-foreground'
                   }`}
                 >
                   <span
                     data-icon={option.icon}
-                    className={`mt-0.5 ${
-                      option.value === 'accept-all'
+                    className={
+                      isAcceptAll
                         ? 'text-destructive'
+                        : active
+                        ? 'text-seal'
                         : 'text-muted-foreground'
-                    }`}
+                    }
                   >
                     {renderModeIcon(option.icon)}
                   </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 text-xs font-medium">
-                      <span>{option.label}</span>
-                      <span className="font-mono text-[10px] text-muted-foreground">
-                        {option.value}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 text-[11px] leading-snug text-muted-foreground">
-                      {option.description}
-                    </div>
-                  </div>
-                  {active ? <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" /> : null}
+                  <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                  {active ? <Check className="h-3.5 w-3.5 shrink-0 text-seal" /> : null}
                 </button>
               );
             })}

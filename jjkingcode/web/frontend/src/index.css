@@ -3,55 +3,63 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* Theme: 水墨宣纸 (ink on rice paper). Ink black is the primary colour;
-   cinnabar red is reserved for destructive/error states only. */
+/* Theme: 澄纸墨韵 (Architectural Xuan paper & mineral ink).
+   Deep sumi ink anchors primary actions; mineral cinnabar marks structural focus
+   and brand seals; botanical pine-celadon signals agricultural & ready states. */
 :root {
   color-scheme: light;
-  --background: #f6f3ec;          /* 宣纸 */
-  --foreground: #1f1d1a;          /* 墨 */
-  --card: #fbfaf6;
+  --background: #faf9f5;          /* 澄宣纸 */
+  --foreground: #191815;          /* 徽墨 */
+  --card: #ffffff;                /* 素笺 */
   --card-foreground: var(--foreground);
-  --popover: var(--card);
+  --popover: #ffffff;
   --popover-foreground: var(--foreground);
-  --primary: #24221f;
-  --primary-foreground: #f6f3ec;
-  --secondary: #ece7dc;
+  --primary: #1c1b18;             /* 浓墨 */
+  --primary-foreground: #faf9f5;
+  --secondary: #efede6;           /* 浅石纸 */
   --secondary-foreground: var(--foreground);
-  --muted: #ede8de;
-  --muted-foreground: #635d55;
-  --accent: #e8e2d5;
+  --muted: #f2f0ea;
+  --muted-foreground: #5e5951;    /* WCAG AA >= 5.8:1 on #faf9f5 */
+  --accent: #ece9e0;
   --accent-foreground: var(--foreground);
-  --destructive: #b23a2c;         /* 朱砂 */
-  --destructive-foreground: #fbfaf6;
-  --border: #ddd6c8;
-  --input: var(--border);
-  --ring: var(--primary);
-  --seal: #b23a2c;                /* 朱砂印 */
-  --radius: 0.375rem;
+  --destructive: #b43a2e;         /* 朱砂 */
+  --destructive-foreground: #ffffff;
+  --border: #e3dfd5;
+  --input: #dcd7cb;
+  --ring: #1c1b18;
+  --seal: #b63b2e;                /* 朱砂印 */
+  --agri: #2d6a4f;                /* 苍松农青 */
+  --mineral: #355874;             /* 石青 */
+  --ochre: #9c6626;               /* 赭石 */
+  --radius: 0.5rem;
+  --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .dark {
   color-scheme: dark;
-  --background: #141413;          /* 夜墨 */
-  --foreground: #e9e5dc;
-  --card: #1b1b19;
+  --background: #141514;          /* 夜墨 */
+  --foreground: #edeae2;
+  --card: #1b1d1b;                /* 墨玉面 */
   --card-foreground: var(--foreground);
-  --popover: var(--card);
+  --popover: #1e201e;
   --popover-foreground: var(--foreground);
-  --primary: #e9e5dc;
-  --primary-foreground: #141413;
-  --secondary: #262522;
+  --primary: #edeae2;
+  --primary-foreground: #141514;
+  --secondary: #252724;
   --secondary-foreground: var(--foreground);
-  --muted: #232220;
-  --muted-foreground: #a6a096;
-  --accent: #2a2925;
+  --muted: #202220;
+  --muted-foreground: #a39e94;    /* WCAG AA >= 6.4:1 on #141514 */
+  --accent: #282a27;
   --accent-foreground: var(--foreground);
-  --destructive: #d0503e;
-  --destructive-foreground: #141413;
-  --border: #33312d;
-  --input: var(--border);
-  --ring: var(--primary);
-  --seal: #d0503e;
+  --destructive: #d85a4a;
+  --destructive-foreground: #141514;
+  --border: #2d302c;
+  --input: #363934;
+  --ring: #edeae2;
+  --seal: #d96050;
+  --agri: #5da683;
+  --mineral: #6e98ba;
+  --ochre: #d19b54;
 }
 
 @theme inline {
@@ -75,24 +83,36 @@
   --color-input: var(--input);
   --color-ring: var(--ring);
   --color-seal: var(--seal);
-  --text-xs: 0.84375rem;
-  --text-xs--line-height: 1.3rem;
-  --text-sm: 0.9375rem;
-  --text-sm--line-height: 1.48rem;
-  --text-base: 1rem;
-  --text-base--line-height: 1.62rem;
+  --color-agri: var(--agri);
+  --color-mineral: var(--mineral);
+  --color-ochre: var(--ochre);
+  /* Disciplined 3-step body scale (+ dense telemetry micro step when needed) */
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.25rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.4rem;
+  --text-base: 0.9375rem;
+  --text-base--line-height: 1.65rem;
+  --text-lg: 1.0625rem;
+  --text-lg--line-height: 1.5rem;
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
-  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "SimSun", serif;
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-serif: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif;
 }
 
 @layer base {
   * { @apply border-border outline-ring/50; box-sizing: border-box; }
-  body { @apply bg-background text-foreground font-sans antialiased; margin: 0; overflow: hidden; }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+    margin: 0;
+    overflow: hidden;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+  }
   button, input, textarea, select { font: inherit; }
   button:not(:disabled), [role="button"]:not([aria-disabled="true"]) { cursor: pointer; }
   input[type="search"]::-webkit-search-cancel-button,
@@ -100,126 +120,196 @@
   #root { height: 100dvh; }
 }
 
-.markdown-content { overflow-wrap: anywhere; font-size: 0.96875rem; line-height: 1.85; }
+.markdown-content { overflow-wrap: anywhere; font-size: 0.9375rem; line-height: 1.82; }
 .markdown-content > :first-child { margin-top: 0; }
 .markdown-content > :last-child { margin-bottom: 0; }
-.markdown-content p, .markdown-content ul, .markdown-content ol { margin: .8rem 0; }
-.markdown-content h1, .markdown-content h2, .markdown-content h3 { @apply font-serif; font-weight: 700; margin: 1.35rem 0 .55rem; letter-spacing: .02em; }
-.markdown-content h1 { font-size: 1.5rem; }
-.markdown-content h2 { font-size: 1.28rem; padding-bottom: .3rem; border-bottom: 1px solid var(--border); }
-.markdown-content h3 { font-size: 1.12rem; }
-.markdown-content ul { padding-left: 1.45rem; list-style: disc; }
-.markdown-content ol { padding-left: 1.45rem; list-style: decimal; }
+.markdown-content p, .markdown-content ul, .markdown-content ol { margin: .75rem 0; }
+.markdown-content h1, .markdown-content h2, .markdown-content h3 { @apply font-serif; font-weight: 700; margin: 1.35rem 0 .5rem; letter-spacing: -.01em; color: var(--foreground); }
+.markdown-content h1 { font-size: 1.375rem; line-height: 1.35; }
+.markdown-content h2 { font-size: 1.15rem; line-height: 1.4; padding-bottom: .3rem; border-bottom: 1px solid var(--border); }
+.markdown-content h3 { font-size: 1rem; line-height: 1.45; }
+.markdown-content ul { padding-left: 1.4rem; list-style: disc; }
+.markdown-content ol { padding-left: 1.4rem; list-style: decimal; }
 .markdown-content li { margin: .25rem 0; }
 .markdown-content li::marker { color: var(--seal); }
-.markdown-content pre { @apply my-3.5 overflow-x-auto rounded-md border bg-muted/80 p-3.5 font-mono text-[13.5px] leading-relaxed; }
-.markdown-content :not(pre) > code { @apply rounded-sm bg-muted px-1.5 py-0.5 font-mono text-[.88em]; }
-.markdown-content blockquote { @apply my-3.5 rounded-r-md border-l-2 bg-muted/40 py-2 pl-3.5 pr-3 text-muted-foreground; border-left-color: var(--seal); }
-.markdown-content table { @apply my-3.5 w-full border-collapse text-sm; }
-.markdown-content th { @apply font-serif font-semibold; background: var(--muted); }
-.markdown-content th, .markdown-content td { @apply border px-3 py-1.5 text-left; }
+.markdown-content pre { @apply my-3.5 overflow-x-auto rounded-lg border border-border/85 bg-card p-3.5 font-mono text-[13px] leading-relaxed; }
+.markdown-content :not(pre) > code { @apply rounded-sm border border-border/60 bg-secondary/75 px-1.5 py-0.5 font-mono text-[.87em]; }
+.markdown-content blockquote { @apply my-3.5 rounded-r-md border-l-2 bg-secondary/45 py-2 pl-3.5 pr-3 text-muted-foreground; border-left-color: var(--seal); }
+.markdown-content table { @apply my-3.5 w-full border-collapse text-sm; font-variant-numeric: tabular-nums; }
+.markdown-content th { @apply font-medium text-foreground; background: var(--muted); }
+.markdown-content th, .markdown-content td { @apply border border-border/80 px-3 py-2 text-left; }
 .markdown-content tbody tr:nth-child(even) { background: color-mix(in oklab, var(--muted) 35%, transparent); }
-.markdown-content a { @apply underline underline-offset-4; color: var(--seal); }
+.markdown-content a { @apply underline decoration-seal/45 underline-offset-4 transition-colors duration-150 hover:decoration-seal; color: var(--seal); }
 
 * { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 .trajectory-scrollbox {
   scrollbar-width: auto;
-  scrollbar-color: color-mix(in oklab, var(--foreground) 32%, transparent) color-mix(in oklab, var(--muted) 75%, transparent);
+  scrollbar-color: color-mix(in oklab, var(--foreground) 30%, transparent) color-mix(in oklab, var(--muted) 75%, transparent);
 }
 .trajectory-scrollbox::-webkit-scrollbar { width: 8px; height: 8px; }
 .trajectory-scrollbox::-webkit-scrollbar-track { background: color-mix(in oklab, var(--muted) 75%, transparent); border-radius: 9999px; }
-.trajectory-scrollbox::-webkit-scrollbar-thumb { background: color-mix(in oklab, var(--foreground) 28%, transparent); border-radius: 9999px; border: 2px solid transparent; background-clip: content-box; }
-.trajectory-scrollbox::-webkit-scrollbar-thumb:hover { background: color-mix(in oklab, var(--foreground) 48%, transparent); background-clip: content-box; }
-::selection { background: color-mix(in oklab, var(--seal) 22%, transparent); }
+.trajectory-scrollbox::-webkit-scrollbar-thumb { background: color-mix(in oklab, var(--foreground) 26%, transparent); border-radius: 9999px; border: 2px solid transparent; background-clip: content-box; }
+.trajectory-scrollbox::-webkit-scrollbar-thumb:hover { background: color-mix(in oklab, var(--foreground) 46%, transparent); background-clip: content-box; }
+::selection { background: color-mix(in oklab, var(--seal) 18%, transparent); }
 
-/* ---------- 水墨 visual layer ---------- */
+/* ---------- 澄纸墨韵 visual layer ---------- */
 
-/* Rice-paper grain on the conversation canvas. */
+/* Subtle Xuan-paper fiber texture on the reading canvas. */
 .paper {
   background-color: var(--background);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.35 0 0 0 0 0.3 0 0 0 0 0.22 0 0 0 .06 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% 0%, color-mix(in oklab, var(--card) 75%, transparent), transparent 70%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 0.28 0 0 0 0 0.25 0 0 0 0 0.20 0 0 0 .032 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 .dark .paper {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 0.95 0 0 0 0 0.88 0 0 0 .03 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-image:
+    radial-gradient(ellipse 80% 45% at 50% 0%, color-mix(in oklab, var(--card) 55%, transparent), transparent 70%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='240'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 0.96 0 0 0 0 0.90 0 0 0 .022 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
 }
 
-/* Theme-adaptive sidebar: warm parchment in light mode, deep night-ink in dark mode. */
+/* Recessed architectural sidebar rail: crisp mineral stone-paper in light mode, obsidian sumi in dark mode. */
 .sidebar-panel {
-  --background: #f0ebe0;
-  --card: #f0ebe0;
-  --secondary: #e3dccd;
-  --muted: #e7e1d3;
-  --accent: #e5dfd1;
-  --border: #dcd4c4;
-  --input: #d2c9b7;
-  --muted-foreground: #666057;
-  background: var(--card);
+  --sidebar-surface: #f2f0ea;
+  --background: #f2f0ea;
+  --card: #faf9f5;
+  --secondary: #e7e4db;
+  --muted: #eae7de;
+  --accent: #e5e1d7;
+  --border: #e1ddd3;
+  --input: #d5d0c4;
+  --muted-foreground: #625d54;
+  background: var(--sidebar-surface);
   color: var(--foreground);
 }
 .dark .sidebar-panel {
-  --background: #0e0e0d;
-  --card: #0e0e0d;
-  --secondary: #1f1e1c;
-  --muted: #191817;
-  --accent: #232220;
-  --border: #262522;
-  --input: #34322d;
-  --muted-foreground: #ada79c;
+  --sidebar-surface: #101110;
+  --background: #101110;
+  --card: #181a18;
+  --secondary: #222421;
+  --muted: #1b1d1b;
+  --accent: #252724;
+  --border: #252724;
+  --input: #343732;
+  --muted-foreground: #a09b91;
 }
 .sidebar-panel [aria-current="page"]::before,
 .ink-panel [aria-current="page"]::before {
-  content: ""; position: absolute; left: 0; top: 7px; bottom: 7px; width: 2.5px; border-radius: 2px;
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 9999px;
   background: var(--seal);
 }
-.sidebar-panel .moon { background: #fbf9f3; }
-.dark .sidebar-panel .moon { background: #e8e2d4; }
+.sidebar-panel .moon { background: #ffffff; }
+.dark .sidebar-panel .moon { background: #e8e3d7; }
 
-/* Dark-ink hero surface (used on the split login card). */
+/* Dark-ink hero surface (reserved for high-contrast cards). */
 .ink-panel {
-  --background: #1c1b19;
-  --card: #1c1b19;
-  --secondary: #2c2a27;
-  --muted: #262522;
-  --accent: #302e2a;
-  --border: #33312d;
-  --input: #3c3934;
+  --background: #1a1b19;
+  --card: #1a1b19;
+  --secondary: #292b28;
+  --muted: #232522;
+  --accent: #2e302c;
+  --border: #32342f;
+  --input: #3b3e38;
   --muted-foreground: #ada79c;
   background: var(--card);
   color: var(--foreground);
 }
 .dark .ink-panel {
-  --background: #0e0e0d;
-  --card: #0e0e0d;
-  --secondary: #1f1e1c;
-  --muted: #191817;
-  --accent: #232220;
-  --border: #262522;
+  --background: #0f100f;
+  --card: #0f100f;
+  --secondary: #1e201e;
+  --muted: #181a18;
+  --accent: #232522;
+  --border: #262824;
 }
 
-/* Cinnabar seal button (primary brand action). */
+/* Cinnabar seal accent button: refined tactile mineral vermilion reserved for decisive actions. */
 .seal-btn {
   background: var(--seal) !important;
-  color: #fbf6ee !important;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, .18), inset 0 1px 0 rgba(255, 255, 255, .14);
+  color: #fcfaf6 !important;
+  box-shadow: 0 1px 2px rgba(24, 23, 21, 0.14), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  transition: background-color 160ms var(--ease-out-expo), box-shadow 160ms var(--ease-out-expo), transform 140ms var(--ease-out-expo);
 }
-.seal-btn:hover:not(:disabled) { background: color-mix(in oklab, var(--seal) 88%, black) !important; }
+.seal-btn:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--seal) 88%, black) !important;
+  box-shadow: 0 3px 10px -4px color-mix(in oklab, var(--seal) 55%, transparent), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
 .seal-btn:active:not(:disabled) { transform: translateY(0.5px); }
 
-/* Resize handles: a hairline that turns cinnabar on hover. */
-.ink-handle { position: relative; width: 6px; background: transparent; }
-.ink-handle::after { content: ""; position: absolute; inset: 0 auto 0 50%; width: 1px; background: var(--border); transition: background .15s, width .15s; }
-.ink-handle:hover::after, .ink-handle:focus-visible::after, .ink-handle[data-resize-handle-active]::after { width: 2px; background: var(--seal); }
+/* Sumi ink primary action button: calm authoritative dark ink with subtle depth. */
+.ink-primary-btn {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: 0 1px 2px rgba(24, 23, 21, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  transition: background-color 160ms var(--ease-out-expo), box-shadow 160ms var(--ease-out-expo), transform 140ms var(--ease-out-expo);
+}
+.ink-primary-btn:hover:not(:disabled) {
+  background: color-mix(in oklab, var(--primary) 88%, var(--foreground));
+  box-shadow: 0 4px 12px -6px rgba(24, 23, 21, 0.32);
+}
+.ink-primary-btn:active:not(:disabled) { transform: translateY(0.5px); }
+.ink-primary-btn:disabled {
+  background: var(--secondary);
+  color: var(--muted-foreground);
+  box-shadow: none;
+}
 
-/* Logo medallion: a paper "moon" disc so the black line-art is never shown inverted. */
+/* Resize handles: crisp architectural hairline turning cinnabar on hover/drag. */
+.ink-handle { position: relative; width: 6px; background: transparent; }
+.ink-handle::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 50%;
+  width: 1px;
+  background: var(--border);
+  transition: background-color 160ms var(--ease-out-expo), width 160ms var(--ease-out-expo);
+}
+.ink-handle:hover::after,
+.ink-handle:focus-visible::after,
+.ink-handle[data-resize-handle-active]::after {
+  width: 2px;
+  background: var(--seal);
+}
+
+/* Logo medallion: crisp luminous paper disc so black line-art stays sharp in both themes. */
 .moon {
-  display: inline-flex; align-items: flex-end; justify-content: center; overflow: hidden; border-radius: 9999px;
-  background: #efe9dc;
-  box-shadow: 0 0 0 1px rgba(31, 29, 26, .10), 0 8px 24px -12px rgba(31, 29, 26, .22);
+  display: inline-flex;
+  align-items: flex-end;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: #ffffff;
+  box-shadow:
+    0 0 0 1px rgba(25, 24, 21, 0.09),
+    0 12px 32px -16px rgba(25, 24, 21, 0.22);
 }
 .moon > img { mix-blend-mode: multiply; }
 .dark .moon, .ink-panel .moon {
-  background: #e8e2d4;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, .10), 0 0 36px -6px rgba(232, 226, 212, .26);
+  background: #ebe6da;
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.14),
+    0 0 42px -10px rgba(235, 230, 218, 0.24);
+}
+
+.moon-hero {
+  position: relative;
+  box-shadow:
+    0 0 0 1px rgba(25, 24, 21, 0.10),
+    0 0 0 7px color-mix(in oklab, var(--background) 85%, transparent),
+    0 0 0 8px color-mix(in oklab, var(--border) 70%, transparent),
+    0 20px 44px -20px rgba(25, 24, 21, 0.24);
+}
+.dark .moon-hero {
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.14),
+    0 0 0 7px color-mix(in oklab, var(--background) 90%, transparent),
+    0 0 0 8px color-mix(in oklab, var(--border) 75%, transparent),
+    0 20px 54px -18px rgba(0, 0, 0, 0.55);
 }
 
 .leaflet-control-attribution {
@@ -227,4 +317,13 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

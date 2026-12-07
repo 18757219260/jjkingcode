@@ -82,6 +82,7 @@ DEFAULTS = {
     # is ON; providers.py only injects the disable toggle when value is False.
     "thinking":         None,
     "thinking_budget":  10000,
+    "show_thinking":    True,
     "custom_base_url":  "",       # for "custom" provider
     "max_tool_output":  32000,
     # Bound input work before a tool result reaches the generic output cap.

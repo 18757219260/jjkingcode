@@ -505,9 +505,11 @@ export function LeafletMapViewer({
     const handled = new WeakSet<Event>();
     const capture = (event: L.LeafletMouseEvent) => {
       if (modeRef.current === 'pan') {
-        rasterClick.current?.(event.latlng.lng, event.latlng.lat);
         const origin = event.originalEvent;
         const hitFeature = Boolean(origin && handledOriginEvents.current.has(origin));
+        if (!hitFeature) {
+          rasterClick.current?.(event.latlng.lng, event.latlng.lat);
+        }
         if (!hitFeature && !isMultiSelectEvent(event)) {
           if (!selectedKeysRef.current) {
             setLocalSelectedKeys([]);

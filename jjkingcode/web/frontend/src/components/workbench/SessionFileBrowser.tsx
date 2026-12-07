@@ -22,6 +22,7 @@ import { EmptyState, ErrorNotice, Loading } from '@/components/Feedback';
 import { FileIcon } from '@/components/chat/FileIcon';
 import { RasterAssetViewer } from '@/components/viewers/RasterAssetViewer';
 import { VectorAssetViewer } from '@/components/viewers/VectorAssetViewer';
+import { VectorTileAssetViewer } from '@/components/viewers/VectorTileAssetViewer';
 import { ArtifactPreview } from './ArtifactPreview';
 
 const sizes = (bytes: number | null) => bytes === null ? '—' : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
@@ -55,6 +56,11 @@ export function formatSessionRootEntries(entries: BrowserEntry[]): BrowserEntry[
 function isImageEntry(entry: BrowserEntry): boolean {
   return (entry.content_type.startsWith('image/') && !entry.content_type.includes('svg'))
     || /\.(png|jpe?g|webp|gif|bmp)$/i.test(entry.name);
+}
+
+function isAudioEntry(entry: BrowserEntry): boolean {
+  return entry.content_type.startsWith('audio/')
+    || /\.(wav|mp3|ogg|webm|m4a|flac)$/i.test(entry.name);
 }
 
 function isRasterEntry(entry: BrowserEntry): boolean {
@@ -236,6 +242,30 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
 
   const handleOpenSpatialInMap = async () => {
     if (!selected) return;
+    if (inlinePreview?.kind === 'vector_tiles' && selected.reference) {
+      const ref = selected.reference;
+      setOpeningMap(true);
+      setOpeningEntryPath(selected.path);
+      setError(null);
+      try {
+        await openAssetSpatialInMap({
+          sid,
+          source: ref.kind === 'artifact' ? 'artifact' : 'data',
+          assetId: ref.id,
+          sha256: ref.sha256,
+          filename: selected.name,
+          kindHint: 'vector_tiles',
+          existingVectorTile: inlinePreview.info,
+        });
+        close();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '在地图中打开文件失败。');
+      } finally {
+        setOpeningMap(false);
+        setOpeningEntryPath(null);
+      }
+      return;
+    }
     await handleOpenEntryInMap(selected, inlinePreview?.kind === 'geojson' ? inlinePreview.data : undefined);
   };
   const canCopy = !!selected?.reference && !!run.data?.editable && run.data.session_id === sid;
@@ -251,7 +281,7 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
   const renderActionButtons = () => {
     if (!selected) return null;
     return <>
-      {!onPick && selected.reference && (isRasterEntry(selected) || (isVectorEntry(selected) && inlinePreview?.kind === 'geojson')) && (
+      {!onPick && selected.reference && (isRasterEntry(selected) || (isVectorEntry(selected) && (inlinePreview?.kind === 'geojson' || inlinePreview?.kind === 'vector_tiles'))) && (
         <Button size="sm" className="h-7 gap-1 px-2 text-xs" disabled={busy || openingMap} onClick={() => void handleOpenSpatialInMap()}>
           <MapPin className="size-3.5" />
           {openingMap ? '打开中…' : '在地图中打开'}
@@ -310,7 +340,7 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
 
   const renderPreviewBody = (isFullscreen: boolean) => {
     if (!selected) return null;
-    const canEmbedRichPreview = !onPick && !!selected.reference && !isRasterEntry(selected) && !isVectorEntry(selected) && !isImageEntry(selected);
+    const canEmbedRichPreview = !onPick && !!selected.reference && !isRasterEntry(selected) && !isVectorEntry(selected) && !isImageEntry(selected) && !isAudioEntry(selected);
     const previewTarget = selected.reference ? {
       key: `${selected.reference.kind === 'artifact' ? 'artifact' : 'data'}:${selected.reference.id}:${selected.reference.sha256}`,
       source: (selected.reference.kind === 'artifact' ? 'artifact' : 'data') as 'artifact' | 'data',
@@ -337,6 +367,15 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
       ) : !onPick && selected.reference && isVectorEntry(selected) ? (
         inlinePreviewLoading ? (
           <Loading text="正在加载预览…" />
+        ) : inlinePreview?.kind === 'vector_tiles' ? (
+          <VectorTileAssetViewer
+            info={inlinePreview.info}
+            mapClassName={
+              isFullscreen
+                ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
+                : 'h-[360px] min-h-[260px] w-full rounded-lg border bg-muted'
+            }
+          />
         ) : inlinePreview?.kind === 'geojson' ? (
           <VectorAssetViewer data={inlinePreview.data as unknown as GeoJsonObject} />
         ) : inlinePreview?.kind === 'download' ? (
@@ -346,6 +385,16 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
         )
       ) : (
         reading ? <Loading text="加载中…" /> : document && <>
+          {isAudioEntry(selected) && (
+            <div className="rounded-md border bg-muted/20 p-2.5" aria-label="音频播放器">
+              <audio
+                controls
+                preload="metadata"
+                src={fileBrowserUrl(sid, space, selected.path, 'media')}
+                className="w-full"
+              />
+            </div>
+          )}
           {document.text === null && isImageEntry(selected)
             ? (imageError
               ? <p className="text-xs text-destructive">{imageError}</p>
@@ -358,19 +407,21 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
                   />
                 </div>)
             : document.text === null
-              ? (canEmbedRichPreview && previewTarget
-                ? <ArtifactPreview
-                    key={previewTarget.key}
-                    target={previewTarget}
-                    epoch={0}
-                    embedded
-                    mapClassName={
-                      isFullscreen
-                        ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
-                        : 'h-[360px] min-h-[260px] w-full rounded-lg border bg-muted'
-                    }
-                  />
-                : <p className="text-xs text-muted-foreground">{document.reason}</p>)
+              ? (isAudioEntry(selected)
+                ? (document.reason ? <p className="text-xs text-muted-foreground">{document.reason}</p> : null)
+                : canEmbedRichPreview && previewTarget
+                  ? <ArtifactPreview
+                      key={previewTarget.key}
+                      target={previewTarget}
+                      epoch={0}
+                      embedded
+                      mapClassName={
+                        isFullscreen
+                          ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
+                          : 'h-[360px] min-h-[260px] w-full rounded-lg border bg-muted'
+                      }
+                    />
+                  : <p className="text-xs text-muted-foreground">{document.reason}</p>)
               : <pre className="max-h-[60dvh] overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 font-mono text-xs">{document.text}</pre>}
           {document.truncated && <p role="status" className="text-xs text-muted-foreground">{document.reason}</p>}
         </>

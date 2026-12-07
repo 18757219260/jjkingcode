@@ -1,22 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Search, Settings2, Sparkles } from 'lucide-react';
 import { useActiveChat } from '@/store/useChatStore';
-import { useConfigStore } from '@/store/useConfigStore';
+import {
+  useConfigStore,
+  type ReasoningEffort,
+  type ThinkingCapabilityView,
+} from '@/store/useConfigStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 
-export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
+export type { ReasoningEffort };
 
-const EFFORT_OPTIONS: Array<{
-  value: ReasoningEffort;
-  label: string;
-  badge: string;
-  desc: string;
-}> = [
-  { value: 'off', label: '关闭', badge: 'Off', desc: '直接回答，不深度思考' },
-  { value: 'low', label: '低', badge: '4K', desc: '简单思考，响应更快' },
-  { value: 'medium', label: '中', badge: '10K', desc: '均衡思考（推荐）' },
-  { value: 'high', label: '高', badge: '24K', desc: '深度复杂思考' },
-];
+const EFFORT_META: Record<
+  ReasoningEffort,
+  { label: string; desc: string }
+> = {
+  off: { label: '关闭', desc: '直接回答，不深度思考' },
+  on: { label: '开启', desc: '启用深度思考' },
+  minimal: { label: '极低', desc: '最少思考，极速响应' },
+  low: { label: '低', desc: '轻量思考，响应更快' },
+  medium: { label: '中', desc: '均衡思考' },
+  high: { label: '高', desc: '深度复杂思考' },
+  xhigh: { label: '极高', desc: '长程复杂推理' },
+  max: { label: '最大', desc: '最高推理强度' },
+};
 
 const PROVIDER_TITLES: Record<string, string> = {
   anthropic: 'Anthropic',
@@ -27,7 +33,11 @@ const PROVIDER_TITLES: Record<string, string> = {
   kimi: 'Kimi',
   minimax: 'MiniMax',
   zhipu: '智谱 GLM',
+  openrouter: 'OpenRouter',
+  nim: 'NVIDIA NIM',
+  litellm: 'LiteLLM',
   ollama: 'Ollama 本地',
+  lmstudio: 'LM Studio',
   requesty: 'Requesty',
   runcrate: 'Runcrate',
   custom: '自定义模型',
@@ -39,19 +49,28 @@ function shortModelName(modelId: string | undefined): string {
   return idx >= 0 ? modelId.slice(idx + 1) : modelId;
 }
 
-function resolveEffort(
-  effort: string | undefined,
-  thinking: boolean | undefined,
-): ReasoningEffort {
-  if (effort === 'off' || effort === 'low' || effort === 'medium' || effort === 'high') {
-    return effort;
-  }
-  if (thinking === false) return 'off';
-  return 'medium';
+function effortLabel(level: ReasoningEffort | null | undefined): string {
+  if (!level) return '';
+  return EFFORT_META[level]?.label ?? level;
 }
 
-function effortBadge(level: ReasoningEffort): string {
-  return EFFORT_OPTIONS.find((item) => item.value === level)?.label ?? '中';
+function resolveDisplayedEffort(
+  capability: ThinkingCapabilityView | undefined,
+  effort: string | undefined,
+): ReasoningEffort | null {
+  if (!capability || (capability.mode !== 'effort' && capability.mode !== 'toggle')) {
+    return null;
+  }
+  if (capability.effective && capability.options.includes(capability.effective)) {
+    return capability.effective;
+  }
+  if (effort && (capability.options as string[]).includes(effort)) {
+    return effort as ReasoningEffort;
+  }
+  if (capability.default && capability.options.includes(capability.default)) {
+    return capability.default;
+  }
+  return capability.options[0] ?? null;
 }
 
 export function ModelThinkingPicker() {
@@ -67,39 +86,8 @@ export function ModelThinkingPicker() {
   const [updating, setUpdating] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    setView('root');
-    setFilterText('');
-    const store = useConfigStore.getState();
-    void store.fetchModels().catch(() => {});
-    if (sid) {
-      void store.fetchConfig(sid).catch(() => {});
-    }
-  }, [open, sid]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onMouseDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
-
   const currentModel = config?.model ?? '';
-  const currentEffort = resolveEffort(config?.reasoning_effort, config?.thinking);
+  const capability = config?.thinking_capability;
 
   const providerGroups = useMemo(() => {
     const groups: Array<{ provider: string; label: string; models: string[] }> = [];
@@ -181,6 +169,59 @@ export function ModelThinkingPicker() {
   );
   const triggerModelLabel = hasConfiguredModel ? shortModelName(currentModel) : '未配置模型';
 
+  // Fail-closed frontend truthfulness: show thinking control ONLY when backend
+  // confirms the active model supports controllable effort levels or a toggle.
+  // Models with mode="none" (unsupported/unverified) or mode="fixed_on"
+  // (mandatory always-on thinking with no API knob) completely hide this control.
+  const showThinkingControl = Boolean(
+    hasConfiguredModel &&
+    capability &&
+    (capability.mode === 'effort' || capability.mode === 'toggle') &&
+    capability.options.length > 0,
+  );
+  const activeEffort = showThinkingControl
+    ? resolveDisplayedEffort(capability, config?.reasoning_effort)
+    : null;
+  const controlTitle = capability?.mode === 'toggle' ? '深度思考' : '思考强度';
+
+  useEffect(() => {
+    if (!open) return;
+    setView(showThinkingControl ? 'root' : 'model');
+    setFilterText('');
+    const store = useConfigStore.getState();
+    void store.fetchModels().catch(() => {});
+    if (sid) {
+      void store.fetchConfig(sid).catch(() => {});
+    }
+  }, [open, sid]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (!showThinkingControl && view === 'effort') {
+      setView('model');
+    }
+  }, [open, showThinkingControl, view]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onMouseDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
   const totalModels = providerGroups.reduce((sum, g) => sum + g.models.length, 0);
   const filteredGroups = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -211,23 +252,27 @@ export function ModelThinkingPicker() {
     <div ref={containerRef} className="relative">
       <button
         type="button"
-        aria-label="切换模型与思考强度"
+        aria-label={showThinkingControl ? '切换模型与思考强度' : '切换模型'}
         aria-expanded={open}
         onClick={() => setOpen((prev) => !prev)}
-        className="inline-flex h-7 @sm:h-8 max-w-[8rem] @sm:max-w-[16rem] min-w-0 items-center gap-1 @sm:gap-1.5 whitespace-nowrap rounded-lg px-1.5 @sm:px-2 text-xs @sm:text-[13px] text-foreground/85 transition-colors hover:bg-muted/60 hover:text-foreground cursor-pointer"
+        className="inline-flex h-7 @sm:h-8 max-w-[6.75rem] @sm:max-w-[16rem] min-w-0 items-center gap-1 @sm:gap-1.5 whitespace-nowrap rounded-lg px-1.5 @sm:px-2 text-xs @sm:text-[13px] text-foreground/85 transition-colors hover:bg-muted/60 hover:text-foreground cursor-pointer"
       >
         <span className="truncate font-medium">{triggerModelLabel}</span>
-        <span className="shrink-0 font-normal text-muted-foreground">{effortBadge(currentEffort)}</span>
+        {showThinkingControl && activeEffort && (
+          <span className="shrink-0 font-normal text-muted-foreground">
+            {effortLabel(activeEffort)}
+          </span>
+        )}
         <ChevronDown className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-180' : ''}`} />
       </button>
 
       {open && (
         <div
           role="dialog"
-          aria-label="模型与思考强度"
+          aria-label={showThinkingControl ? '模型与思考强度' : '选择模型'}
           className="absolute right-0 bottom-full z-50 mb-2 w-72 rounded-xl border bg-popover p-1.5 text-popover-foreground shadow-lg"
         >
-          {view === 'root' && (
+          {view === 'root' && showThinkingControl && (
             <div className="space-y-0.5 text-xs">
               <button
                 type="button"
@@ -245,9 +290,9 @@ export function ModelThinkingPicker() {
                 className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-accent hover:text-accent-foreground cursor-pointer"
                 onClick={() => setView('effort')}
               >
-                <span className="font-medium">思考强度</span>
+                <span className="font-medium">{controlTitle}</span>
                 <span className="flex items-center gap-1 text-muted-foreground">
-                  <span>{effortBadge(currentEffort)}</span>
+                  <span>{effortLabel(activeEffort)}</span>
                   <ChevronRight className="size-3.5 shrink-0" />
                 </span>
               </button>
@@ -257,13 +302,17 @@ export function ModelThinkingPicker() {
           {view === 'model' && (
             <div className="space-y-1.5 text-xs">
               <div className="flex items-center justify-between border-b px-1.5 pb-1.5">
-                <button
-                  type="button"
-                  className="text-muted-foreground hover:text-foreground cursor-pointer"
-                  onClick={() => setView('root')}
-                >
-                  ← 返回
-                </button>
+                {showThinkingControl ? (
+                  <button
+                    type="button"
+                    className="text-muted-foreground hover:text-foreground cursor-pointer"
+                    onClick={() => setView('root')}
+                  >
+                    ← 返回
+                  </button>
+                ) : (
+                  <span className="w-8" />
+                )}
                 <span className="font-semibold">选择模型</span>
                 <button
                   type="button"
@@ -338,7 +387,7 @@ export function ModelThinkingPicker() {
             </div>
           )}
 
-          {view === 'effort' && (
+          {view === 'effort' && showThinkingControl && capability && (
             <div className="space-y-1 text-xs">
               <div className="flex items-center justify-between border-b px-1.5 pb-1.5">
                 <button
@@ -348,18 +397,20 @@ export function ModelThinkingPicker() {
                 >
                   ← 返回
                 </button>
-                <span className="font-semibold">思考强度</span>
+                <span className="font-semibold">{controlTitle}</span>
                 <span className="w-8" />
               </div>
               <div className="space-y-0.5">
-                {EFFORT_OPTIONS.map((opt) => {
-                  const active = opt.value === currentEffort;
+                {capability.options.map((opt) => {
+                  const meta = EFFORT_META[opt] ?? { label: opt, desc: '' };
+                  const active = opt === activeEffort;
+                  const isDefault = capability.default === opt;
                   return (
                     <button
-                      key={opt.value}
+                      key={opt}
                       type="button"
                       disabled={updating}
-                      onClick={() => void applySetting('reasoning_effort', opt.value)}
+                      onClick={() => void applySetting('reasoning_effort', opt)}
                       className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors cursor-pointer ${
                         active
                           ? 'bg-accent text-accent-foreground'
@@ -368,18 +419,27 @@ export function ModelThinkingPicker() {
                     >
                       <div className="min-w-0">
                         <div className="flex items-center gap-1.5 font-medium">
-                          <span>{opt.label}</span>
-                          <span className="rounded bg-muted px-1 py-0.2 font-mono text-[10px] text-muted-foreground">
-                            {opt.badge}
-                          </span>
+                          <span>{meta.label}</span>
+                          {isDefault && (
+                            <span className="rounded bg-muted px-1 py-0.2 text-[10px] font-normal text-muted-foreground">
+                              默认
+                            </span>
+                          )}
                         </div>
-                        <div className="text-[11px] text-muted-foreground">{opt.desc}</div>
+                        {meta.desc && (
+                          <div className="text-[11px] text-muted-foreground">{meta.desc}</div>
+                        )}
                       </div>
                       {active && <Check className="size-3.5 shrink-0 text-primary" />}
                     </button>
                   );
                 })}
               </div>
+              {capability.supports_thought_stream === false && (
+                <div className="border-t px-2 pt-1.5 text-[11px] text-muted-foreground">
+                  此接口不返回思考过程文本，仅控制内部推理深度。
+                </div>
+              )}
             </div>
           )}
         </div>

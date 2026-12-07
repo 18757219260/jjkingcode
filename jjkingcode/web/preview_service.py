@@ -7,9 +7,13 @@ from pathlib import Path
 import zipfile
 
 from jjkingcode.common.media import MediaError
-from jjkingcode.tools.documents import MAX_DOCUMENT_BYTES as DOCUMENT_BYTES
+from jjkingcode.tools.documents import (
+    MAX_DOCUMENT_BYTES as DOCUMENT_BYTES,
+    MAX_PDF_PREVIEW_BYTES as PDF_PREVIEW_BYTES,
+)
 from . import artifact_preview, db
 from .artifact_protocol import PREVIEW_RESPONSE
+from .file_responses import AUDIO_MIME_BY_SUFFIX
 from .gis_constants import (
     CRS_IMPORT_HINT,
     RASTER_SUFFIXES,
@@ -23,6 +27,8 @@ from .workspace import Workspace
 
 
 class PreviewService:
+    MAX_AUDIO_PREVIEW_BYTES = 128 * 1024 * 1024
+
     def __init__(self, workspace=None):
         self.workspace = workspace or Workspace()
 
@@ -31,7 +37,7 @@ class PreviewService:
         if expected is not None and actual != expected:
             raise MediaError("预览文件版本已变化，请重新选择", code="input_version_conflict", status=409)
 
-    def artifact(self, uid, identifier, *, sha256=None, page=1, sheet=None):
+    def artifact(self, uid, identifier, *, sha256=None, page=1, sheet=None, vector_tiles=None):
         original, source = self.workspace.open_artifact(uid, identifier)
         with source:
             self._version(original["sha256"], sha256)
@@ -39,8 +45,12 @@ class PreviewService:
             size_bytes = original["size_bytes"]
             suffix = Path(original["filename"]).suffix.lower()
             too_large = False
-            is_vector_download = kind == "download" and suffix in VECTOR_DOWNLOAD_SUFFIXES
-            if is_vector_download:
+            is_vector_download = (kind == "download" and suffix in VECTOR_DOWNLOAD_SUFFIXES) or suffix == ".geojson"
+            is_audio = kind == "audio" or suffix in AUDIO_MIME_BY_SUFFIX
+            if is_audio:
+                data = b""
+                too_large = size_bytes > self.MAX_AUDIO_PREVIEW_BYTES
+            elif is_vector_download:
                 if size_bytes > MAX_VECTOR_BYTES:
                     too_large = True
                     data = b""
@@ -48,6 +58,12 @@ class PreviewService:
                     data = source.read(MAX_VECTOR_BYTES + 1)
             elif kind in {"raster", "download"}:
                 data = b""
+            elif suffix in {".parquet", ".nc", ".h5", ".hdf"}:
+                if size_bytes > DOCUMENT_BYTES:
+                    too_large = True
+                    data = b""
+                else:
+                    data = source.read(DOCUMENT_BYTES + 1)
             elif kind in {"text", "table"}:
                 data = source.read(artifact_preview.TEXT_BYTES + 1)
             elif kind in {"chart", "geojson", "json", "viz", "html"}:
@@ -56,6 +72,12 @@ class PreviewService:
                     data = b""
                 else:
                     data = source.read(artifact_preview.PREVIEW_BYTES + 1)
+            elif suffix == ".pdf":
+                if size_bytes > PDF_PREVIEW_BYTES:
+                    too_large = True
+                    data = b""
+                else:
+                    data = source.read(PDF_PREVIEW_BYTES + 1)
             elif size_bytes > DOCUMENT_BYTES:
                 too_large = True
                 data = b""
@@ -64,7 +86,18 @@ class PreviewService:
         record = {key: value for key, value in original.items() if key != "data"}
         asset = {key: record[key] for key in ("id", "run_id", "session_id", "filename", "content_type", "kind", "size_bytes", "sha256", "metadata")}
         if too_large:
-            payload = {"kind": "download", "reason": "文件超过在线预览预算；可下载原件。", "truncated": False}
+            if is_vector_download and vector_tiles is not None:
+                payload = self._try_tiled_asset(
+                    uid, source_kind="artifact", asset_id=original["id"], sha256=original["sha256"],
+                    filename=original["filename"], fallback_reason="文件超过在线预览预算；可下载原件。",
+                    vector_tiles=vector_tiles,
+                )
+            else:
+                payload = {"kind": "download", "reason": "文件超过在线预览预算；可下载原件。", "truncated": False}
+        elif is_audio:
+            asset["kind"] = "audio"
+            asset["content_type"] = AUDIO_MIME_BY_SUFFIX.get(suffix, record["content_type"])
+            payload = {"kind": "audio", "truncated": False}
         elif is_vector_download:
             payload = self._preview_vector_bytes(
                 uid,
@@ -72,33 +105,70 @@ class PreviewService:
                 data=data,
                 session_id=original.get("session_id"),
                 source_kind="artifact",
+                asset_id=original["id"],
+                sha256=original["sha256"],
+                vector_tiles=vector_tiles,
             )
             if payload["kind"] == "geojson":
                 asset["kind"] = "geojson"
                 asset["content_type"] = "application/geo+json"
+            elif payload["kind"] == "vector_tiles":
+                asset["kind"] = "vector_tiles"
+                asset["content_type"] = "application/json"
         else:
             payload = self._payload(uid, {**asset, "source": "artifact"}, data, page=page, sheet=sheet)
         return PREVIEW_RESPONSE.validate_python({**payload, "asset": {**asset, "source": "artifact"}, "artifact": record}).model_dump(mode="json")
 
-    def data(self, uid, identifier, *, sha256, page=1, sheet=None):
+    def data(self, uid, identifier, *, sha256, page=1, sheet=None, vector_tiles=None):
         record, source = UploadService(workspace=self.workspace).open_asset(uid, identifier)
         with source:
             self._version(record.sha256, sha256)
             suffix = Path(record.filename).suffix.lower()
             raster = suffix in RASTER_SUFFIXES
-            vector = suffix in VECTOR_DOWNLOAD_SUFFIXES
-            prefix = suffix in {".txt", ".md", ".log", ".csv", ".tsv"}
-            limit = 4 if raster else (MAX_VECTOR_BYTES + 1) if vector else artifact_preview.TEXT_BYTES + 1 if prefix else DOCUMENT_BYTES + 1
-            data = source.read(limit)
-        too_large = (not raster and not prefix) and (
-            record.size_bytes > (MAX_VECTOR_BYTES if vector else DOCUMENT_BYTES)
-        )
+            audio = suffix in AUDIO_MIME_BY_SUFFIX
+            vector = suffix in VECTOR_DOWNLOAD_SUFFIXES or suffix == ".geojson"
+            prefix = suffix in (artifact_preview._TEXT_PREVIEW_SUFFIXES | {".csv", ".tsv"})
+            doc_cap = PDF_PREVIEW_BYTES if suffix == ".pdf" else DOCUMENT_BYTES
+            if raster or audio:
+                limit = 4
+                data = source.read(limit)
+            elif vector:
+                limit = MAX_VECTOR_BYTES + 1
+                data = source.read(limit) if record.size_bytes <= MAX_VECTOR_BYTES else b""
+            elif prefix:
+                limit = artifact_preview.TEXT_BYTES + 1
+                data = source.read(limit)
+            else:
+                limit = doc_cap + 1
+                data = source.read(limit) if record.size_bytes <= doc_cap else b""
+        if audio:
+            too_large = record.size_bytes > self.MAX_AUDIO_PREVIEW_BYTES
+        elif raster or prefix:
+            too_large = False
+        elif vector:
+            too_large = record.size_bytes > MAX_VECTOR_BYTES
+        else:
+            too_large = record.size_bytes > doc_cap
         if too_large:
-            content_type, kind, metadata = record.content_type, "download", {"reason": "文件超过8MiB在线预览预算；可下载原件。"}
-            asset = {"source": "data", "id": record.id, "run_id": None, "session_id": record.session_id,
-                     "filename": record.filename, "content_type": content_type, "kind": kind,
-                     "size_bytes": record.size_bytes, "sha256": record.sha256, "metadata": metadata}
-            payload = {"kind": "download", "reason": metadata["reason"]}
+            cap_mib = doc_cap // (1024 * 1024) if not (vector or audio) else (MAX_VECTOR_BYTES // (1024 * 1024) if vector else self.MAX_AUDIO_PREVIEW_BYTES // (1024 * 1024))
+            fallback_reason = f"文件超过{cap_mib}MiB在线预览预算；可下载原件。"
+            if vector and vector_tiles is not None:
+                payload = self._try_tiled_asset(
+                    uid, source_kind="data", asset_id=record.id, sha256=record.sha256,
+                    filename=record.filename, fallback_reason=fallback_reason, vector_tiles=vector_tiles,
+                )
+                kind = payload["kind"]
+                content_type = "application/json" if kind == "vector_tiles" else record.content_type
+                metadata = {} if kind == "vector_tiles" else {"reason": payload.get("reason", fallback_reason)}
+                asset = {"source": "data", "id": record.id, "run_id": None, "session_id": record.session_id,
+                         "filename": record.filename, "content_type": content_type, "kind": kind,
+                         "size_bytes": record.size_bytes, "sha256": record.sha256, "metadata": metadata}
+            else:
+                content_type, kind, metadata = record.content_type, "download", {"reason": fallback_reason}
+                asset = {"source": "data", "id": record.id, "run_id": None, "session_id": record.session_id,
+                         "filename": record.filename, "content_type": content_type, "kind": kind,
+                         "size_bytes": record.size_bytes, "sha256": record.sha256, "metadata": metadata}
+                payload = {"kind": "download", "reason": metadata["reason"]}
         elif vector:
             payload = self._preview_vector_bytes(
                 uid,
@@ -106,9 +176,12 @@ class PreviewService:
                 data=data,
                 session_id=record.session_id,
                 source_kind="data",
+                asset_id=record.id,
+                sha256=record.sha256,
+                vector_tiles=vector_tiles,
             )
             kind = payload["kind"]
-            content_type = "application/geo+json" if kind == "geojson" else record.content_type
+            content_type = "application/geo+json" if kind == "geojson" else ("application/json" if kind == "vector_tiles" else record.content_type)
             asset = {"source": "data", "id": record.id, "run_id": None, "session_id": record.session_id,
                      "filename": record.filename, "content_type": content_type, "kind": kind,
                      "size_bytes": record.size_bytes, "sha256": record.sha256, "metadata": {}}
@@ -120,7 +193,104 @@ class PreviewService:
             payload = self._payload(uid, asset, data, page=page, sheet=sheet)
         return PREVIEW_RESPONSE.validate_python({**payload, "asset": asset}).model_dump(mode="json")
 
-    def _preview_vector_bytes(self, uid: int, *, filename: str, data: bytes, session_id: str | None = None, source_kind: str = "data") -> dict:
+    def data_pdf_page(self, uid: int, identifier: str, *, sha256: str, page: int = 1, dpi: int = 150) -> bytes:
+        record, source = UploadService(workspace=self.workspace).open_asset(uid, identifier)
+        with source:
+            self._version(record.sha256, sha256)
+            if Path(record.filename).suffix.lower() != ".pdf":
+                raise MediaError("此文件不是 PDF", code="unsupported_document", status=415)
+            if record.size_bytes > PDF_PREVIEW_BYTES:
+                raise MediaError("PDF超过32MB在线预览上限", code="document_too_large", status=413)
+            data = source.read(PDF_PREVIEW_BYTES + 1)
+        from jjkingcode.tools.documents import render_pdf_page_png
+        return render_pdf_page_png(record.filename, data, page=page, dpi=dpi, sha256=record.sha256)
+
+    def artifact_pdf_page(self, uid: int, identifier: str, *, sha256: str | None = None,
+                          page: int = 1, dpi: int = 150) -> bytes:
+        original, source = self.workspace.open_artifact(uid, identifier)
+        with source:
+            self._version(original["sha256"], sha256)
+            if Path(original["filename"]).suffix.lower() != ".pdf":
+                raise MediaError("此文件不是 PDF", code="unsupported_document", status=415)
+            if original["size_bytes"] > PDF_PREVIEW_BYTES:
+                raise MediaError("PDF超过32MB在线预览上限", code="document_too_large", status=413)
+            data = source.read(PDF_PREVIEW_BYTES + 1)
+        from jjkingcode.tools.documents import render_pdf_page_png
+        return render_pdf_page_png(original["filename"], data, page=page, dpi=dpi, sha256=original["sha256"])
+
+    def open_audio_data(self, uid: int, identifier: str, *, sha256: str | None = None):
+        record, source = UploadService(workspace=self.workspace).open_asset(uid, identifier)
+        try:
+            self._version(record.sha256, sha256)
+            suffix = Path(record.filename).suffix.lower()
+            if suffix not in AUDIO_MIME_BY_SUFFIX:
+                raise MediaError("此文件不是可播放音频", code="unsupported_media", status=415)
+            return {
+                "filename": record.filename,
+                "size_bytes": record.size_bytes,
+                "sha256": record.sha256,
+                "media_type": AUDIO_MIME_BY_SUFFIX[suffix],
+            }, source
+        except Exception:
+            source.close()
+            raise
+
+    def open_audio_artifact(self, uid: int, identifier: str, *, sha256: str | None = None):
+        original, source = self.workspace.open_artifact(uid, identifier)
+        try:
+            self._version(original["sha256"], sha256)
+            suffix = Path(original["filename"]).suffix.lower()
+            if suffix not in AUDIO_MIME_BY_SUFFIX:
+                raise MediaError("此文件不是可播放音频", code="unsupported_media", status=415)
+            return {
+                "filename": original["filename"],
+                "size_bytes": original["size_bytes"],
+                "sha256": original["sha256"],
+                "media_type": AUDIO_MIME_BY_SUFFIX[suffix],
+            }, source
+        except Exception:
+            source.close()
+            raise
+
+    @staticmethod
+    def _try_tiled_asset(
+        uid: int,
+        *,
+        source_kind: str,
+        asset_id: str | None,
+        sha256: str | None,
+        filename: str,
+        fallback_reason: str,
+        vector_tiles,
+        extra_refs: list | None = None,
+    ) -> dict:
+        if vector_tiles is None or not asset_id or not sha256:
+            return {"kind": "download", "reason": fallback_reason, "truncated": False}
+        from .protocol import FileReference
+        refs = [FileReference(kind="artifact" if source_kind == "artifact" else "data", id=asset_id, sha256=sha256)]
+        if extra_refs:
+            refs.extend(extra_refs)
+        try:
+            tile_info = vector_tiles.import_tiled_assets(uid, refs)
+        except MediaError as exc:
+            msg = exc.message
+            if any(k in msg for k in ("坐标系", "CRS", ".prj", "编码")):
+                msg = f"{msg}{CRS_IMPORT_HINT}"
+            return {"kind": "download", "reason": msg, "truncated": False}
+        return {"kind": "vector_tiles", "info": tile_info, "truncated": False}
+
+    def _preview_vector_bytes(
+        self,
+        uid: int,
+        *,
+        filename: str,
+        data: bytes,
+        session_id: str | None = None,
+        source_kind: str = "data",
+        asset_id: str | None = None,
+        sha256: str | None = None,
+        vector_tiles=None,
+    ) -> dict:
         suffix = Path(filename).suffix.lower()
         if suffix == ".zip":
             try:
@@ -131,6 +301,8 @@ class PreviewService:
             if not any(name.endswith((".shp", ".geojson", ".kml", ".gpx", ".gpkg")) for name in names):
                 return {"kind": "download", "reason": "此压缩包不包含可预览的矢量文件，请下载查看。", "truncated": False}
 
+        from .protocol import FileReference
+        extra_refs: list[FileReference] = []
         files = [{"filename": Path(filename).name, "data": base64.b64encode(data).decode("ascii")}]
         if suffix == ".shp":
             stem_cf = Path(filename).stem.casefold()
@@ -149,6 +321,9 @@ class PreviewService:
                     "reason": "Shapefile 缺少同名的 .shx / .dbf 配套文件，无法单独预览；请打包为 .zip 或在地图页同时多选 .shp/.shx/.dbf/.prj 上传。",
                     "truncated": False,
                 }
+            for ext, cand in matched.items():
+                if cand.get("id") and cand.get("sha256"):
+                    extra_refs.append(FileReference(kind="data", id=cand["id"], sha256=cand["sha256"]))
             total = len(data)
             uploads = UploadService(workspace=self.workspace)
             for ext, cand in matched.items():
@@ -166,7 +341,11 @@ class PreviewService:
                     continue
                 total += len(cand_bytes)
                 if total > MAX_VECTOR_BYTES:
-                    return {"kind": "download", "reason": "Shapefile 套件合计超过 8 MiB 在线预览预算。", "truncated": False}
+                    return self._try_tiled_asset(
+                        uid, source_kind=source_kind, asset_id=asset_id, sha256=sha256,
+                        filename=filename, fallback_reason="Shapefile 套件合计超过 8 MiB 在线预览预算。",
+                        vector_tiles=vector_tiles, extra_refs=extra_refs,
+                    )
                 files.append({
                     "filename": f"{Path(filename).stem}{ext}",
                     "data": base64.b64encode(cand_bytes).decode("ascii"),
@@ -193,6 +372,11 @@ class PreviewService:
             }
         except MediaError as exc:
             msg = exc.message
+            if exc.code == "vector_too_large" or any(k in msg for k in ("超过", "预算", "20000", "1000")):
+                return self._try_tiled_asset(
+                    uid, source_kind=source_kind, asset_id=asset_id, sha256=sha256,
+                    filename=filename, fallback_reason=msg, vector_tiles=vector_tiles, extra_refs=extra_refs,
+                )
             if any(k in msg for k in ("坐标系", "CRS", ".prj", "编码")):
                 msg = f"{msg}{CRS_IMPORT_HINT}"
             return {"kind": "download", "reason": msg, "truncated": False}

@@ -19,6 +19,7 @@ import { WorkbookReview, type WorkbookRevision } from './WorkbookReview';
 
 const ChartViewer = lazy(() => import('@/components/viewers/ChartViewer').then((module) => ({ default: module.ChartViewer })));
 const VizViewer = lazy(() => import('@/components/viewers/VizViewer').then((module) => ({ default: module.VizViewer })));
+const VectorTileAssetViewer = lazy(() => import('@/components/viewers/VectorTileAssetViewer').then((module) => ({ default: module.VectorTileAssetViewer })));
 
 export function ArtifactPreview({
   target,
@@ -53,6 +54,8 @@ export function ArtifactPreview({
   const path = previewUrl({ ...target, sha256: initialSha }, 'preview', query);
   const preview = useOwnedQuery(path, { parse: parsePreview });
   const [imageError, setImageError] = useState<string | null>(null);
+  const [pdfPageDraft, setPdfPageDraft] = useState<string>('');
+  const [pdfPageError, setPdfPageError] = useState<string | null>(null);
   const raw = preview.data;
   const mismatch = raw && (raw.asset.id !== target.id || raw.asset.source !== target.source || (target.sha256 && raw.asset.sha256 !== target.sha256));
   const value = !mismatch && !preview.error ? raw : undefined;
@@ -72,7 +75,15 @@ export function ArtifactPreview({
     }
     onResolvedRef.current?.(value);
   }, [value, embedded, target.key, epoch]);
-  useEffect(() => setImageError(null), [target.key]);
+  useEffect(() => {
+    setImageError(null);
+    setPdfPageError(null);
+  }, [target.key]);
+  const docPage = value?.kind === 'document' ? value.page : undefined;
+  useEffect(() => {
+    setPdfPageError(null);
+    if (typeof docPage === 'number') setPdfPageDraft(String(docPage));
+  }, [target.key, docPage]);
   const asset = value?.asset;
   const review = asset?.metadata.workbook_review;
   const revision = typeof review === 'object' && review && 'version' in review && review.version === 1
@@ -82,7 +93,7 @@ export function ArtifactPreview({
   const handleOpenInMap = async () => {
     const sid = useChatStore.getState().activeSessionId;
     if (!sid || !value) return;
-    if (value.kind !== 'geojson' && value.kind !== 'raster') return;
+    if (value.kind !== 'geojson' && value.kind !== 'raster' && value.kind !== 'vector_tiles') return;
     try {
       await openAssetSpatialInMap({
         sid,
@@ -92,6 +103,7 @@ export function ArtifactPreview({
         filename: asset?.filename ?? target.label,
         kindHint: value.kind,
         existingGeoJson: value.kind === 'geojson' ? value.data : undefined,
+        existingVectorTile: value.kind === 'vector_tiles' ? value.info : undefined,
       });
     } catch (err) {
       setImageError(err instanceof Error ? err.message : '加载遥感信息失败。');
@@ -102,7 +114,7 @@ export function ArtifactPreview({
     {!embedded && <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="ghost" onClick={() => useWorkbenchStore.getState().backToArtifacts()}><ArrowLeft />文件列表</Button>
-        {(value?.kind === 'geojson' || value?.kind === 'raster') && (
+        {(value?.kind === 'geojson' || value?.kind === 'raster' || value?.kind === 'vector_tiles') && (
           <Button size="sm" variant="default" onClick={handleOpenInMap}>
             <MapPin className="mr-1 h-3.5 w-3.5" /> 在地图中打开
           </Button>
@@ -130,6 +142,8 @@ export function ArtifactPreview({
           tablePage={activeView.chartTablePage} onTablePageChange={(chartTablePage) => save({ chartTablePage })} />}
         {value.kind === 'geojson' && <VectorAssetViewer data={value.data as unknown as GeoJsonObject}
           initialState={activeView.map} onStateChange={(map) => save({ map })} />}
+        {value.kind === 'vector_tiles' && <VectorTileAssetViewer info={value.info}
+          initialState={activeView.map} onStateChange={(map) => save({ map })} mapClassName={mapClassName} />}
         {value.kind === 'raster' && <RasterAssetViewer target={{ ...target, sha256: value.asset.sha256 }}
           initialState={activeView.map} onStateChange={(map) => save({ map })} mapClassName={mapClassName} />}
       </Suspense>
@@ -139,16 +153,79 @@ export function ArtifactPreview({
         ? <MarkdownContent content={value.text} /> : <pre className="max-h-[65dvh] overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/30 p-3 font-mono text-xs">{value.text}</pre>)}
       {value.kind === 'html' && <SafeHtmlFrame artifactId={target.id} contentUrl={previewUrl(version, 'content')} title={asset!.filename} />}
       {value.kind === 'image' && <img src={previewUrl(version, 'content')} alt={asset!.filename} className="max-w-full rounded-lg border" onError={() => setImageError('图片无法读取，请检查权限或重新加载。')} />}
+      {value.kind === 'audio' && <div className="rounded-lg border bg-muted/20 p-3 space-y-2" aria-label="音频播放器">
+        <audio controls preload="metadata" src={previewUrl(version, 'media')} className="w-full" />
+      </div>}
       {value.kind === 'download' && !value.reason && <EmptyState>此格式不支持在线预览，请下载查看。</EmptyState>}
-      {value.kind === 'document' && <section className="space-y-3" aria-label="PDF按页文字预览">
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <Button size="sm" variant="outline" disabled={value.page <= 1} onClick={() => save({ page: value.page - 1 })}>上一页</Button>
-          <span>第{value.page_count ? value.page : 0} / {value.page_count}页</span>
-          <Button size="sm" variant="outline" disabled={value.page >= value.page_count} onClick={() => save({ page: value.page + 1 })}>下一页</Button>
-        </div>
-        {value.status === 'needs_ocr' ? <EmptyState>此页无可提取文字（可能为扫描件）。</EmptyState>
-          : <pre className="max-h-[60dvh] overflow-auto whitespace-pre-wrap break-words rounded border p-3 text-xs">{value.text}</pre>}
-      </section>}
+      {value.kind === 'document' && (() => {
+        const lowerName = asset!.filename.toLowerCase();
+        const isPdf = lowerName.endsWith('.pdf');
+        const isPptx = lowerName.endsWith('.pptx');
+        const docAriaLabel = isPdf ? 'PDF文档预览' : isPptx ? '演示文稿预览' : '文档预览';
+        const canRenderPage = Boolean(value.renderable) && value.page_count > 0;
+        const pdfMode: 'page' | 'text' = activeView.pdfMode ?? (canRenderPage ? 'page' : 'text');
+        const submitJump = (rawPage: string) => {
+          const parsed = Number.parseInt(rawPage, 10);
+          if (!Number.isFinite(parsed) || parsed < 1 || parsed > value.page_count) {
+            setPdfPageDraft(String(value.page));
+            return;
+          }
+          if (parsed !== value.page) save({ page: parsed });
+        };
+        return <section className="space-y-3" aria-label={docAriaLabel}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button size="sm" variant="outline" disabled={value.page <= 1} onClick={() => save({ page: value.page - 1 })}>上一页</Button>
+              <span>第</span>
+              <input
+                type="number"
+                min={1}
+                max={Math.max(1, value.page_count)}
+                aria-label="跳转页码"
+                value={pdfPageDraft}
+                onChange={(e) => setPdfPageDraft(e.target.value)}
+                onBlur={() => submitJump(pdfPageDraft)}
+                onKeyDown={(e) => { if (e.key === 'Enter') submitJump(pdfPageDraft); }}
+                className="h-7 w-14 rounded border bg-background px-1.5 text-center text-xs"
+              />
+              <span>/ {value.page_count} 页</span>
+              <Button size="sm" variant="outline" disabled={value.page >= value.page_count} onClick={() => save({ page: value.page + 1 })}>下一页</Button>
+            </div>
+            {canRenderPage && <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
+              <Button
+                size="sm"
+                variant={pdfMode === 'page' ? 'secondary' : 'ghost'}
+                className="h-6 px-2 text-xs"
+                onClick={() => save({ pdfMode: 'page' })}
+              >页面视图</Button>
+              <Button
+                size="sm"
+                variant={pdfMode === 'text' ? 'secondary' : 'ghost'}
+                className="h-6 px-2 text-xs"
+                onClick={() => save({ pdfMode: 'text' })}
+              >文本视图</Button>
+            </div>}
+          </div>
+          {pdfMode === 'page' && canRenderPage ? (
+            pdfPageError ? (
+              <ErrorNotice message={pdfPageError} />
+            ) : (
+              <div className="overflow-auto rounded-lg border bg-muted/20 p-2">
+                <img
+                  src={previewUrl(version, 'pdf-page', { page: String(value.page), dpi: '150' })}
+                  alt={`${asset!.filename} 第 ${value.page} 页`}
+                  className="mx-auto max-w-full rounded border bg-white shadow-xs"
+                  onError={() => setPdfPageError('PDF 页面渲染失败，可切换文本视图或下载查看。')}
+                />
+              </div>
+            )
+          ) : (
+            value.status === 'needs_ocr' ? <EmptyState>此页无可提取文字（可能为扫描件）。</EmptyState>
+              : value.status === 'empty_document' ? <EmptyState>此页无文本内容。</EmptyState>
+              : <pre className="max-h-[60dvh] overflow-auto whitespace-pre-wrap break-words rounded border p-3 text-xs">{value.text}</pre>
+          )}
+        </section>;
+      })()}
       {value.kind === 'workbook' && <section className="space-y-3" aria-label="XLSX工作表预览">
         <label className="flex flex-wrap items-center gap-2 text-xs">工作表<select className="max-w-full rounded border bg-background p-2" aria-label="选择工作表" value={value.sheet}
           onChange={(event) => save({ sheet: event.target.value, tablePage: 0 })}>{value.sheets.map((name) => <option key={name}>{name}</option>)}</select></label>

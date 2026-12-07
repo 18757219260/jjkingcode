@@ -17,6 +17,7 @@ import { EmptyState, ErrorNotice, Loading } from '@/components/Feedback';
 import { TableViewer } from '@/components/viewers/TableViewer';
 import { RasterAssetViewer } from '@/components/viewers/RasterAssetViewer';
 import { VectorAssetViewer } from '@/components/viewers/VectorAssetViewer';
+import { VectorTileAssetViewer } from '@/components/viewers/VectorTileAssetViewer';
 
 function formatSize(bytes: number | null): string {
   if (bytes === null) return '目录';
@@ -54,6 +55,9 @@ export function ProjectFileBrowser() {
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const [csvEditMode, setCsvEditMode] = useState(false);
+  const [pdfMode, setPdfMode] = useState<'page' | 'text'>('page');
+  const [pdfPageDraft, setPdfPageDraft] = useState('1');
+  const [pdfPageError, setPdfPageError] = useState<string | null>(null);
   const [listCollapsed, setListCollapsed] = useState(false);
   const [previewFullscreen, setPreviewFullscreen] = useState(false);
   const [openingMap, setOpeningMap] = useState(false);
@@ -136,6 +140,13 @@ export function ProjectFileBrowser() {
       setDoc(res);
       setDraftText(res.text ?? '');
       setBaseSha(res.sha256);
+      setPdfPageError(null);
+      if (res.kind === 'document') {
+        if (options?.page === undefined) {
+          setPdfMode(res.renderable ? 'page' : 'text');
+        }
+        if (typeof res.page === 'number') setPdfPageDraft(String(res.page));
+      }
     } catch (cause) {
       if (controller.signal.aborted || openTicketRef.current !== ticket || useProjectStore.getState().activeProjectId !== targetProjectId) {
         return;
@@ -287,7 +298,7 @@ export function ProjectFileBrowser() {
     if (!selectedPath) return null;
     return (
       <>
-        {((doc?.kind === 'geojson' && doc.data) || (doc?.kind === 'raster' && doc.sha256)) && (
+        {((doc?.kind === 'geojson' && doc.data) || (doc?.kind === 'vector_tiles' && doc.vector_tile) || (doc?.kind === 'raster' && doc.sha256)) && (
           <Button size="sm" className="h-7 gap-1 px-2 text-xs" disabled={openingMap} onClick={() => void handleOpenInMap()}>
             <MapPin className="size-3.5" />
             {openingMap ? '打开中…' : '在地图中打开'}
@@ -358,6 +369,17 @@ export function ProjectFileBrowser() {
           </div>
         )}
 
+        {!loadingFile && doc?.kind === 'audio' && (
+          <div className="rounded-md border bg-muted/20 p-3" aria-label="音频播放器">
+            <audio
+              controls
+              preload="metadata"
+              src={`/api/projects/${encodeURIComponent(activeProjectId)}/media?path=${encodeURIComponent(selectedPath)}`}
+              className="w-full"
+            />
+          </div>
+        )}
+
         {!loadingFile && doc?.kind === 'raster' && doc.sha256 && (
           <RasterAssetViewer
             target={{
@@ -371,6 +393,18 @@ export function ProjectFileBrowser() {
                 ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
                 : 'h-[380px] min-h-[280px] w-full rounded-lg border bg-muted'
             }
+          />
+        )}
+
+        {!loadingFile && doc?.kind === 'vector_tiles' && doc.vector_tile && (
+          <VectorTileAssetViewer
+            info={doc.vector_tile}
+            mapClassName={
+              isFullscreen
+                ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
+                : 'h-[380px] min-h-[280px] w-full rounded-lg border bg-muted'
+            }
+            onSelectLayer={(layerName) => { void openFile(doc.path, undefined, { layer: layerName }); }}
           />
         )}
 
@@ -436,35 +470,90 @@ export function ProjectFileBrowser() {
           </div>
         )}
 
-        {!loadingFile && doc?.kind === 'document' && (
-          <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
-            {typeof doc.page === 'number' && typeof doc.page_count === 'number' && (
-              <div className="flex shrink-0 items-center justify-between rounded border bg-muted/20 px-2.5 py-1.5">
-                <span className="font-medium text-muted-foreground">第 {doc.page} / {doc.page_count} 页</span>
-                <div className="flex items-center gap-1.5">
-                  <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={doc.page <= 1} onClick={() => { void openFile(doc.path, undefined, { page: doc.page! - 1 }); }}>
-                    上一页
-                  </Button>
-                  <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={doc.page >= doc.page_count} onClick={() => { void openFile(doc.path, undefined, { page: doc.page! + 1 }); }}>
-                    下一页
-                  </Button>
-                </div>
-              </div>
-            )}
-            <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
-              {doc.pages ? doc.pages.map((p) => (
-                <div key={p.page} className="rounded border p-2">
-                  <div className="mb-1 font-medium text-muted-foreground">第 {p.page} 页</div>
-                  <pre className="whitespace-pre-wrap font-sans leading-relaxed">{p.text}</pre>
-                </div>
-              )) : (
-                <div className="rounded border p-2">
-                  <pre className="whitespace-pre-wrap font-sans leading-relaxed">{doc.text || '（本页无可提取文本）'}</pre>
+        {!loadingFile && doc?.kind === 'document' && (() => {
+          const canRenderPage = Boolean(doc.renderable) && (doc.page_count ?? 0) > 0 && doc.name.toLowerCase().endsWith('.pdf');
+          const effectiveMode: 'page' | 'text' = canRenderPage ? pdfMode : 'text';
+          const pageCount = doc.page_count ?? 0;
+          const currentPage = doc.page ?? 1;
+          const jumpToPage = (rawVal: string) => {
+            const parsed = Number.parseInt(rawVal, 10);
+            if (!Number.isFinite(parsed) || parsed < 1 || parsed > pageCount) {
+              setPdfPageDraft(String(currentPage));
+              return;
+            }
+            if (parsed !== currentPage) void openFile(doc.path, undefined, { page: parsed });
+          };
+          return (
+            <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
+              {typeof doc.page === 'number' && typeof doc.page_count === 'number' && (
+                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded border bg-muted/20 px-2.5 py-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={currentPage <= 1} onClick={() => { void openFile(doc.path, undefined, { page: currentPage - 1 }); }}>
+                      上一页
+                    </Button>
+                    <span className="text-muted-foreground">第</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={Math.max(1, pageCount)}
+                      aria-label="跳转页码"
+                      value={pdfPageDraft}
+                      onChange={(e) => setPdfPageDraft(e.target.value)}
+                      onBlur={() => jumpToPage(pdfPageDraft)}
+                      onKeyDown={(e) => { if (e.key === 'Enter') jumpToPage(pdfPageDraft); }}
+                      className="h-6 w-12 rounded border bg-background px-1 text-center text-xs"
+                    />
+                    <span className="font-medium text-muted-foreground">/ {pageCount} 页</span>
+                    <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={currentPage >= pageCount} onClick={() => { void openFile(doc.path, undefined, { page: currentPage + 1 }); }}>
+                      下一页
+                    </Button>
+                  </div>
+                  {canRenderPage && (
+                    <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
+                      <Button
+                        size="sm"
+                        variant={effectiveMode === 'page' ? 'secondary' : 'ghost'}
+                        className="h-6 px-2 text-xs"
+                        onClick={() => setPdfMode('page')}
+                      >页面视图</Button>
+                      <Button
+                        size="sm"
+                        variant={effectiveMode === 'text' ? 'secondary' : 'ghost'}
+                        className="h-6 px-2 text-xs"
+                        onClick={() => setPdfMode('text')}
+                      >文本视图</Button>
+                    </div>
+                  )}
                 </div>
               )}
+              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
+                {effectiveMode === 'page' && canRenderPage ? (
+                  pdfPageError ? (
+                    <ErrorNotice message={pdfPageError} />
+                  ) : (
+                    <div className="overflow-auto rounded border bg-muted/20 p-2">
+                      <img
+                        src={`/api/projects/${encodeURIComponent(activeProjectId)}/pdf-page?path=${encodeURIComponent(doc.path)}&page=${currentPage}&dpi=150`}
+                        alt={`${doc.name} 第 ${currentPage} 页`}
+                        className={`mx-auto max-w-full rounded border bg-white object-contain shadow-xs ${isFullscreen ? 'max-h-[82dvh]' : ''}`}
+                        onError={() => setPdfPageError('PDF 页面渲染失败，可切换文本视图或下载查看。')}
+                      />
+                    </div>
+                  )
+                ) : doc.pages ? doc.pages.map((p) => (
+                  <div key={p.page} className="rounded border p-2">
+                    <div className="mb-1 font-medium text-muted-foreground">第 {p.page} 页</div>
+                    <pre className="whitespace-pre-wrap font-sans leading-relaxed">{p.text}</pre>
+                  </div>
+                )) : (
+                  <div className="rounded border p-2">
+                    <pre className="whitespace-pre-wrap font-sans leading-relaxed">{doc.text || (doc.status === 'empty_document' ? '（此页无文本内容）' : '（本页无可提取文本）')}</pre>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {!loadingFile && doc?.kind === 'download' && (
           <p className="text-xs text-muted-foreground">{doc.reason || '该文件类型请下载查看。'}</p>
@@ -475,80 +564,77 @@ export function ProjectFileBrowser() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden" aria-label="项目文件浏览">
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 px-2.5 py-1.5">
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-xs font-medium text-foreground" title={activeProject.root_path}>
-            {activeProject.name}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-1">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-xs">
           <Button
             size="sm"
-            variant="outline"
-            className="h-6 gap-1 px-2 text-[11px]"
+            variant={listCollapsed ? 'secondary' : 'outline'}
+            className="h-7 gap-1 px-2 text-xs shadow-none"
+            aria-label={listCollapsed ? '展开文件列表' : '收起文件列表'}
+            onClick={() => setListCollapsed((prev) => !prev)}
+          >
+            {listCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
+            {listCollapsed ? '展开目录' : '收起目录'}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 px-2 text-xs font-medium text-foreground"
+            title={activeProject.root_path}
+            onClick={() => {
+              setListCollapsed(false);
+              setDirPath('');
+            }}
+          >
+            根目录
+          </Button>
+          {dirPath && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 gap-1 px-2 text-xs"
+              onClick={() => {
+                setListCollapsed(false);
+                setDirPath(parentDir);
+              }}
+            >
+              <ArrowLeft className="size-3" />
+              上一级
+            </Button>
+          )}
+          <span className="truncate font-mono text-xs text-muted-foreground" title={`${activeProject.name}/${dirPath}`}>
+            {activeProject.name}/{dirPath}
+          </span>
+        </div>
+        <div className="flex shrink-0 flex-wrap items-center gap-1">
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
             onClick={() => void openFile('AGENTS.md', '# 项目规则 (AGENTS.md)\n\n- 请直接基于本项目目录文件开展分析与记录。\n')}
           >
-            <BookOpen className="size-3" />
+            <BookOpen className="size-3.5" />
             AGENTS.md
           </Button>
           <Button
             size="sm"
-            variant="outline"
-            className="h-6 gap-1 px-2 text-[11px]"
+            variant="ghost"
+            className="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
             onClick={() => void openFile('.jjkingcode/memory/MEMORY.md', '# 项目记忆索引\n')}
           >
-            <Brain className="size-3" />
+            <Brain className="size-3.5" />
             项目记忆
           </Button>
           <Button
             size="icon-sm"
             variant="ghost"
-            className="h-6 w-6"
+            className="h-7 w-7 text-muted-foreground hover:text-foreground"
             aria-label="刷新项目目录"
             onClick={() => setRefreshTick((n) => n + 1)}
           >
-            <RefreshCw className="size-3" />
+            <RefreshCw className="size-3.5" />
           </Button>
         </div>
-      </div>
-
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs">
-        <Button
-          size="sm"
-          variant={listCollapsed ? 'secondary' : 'outline'}
-          className="h-7 gap-1 px-2 text-xs"
-          aria-label={listCollapsed ? '展开文件列表' : '收起文件列表'}
-          onClick={() => setListCollapsed((prev) => !prev)}
-        >
-          {listCollapsed ? <PanelLeftOpen className="size-3.5" /> : <PanelLeftClose className="size-3.5" />}
-          {listCollapsed ? '展开目录' : '收起目录'}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-7 px-2"
-          onClick={() => {
-            setListCollapsed(false);
-            setDirPath('');
-          }}
-        >
-          根目录
-        </Button>
-        {dirPath && (
-          <Button
-            size="sm"
-            variant="ghost"
-            className="h-7 gap-1 px-2"
-            onClick={() => {
-              setListCollapsed(false);
-              setDirPath(parentDir);
-            }}
-          >
-            <ArrowLeft className="size-3" />
-            上一级
-          </Button>
-        )}
-        <span className="truncate font-mono text-muted-foreground" title={`/${dirPath}`}>/{dirPath}</span>
       </div>
 
       {listError && (
@@ -557,9 +643,9 @@ export function ProjectFileBrowser() {
         </div>
       )}
 
-      <div className={`grid min-h-0 flex-1 gap-2 ${listCollapsed ? 'grid-cols-1' : 'md:grid-cols-[minmax(150px,196px)_minmax(0,1fr)]'}`}>
+      <div className={`grid min-h-0 flex-1 gap-2.5 ${listCollapsed ? 'grid-cols-1' : 'md:grid-cols-[minmax(150px,196px)_minmax(0,1fr)]'}`}>
         {!listCollapsed && (
-          <div aria-label="项目目录列表" className="min-h-0 max-h-60 space-y-1 overflow-y-auto rounded-lg border p-2 md:h-full md:max-h-none">
+          <div aria-label="项目目录列表" className="min-h-0 max-h-60 space-y-0.5 overflow-y-auto rounded-lg border border-border/70 bg-background/60 p-1.5 md:h-full md:max-h-none">
             {loadingList && !listing && <Loading text="正在读取目录…" />}
             {listing?.entries.map((entry: ProjectFileEntry) => {
               const active = selectedPath === entry.path;
@@ -568,25 +654,25 @@ export function ProjectFileBrowser() {
               return (
                 <div
                   key={entry.path}
-                  className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors ${
-                    active ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60 text-foreground/85'
+                  className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors duration-150 ${
+                    active ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.05)] ring-1 ring-border/70 dark:shadow-none' : 'hover:bg-muted/70 text-foreground/85'
                   }`}
                 >
                   <button
                     type="button"
-                    className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1 text-left"
+                    className="flex min-w-0 flex-1 items-center gap-2 rounded px-1.5 py-1 text-left"
                     onClick={() => {
                       if (entry.kind === 'directory') setDirPath(entry.path);
                       else void openFile(entry.path);
                     }}
                   >
                     {entry.kind === 'directory' ? (
-                      <Folder className="size-3.5 shrink-0 text-amber-600" />
+                      <Folder className="size-3.5 shrink-0 text-ochre" />
                     ) : (
                       <FileText className="size-3.5 shrink-0 text-muted-foreground" />
                     )}
                     <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-                    <span className="shrink-0 text-[11px] text-muted-foreground">{formatSize(entry.size_bytes)}</span>
+                    <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">{formatSize(entry.size_bytes)}</span>
                   </button>
                   {isSpatial && (
                     <Button
@@ -614,20 +700,20 @@ export function ProjectFileBrowser() {
           </div>
         )}
 
-        <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-lg border p-2.5">
+        <div className="flex min-h-0 min-w-0 flex-col gap-2 overflow-hidden rounded-lg border border-border/70 bg-background/40 p-3">
           {!selectedPath && (
-            <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">
+            <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
               点击左侧文件可预览、编辑或引用到对话。
             </div>
           )}
           {selectedPath && (
             <>
-              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-1.5">
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-2">
                 <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <div className="truncate text-sm font-medium" title={selectedPath}>
+                  <div className="truncate font-mono text-sm font-medium" title={selectedPath}>
                     {selectedFileName}
                   </div>
-                  {saveNotice && <span className="shrink-0 text-xs text-emerald-600">{saveNotice}</span>}
+                  {saveNotice && <span className="shrink-0 text-xs font-medium text-agri">{saveNotice}</span>}
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
                   {renderActionButtons()}
@@ -669,7 +755,7 @@ export function ProjectFileBrowser() {
                   <DialogDescription className="sr-only">全屏查看与编辑项目文件</DialogDescription>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {saveNotice && <span className="text-xs text-emerald-600">{saveNotice}</span>}
+                  {saveNotice && <span className="text-xs font-medium text-agri">{saveNotice}</span>}
                   {renderActionButtons()}
                 </div>
               </div>

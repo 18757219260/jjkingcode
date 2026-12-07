@@ -10,6 +10,7 @@ import uuid
 
 from jjkingcode.common.media import MediaError
 from . import artifact_preview, db
+from .file_responses import AUDIO_MIME_BY_SUFFIX
 from .gis_constants import (
     CRS_IMPORT_HINT,
     FAST_FILE_HASH_THRESHOLD,
@@ -18,7 +19,7 @@ from .gis_constants import (
     VECTOR_PREVIEW_SUFFIXES,
 )
 from .gis_runtime import run_gis_worker
-from .preview_service import DOCUMENT_BYTES
+from .preview_service import DOCUMENT_BYTES, PDF_PREVIEW_BYTES
 from .run_requests import content_hash, relative_path
 from .vector_formats import MAX_SOURCE_BYTES as MAX_VECTOR_BYTES
 from .workspace import TEXT_EDIT_BYTES, _CREDENTIAL_NAMES
@@ -46,6 +47,14 @@ def _is_blocked_name(name: str) -> bool:
     if lower.endswith((".pem", ".key", ".p12", ".pfx")):
         return True
     return False
+
+
+def _has_tiff_magic(target: Path) -> bool:
+    try:
+        with target.open("rb") as fh:
+            return fh.read(4) in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
+    except OSError:
+        return False
 
 
 class ProjectFiles:
@@ -151,7 +160,16 @@ class ProjectFiles:
             "truncated": truncated,
         }
 
-    def read_file(self, project_id: str, rel_path: str, *, page: int = 1, sheet: str | None = None, layer: str | None = None) -> dict:
+    def read_file(
+        self,
+        project_id: str,
+        rel_path: str,
+        *,
+        page: int = 1,
+        sheet: str | None = None,
+        layer: str | None = None,
+        vector_tiles=None,
+    ) -> dict:
         _, root = self._project_root(project_id)
         rel, target = self._safe_target(root, rel_path)
         if not target.is_file():
@@ -162,6 +180,19 @@ class ProjectFiles:
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
 
         if suffix in RASTER_SUFFIXES:
+            if suffix == ".dem" and not _has_tiff_magic(target):
+                return {
+                    "path": rel,
+                    "name": target.name,
+                    "kind": "download",
+                    "content_type": ctype,
+                    "size_bytes": size_bytes,
+                    "sha256": None,
+                    "editable": False,
+                    "text": None,
+                    "truncated": False,
+                    "reason": "非 GeoTIFF 编码的 .dem 暂不支持地图直览；可下载或交由 Agent 读取分析。",
+                }
             sha = self.raster_version_digest(project_id, {
                 "path": rel,
                 "size_bytes": size_bytes,
@@ -184,7 +215,10 @@ class ProjectFiles:
             }
 
         if suffix in VECTOR_PREVIEW_SUFFIXES:
-            return self._read_vector_preview(root, rel, target, suffix, ctype, size_bytes, layer=layer)
+            return self._read_vector_preview(
+                project_id, root, rel, target, suffix, ctype, size_bytes,
+                layer=layer, vector_tiles=vector_tiles,
+            )
 
         if suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
             return {
@@ -200,18 +234,36 @@ class ProjectFiles:
                 "reason": "",
             }
 
-        if suffix in {".xlsx", ".pdf"}:
-            if size_bytes > DOCUMENT_BYTES:
+        if suffix in AUDIO_MIME_BY_SUFFIX:
+            return {
+                "path": rel,
+                "name": target.name,
+                "kind": "audio",
+                "content_type": AUDIO_MIME_BY_SUFFIX[suffix],
+                "size_bytes": size_bytes,
+                "sha256": None,
+                "editable": False,
+                "text": None,
+                "truncated": False,
+                "reason": "",
+            }
+
+        if suffix in {".xlsx", ".xls", ".pdf", ".docx", ".pptx"}:
+            doc_limit = PDF_PREVIEW_BYTES if suffix == ".pdf" else DOCUMENT_BYTES
+            if size_bytes > doc_limit:
+                cap_mib = doc_limit // (1024 * 1024)
                 return {
                     "path": rel, "name": target.name, "kind": "download",
                     "content_type": ctype, "size_bytes": size_bytes, "sha256": None,
                     "editable": False, "text": None, "truncated": False,
-                    "reason": "文件超过 8 MB 在线预览上限，请下载查看。",
+                    "reason": f"文件超过 {cap_mib} MB 在线预览上限，请下载查看。",
                 }
-            data = target.read_bytes()
             from jjkingcode.tools.documents import preview_document
             try:
-                doc = preview_document(target.name, data, page=page, sheet=sheet)
+                if suffix == ".pdf":
+                    doc = preview_document(target.name, page=page, sheet=sheet, file_path=target)
+                else:
+                    doc = preview_document(target.name, target.read_bytes(), page=page, sheet=sheet)
             except MediaError as exc:
                 return {
                     "path": rel, "name": target.name, "kind": "download",
@@ -224,18 +276,58 @@ class ProjectFiles:
                 "text": None, **doc,
             }
 
+        if suffix == ".parquet":
+            from jjkingcode.tools.scientific import preview_parquet_table
+            try:
+                doc = preview_parquet_table(file_path=target)
+            except MediaError as exc:
+                return {
+                    "path": rel, "name": target.name, "kind": "download",
+                    "content_type": ctype, "size_bytes": size_bytes, "sha256": None,
+                    "editable": False, "text": None, "truncated": False, "reason": exc.message,
+                }
+            return {
+                "path": rel, "name": target.name, "content_type": "application/vnd.apache.parquet",
+                "size_bytes": size_bytes, "sha256": None, "editable": False,
+                "text": None, **doc,
+            }
+
+        if suffix in {".nc", ".h5", ".hdf"}:
+            from jjkingcode.tools.registry import ToolOutcome
+            from jjkingcode.tools.scientific import inspect_hdf5, inspect_netcdf
+            res = inspect_netcdf(target) if suffix == ".nc" else inspect_hdf5(target)
+            if isinstance(res, ToolOutcome):
+                return {
+                    "path": rel, "name": target.name, "kind": "download",
+                    "content_type": ctype, "size_bytes": size_bytes, "sha256": None,
+                    "editable": False, "text": None, "truncated": False, "reason": str(res),
+                }
+            encoded = res.encode("utf-8")
+            return {
+                "path": rel,
+                "name": target.name,
+                "kind": "text",
+                "content_type": "application/x-netcdf" if suffix == ".nc" else "application/x-hdf5",
+                "size_bytes": size_bytes,
+                "sha256": None,
+                "editable": False,
+                "text": encoded[:artifact_preview.TEXT_BYTES].decode("utf-8", errors="ignore"),
+                "truncated": len(encoded) > artifact_preview.TEXT_BYTES,
+                "reason": "",
+            }
+
         limit = TEXT_EDIT_BYTES
         if size_bytes <= limit:
             data = target.read_bytes()
             if b"\0" not in data:
                 try:
                     text_val = data.decode("utf-8")
-                    if suffix == ".csv":
+                    if suffix in {".csv", ".tsv"}:
                         doc = artifact_preview.preview("table", target.name, data)
                         return {
                             "path": rel, "name": target.name, "content_type": ctype,
                             "size_bytes": size_bytes, "sha256": hashlib.sha256(data).hexdigest(),
-                            "editable": True, "text": text_val, **doc,
+                            "editable": suffix == ".csv", "text": text_val, **doc,
                         }
                     return {
                         "path": rel,
@@ -250,14 +342,37 @@ class ProjectFiles:
                         "reason": "",
                     }
                 except UnicodeDecodeError:
-                    pass
+                    try:
+                        text_val = data.decode("gb18030", errors="strict")
+                        if suffix in {".csv", ".tsv"}:
+                            doc = artifact_preview.preview("table", target.name, data)
+                            return {
+                                "path": rel, "name": target.name, "content_type": ctype,
+                                "size_bytes": size_bytes, "sha256": None,
+                                "editable": False, "text": text_val, **doc,
+                                "reason": "文件为 GB18030 编码，当前只读预览。",
+                            }
+                        return {
+                            "path": rel,
+                            "name": target.name,
+                            "kind": "text",
+                            "content_type": ctype,
+                            "size_bytes": size_bytes,
+                            "sha256": None,
+                            "editable": False,
+                            "text": text_val,
+                            "truncated": False,
+                            "reason": "文件为 GB18030 编码，当前只读预览。",
+                        }
+                    except UnicodeDecodeError:
+                        pass
         else:
-            # Read bounded UTF-8 prefix for large log/csv files
+            # Read bounded UTF-8/GB18030 prefix for large log/csv files
             with target.open("rb") as fh:
                 chunk = fh.read(artifact_preview.TEXT_BYTES)
             if b"\0" not in chunk:
                 try:
-                    text_val = chunk.decode("utf-8", errors="replace")
+                    text_val = artifact_preview.decode_text_bytes(chunk, truncated=True)
                     return {
                         "path": rel, "name": target.name, "kind": "text",
                         "content_type": ctype, "size_bytes": size_bytes, "sha256": None,
@@ -347,7 +462,34 @@ class ProjectFiles:
         if kind != "image":
             raise MediaError("此文件不支持图片预览", status=415)
         from jjkingcode.tools.file import normalize_image
-        return normalize_image(data)
+        return normalize_image(data, allowed_formats={"PNG", "JPEG", "WEBP", "GIF", "BMP"})
+
+    def render_pdf_page_png(self, project_id: str, rel_path: str, *, page: int = 1, dpi: int = 150) -> bytes:
+        _, root = self._project_root(project_id)
+        meta = self.stat_raw_in_root(root, rel_path)
+        target = meta["target"]
+        if target.suffix.lower() != ".pdf":
+            raise MediaError("此文件不是 PDF", status=415)
+        if meta["size_bytes"] > PDF_PREVIEW_BYTES:
+            raise MediaError("PDF超过32MB在线预览上限", code="document_too_large", status=413)
+        sha = self.raster_version_digest(project_id, meta)
+        from jjkingcode.tools.documents import render_pdf_page_png
+        return render_pdf_page_png(target.name, page=page, dpi=dpi, sha256=sha, file_path=target)
+
+    def open_audio(self, project_id: str, rel_path: str):
+        _, root = self._project_root(project_id)
+        meta = self.stat_raw_in_root(root, rel_path)
+        target = meta["target"]
+        suffix = target.suffix.lower()
+        if suffix not in AUDIO_MIME_BY_SUFFIX:
+            raise MediaError("此文件不是可播放音频", status=415)
+        sha = self.raster_version_digest(project_id, meta)
+        return {
+            "filename": target.name,
+            "size_bytes": meta["size_bytes"],
+            "sha256": sha,
+            "media_type": AUDIO_MIME_BY_SUFFIX[suffix],
+        }, target.open("rb")
 
     @staticmethod
     def stat_raw_in_root(root: Path, rel_path: str) -> dict:
@@ -406,6 +548,7 @@ class ProjectFiles:
 
     def _read_vector_preview(
         self,
+        project_id: str,
         root: Path,
         rel: str,
         target: Path,
@@ -414,6 +557,7 @@ class ProjectFiles:
         size_bytes: int,
         *,
         layer: str | None = None,
+        vector_tiles=None,
     ) -> dict:
         import base64
         max_vector_mib = max(1, MAX_VECTOR_BYTES // (1024 * 1024))
@@ -432,10 +576,34 @@ class ProjectFiles:
                 "reason": reason,
             }
 
+        def try_tiled(fallback_reason: str) -> dict:
+            if vector_tiles is None:
+                return fallback_download(fallback_reason)
+            try:
+                tile_info = vector_tiles.project_info(project_id, rel, layer=layer)
+            except MediaError as exc:
+                msg = exc.message
+                if any(k in msg for k in ("坐标系", "CRS", ".prj", "编码")):
+                    msg = f"{msg}{CRS_IMPORT_HINT}"
+                return fallback_download(msg)
+            return {
+                "path": rel,
+                "name": target.name,
+                "kind": "vector_tiles",
+                "content_type": "application/json",
+                "size_bytes": size_bytes,
+                "sha256": None,
+                "editable": False,
+                "text": None,
+                "truncated": False,
+                "reason": "",
+                "vector_tile": tile_info,
+            }
+
         if size_bytes <= 0:
             return fallback_download("空矢量文件无法预览。")
         if size_bytes > MAX_VECTOR_BYTES:
-            return fallback_download(f"矢量文件超过 {max_vector_mib} MiB 在线预览上限，请下载或简化后查看。")
+            return try_tiled(f"矢量文件超过 {max_vector_mib} MiB 在线预览上限，请下载或简化后查看。")
 
         files_payload: list[dict] = []
         if suffix == ".shp":
@@ -458,7 +626,7 @@ class ProjectFiles:
                         raw = cand_path.read_bytes()
                         total += len(raw)
                         if total > MAX_VECTOR_BYTES:
-                            return fallback_download(f"Shapefile 及配套文件合计超过 {max_vector_mib} MiB 在线预览上限。")
+                            return try_tiled(f"Shapefile 及配套文件合计超过 {max_vector_mib} MiB 在线预览上限。")
                         matched_suffixes.add(ext)
                         files_payload.append({
                             "filename": entry.name,
@@ -513,6 +681,8 @@ class ProjectFiles:
             }
         except MediaError as exc:
             msg = exc.message
+            if exc.code == "vector_too_large" or any(k in msg for k in ("超过", "预算", "20000", "1000")):
+                return try_tiled(msg)
             if any(k in msg for k in ("坐标系", "CRS", ".prj", "编码")):
                 msg = f"{msg}{CRS_IMPORT_HINT}"
             return fallback_download(msg)

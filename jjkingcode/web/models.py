@@ -16,7 +16,8 @@ Schema:
     web_upload_parts       — uploaded chunks
     web_map_packets        — map AOI/viewport packets
     web_data_assets        — uploaded/pinned immutable input assets
-    web_pending_approvals  — approval audit records
+    web_pending_approvals     — approval audit records
+    web_compaction_checkpoints — anchored context compaction checkpoints
 """
 from __future__ import annotations
 
@@ -116,6 +117,9 @@ class ChatSessionRow(Base):
     pending_approvals: Mapped[list["PendingApproval"]] = relationship(cascade="all, delete-orphan")
     turn_checkpoints: Mapped[list["WebTurnCheckpoint"]] = relationship(
         cascade="all, delete-orphan", order_by="WebTurnCheckpoint.id"
+    )
+    compaction_checkpoints: Mapped[list["WebCompactionCheckpoint"]] = relationship(
+        cascade="all, delete-orphan", order_by="WebCompactionCheckpoint.id"
     )
 
 
@@ -377,6 +381,21 @@ class WebTurnCheckpoint(Base):
     pre_draft_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     agri_record_ids_json: Mapped[str] = mapped_column(Text, default="[]", nullable=False)
     scan_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
+class WebCompactionCheckpoint(Base):
+    """Anchored context compaction snapshot for session recovery and rollback."""
+    __tablename__ = "web_compaction_checkpoints"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    session_id: Mapped[str] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    anchor_message_id: Mapped[int] = mapped_column(Integer, index=True, nullable=False)
+    messages_json: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(String(24), default="auto", nullable=False)
+    focus: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[float] = mapped_column(Float, default=time.time, nullable=False)
 
 
 class WebPreference(Base):

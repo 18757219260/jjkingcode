@@ -24,12 +24,14 @@ export const ChatMessage = memo(function ChatMessage({
   message,
   isStreaming = false,
   continuation = false,
+  showThinking = true,
   canRollback = false,
   onRollback,
 }: {
   message: Message;
   isStreaming?: boolean;
   continuation?: boolean;
+  showThinking?: boolean;
   canRollback?: boolean;
   onRollback?: (message: Message) => void;
 }) {
@@ -42,19 +44,20 @@ export const ChatMessage = memo(function ChatMessage({
   if (message.role === 'user') {
     const rollbackable = Boolean(onRollback) && parsePersistedMessageId(message.id) !== null;
     return (
-      <article className="msg user ml-auto max-w-[85%] space-y-1" data-message-id={message.id}>
-        <div className="bubble whitespace-pre-wrap break-words rounded-2xl rounded-br-sm border border-border/75 bg-secondary/85 px-4 py-2.5 text-[15px] leading-relaxed text-foreground">{message.content}</div>
+      <article className="msg user group/msg ml-auto max-w-[82%] space-y-1" data-message-id={message.id}>
+        <div className="bubble whitespace-pre-wrap break-words rounded-2xl rounded-br-sm border border-border/80 bg-secondary/90 px-4 py-2.5 text-base leading-relaxed text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.03)]">{message.content}</div>
         {(hasContent || rollbackable) && (
-          <div className="flex items-center justify-end gap-1 text-muted-foreground">
+          <div className="flex items-center justify-end gap-0.5 text-muted-foreground transition-opacity duration-150 md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100">
             {hasContent && (
-              <Button variant="ghost" size="icon-xs" aria-label="复制消息" title="复制消息" onClick={copyContent}>
-                {copied ? <Check /> : <Copy />}
+              <Button variant="ghost" size="icon-xs" className="text-muted-foreground hover:text-foreground" aria-label="复制消息" title="复制消息" onClick={copyContent}>
+                {copied ? <Check className="text-agri" /> : <Copy />}
               </Button>
             )}
             {rollbackable && (
               <Button
                 variant="ghost"
                 size="icon-xs"
+                className="text-muted-foreground hover:text-foreground"
                 disabled={!canRollback}
                 aria-label="回滚到此消息"
                 title={canRollback ? '回滚到此消息' : '任务运行中，暂不可回滚'}
@@ -68,19 +71,19 @@ export const ChatMessage = memo(function ChatMessage({
       </article>
     );
   }
-  return <article className={`msg assistant min-w-0 space-y-2.5${continuation ? ' -mt-2' : ''}`} data-message-id={message.id}>
+  return <article className={`msg assistant group/msg min-w-0 space-y-2.5${continuation ? ' -mt-3' : ''}`} data-message-id={message.id}>
     {!continuation && message.role === 'system' && <div className="text-xs font-medium text-muted-foreground">系统</div>}
-    {message.thinking && <ThinkingBlock thinking={message.thinking} isStreaming={isStreaming} />}
+    {showThinking && message.thinking && <ThinkingBlock thinking={message.thinking} isStreaming={isStreaming} />}
     {message.tool_calls.map((tool) => <ToolCallCard key={tool.tool_call_id} tool={tool} />)}
     {hasContent && <div className="bubble"><MarkdownContent content={message.content} /></div>}
     {!isStreaming && (hasContent || message.usage) && (
-      <div className="flex items-center gap-2 text-xs text-muted-foreground">
+      <div className={`flex items-center gap-2 text-xs text-muted-foreground transition-opacity duration-150 ${message.usage ? 'opacity-80 group-hover/msg:opacity-100' : 'md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100'}`}>
         {hasContent && (
-          <Button variant="ghost" size="icon-xs" aria-label="复制回复" title="复制回复" onClick={copyContent}>
-            {copied ? <Check /> : <Copy />}
+          <Button variant="ghost" size="icon-xs" className="text-muted-foreground hover:text-foreground" aria-label="复制回复" title="复制回复" onClick={copyContent}>
+            {copied ? <Check className="text-agri" /> : <Copy />}
           </Button>
         )}
-        {message.usage && <span data-message-usage>{formatTokenUsage(message.usage)}</span>}
+        {message.usage && <span className="tabular-nums" data-message-usage>{formatTokenUsage(message.usage)}</span>}
       </div>
     )}
     {isStreaming && <span aria-label="正在生成" className="inline-block size-1.5 animate-pulse rounded-full bg-seal" />}

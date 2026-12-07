@@ -35,15 +35,15 @@ export const EVENT_CONTENT_PLACEHOLDERS: Record<string, string> = {
 };
 
 export const EVENT_BADGE_STYLES: Record<string, string> = {
-  fertilization: 'bg-amber-600/12 text-amber-800 border-amber-600/25 dark:text-amber-300',
-  irrigation: 'bg-sky-700/12 text-sky-800 border-sky-700/25 dark:text-sky-300',
-  protection: 'bg-teal-700/12 text-teal-800 border-teal-700/25 dark:text-teal-300',
-  observation: 'bg-stone-500/12 text-stone-700 border-stone-500/25 dark:text-stone-300',
-  tillage: 'bg-orange-800/10 text-orange-900 border-orange-800/20 dark:text-orange-300',
-  phenology: 'bg-emerald-700/12 text-emerald-800 border-emerald-700/25 dark:text-emerald-300',
-  harvest: 'bg-rose-700/12 text-rose-800 border-rose-700/25 dark:text-rose-300',
+  fertilization: 'bg-ochre/12 text-ochre border-ochre/25',
+  irrigation: 'bg-mineral/12 text-mineral border-mineral/25',
+  protection: 'bg-agri/12 text-agri border-agri/25',
+  observation: 'bg-secondary text-foreground/80 border-border',
+  tillage: 'bg-ochre/10 text-ochre border-ochre/20',
+  phenology: 'bg-agri/14 text-agri border-agri/25',
+  harvest: 'bg-seal/10 text-seal border-seal/25',
   cost: 'bg-muted text-muted-foreground border-border',
-  sale: 'bg-emerald-800/12 text-emerald-900 border-emerald-800/25 dark:text-emerald-300',
+  sale: 'bg-agri/12 text-agri border-agri/25',
 };
 
 export const QUANTITY_CATEGORIES = new Set([

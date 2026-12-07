@@ -20,20 +20,23 @@ export function Workbench() {
   }, [activeTab]);
 
   return <aside id="platform-workspace" className="flex h-full min-w-0 flex-col bg-card" aria-label="研究工作台">
-    <div className="flex h-16 shrink-0 items-center justify-between gap-2 border-b px-4">
-      <h2 className="flex items-center gap-2.5 font-serif text-lg font-bold tracking-[0.14em]"><span className="inline-block h-4.5 w-1 rounded-sm bg-seal" aria-hidden="true" />研究工作台</h2>
+    <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border/80 px-4">
+      <h2 className="flex items-center gap-2 font-serif text-lg font-bold tracking-[-0.01em] text-foreground">
+        <span className="inline-block h-4 w-[3px] rounded-full bg-seal" aria-hidden="true" />
+        <span>研究工作台</span>
+      </h2>
       <div className="flex items-center gap-1.5">
         <Select value={scope} onValueChange={(value) => setScope(value as 'session' | 'all')}>
-          <SelectTrigger className="h-9 w-32 text-sm" aria-label="工作台数据范围"><SelectValue /></SelectTrigger>
+          <SelectTrigger className="h-8 w-28 border-border/80 bg-background/60 text-xs shadow-none" aria-label="工作台数据范围"><SelectValue /></SelectTrigger>
           <SelectContent><SelectItem value="session">当前对话</SelectItem><SelectItem value="all">全部记录</SelectItem></SelectContent>
         </Select>
-        <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="收起工作台" title="收起工作台" onClick={() => setIsOpen(false)}>
+        <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" aria-label="收起工作台" title="收起工作台" onClick={() => setIsOpen(false)}>
           <PanelRight className="size-4" />
         </Button>
       </div>
     </div>
     <Tabs value={activeTab} onValueChange={(value) => setActiveTab(value as WorkbenchTab)} className="flex min-h-0 flex-1 flex-col gap-0">
-      <TabsList variant="line" className="grid h-12 w-full shrink-0 grid-cols-5 gap-1 border-b border-border bg-secondary/50 px-2 py-1.5" aria-label="工作台标签">
+      <TabsList variant="line" className="grid h-11 w-full shrink-0 grid-cols-5 gap-0.5 border-b border-border/80 bg-transparent px-2 py-0" aria-label="工作台标签">
         {([
           ['files', '文件', FolderOpen],
           ['runs', '时间线', Clock],
@@ -44,10 +47,10 @@ export function Workbench() {
           <TabsTrigger
             key={id}
             value={id}
-            className="h-full rounded-md text-muted-foreground transition-all hover:bg-card/65 hover:text-foreground data-[state=active]:!bg-card data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:shadow-xs data-[state=active]:ring-1 data-[state=active]:ring-border/80 after:!bottom-0 after:!inset-x-3 after:!h-[2px] after:!rounded-full after:!bg-seal"
+            className="h-full rounded-none border-0 bg-transparent px-1 text-muted-foreground transition-colors duration-150 hover:text-foreground data-[state=active]:!bg-transparent data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:shadow-none data-[state=active]:[&_svg]:text-seal after:!bottom-0 after:!inset-x-3 after:!h-[2px] after:!rounded-full after:!bg-seal"
           >
-            <Icon className="size-3.5 shrink-0" />
-            <span className="font-serif text-[14.5px] tracking-wider">{label}</span>
+            <Icon className="size-3.5 shrink-0 transition-colors duration-150" />
+            <span className="text-sm">{label}</span>
           </TabsTrigger>
         ))}
       </TabsList>

@@ -21,11 +21,24 @@ export interface VisionStatus {
   custom_declaration_active?: boolean;
 }
 
+export type ThinkingMode = 'effort' | 'toggle' | 'fixed_on' | 'none';
+export type ReasoningEffort = 'off' | 'on' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+export interface ThinkingCapabilityView {
+  mode: ThinkingMode;
+  options: ReasoningEffort[];
+  default: ReasoningEffort | null;
+  effective: ReasoningEffort | null;
+  supports_thought_stream: boolean;
+  source: string;
+}
+
 export interface SafeConfig {
   model?: string; image_vision_model?: string; custom_image_input?: boolean;
   custom_base_url?: string; ollama_base_url?: string;
   custom_vision_declaration?: CustomVisionDeclaration | null;
   vision_status?: VisionStatus;
+  thinking_capability?: ThinkingCapabilityView;
   speech_backend?: string;
   speech_reuse_llm_keys?: string[];
   speech_cloud_consent_target?: string;
@@ -33,8 +46,8 @@ export interface SafeConfig {
   speech_custom_keyterms?: string[];
   speech_send_custom_keyterms_to_cloud?: boolean;
   permission_mode?: string; max_tokens?: number;
-  thinking?: boolean; thinking_budget?: number;
-  reasoning_effort?: '' | 'off' | 'low' | 'medium' | 'high';
+  thinking?: boolean; show_thinking?: boolean; thinking_budget?: number;
+  reasoning_effort?: '' | ReasoningEffort;
   tool_profile?: string; optional_features?: JsonValue;
   max_model_requests_per_run?: number;
   model_limits?: Record<string, { context_window: number; max_output_tokens: number }>;
@@ -110,6 +123,7 @@ export const useConfigStore = create<State>((set) => ({
     if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion
       || revision !== (revisions.get(sid) ?? 0)) return;
     set((state) => ({ catalogues: { ...state.catalogues, [`${sid}:${provider}`]: result } }));
+    void useConfigStore.getState().fetchConfig(sid).catch(() => {});
   },
   async fetchModels() {
     const uid = useChatStore.getState().userId;

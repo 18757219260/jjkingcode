@@ -76,7 +76,8 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("gemini-2.5-flash", True, True, "https://aistudio.google.com/docs/models/gemini-2.5-flash.md", "2026-11-19"),
     ]),
     **_rows("zhipu", "https://open.bigmodel.cn/api/paas/v4", [
-        # Verified via BigModel Chat Completions docs and live API calls (2026-11-19).
+        # Verified via BigModel Chat Completions docs and live API calls.
+        ("glm-5.4", True, True, "https://docs.bigmodel.cn/api-reference/%E6%A8%A1%E5%9E%8B-api/%E5%AF%B9%E8%AF%9D%E8%A1%A5%E5%85%A8", "2026-12-06"),
         ("glm-5.3-flash", True, True, "https://docs.bigmodel.cn/cn/guide/models/vlm/glm-5.3-flash", "2026-11-19"),
         ("glm-5.3-flashx", True, True, "https://docs.bigmodel.cn/api-reference/%E6%A8%A1%E5%9E%8B-api/%E5%AF%B9%E8%AF%9D%E8%A1%A5%E5%85%A8", "2026-11-19"),
         ("glm-5.3-flashx-legal", True, True, "https://docs.bigmodel.cn/api-reference/%E6%A8%A1%E5%9E%8B-api/%E5%AF%B9%E8%AF%9D%E8%A1%A5%E5%85%A8", "2026-11-19"),
@@ -111,6 +112,7 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
     **_rows("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", [
         # Qwen3.5+ multimodal text-generation series and Qwen3-VL support Image input + Function Calling.
         ("qwen4-max", True, True, "https://help.aliyun.com/zh/model-studio/text-generation-model/", "2026-11-19"),
+        ("qwen4-35b-a3b", True, True, "https://help.aliyun.com/zh/model-studio/text-generation-model/", "2026-12-06"),
         ("qwen3.8-max", True, True, "https://help.aliyun.com/zh/model-studio/text-generation-model/", "2026-11-19"),
         ("qwen3.8-flash", True, True, "https://help.aliyun.com/zh/model-studio/text-generation-model/", "2026-11-19"),
         ("qwen3.8-omni-flash", True, True, "https://help.aliyun.com/zh/model-studio/text-generation-model/", "2026-11-29"),
@@ -172,11 +174,14 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("google/gemini-4-neon", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("google/gemini-4-argon", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("qwen/qwen4-max", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
+        ("qwen/qwen4-35b-a3b", True, True, "https://openrouter.ai/api/v1/models", "2026-12-06"),
         ("qwen/qwen3.8-max-prime", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("qwen/qwen3.8-omni-flash", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("qwen/qwen3.8-flash", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
         ("moonshotai/kimi-k3.1-pro", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
+        ("minimax/minimax-m4", True, True, "https://openrouter.ai/api/v1/models", "2026-12-06"),
         ("minimax/minimax-m3.1-flash", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
+        ("z-ai/glm-5.4", True, True, "https://openrouter.ai/api/v1/models", "2026-12-06"),
         ("z-ai/glm-5.3-flashx", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("meta-llama/llama-4-maverick", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("meta-llama/llama-4-scout", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
@@ -190,6 +195,9 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("meta-llama/llama-3.3-70b-instruct", False, False, "https://openrouter.ai/api/v1/models", "2026-11-19"),
     ]),
     **_rows("ollama", "http://localhost:11434", [
+        ("qwen4", True, True, "https://ollama.com/library/qwen4", "2026-12-06"),
+        ("qwen4:latest", True, True, "https://ollama.com/library/qwen4/tags", "2026-12-06"),
+        ("qwen4:35b-a3b", True, True, "https://ollama.com/library/qwen4/tags", "2026-12-06"),
         ("gemma4", True, True, "https://ollama.com/library/gemma4", "2026-11-19"),
         ("gemma4:latest", True, True, "https://ollama.com/library/gemma4/tags", "2026-11-19"),
         ("gemma4:e4b", True, True, "https://ollama.com/library/gemma4/tags", "2026-11-19"),
@@ -239,10 +247,12 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("claude-3-5-haiku-20241022", False, False, "https://docs.anthropic.com/en/docs/build-with-claude/vision", "2026-11-19"),
     ]),
     **_rows("minimax", "https://api.minimax.cn/v1", [
+        ("MiniMax-M4", True, True, "https://platform.minimax.cn/docs/api-reference/text-chat-openai", "2026-12-06"),
         ("MiniMax-M3.1-Flash", True, True, "https://platform.minimax.cn/docs/api-reference/text-chat-openai", "2026-11-19"),
         ("MiniMax-M3", True, True, "https://platform.minimax.cn/docs/api-reference/text-chat-openai", "2026-11-19"),
     ]),
     **_rows("minimax", "https://api.minimax.io/v1", [
+        ("MiniMax-M4", True, True, "https://platform.minimax.io/docs/api-reference/text-chat-openai", "2026-12-06"),
         ("MiniMax-M3.1-Flash", True, True, "https://platform.minimax.cn/docs/api-reference/text-chat-openai", "2026-11-19"),
         ("MiniMax-M3", True, True, "https://platform.minimax.cn/docs/api-reference/text-chat-openai", "2026-11-19"),
     ]),

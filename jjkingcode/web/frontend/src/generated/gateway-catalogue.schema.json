@@ -51,6 +51,33 @@
           "title": "Source",
           "type": "string"
         },
+        "supported_efforts": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Supported Efforts"
+        },
+        "supports_reasoning": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Supports Reasoning"
+        },
         "with_tools": {
           "anyOf": [
             {
@@ -70,6 +97,8 @@
         "max_output_tokens",
         "image_input",
         "with_tools",
+        "supports_reasoning",
+        "supported_efforts",
         "source"
       ],
       "title": "GatewayModelView",

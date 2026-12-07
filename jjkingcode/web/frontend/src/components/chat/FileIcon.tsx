@@ -54,19 +54,19 @@ export function FileIcon({
     return <FileText className={`${className} text-slate-500`} />;
   }
 
-  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg'].includes(ext)) {
+  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'svg'].includes(ext)) {
     return <ImageIcon className={`${className} text-sky-500`} />;
   }
 
-  if (['geojson', 'kml', 'gpx', 'shp'].includes(ext)) {
+  if (['geojson', 'kml', 'gpx', 'shp', 'gpkg'].includes(ext)) {
     return <FileCode className={`${className} text-teal-600 dark:text-teal-400`} />;
   }
 
-  if (['json', 'js', 'ts', 'jsx', 'tsx', 'html', 'css'].includes(ext)) {
+  if (['json', 'js', 'ts', 'jsx', 'tsx', 'html', 'css', 'nc', 'h5', 'hdf', 'npy', 'npz'].includes(ext)) {
     return <FileCode className={`${className} text-blue-500`} />;
   }
 
-  if (['csv', 'xlsx', 'xls', 'tsv'].includes(ext)) {
+  if (['csv', 'xlsx', 'xls', 'tsv', 'parquet'].includes(ext)) {
     return <FileSpreadsheet className={`${className} text-emerald-600 dark:text-emerald-500`} />;
   }
 
@@ -74,7 +74,7 @@ export function FileIcon({
     return <FileArchive className={`${className} text-amber-600`} />;
   }
 
-  if (['pdf'].includes(ext)) {
+  if (['pdf', 'docx', 'doc', 'pptx', 'ppt'].includes(ext)) {
     return <FileCheck className={`${className} text-rose-500`} />;
   }
 

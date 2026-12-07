@@ -4,13 +4,14 @@ import type { FeatureCollection } from 'geojson';
 import { ApiError, apiRequest } from '@/lib/api';
 import { chunkHash, sendUploadChunk, uploadRequest } from '@/lib/uploads';
 import { parseVectorImport } from '@/lib/vectorImport';
+import { parseVectorTileInfo } from '@/lib/previews';
 import { RASTER_EXT_RE, VECTOR_UPLOAD_EXT_RE } from '@/lib/mapConstants';
-import { computeGeoJsonCenterAndZoom } from '@/lib/mapCoordinates';
+import { computeBoundsCenterAndZoom, computeGeoJsonCenterAndZoom } from '@/lib/mapCoordinates';
 import { openAssetSpatialInMap } from '@/lib/openInMap';
 import { useChatStore } from './useChatStore';
 import { useMediaStore } from './useMediaStore';
 import { useReferenceStore } from './useReferenceStore';
-import { useMapStore } from './useMapStore';
+import { useMapStore, wouldExceedInlineBudget } from './useMapStore';
 import { useWorkbenchStore } from './useWorkbenchStore';
 
 export type UploadMode = 'auto' | 'media' | 'data';
@@ -50,10 +51,14 @@ let limitsController: AbortController | null = null;
 const jobs = new Map<string, Job>();
 const controlRequests = new Set<AbortController>();
 const terminal = new Set<UploadPhase>(['completed', 'cancelled', 'expired']);
-const autoMediaExtensions = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg', 'wav', 'webm', 'ogg', 'mp3', 'm4a', 'mp4']);
+const autoMediaExtensions = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'wav', 'webm', 'ogg', 'mp3', 'm4a', 'mp4']);
 const mediaMime: Record<string, string> = { txt: 'text/plain', log: 'text/plain', csv: 'text/csv', json: 'application/json',
   pdf: 'application/pdf', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', wav: 'audio/wav', webm: 'audio/webm', ogg: 'audio/ogg',
+  xls: 'application/vnd.ms-excel',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp',
+  wav: 'audio/wav', webm: 'audio/webm', ogg: 'audio/ogg',
   mp3: 'audio/mpeg', m4a: 'audio/mp4', mp4: 'video/mp4' };
 
 function item(id: string) { return useUploadStore.getState().items.find((value) => value.id === id); }
@@ -136,16 +141,80 @@ function formatMapImportError(label: string, cause: unknown): string {
   return `「${label}」导入失败：${raw}`;
 }
 
+const INLINE_IMPORT_MAX_BYTES = 8 * 1024 * 1024;
+
+function shouldFallbackToVectorTiles(cause: unknown): boolean {
+  if (cause instanceof ApiError) {
+    if (cause.status === 413 || cause.code === 'vector_too_large') return true;
+  }
+  const msg = cause instanceof Error ? cause.message : String(cause ?? '');
+  return /vector_too_large|超过.*?(?:MiB|MB|要素|顶点|预算)/i.test(msg);
+}
+
+async function addTiledMapVectorSources(
+  sid: string,
+  body: {
+    sources: Array<{ kind: 'data'; id: string; sha256: string }>;
+    crs: string | null;
+    override_crs: boolean;
+    encoding: string;
+  },
+  displayLabel: string,
+  assets: DataAssetInfo[],
+) {
+  const response = await apiRequest<unknown>(`/api/map-imports/${encodeURIComponent(sid)}/tiled`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+  const info = parseVectorTileInfo(response);
+  const bounds = info.bounds_wgs84 && info.bounds_wgs84.length === 4
+    ? (info.bounds_wgs84 as [number, number, number, number])
+    : null;
+  const added = useMapStore.getState().addVectorTileLayer(sid, {
+    id: `vtile_${info.tile_id}`,
+    tileId: info.tile_id,
+    label: displayLabel.slice(0, 100),
+    tileUrl: info.tile_url,
+    pointUrl: info.point_url,
+    bounds,
+    opacity: 1,
+    visible: true,
+    zIndex: 350,
+    styleField: null,
+    featureCount: info.feature_count,
+    vertexCount: info.vertex_count,
+    sourceCrs: info.source_crs ?? null,
+    format: info.format,
+    outlineMinZoom: info.outline_min_zoom ?? 13,
+    fields: info.fields ?? [],
+    sourceRefs: assets.map((asset) => ({ kind: 'data' as const, id: asset.id, sha256: asset.sha256 })),
+  });
+  if (added) {
+    if (bounds) {
+      const centerInfo = computeBoundsCenterAndZoom(bounds);
+      if (centerInfo) {
+        useMapStore.getState().focus(sid, centerInfo.center[0], centerInfo.center[1], centerInfo.zoom);
+      }
+    }
+    useWorkbenchStore.getState().setActiveTab('map');
+  }
+}
+
 async function importMapVectorSources(sid: string, assets: DataAssetInfo[], displayLabel: string) {
+  const body = {
+    sources: assets.map((asset) => ({ kind: 'data' as const, id: asset.id, sha256: asset.sha256 })),
+    crs: null,
+    override_crs: false,
+    encoding: 'UTF-8',
+  };
   try {
     useMapStore.getState().ensure(sid);
     useMapStore.getState().setError(sid, null);
-    const body = {
-      sources: assets.map((asset) => ({ kind: 'data' as const, id: asset.id, sha256: asset.sha256 })),
-      crs: null,
-      override_crs: false,
-      encoding: 'UTF-8',
-    };
+    const totalBytes = assets.reduce((sum, asset) => sum + (asset.size_bytes ?? 0), 0);
+    if (totalBytes > INLINE_IMPORT_MAX_BYTES) {
+      await addTiledMapVectorSources(sid, body, displayLabel, assets);
+      return;
+    }
     const response = await apiRequest(`/api/map-imports/${encodeURIComponent(sid)}`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -153,6 +222,11 @@ async function importMapVectorSources(sid: string, assets: DataAssetInfo[], disp
     const result = parseVectorImport(response);
     const { format, source_crs, crs_source, transformed, topology_checked, warnings } = result;
     const data = result.data as unknown as FeatureCollection;
+    const draft = useMapStore.getState().sessions[sid];
+    if (wouldExceedInlineBudget(draft, data)) {
+      await addTiledMapVectorSources(sid, body, displayLabel, assets);
+      return;
+    }
     const added = useMapStore.getState().addLayer(sid, {
       id: crypto.randomUUID(),
       label: displayLabel.slice(0, 100),
@@ -169,6 +243,16 @@ async function importMapVectorSources(sid: string, assets: DataAssetInfo[], disp
       useWorkbenchStore.getState().setActiveTab('map');
     }
   } catch (err) {
+    if (shouldFallbackToVectorTiles(err)) {
+      try {
+        await addTiledMapVectorSources(sid, body, displayLabel, assets);
+        return;
+      } catch (tileErr) {
+        console.error('大规模矢量瓦片导入失败:', tileErr);
+        useMapStore.getState().setError(sid, formatMapImportError(displayLabel, tileErr));
+        return;
+      }
+    }
     console.error('自动导入地图图层失败:', err);
     useMapStore.getState().setError(sid, formatMapImportError(displayLabel, err));
   }
@@ -182,7 +266,7 @@ async function importMapLayerFromAsset(sid: string, asset: DataAssetInfo) {
       useMapStore.getState().ensure(sid);
       useMapStore.getState().setError(
         sid,
-        `「${asset.filename}」不是支持的地图格式（支持 .geojson / .json / .zip / .shp+.shx+.dbf / .kml / .gpx / .tif / .tiff）。`,
+        `「${asset.filename}」不是支持的地图格式（支持 .geojson / .json / .zip / .shp+.shx+.dbf / .kml / .gpx / .gpkg / .tif / .tiff / .geotiff）。`,
       );
       return;
     }

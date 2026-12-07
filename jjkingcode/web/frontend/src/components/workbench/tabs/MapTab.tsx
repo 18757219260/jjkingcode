@@ -4,6 +4,17 @@ import { apiRequest } from '@/lib/api';
 import { DEFAULT_CHINA_VIEW, extractAgriPlotId, isAgriLayerId } from '@/lib/mapConstants';
 import { computeGeoJsonCenterAndZoom, computeGeometryAreaMu, extractFeatureDisplayName } from '@/lib/mapCoordinates';
 import { finishDrawing } from '@/lib/mapDrawing';
+import { parseRasterPoint, parseVectorPoint } from '@/lib/previews';
+import {
+  buildVectorTileUrl,
+  computeFeatureChoroplethColor,
+  extractIdentifiedFeatureName,
+  extractLayerFields,
+  nonInternalFeatureProperties,
+  RASTER_PALETTE_GRADIENTS,
+  resolveLayerColor,
+  type RasterPalette,
+} from '@/lib/vectorStyling';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useMapStore, EMPTY_MAP_DRAFT } from '@/store/useMapStore';
 import { useUploadStore, uploadIsActive } from '@/store/useUploadStore';
@@ -11,18 +22,18 @@ import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import { featureKey, geometryVertices, mapLayerCollection, mapSnapshot, parseMapCapabilities } from '@/lib/maps';
 import type { MapPreviewState } from '@/types/preview';
-import { ErrorNotice, Loading } from '@/components/Feedback';
+import { ErrorNotice, Loading, display } from '@/components/Feedback';
 import { MapFloatingToolbar } from '../MapFloatingToolbar';
 import { MapSearchBar } from '../MapSearchBar';
-import { MapLayersPanel } from '../MapLayersPanel';
+import { MapLayersPanel, type InitialLinkTarget } from '../MapLayersPanel';
 import { VectorImportPanel } from './VectorImportPanel';
-import { Check, Link2, Loader2, Locate, LocateFixed, Minus, Pencil, Plus, Scan, Send, Sprout, Trash2, X } from 'lucide-react';
+import { Check, ChevronDown, Link2, Loader2, Locate, LocateFixed, Minus, Pencil, Plus, Scan, Send, Sprout, Trash2, X } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import type { MapLocation, RemovedMapFeature } from '@/types/map';
-import type { GisProviderInfo } from '@/generated/protocol';
+import type { GisProviderInfo, VectorFieldInfo } from '@/generated/protocol';
 import { MapViewer, type MapViewerActionHandle } from '@/components/viewers/MapViewer';
 
 function polygon(geometry: Geometry | null): boolean {
@@ -46,7 +57,8 @@ function MapSession({ sid }: { sid: string }) {
   const [bindError, setBindError] = useState<string | null>(null);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [activePopover, setActivePopover] = useState<'layers' | 'basemap' | null>(null);
-  const [pendingLinkTarget, setPendingLinkTarget] = useState<{ layerId: string; featureIndex?: number } | null>(null);
+  const [pendingLinkTarget, setPendingLinkTarget] = useState<InitialLinkTarget | null>(null);
+  const [attrsOpen, setAttrsOpen] = useState(false);
   const [advancedImportOpen, setAdvancedImportOpen] = useState(false);
   const activeMapUploads = useUploadStore((state) =>
     state.items.filter((item) => item.sid === sid && item.target === 'map' && uploadIsActive(item)).length,
@@ -87,6 +99,7 @@ function MapSession({ sid }: { sid: string }) {
   const alive = useRef(true);
   const initialFocusApplied = useRef(false);
   const mapActionRef = useRef<MapViewerActionHandle | null>(null);
+  const tilePointAbort = useRef<AbortController | null>(null);
 
   const isDrawing = (draft.view.mode ?? 'pan') !== 'pan';
 
@@ -405,20 +418,23 @@ function MapSession({ sid }: { sid: string }) {
           setNamingBar(null);
         } else if (activePopover) {
           setActivePopover(null);
-        } else if (draft.selected.length > 0) {
+        } else if (draft.selected.length > 0 || draft.identifiedTileFeature || draft.identifiedRasterPoint) {
           useMapStore.getState().selectOnlyFeature(sid, null);
         }
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [sid, handleUndo, isDrawing, handleCancelDraw, namingBar, activePopover, draft.selected.length]);
+  }, [sid, handleUndo, isDrawing, handleCancelDraw, namingBar, activePopover, draft.selected.length, draft.identifiedTileFeature, draft.identifiedRasterPoint]);
 
   useEffect(() => {
     alive.current = true;
     initialFocusApplied.current = false;
     useMapStore.getState().ensure(sid);
-    return () => { alive.current = false; };
+    return () => {
+      alive.current = false;
+      tilePointAbort.current?.abort();
+    };
   }, [sid, identity]);
 
   const handleSelectFeature = useCallback((key: string, isMulti: boolean) => {
@@ -546,9 +562,38 @@ function MapSession({ sid }: { sid: string }) {
     useMapStore.getState().focus(sid, DEFAULT_CHINA_VIEW.lat, DEFAULT_CHINA_VIEW.lng, DEFAULT_CHINA_VIEW.zoom);
   }, [ready, sid, draft.view, draft.focus, draft.location, agriGeometries.data, agriGeometries.loading]);
 
-  const collection = useMemo(() => mapLayerCollection(draft), [draft.layers]);
+  const collection = useMemo(() => {
+    const base = mapLayerCollection(draft) as FeatureCollection;
+    const identified = draft.identifiedTileFeature;
+    if (!identified?.geometry) return base;
+    return {
+      type: 'FeatureCollection',
+      features: [
+        ...base.features,
+        {
+          type: 'Feature',
+          id: identified.fid,
+          properties: identified.properties ?? {},
+          geometry: identified.geometry as Geometry,
+          __mapKey: '__tile_highlight__:0',
+          __tileHighlight: true,
+        } as Feature,
+      ],
+    } as FeatureCollection;
+  }, [draft.layers, draft.identifiedTileFeature]);
+
+  const visibleVectorTileLayers = useMemo(
+    () => (draft.vectorTileLayers ?? []).filter((item) => item.visible),
+    [draft.vectorTileLayers],
+  );
+
+  const visibleQueryableRasters = useMemo(
+    () => (draft.rasterLayers ?? []).filter((r) => r.visible && Boolean(r.pointUrl)),
+    [draft.rasterLayers],
+  );
+
   const activeRasters = useMemo(() => {
-    return (draft.rasterLayers ?? [])
+    const rasters = (draft.rasterLayers ?? [])
       .filter((r) => r.visible)
       .map((r) => ({
         id: r.id,
@@ -557,15 +602,109 @@ function MapSession({ sid }: { sid: string }) {
         zIndex: r.zIndex ?? 300,
         bounds: r.bounds ?? null,
       }));
+    const vectorTiles = visibleVectorTileLayers.map((v) => ({
+      id: v.id,
+      url: buildVectorTileUrl(v.tileUrl, {
+        color: v.color ?? '#2563eb',
+        styleField: v.styleField,
+        filterField: v.filterField,
+        filterValue: v.filterValue,
+      }),
+      opacity: v.opacity ?? 1,
+      zIndex: v.zIndex ?? 350,
+      bounds: v.bounds ?? null,
+    }));
+    return [...rasters, ...vectorTiles];
+  }, [draft.rasterLayers, visibleVectorTileLayers]);
+
+  const rasterColorbars = useMemo(() => {
+    return (draft.rasterLayers ?? [])
+      .filter(
+        (r) =>
+          r.visible &&
+          r.mode !== 'rgb' &&
+          typeof r.vmin === 'number' &&
+          typeof r.vmax === 'number' &&
+          Number.isFinite(r.vmin) &&
+          Number.isFinite(r.vmax) &&
+          r.vmin < r.vmax,
+      )
+      .map((r) => {
+        const bandNum = r.band ?? 1;
+        const unit = r.bandDetails?.find((b) => b.index === bandNum)?.unit ?? '';
+        const palette: RasterPalette = r.palette ?? 'viridis';
+        return {
+          id: r.id,
+          label: r.label,
+          band: bandNum,
+          unit,
+          vmin: r.vmin!,
+          vmax: r.vmax!,
+          gradient: RASTER_PALETTE_GRADIENTS[palette] ?? RASTER_PALETTE_GRADIENTS.viridis,
+        };
+      });
   }, [draft.rasterLayers]);
+
+  const layerStyleMeta = useMemo(() => {
+    const layerMap = new Map<string, (typeof draft.layers)[number]>();
+    const fieldMap = new Map<string, VectorFieldInfo>();
+    const legends: Array<{ layerId: string; layerLabel: string; field: VectorFieldInfo }> = [];
+
+    for (const layer of draft.layers) {
+      layerMap.set(layer.id, layer);
+      if (layer.visible && layer.styleField) {
+        const found = extractLayerFields(layer.data).find((f) => f.name === layer.styleField);
+        if (found) {
+          fieldMap.set(layer.id, found);
+          if ((found.legend ?? []).length > 0) legends.push({ layerId: layer.id, layerLabel: layer.label, field: found });
+        }
+      }
+    }
+    for (const tileLayer of visibleVectorTileLayers) {
+      if (tileLayer.styleField) {
+        const found = tileLayer.fields.find((f) => f.name === tileLayer.styleField);
+        if (found && (found.legend ?? []).length > 0) {
+          legends.push({ layerId: tileLayer.id, layerLabel: tileLayer.label, field: found });
+        }
+      }
+    }
+    return { layerMap, fieldMap, legends };
+  }, [draft.layers, visibleVectorTileLayers]);
+
+  const featureStyle = useCallback(
+    (feature: Feature | undefined) => {
+      const tagged = feature as (Feature & { __tileHighlight?: boolean; __layerId?: string }) | undefined;
+      if (tagged?.__tileHighlight) {
+        return { color: '#f59e0b', fillColor: '#f59e0b', weight: 3, fillOpacity: 0.24 };
+      }
+      const layerId = tagged?.__layerId;
+      if (!layerId) return {};
+      const layer = layerStyleMeta.layerMap.get(layerId);
+      if (!layer) return {};
+      const baseColor = isAgriLayerId(layerId)
+        ? (layer.color ?? '#059669')
+        : resolveLayerColor(draft.layers.filter((l) => !isAgriLayerId(l.id) && !l.id.startsWith('draw_')), layerId);
+      if (layer.styleField) {
+        const fieldInfo = layerStyleMeta.fieldMap.get(layerId);
+        const color = computeFeatureChoroplethColor(feature, fieldInfo, baseColor);
+        return { color, fillColor: color, weight: 2, fillOpacity: 0.3 };
+      }
+      if (!isAgriLayerId(layerId) && !layerId.startsWith('draw_')) {
+        return { color: baseColor, fillColor: baseColor, weight: 2, fillOpacity: 0.16 };
+      }
+      return {};
+    },
+    [layerStyleMeta, draft.layers],
+  );
 
   const totalLayersCount = useMemo(() => {
     return (
       (draft.view.geometry || (draft.view.points && draft.view.points.length > 0) ? 1 : 0) +
       (draft.layers?.length ?? 0) +
+      (draft.vectorTileLayers?.length ?? 0) +
       (draft.rasterLayers?.length ?? 0)
     );
-  }, [draft.view.geometry, draft.view.points, draft.layers, draft.rasterLayers]);
+  }, [draft.view.geometry, draft.view.points, draft.layers, draft.vectorTileLayers, draft.rasterLayers]);
 
   const liveAreaMu = useMemo(() => {
     const mode = draft.view.mode ?? 'pan';
@@ -593,7 +732,7 @@ function MapSession({ sid }: { sid: string }) {
     } catch (cause) {
       return { snapshot: null, count: 0, vertices: 0, polygon: false, error: cause instanceof Error ? cause.message : '请选择范围。' };
     }
-  }, [draft.label, draft.selection, draft.layers, draft.selected, draft.basemap, draft.location, draft.view.geometry, draft.view.geometryApproximate]);
+  }, [draft.label, draft.selection, draft.layers, draft.selected, draft.identifiedTileFeature, draft.basemap, draft.location, draft.view.geometry, draft.view.geometryApproximate]);
 
   // Resolve details of currently selected features for the single unified Selection Action Bar
   const selectedContext = useMemo(() => {
@@ -649,7 +788,35 @@ function MapSession({ sid }: { sid: string }) {
   const singleSelectedFeatureKey = selectedContext?.single?.key ?? null;
   useEffect(() => {
     setBarRenaming(null);
-  }, [singleSelectedFeatureKey]);
+    setAttrsOpen(false);
+  }, [
+    singleSelectedFeatureKey,
+    draft.identifiedTileFeature?.layerId,
+    draft.identifiedTileFeature?.fid,
+    draft.identifiedRasterPoint?.layerId,
+    draft.identifiedRasterPoint?.longitude,
+    draft.identifiedRasterPoint?.latitude,
+  ]);
+
+  const tileIdentifyContext = useMemo(() => {
+    if (selectedContext || !draft.identifiedTileFeature) return null;
+    const item = draft.identifiedTileFeature;
+    return {
+      label: item.label || extractIdentifiedFeatureName(item.properties, item.fid, item.layerLabel),
+      layerLabel: item.layerLabel,
+      layerId: item.layerId,
+      areaMu: item.areaMu,
+      properties: nonInternalFeatureProperties(item.properties),
+      geometry: item.geometry as Geometry | null,
+    };
+  }, [selectedContext, draft.identifiedTileFeature]);
+
+  const activePropEntries = useMemo(() => {
+    if (selectedContext?.single) {
+      return nonInternalFeatureProperties(selectedContext.single.feature.properties as Record<string, unknown> | null | undefined);
+    }
+    return tileIdentifyContext?.properties ?? [];
+  }, [selectedContext, tileIdentifyContext]);
 
   useEffect(() => {
     if (barRenaming) {
@@ -731,18 +898,118 @@ function MapSession({ sid }: { sid: string }) {
     const chat = useChatStore.getState();
     if (alive.current && chat.identityVersion === identity && chat.navigationVersion === navigation && chat.activeSessionId === sid) {
       useMapStore.getState().selectOnlyFeature(sid, null);
+      setAttrsOpen(false);
     }
   }, [sid, identity, navigation]);
 
+  const handleMapOverlayClick = useCallback(
+    async (longitude: number, latitude: number) => {
+      if (isDrawing || (visibleVectorTileLayers.length === 0 && visibleQueryableRasters.length === 0)) return;
+      tilePointAbort.current?.abort();
+      const controller = new AbortController();
+      tilePointAbort.current = controller;
+      const zoom = Math.max(0, Math.min(20, Math.round(draft.view.zoom ?? 14)));
+
+      for (let i = visibleVectorTileLayers.length - 1; i >= 0; i -= 1) {
+        if (controller.signal.aborted) return;
+        const targetLayer = visibleVectorTileLayers[i];
+        const qs = new URLSearchParams({
+          longitude: String(longitude),
+          latitude: String(latitude),
+          zoom: String(zoom),
+        });
+        if (targetLayer.filterField && targetLayer.filterValue) {
+          qs.set('filter_field', targetLayer.filterField);
+          qs.set('filter_value', targetLayer.filterValue);
+        }
+        const sep = targetLayer.pointUrl.includes('?') ? '&' : '?';
+        try {
+          const point = parseVectorPoint(
+            await apiRequest<unknown>(`${targetLayer.pointUrl}${sep}${qs}`, { signal: controller.signal }),
+          );
+          if (!alive.current || controller.signal.aborted) return;
+          if (point.found) {
+            const resolvedProps = (point.properties as Record<string, unknown> | undefined) ?? {};
+            const resolvedFid = point.fid ?? 0;
+            useMapStore.getState().setIdentifiedTileFeature(sid, {
+              layerId: targetLayer.id,
+              layerLabel: targetLayer.label,
+              tileId: targetLayer.tileId,
+              fid: resolvedFid,
+              label: point.label || extractIdentifiedFeatureName(resolvedProps, resolvedFid, targetLayer.label),
+              properties: resolvedProps,
+              areaMu: point.area_mu ?? null,
+              geometry: (point.geometry as unknown as Geometry | null) ?? null,
+              longitude,
+              latitude,
+            });
+            return;
+          }
+        } catch {
+          if (controller.signal.aborted) return;
+        }
+      }
+
+      if (!alive.current || controller.signal.aborted) return;
+      useMapStore.getState().setIdentifiedTileFeature(sid, null);
+
+      for (let i = visibleQueryableRasters.length - 1; i >= 0; i -= 1) {
+        if (controller.signal.aborted) return;
+        const raster = visibleQueryableRasters[i];
+        if (!raster.pointUrl) continue;
+        const qs = new URLSearchParams({ longitude: String(longitude), latitude: String(latitude) });
+        const sep = raster.pointUrl.includes('?') ? '&' : '?';
+        try {
+          const pt = parseRasterPoint(
+            await apiRequest<unknown>(`${raster.pointUrl}${sep}${qs}`, { signal: controller.signal }),
+          );
+          if (!alive.current || controller.signal.aborted) return;
+          if (pt.inside) {
+            useMapStore.getState().setIdentifiedRasterPoint(sid, {
+              layerId: raster.id,
+              layerLabel: raster.label,
+              longitude: pt.longitude,
+              latitude: pt.latitude,
+              crs: pt.crs ?? null,
+              column: pt.column ?? null,
+              row: pt.row ?? null,
+              bands: pt.bands ?? [],
+            });
+            return;
+          }
+        } catch {
+          if (controller.signal.aborted) return;
+        }
+      }
+
+      if (alive.current && !controller.signal.aborted) {
+        useMapStore.getState().setIdentifiedRasterPoint(sid, null);
+      }
+    },
+    [sid, isDrawing, visibleVectorTileLayers, visibleQueryableRasters, draft.view.zoom],
+  );
+
   const handleFocusSelected = () => {
-    if (!selectedContext?.features.length) return;
-    const target = computeGeoJsonCenterAndZoom({ type: 'FeatureCollection', features: selectedContext.features });
-    if (target) {
-      useMapStore.getState().focus(sid, target.center[0], target.center[1], target.zoom);
+    if (selectedContext?.features.length) {
+      const target = computeGeoJsonCenterAndZoom({ type: 'FeatureCollection', features: selectedContext.features });
+      if (target) {
+        useMapStore.getState().focus(sid, target.center[0], target.center[1], target.zoom);
+      }
+      return;
+    }
+    if (tileIdentifyContext?.geometry) {
+      const target = computeGeoJsonCenterAndZoom({
+        type: 'FeatureCollection',
+        features: [{ type: 'Feature', properties: {}, geometry: tileIdentifyContext.geometry }],
+      });
+      if (target) {
+        useMapStore.getState().focus(sid, target.center[0], target.center[1], target.zoom);
+      }
     }
   };
 
   const isAmapRaster = draft.basemap?.renderer === 'amap' && activeRasters.length > 0;
+  const hasVectorTileOverlay = visibleVectorTileLayers.length > 0;
   const canQuote = !selection.error && !needsTopology && !draft.creating;
 
   useEffect(() => {
@@ -767,7 +1034,11 @@ function MapSession({ sid }: { sid: string }) {
         )}
         {isAmapRaster && (
           <div role="status" className="mb-1 flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
-            <span>当前使用高德底图，栅格影像已自动对齐显示（原数据保持 WGS84）。</span>
+            <span>
+              {hasVectorTileOverlay
+                ? '当前使用高德底图，矢量瓦片与栅格影像已自动对齐显示（原数据保持 WGS84）。'
+                : '当前使用高德底图，栅格影像已自动对齐显示（原数据保持 WGS84）。'}
+            </span>
             <div className="flex shrink-0 items-center gap-1.5">
               <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setActivePopover('basemap')}>切换底图</Button>
               <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setBasemap(null)}>关闭底图</Button>
@@ -799,6 +1070,8 @@ function MapSession({ sid }: { sid: string }) {
                 onDeleteFeature={handleDeleteFeature}
                 location={draft.location}
                 rasterLayers={activeRasters}
+                featureStyle={featureStyle}
+                onRasterClick={visibleVectorTileLayers.length > 0 || visibleQueryableRasters.length > 0 ? (lng, lat) => { void handleMapOverlayClick(lng, lat); } : undefined}
                 drawingVisible={draft.drawingVisible !== false}
                 onError={setViewerError}
               />
@@ -1083,14 +1356,61 @@ function MapSession({ sid }: { sid: string }) {
               </div>
             )}
 
+            {/* Floating Choropleth & Raster Colorbar Legend */}
+            {(layerStyleMeta.legends.length > 0 || rasterColorbars.length > 0) && (
+              <div
+                aria-label="地图图层图例"
+                className="pointer-events-auto absolute bottom-4 left-3 z-[950] max-h-60 w-52 space-y-2.5 overflow-y-auto rounded-xl border border-border bg-card/95 p-2.5 text-[11px] shadow-lg backdrop-blur"
+              >
+                {layerStyleMeta.legends.map(({ layerId, layerLabel, field }) => (
+                  <div key={`${layerId}:${field.name}`} className="space-y-1">
+                    <div className="truncate font-semibold text-foreground" title={`${layerLabel} · ${field.name}`}>
+                      {layerLabel} · {field.name}
+                    </div>
+                    <div className="space-y-0.5">
+                      {(field.legend ?? []).map((item) => (
+                        <div key={`${item.label}:${item.color}`} className="flex items-center gap-1.5">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-sm border border-black/15"
+                            style={{ backgroundColor: item.color }}
+                            aria-hidden="true"
+                          />
+                          <span className="truncate text-muted-foreground" title={item.label}>
+                            {item.label}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+
+                {rasterColorbars.map((bar) => (
+                  <div key={bar.id} className="space-y-1">
+                    <div className="truncate font-semibold text-foreground" title={`${bar.label} · 波段 ${bar.band}`}>
+                      {bar.label} · 波段 {bar.band}{bar.unit ? ` (${bar.unit})` : ''}
+                    </div>
+                    <div
+                      className="h-2.5 w-full rounded-sm border border-black/15"
+                      style={{ backgroundImage: bar.gradient }}
+                      aria-hidden="true"
+                    />
+                    <div className="flex justify-between font-mono text-[10px] text-muted-foreground">
+                      <span>{Number(bar.vmin.toPrecision(4))}</span>
+                      <span>{Number(bar.vmax.toPrecision(4))}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {/* Bottom-Center Contextual Bar #3: Single Unified Feature Selection Action Bar */}
-            {!isDrawing && !namingBar && selectedContext && (
+            {!isDrawing && !namingBar && (selectedContext || tileIdentifyContext || draft.identifiedRasterPoint) && (
               <div
                 role="region"
                 aria-label="地图选区操作条"
                 className="absolute bottom-4 left-1/2 z-[1000] flex w-max max-w-[calc(100%-8.5rem)] -translate-x-1/2 flex-wrap items-center justify-center gap-1.5 rounded-xl border border-border bg-card/95 px-2.5 py-1.5 text-xs shadow-xl backdrop-blur animate-in fade-in slide-in-from-bottom-2 duration-150"
               >
-                {barRenaming && selectedContext.single && barRenaming.featureKey === selectedContext.single.key ? (
+                {selectedContext && barRenaming && selectedContext.single && barRenaming.featureKey === selectedContext.single.key ? (
                   <div className="flex flex-wrap items-center gap-1">
                     <Input
                       ref={barRenameInputRef}
@@ -1135,7 +1455,7 @@ function MapSession({ sid }: { sid: string }) {
                       <span className="text-[11px] text-destructive">{barRenaming.error}</span>
                     )}
                   </div>
-                ) : (
+                ) : selectedContext ? (
                   <>
                     <div className="flex min-w-0 items-center gap-1.5 pr-0.5">
                       <span
@@ -1172,6 +1492,20 @@ function MapSession({ sid }: { sid: string }) {
                       <Send className="h-3 w-3" />
                       引用到对话
                     </Button>
+
+                    {activePropEntries.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={attrsOpen ? 'secondary' : 'outline'}
+                        className="h-7 gap-1 px-2 text-xs"
+                        aria-expanded={attrsOpen}
+                        onClick={() => setAttrsOpen((prev) => !prev)}
+                      >
+                        <span>属性</span>
+                        <ChevronDown className={`h-3 w-3 transition-transform ${attrsOpen ? 'rotate-180' : ''}`} />
+                      </Button>
+                    )}
 
                     {selectedContext.single?.isAgri && selectedContext.single.agriPlotId && (
                       <Button
@@ -1298,6 +1632,203 @@ function MapSession({ sid }: { sid: string }) {
                       </Tooltip>
                     </div>
                   </>
+                ) : tileIdentifyContext ? (
+                  <>
+                    <div className="flex min-w-0 items-center gap-1.5 pr-0.5">
+                      <span className="max-w-36 truncate font-medium text-foreground" title={tileIdentifyContext.label}>
+                        {tileIdentifyContext.label}
+                      </span>
+                      <span className="max-w-24 truncate text-[11px] text-muted-foreground" title={tileIdentifyContext.layerLabel}>
+                        · {tileIdentifyContext.layerLabel}
+                      </span>
+                      {tileIdentifyContext.areaMu !== null && (
+                        <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+                          约 {tileIdentifyContext.areaMu} 亩
+                        </span>
+                      )}
+                    </div>
+
+                    <Button
+                      type="button"
+                      size="sm"
+                      className="seal-btn h-7 gap-1 px-2.5 text-xs"
+                      disabled={!canQuote}
+                      aria-label="从地图发送到对话"
+                      onClick={() => { void quote(); }}
+                    >
+                      <Send className="h-3 w-3" />
+                      引用到对话
+                    </Button>
+
+                    {activePropEntries.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={attrsOpen ? 'secondary' : 'outline'}
+                        className="h-7 gap-1 px-2 text-xs"
+                        aria-expanded={attrsOpen}
+                        onClick={() => setAttrsOpen((prev) => !prev)}
+                      >
+                        <span>属性</span>
+                        <ChevronDown className={`h-3 w-3 transition-transform ${attrsOpen ? 'rotate-180' : ''}`} />
+                      </Button>
+                    )}
+
+                    {tileIdentifyContext.geometry && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 gap-1 px-2 text-xs"
+                        onClick={() => {
+                          setPendingLinkTarget({
+                            layerId: tileIdentifyContext.layerId,
+                            customGeometry: {
+                              name: tileIdentifyContext.label,
+                              geometry: tileIdentifyContext.geometry!,
+                              areaMu: tileIdentifyContext.areaMu,
+                            },
+                          });
+                          setActivePopover('layers');
+                        }}
+                      >
+                        <Link2 className="h-3 w-3" />
+                        关联地块
+                      </Button>
+                    )}
+
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                            aria-label="定位到所选要素"
+                            onClick={handleFocusSelected}
+                          >
+                            <Locate className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">居中定位</TooltipContent>
+                      </Tooltip>
+
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                            aria-label="取消选择"
+                            onClick={handleClearSelection}
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">取消选择（点击空白处或按 Esc）</TooltipContent>
+                      </Tooltip>
+                    </div>
+                  </>
+                ) : draft.identifiedRasterPoint ? (
+                  <>
+                    {(() => {
+                      const rp = draft.identifiedRasterPoint!;
+                      const rasterLayer = (draft.rasterLayers ?? []).find((r) => r.id === rp.layerId);
+                      const activeBandNum = rasterLayer?.band ?? 1;
+                      const primaryBand = rp.bands.find((b) => b.band === activeBandNum) ?? rp.bands[0];
+                      return (
+                        <>
+                          <div className="flex min-w-0 items-center gap-1.5 pr-0.5">
+                            <span className="max-w-36 truncate font-medium text-foreground" title={rp.layerLabel}>
+                              {rp.layerLabel}
+                            </span>
+                            {primaryBand && (
+                              <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                                {primaryBand.is_nodata
+                                  ? `B${primaryBand.band}: NoData`
+                                  : `B${primaryBand.band}: ${display(primaryBand.physical_value)}${primaryBand.unit ? ` ${primaryBand.unit}` : ''}`}
+                              </span>
+                            )}
+                            <span className="hidden sm:inline text-[11px] text-muted-foreground">
+                              {rp.longitude.toFixed(4)}, {rp.latitude.toFixed(4)}
+                            </span>
+                          </div>
+                          {rp.bands.length > 0 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={attrsOpen ? 'secondary' : 'outline'}
+                              className="h-7 gap-1 px-2 text-xs"
+                              aria-expanded={attrsOpen}
+                              onClick={() => setAttrsOpen((prev) => !prev)}
+                            >
+                              <span>像元详情</span>
+                              <ChevronDown className={`h-3 w-3 transition-transform ${attrsOpen ? 'rotate-180' : ''}`} />
+                            </Button>
+                          )}
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Button
+                                type="button"
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                                aria-label="取消选择"
+                                onClick={handleClearSelection}
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </Button>
+                            </TooltipTrigger>
+                            <TooltipContent side="top">取消选择（点击空白处或按 Esc）</TooltipContent>
+                          </Tooltip>
+                        </>
+                      );
+                    })()}
+                  </>
+                ) : null}
+
+                {attrsOpen && (activePropEntries.length > 0 || (draft.identifiedRasterPoint?.bands.length ?? 0) > 0) && (
+                  <div
+                    role="region"
+                    aria-label={draft.identifiedRasterPoint && !selectedContext && !tileIdentifyContext ? '栅格像元详情' : '要素属性详情'}
+                    className="basis-full max-h-44 overflow-auto rounded-lg border border-border/75 bg-muted/25 text-[11px]"
+                  >
+                    {draft.identifiedRasterPoint && !selectedContext && !tileIdentifyContext ? (
+                      <table className="w-full text-left">
+                        <thead>
+                          <tr className="bg-muted/35 text-muted-foreground">
+                            <th className="px-2 py-1 font-medium">波段</th>
+                            <th className="px-2 py-1 font-medium">原值</th>
+                            <th className="px-2 py-1 font-medium">物理值</th>
+                            <th className="px-2 py-1 font-medium">单位</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {draft.identifiedRasterPoint.bands.map((item) => (
+                            <tr key={item.band} className="border-t">
+                              <td className="px-2 py-1 font-mono">{item.band}</td>
+                              <td className="px-2 py-1 font-mono">{item.is_nodata ? 'NoData' : display(item.raw_value)}</td>
+                              <td className="px-2 py-1 font-mono">{item.is_nodata ? '—' : display(item.physical_value)}</td>
+                              <td className="px-2 py-1 text-muted-foreground">{item.unit || '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <table className="w-full text-left">
+                        <tbody>
+                          {activePropEntries.map(([key, val]) => (
+                            <tr key={key} className="border-t first:border-t-0">
+                              <th className="w-1/3 bg-muted/35 px-2 py-1 font-medium text-muted-foreground">{key}</th>
+                              <td className="break-all px-2 py-1 text-foreground">{display(val)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
                 )}
               </div>
             )}

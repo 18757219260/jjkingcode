@@ -42,7 +42,7 @@ export function ModelLimitsSettings({ sid, config }: { sid: string; config: Safe
   const update = useConfigStore.getState().updateConfig;
 
   return (
-    <section className="space-y-3 rounded-xl border bg-card p-4 text-xs">
+    <section className="space-y-3 rounded-xl border border-border/80 bg-background/55 p-4 text-xs">
       <h4 className="text-sm font-semibold">模型请求限制</h4>
       <p className="text-muted-foreground">
         限制单次任务最多调用模型的次数（避免反复尝试），并可调整当前模型的上下文与输出长度。
