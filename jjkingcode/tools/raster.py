@@ -198,7 +198,6 @@ def _select(src, info, opts, warnings):
 
 
 def _read_band(src, index, shape, *, ignore_alpha=False):
-    import numpy as np
     from rasterio.enums import Resampling
     return read_raw_band(src, index, ignore_alpha=ignore_alpha, out_shape=shape, resampling=Resampling.nearest)
 

@@ -6,6 +6,9 @@ import stat
 from pathlib import Path
 
 
+IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+
+
 class MediaError(RuntimeError):
     def __init__(self, message: str, *, code: str = "invalid_media", status: int = 422, details: dict | None = None):
         super().__init__(message)

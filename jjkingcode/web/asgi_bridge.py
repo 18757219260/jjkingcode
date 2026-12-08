@@ -9,10 +9,9 @@ from jjkingcode.common.media import MediaError
 from . import db
 from .api import ChatEvent, ChatSession, get_chat_session
 from .protocol import (
-    ActionResultEvent, ClientApproveCmd, ClientCommand, ClientPingCmd,
-    ClientPromptCmd, ClientStopCmd, ClientSubscribeCmd, ErrorEvent,
-    PromptAcceptedEvent, RunStateEvent, SERVER_EVENT, ServerEvent,
-    UiSnapshotData, UiSnapshotEvent, WatermarkEvent,
+    ClientApproveCmd, ClientCommand, ClientPingCmd,
+    ClientPromptCmd, ClientStopCmd, ClientSubscribeCmd, SERVER_EVENT, ServerEvent,
+    UiSnapshotData,
 )
 from .workspace import public_text
 

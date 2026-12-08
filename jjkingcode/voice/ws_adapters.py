@@ -29,11 +29,9 @@ from .stt import _audio_file_to_pcm, _pcm_to_wav
 from .streaming_asr import (
     MAX_AUDIO_BYTES,
     MAX_SEGMENT_CHARS,
-    MAX_SEGMENTS,
     MAX_TEXT_CHARS,
     SpeechFailure,
     StreamingRecognizer,
-    _worker_main,
 )
 
 # ── Single-source vendor endpoints & defaults ────────────────────────────

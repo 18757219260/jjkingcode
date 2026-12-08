@@ -49,7 +49,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Callable, Optional
 
 from .runner_ipc import IpcReadTimeout, JsonLineChannel
 

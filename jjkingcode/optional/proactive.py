@@ -1,7 +1,6 @@
 """Opt-in proactive polling for terminal and web sessions."""
 from __future__ import annotations
 
-import shlex
 import threading
 import time
 
@@ -228,7 +227,7 @@ def cmd_proactive(args: str, state, config) -> bool:
             ctx.proactive_custom_prompt = custom_prompt
             ctx.last_interaction_time = time.time()
             force_tag = " [forced]" if is_force else ""
-            custom_tag = f" with custom prompt" if custom_prompt else ""
+            custom_tag = " with custom prompt" if custom_prompt else ""
             info(f"Proactive background polling: ON (daemon, {interval}s){force_tag}{custom_tag}")
             return True
         ctx.proactive_enabled = False
@@ -243,6 +242,6 @@ def cmd_proactive(args: str, state, config) -> bool:
     ctx.last_interaction_time = time.time()
     start_watcher(config, force=is_force)
     force_tag = " [forced]" if is_force else ""
-    custom_tag = f" with custom prompt" if custom_prompt else ""
+    custom_tag = " with custom prompt" if custom_prompt else ""
     info(f"Proactive background polling: ON ({interval}s, {target}){force_tag}{custom_tag}")
     return True

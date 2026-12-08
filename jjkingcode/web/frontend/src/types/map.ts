@@ -7,6 +7,7 @@ import type {
   MapSnapshot,
   RasterBandInfo,
   RasterPointInfo,
+  RasterTemporalMeta,
   VectorFieldInfo,
   VectorImportResult,
 } from '@/generated/protocol';
@@ -42,6 +43,9 @@ export interface MapVectorTileLayer {
   visible: boolean;
   zIndex: number;
   outlineMinZoom: number;
+  labelField?: string | null;
+  defaultLabelField?: string | null;
+  labelMinZoom?: number;
   filterField?: string | null;
   filterValue?: string | null;
   sourceRefs?: FileReference[];
@@ -71,6 +75,8 @@ export interface MapRasterLayer {
   url: string;
   tileUrlBase?: string;
   pointUrl?: string;
+  zonalUrl?: string;
+  infoUrlBase?: string;
   bounds?: [number, number, number, number] | null; // [minLng, minLat, maxLng, maxLat] WGS84
   opacity: number;
   visible: boolean;
@@ -83,6 +89,9 @@ export interface MapRasterLayer {
   vmax?: number;
   palette?: RasterPalette;
   rgbBands?: [number, number, number];
+  temporal?: RasterTemporalMeta | null;
+  variable?: string | null;
+  timeIndex?: number;
 }
 export interface IdentifiedRasterPoint {
   layerId: string;

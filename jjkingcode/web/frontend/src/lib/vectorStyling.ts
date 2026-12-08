@@ -184,6 +184,8 @@ export function buildVectorTileUrl(
     styleField?: string | null;
     filterField?: string | null;
     filterValue?: string | null;
+    labelField?: string | null;
+    labelMinZoom?: number;
     reload?: string | null;
   },
 ): string {
@@ -192,6 +194,12 @@ export function buildVectorTileUrl(
   if (opts.filterField && opts.filterValue !== undefined && opts.filterValue !== null && opts.filterValue !== '') {
     qs.set('filter_field', opts.filterField);
     qs.set('filter_value', opts.filterValue);
+  }
+  if (opts.labelField) {
+    qs.set('label_field', opts.labelField);
+    if (typeof opts.labelMinZoom === 'number' && Number.isFinite(opts.labelMinZoom)) {
+      qs.set('label_min_zoom', String(opts.labelMinZoom));
+    }
   }
   if (opts.reload) qs.set('reload', opts.reload);
   return `${tileUrl}${tileUrl.includes('?') ? '&' : '?'}${qs.toString()}`;
@@ -265,6 +273,8 @@ export function buildRasterLayerUrl(
     vmax?: number;
     palette?: RasterPalette;
     rgbBands?: [number, number, number];
+    variable?: string | null;
+    timeIndex?: number;
   },
 ): string {
   const qs = new URLSearchParams();
@@ -278,6 +288,10 @@ export function buildRasterLayerUrl(
     qs.set('vmin', String(opts.vmin ?? 0));
     qs.set('vmax', String(opts.vmax ?? 1));
     qs.set('palette', opts.palette ?? 'viridis');
+  }
+  if (opts.variable) {
+    qs.set('variable', opts.variable);
+    qs.set('time_index', String(opts.timeIndex ?? 0));
   }
   return `${tileUrlBase}${tileUrlBase.includes('?') ? '&' : '?'}${qs.toString()}`;
 }

@@ -365,12 +365,25 @@ export const useChatStore = create<State>()((set, get) => ({
     if (uid === null) throw new Error('请先登录。');
     const ticket = generation;
     const projectId = useProjectStore.getState().activeProjectId;
+    const controller = new AbortController();
+    requests.add(controller);
+    const stillCurrent = () => get().userId === uid && generation === ticket
+      && useProjectStore.getState().activeProjectId === projectId;
     const pending = (async () => {
-      const result = await apiRequest<{ session_id: string }>('/api/prompt', {
-        method: 'POST', body: JSON.stringify({ prompt: '', session_id: '', ...(projectId ? { project_id: projectId } : {}) }),
-      });
-      if (get().userId !== uid || generation !== ticket || get().activeSessionId) {
-        throw new Error('已切换对话，消息未发送。');
+      let result: { session_id: string };
+      try {
+        result = await apiRequest<{ session_id: string }>('/api/prompt', {
+          method: 'POST', body: JSON.stringify({ prompt: '', session_id: '', ...(projectId ? { project_id: projectId } : {}) }),
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (!stillCurrent()) throw new Error('已切换项目或对话，消息未发送。');
+        throw error;
+      } finally {
+        requests.delete(controller);
+      }
+      if (!stillCurrent() || get().activeSessionId) {
+        throw new Error('已切换项目或对话，消息未发送。');
       }
       const draft = get().homeDraft;
       get().connectSession(result.session_id);
@@ -398,8 +411,8 @@ export const useChatStore = create<State>()((set, get) => ({
     });
   },
   clearSessions() {
-    if (get().activeSessionId) get().disconnect();
-    set({ sessions: {} });
+    detach();
+    set({ activeSessionId: null, navigationVersion: generation, sessions: {} });
   },
   async synchronise() {
     const sid = get().activeSessionId;
@@ -417,9 +430,9 @@ export const useChatStore = create<State>()((set, get) => ({
     const ticketBefore = generation;
     const selected = before ? get().sessions[before]?.activeSkill ?? null : null;
     const sid = await get().ensureSession();
-    if (before && (generation !== ticketBefore || sid !== before)) return '';
+    if (sid !== get().activeSessionId || (before && generation !== ticketBefore)) return '';
     const ticket = generation;
-    let view = get().sessions[sid];
+    const view = get().sessions[sid];
     const refSignature = (refs: FileReference[] = []) => refs.map((ref) => [ref.kind, ref.id, ref.sha256]);
     const mapSignature = (reference?: MapContextRef | null) => reference ? [reference.packet_id, reference.sha256] : null;
     const fingerprint = JSON.stringify([prompt, attachmentIds, selected, refSignature(fileRefs), mapSignature(mapContext)]);
@@ -452,15 +465,18 @@ export const useChatStore = create<State>()((set, get) => ({
     if (!view.ready) {
       try { await snapshot(sid, ticket); }
       catch (error) {
+        if (!current(sid, ticket)) return key;
         fail(sid, ticket, error instanceof Error ? error.message : '无法恢复对话状态，请重试。');
-        patch(sid, (previous) => ({ ...previous, draft: previous.draft || prompt,
-          outbox: { ...previous.outbox, [key]: { ...previous.outbox[key], delivery: 'rejected' } } }));
+        patch(sid, (previous) => {
+          const pending = previous.outbox[key];
+          if (!pending) return previous;
+          return { ...previous, draft: previous.draft || prompt,
+            outbox: { ...previous.outbox, [key]: { ...pending, delivery: 'rejected' } } };
+        });
         return key;
       }
     }
-    if (!current(sid, ticket)) return key;
-    view = get().sessions[sid];
-    if (!view.outbox[key]) return key;
+    if (!current(sid, ticket) || !get().sessions[sid]?.outbox[key]) return key;
     await dispatch(command, ticket);
     return key;
   },

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -1348,8 +1349,7 @@ def _try_reduce_output_cap_from_error(error_str: str, config: dict) -> int | Non
 # Matches an absolute-path-like token: starts with '/', has at least two
 # segments, segment chars are word/dot/dash. Rejects bare '/' or '//'.
 # The leading lookbehind keeps URL paths (https://host/...) out of the match.
-import re as _re_invest
-_PATH_RE = _re_invest.compile(
+_PATH_RE = re.compile(
     r"(?:(?<=^)|(?<=[\s,;:'\"`(<\[]))/[A-Za-z0-9_.][\w./-]*/[\w.][\w./-]*"
 )
 
@@ -1365,5 +1365,5 @@ def _looks_like_investigation(text: str) -> bool:
     if not text:
         return False
     # Strip URLs so http(s)://host/path doesn't masquerade as a fs path.
-    no_urls = _re_invest.sub(r"https?://\S+", " ", text)
+    no_urls = re.sub(r"https?://\S+", " ", text)
     return bool(_PATH_RE.search(no_urls))

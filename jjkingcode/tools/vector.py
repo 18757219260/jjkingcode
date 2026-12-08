@@ -293,7 +293,7 @@ def _pyogrio_streaming_metadata(path: Path, opts: dict, data: dict, *, driver_la
     )
     _select_fields(fields[:_FIELDS], opts, data)
     data["warnings"].append(
-        f"Dataset exceeds full-sample budget; metadata streamed via pyogrio.read_info (up to 256 MiB) with geometry/attribute rows omitted."
+        "Dataset exceeds full-sample budget; metadata streamed via pyogrio.read_info (up to 256 MiB) with geometry/attribute rows omitted."
     )
 
 

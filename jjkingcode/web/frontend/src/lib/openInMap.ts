@@ -2,7 +2,7 @@ import type { Feature, FeatureCollection } from 'geojson';
 import type { FileReference, RasterInfo, VectorTileInfo } from '@/generated/protocol';
 import type { ProjectFileDocument } from '@/types/project';
 import { apiRequest } from './api';
-import { RASTER_EXT_RE, VECTOR_PREVIEW_EXT_RE } from './mapConstants';
+import { RASTER_EXT_RE, TEMPORAL_RASTER_EXT_RE, VECTOR_PREVIEW_EXT_RE } from './mapConstants';
 import { computeBoundsCenterAndZoom, computeGeoJsonCenterAndZoom } from './mapCoordinates';
 import { parsePreview, parseVectorTileInfo } from './previews';
 import { buildRasterLayerUrl, defaultBandRange } from './vectorStyling';
@@ -14,12 +14,20 @@ export function isRasterFilename(name: string): boolean {
   return RASTER_EXT_RE.test(name);
 }
 
+export function isTemporalRasterFilename(name: string): boolean {
+  return TEMPORAL_RASTER_EXT_RE.test(name);
+}
+
+export function isGdbDirectoryName(name: string): boolean {
+  return /\.gdb$/i.test(name);
+}
+
 export function isVectorFilename(name: string): boolean {
-  return VECTOR_PREVIEW_EXT_RE.test(name);
+  return VECTOR_PREVIEW_EXT_RE.test(name) || /\.zip$/i.test(name);
 }
 
 export function isSpatialFilename(name: string): boolean {
-  return isRasterFilename(name) || isVectorFilename(name);
+  return isRasterFilename(name) || isTemporalRasterFilename(name) || VECTOR_PREVIEW_EXT_RE.test(name);
 }
 
 async function resolveSessionId(preferredSid?: string | null): Promise<string | null> {
@@ -52,6 +60,8 @@ function buildRasterTileSpec(
   tileUrl: string;
   tileUrlBase: string;
   pointUrl: string;
+  zonalUrl: string;
+  infoUrlBase: string;
   mode: 'singleband' | 'rgb';
   bounds: [number, number, number, number] | null;
   band: number;
@@ -59,9 +69,20 @@ function buildRasterTileSpec(
   vmax: number;
   palette: 'viridis';
   rgbBands: [number, number, number];
+  variable: string | null;
+  timeIndex: number;
 } {
   const tileUrlBase = `${baseUrl}/raster-tiles/{z}/{x}/{y}.png?${qs}`;
-  const pointUrl = `${baseUrl}/raster-point?${qs}`;
+  const pointQs = new URLSearchParams(qs);
+  const variable = info.temporal?.selected_variable ?? null;
+  const timeIndex = info.temporal?.time_index ?? 0;
+  if (variable) {
+    pointQs.set('variable', variable);
+    pointQs.set('time_index', String(timeIndex));
+  }
+  const pointUrl = `${baseUrl}/raster-point?${pointQs}`;
+  const zonalUrl = `${baseUrl}/raster-zonal?${qs}`;
+  const infoUrlBase = `${baseUrl}/raster-info?${qs}`;
   const bounds = info.bounds_wgs84 && info.bounds_wgs84.length === 4
     ? (info.bounds_wgs84 as [number, number, number, number])
     : null;
@@ -73,15 +94,19 @@ function buildRasterTileSpec(
   if (isRgb) {
     return {
       mode: 'rgb',
-      tileUrl: buildRasterLayerUrl(tileUrlBase, { mode: 'rgb', rgbBands }),
+      tileUrl: buildRasterLayerUrl(tileUrlBase, { mode: 'rgb', rgbBands, variable, timeIndex }),
       tileUrlBase,
       pointUrl,
+      zonalUrl,
+      infoUrlBase,
       bounds,
       band: bandIndex,
       vmin,
       vmax,
       palette: 'viridis',
       rgbBands,
+      variable,
+      timeIndex,
     };
   }
   return {
@@ -92,15 +117,21 @@ function buildRasterTileSpec(
       vmin,
       vmax,
       palette: 'viridis',
+      variable,
+      timeIndex,
     }),
     tileUrlBase,
     pointUrl,
+    zonalUrl,
+    infoUrlBase,
     bounds,
     band: bandIndex,
     vmin,
     vmax,
     palette: 'viridis',
     rgbBands,
+    variable,
+    timeIndex,
   };
 }
 
@@ -125,6 +156,8 @@ function addRasterToMap(
     url: spec.tileUrl,
     tileUrlBase: spec.tileUrlBase,
     pointUrl: spec.pointUrl,
+    zonalUrl: spec.zonalUrl,
+    infoUrlBase: spec.infoUrlBase,
     bounds: spec.bounds,
     opacity: 1,
     visible: true,
@@ -137,6 +170,9 @@ function addRasterToMap(
     vmax: spec.vmax,
     palette: spec.palette,
     rgbBands: spec.rgbBands,
+    temporal: info.temporal ?? null,
+    variable: spec.variable,
+    timeIndex: spec.timeIndex,
   });
   if (spec.bounds) {
     const focused = computeBoundsCenterAndZoom(spec.bounds);
@@ -196,6 +232,9 @@ function addVectorTileToMap(
     sourceCrs: info.source_crs ?? null,
     format: info.format,
     outlineMinZoom: info.outline_min_zoom ?? 13,
+    defaultLabelField: info.default_label_field ?? null,
+    labelMinZoom: info.label_min_zoom ?? 13,
+    labelField: null,
     fields: info.fields ?? [],
     sourceRefs,
   });
@@ -230,7 +269,7 @@ export async function openProjectSpatialInMap(
   projectId: string,
   path: string,
   filename: string,
-  existingDoc?: Pick<ProjectFileDocument, 'kind' | 'sha256' | 'data' | 'vector_tile'> | null,
+  existingDoc?: Pick<ProjectFileDocument, 'kind' | 'sha256' | 'data' | 'vector_tile' | 'raster_capable'> | null,
 ): Promise<void> {
   const sid = await resolveSessionId();
   if (!sid) return;
@@ -251,7 +290,12 @@ export async function openProjectSpatialInMap(
     return;
   }
 
-  if (existingDoc?.kind === 'raster' || isRasterFilename(filename)) {
+  if (
+    existingDoc?.kind === 'raster' ||
+    existingDoc?.raster_capable ||
+    isRasterFilename(filename) ||
+    isTemporalRasterFilename(filename)
+  ) {
     const base = `/api/projects/${encodeURIComponent(projectId)}`;
     const info = await apiRequest<RasterInfo>(`${base}/raster-info?path=${encodeURIComponent(path)}`);
     const resolvedSha = existingDoc?.sha256 || info.sha256;
@@ -270,7 +314,7 @@ export async function openProjectSpatialInMap(
     return;
   }
 
-  if (isVectorFilename(filename)) {
+  if (isVectorFilename(filename) || /\.parquet$/i.test(filename)) {
     const doc = await apiRequest<ProjectFileDocument>(
       `/api/projects/${encodeURIComponent(projectId)}/file?path=${encodeURIComponent(path)}`,
     );
@@ -308,7 +352,7 @@ export async function openAssetSpatialInMap(params: {
   const fetchAssetVectorInfo = async () =>
     parseVectorTileInfo(await apiRequest<unknown>(`${base}/vector-info?${qs}`));
 
-  if (params.kindHint === 'raster' || (!params.kindHint && isRasterFilename(params.filename))) {
+  if (params.kindHint === 'raster' || (!params.kindHint && (isRasterFilename(params.filename) || isTemporalRasterFilename(params.filename)))) {
     const info = await apiRequest<RasterInfo>(`${base}/raster-info?${qs}`);
     addRasterToMap(
       sid,

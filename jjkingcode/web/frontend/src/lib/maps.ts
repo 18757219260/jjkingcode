@@ -5,6 +5,7 @@ import responseSchema from '@/generated/map-packet.schema.json';
 import requestSchema from '@/generated/map-create.schema.json';
 import { compileLazy } from './ajv';
 import { drawingProperties } from './mapDrawing';
+import { extractFeatureDisplayName } from './mapCoordinates';
 
 const validateResponse = compileLazy<MapPacketResponse>(responseSchema);
 const validateRequest = compileLazy<MapPacketRequest>(requestSchema);
@@ -63,6 +64,40 @@ export function selectedMapFeatures(draft: MapDraft): { data: FeatureCollection;
   if (!features.length) throw new Error('请先在地图上选择要引用的区域或要素。');
   return { data: { type: 'FeatureCollection', features }, sources: [...sources.values()] };
 }
+export function resolveSelectionLabel(draft: MapDraft, features: Feature[]): string {
+  const rawLabel = (draft.label ?? '').trim();
+  if (rawLabel && rawLabel !== '地图范围') {
+    return rawLabel.slice(0, 80);
+  }
+  if (draft.selection === 'features') {
+    const names: string[] = [];
+    const selectedSet = new Set(draft.selected);
+    for (const layer of draft.layers) {
+      layer.data.features.forEach((feature, index) => {
+        if (selectedSet.has(featureKey(layer.id, index))) {
+          names.push(extractFeatureDisplayName(feature, layer.label, index, layer.data.features.length));
+        }
+      });
+    }
+    if (!names.length && draft.identifiedTileFeature) {
+      names.push(draft.identifiedTileFeature.label || draft.identifiedTileFeature.layerLabel);
+    }
+    if (names.length === 1) {
+      return names[0].slice(0, 80) || '地图范围';
+    }
+    if (names.length > 1) {
+      const head = names[0].slice(0, 24);
+      return `${head}等${names.length}个要素`.slice(0, 80);
+    }
+  }
+  if (features.length === 1) {
+    const propName = extractFeatureDisplayName(features[0], rawLabel || '地图范围', 0, 1);
+    if (propName && propName !== '地图范围') {
+      return propName.slice(0, 80);
+    }
+  }
+  return rawLabel || '地图范围';
+}
 export function mapSnapshot(draft: MapDraft): MapSnapshot {
   const { data, sources } = selectedMapFeatures(draft);
   const selectedSet = new Set(draft.selected);
@@ -76,7 +111,8 @@ export function mapSnapshot(draft: MapDraft): MapSnapshot {
     && layer.data.features.some((_, index) => selectedSet.has(featureKey(layer.id, index))))
     || data.features.some((feature) => feature.properties?.origin === 'user_drawn' && feature.properties?.display_crs === 'GCJ02' && feature.properties?.approximate === true));
   const gcjDisplay = draft.basemap?.renderer === 'amap' || approximateDrawing || approximateFeatures;
-  const snapshot: MapSnapshot = { kind: 'map-context', version: 1, crs: 'EPSG:4326', label: draft.label,
+  const label = resolveSelectionLabel(draft, data.features);
+  const snapshot: MapSnapshot = { kind: 'map-context', version: 1, crs: 'EPSG:4326', label,
     viewport: { center: [center[1], center[0]], zoom: draft.view.zoom ?? 2, bounds: draft.view.bounds ?? null },
     basemap: draft.basemap?.provider ?? 'none', origin: { selection: draft.selection, display_crs: gcjDisplay ? 'GCJ02' : 'WGS84', approximate: gcjDisplay || !!location, accuracy_m: location?.accuracyM ?? null },
     features: data as unknown as MapSnapshot['features'], source_refs: sources };

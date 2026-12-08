@@ -9,7 +9,6 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import struct
 import sys
 import zlib
@@ -19,22 +18,26 @@ _user_site = os.environ.get("JJKINGCODE_USER_SITE", "").strip()
 if _user_site and Path(_user_site).is_dir() and _user_site not in sys.path:
     sys.path.append(_user_site)
 
-from jjkingcode.web.gis_constants import (
+from jjkingcode.common.raster_display import calibrate, continuous_rgb, rgba_with_mask  # noqa: E402
+from jjkingcode.web.gis_constants import (  # noqa: E402
+    DIRECT_RASTER_SUFFIXES,
     MAX_MAP_ZOOM,
     MAX_RASTER_CACHE_BYTES,
     MAX_RASTER_PIXELS,
+    MAX_RASTER_REQUEST_BYTES,
     MAX_RASTER_SOURCE_BYTES,
-    RASTER_SUFFIXES,
 )
 
-_QUANTILE_CACHE: OrderedDict[tuple[str, int, int, tuple[int, ...]], tuple[tuple[float, float], ...]] = OrderedDict()
+_RasterFileKey = tuple[str, int, int, int, int]
+_QUANTILE_CACHE: OrderedDict[tuple[_RasterFileKey, tuple[int, ...]], tuple[float, float]] = OrderedDict()
 _QUANTILE_CACHE_MAX = 64
-_OVERVIEW_CACHE: OrderedDict[tuple[str, int, int, int], object] = OrderedDict()
+_OVERVIEW_CACHE: OrderedDict[tuple[_RasterFileKey, int], object] = OrderedDict()
 _OVERVIEW_CACHE_MAX = 24
-_DATASET_CACHE: OrderedDict[tuple[str, int, int, int, int], object] = OrderedDict()
+_DATASET_CACHE: OrderedDict[_RasterFileKey, object] = OrderedDict()
 _DATASET_CACHE_MAX = 8
 SPARSE_INSPECT_PIXEL_THRESHOLD = 4_000_000
 NATIVE_TILE_PIXEL_THRESHOLD = 20_000_000
+MAX_VRT_BYTES = 4 * 1024 * 1024
 
 
 def _close_cached_datasets() -> None:
@@ -49,9 +52,14 @@ def _close_cached_datasets() -> None:
 atexit.register(_close_cached_datasets)
 
 
-def _open_cached_dataset(path: Path, rasterio):
+def _file_key(path: Path) -> _RasterFileKey:
     st = path.stat()
-    key = (str(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    return str(path), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+
+
+def _open_cached_dataset(path: Path, rasterio, *, key: _RasterFileKey | None = None):
+    if key is None:
+        key = _file_key(path)
     cached = _DATASET_CACHE.get(key)
     if cached is not None and not getattr(cached, "closed", False):
         _DATASET_CACHE.move_to_end(key)
@@ -127,27 +135,100 @@ def _is_tiled(dataset) -> bool:
     return bool(dataset.profile.get("tiled"))
 
 
-def _path(value):
+def _xml_local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def validate_safe_vrt(vrt_path: Path, allowed_root: Path | None) -> None:
+    """Validate a local project VRT: disallow external/virtual URLs, symlinks, pixel functions, and root escapes."""
+    from defusedxml.ElementTree import fromstring
+
+    if allowed_root is None or not allowed_root.is_dir():
+        raise RasterFailure("VRT 虚拟栅格仅允许在项目工作区内读取本地源影像", "unsafe_vrt", 422)
+    root_resolved = allowed_root.resolve()
+    try:
+        if vrt_path.stat().st_size > MAX_VRT_BYTES:
+            raise RasterFailure("VRT 文件体积超过安全限制", "raster_too_large", 413)
+        with vrt_path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_VRT_BYTES + 1)
+    except OSError as exc:
+        raise RasterFailure("VRT 文件不可读取", "invalid_raster", 422) from exc
+    if len(raw_bytes) > MAX_VRT_BYTES:
+        raise RasterFailure("VRT 文件体积超过安全限制", "raster_too_large", 413)
+    try:
+        doc = fromstring(raw_bytes, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    except Exception as exc:
+        raise RasterFailure(f"VRT XML 解析失败：{exc}", "unsafe_vrt", 422) from exc
+    if _xml_local_tag(doc.tag) != "VRTDataset":
+        raise RasterFailure("文件不是有效的 GDAL VRTDataset", "invalid_raster", 422)
+
+    source_count = 0
+    for elem in doc.iter():
+        ltag = _xml_local_tag(elem.tag)
+        if ltag in {"PixelFunctionType", "PixelFunctionLanguage", "PixelFunctionCode", "PixelFunctionArguments"}:
+            raise RasterFailure("出于安全限制，不支持包含 PixelFunction 的 VRT 栅格", "unsafe_vrt", 422)
+        if elem.attrib.get("subClass") == "VRTDerivedRasterBand":
+            raise RasterFailure("出于安全限制，不支持 VRTDerivedRasterBand", "unsafe_vrt", 422)
+        if ltag == "SourceFilename":
+            source_count += 1
+            if source_count > 256:
+                raise RasterFailure("VRT 引用源影像数量超过安全限制", "unsafe_vrt", 422)
+            text = (elem.text or "").strip()
+            low = text.lower()
+            if not text or "://" in low or low.startswith("/vsi"):
+                raise RasterFailure("VRT 不允许引用远程 URL 或 GDAL 虚拟文件系统路径", "unsafe_vrt", 422)
+            rel_flag = elem.attrib.get("relativeToVRT", "0") == "1"
+            cand = (vrt_path.parent / text) if rel_flag else Path(text)
+            if not rel_flag and not cand.is_absolute():
+                raise RasterFailure("VRT 非相对路径必须为绝对路径或设置 relativeToVRT='1'", "unsafe_vrt", 422)
+            try:
+                resolved = cand.resolve()
+            except OSError as exc:
+                raise RasterFailure("VRT 引用的源影像路径无效", "unsafe_vrt", 422) from exc
+            if resolved != root_resolved and root_resolved not in resolved.parents:
+                raise RasterFailure("VRT 不允许引用项目目录之外的影像文件", "unsafe_vrt", 422)
+            # Check no symlink along segments inside root_resolved
+            rel_parts = resolved.relative_to(root_resolved).parts
+            cur = root_resolved
+            for part in rel_parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise RasterFailure("VRT 不允许通过符号链接访问源文件", "unsafe_vrt", 422)
+            if not resolved.is_file():
+                raise RasterFailure(f"VRT 引用的源影像不存在：{text}", "invalid_raster", 422)
+
+
+def _path(value, *, allowed_root: str | None = None):
     if not isinstance(value, str):
         raise RasterFailure("栅格输入无效")
     path = Path(value)
-    if path.suffix.lower() not in RASTER_SUFFIXES:
+    suffix = path.suffix.lower()
+    if suffix not in DIRECT_RASTER_SUFFIXES:
         raise RasterFailure("栅格输入无效")
     try:
         info = path.lstat()
     except OSError as exc:
-        raise RasterFailure("GeoTIFF不可用") from exc
+        raise RasterFailure("栅格文件不可用") from exc
     import stat
     if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_RASTER_SOURCE_BYTES:
-        raise RasterFailure("GeoTIFF大小或文件类型超出安全限制", "raster_too_large", 413)
-    with path.open("rb") as source:
-        if source.read(4) not in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
-            raise RasterFailure("文件不是有效TIFF")
+        raise RasterFailure("栅格文件大小或文件类型超出安全限制", "raster_too_large", 413)
+    if suffix == ".jp2":
+        with path.open("rb") as source:
+            head = source.read(12)
+        if not (head.startswith(b"\x00\x00\x00\x0cjP  \r\n\x87\n") or head.startswith(b"\xff\x4f\xff\x51")):
+            raise RasterFailure("文件不是有效 JPEG2000 (.jp2)", "invalid_raster", 422)
+    elif suffix == ".vrt":
+        root_p = Path(allowed_root) if isinstance(allowed_root, str) and allowed_root else None
+        validate_safe_vrt(path, root_p)
+    else:
+        with path.open("rb") as source:
+            if source.read(4) not in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
+                raise RasterFailure("文件不是有效TIFF")
     return path
 
 
 def _validate_dataset(dataset):
-    if dataset.driver != "GTiff" or not 1 <= dataset.count <= 64:
+    if dataset.driver not in {"GTiff", "VRT", "JP2OpenJPEG"} or not 1 <= dataset.count <= 64:
         raise RasterFailure("不支持的栅格驱动或波段数量")
     if not 1 <= dataset.width <= 1_000_000 or not 1 <= dataset.height <= 1_000_000:
         raise RasterFailure("栅格尺寸超出安全限制", "raster_too_large", 413)
@@ -157,7 +238,17 @@ def _validate_dataset(dataset):
     return pixels
 
 
-def _sample_dataset_bands(dataset, band_ids: list[int], grid_n: int = 16, patch_px: int = 4) -> dict[int, object]:
+def _read_float_samples(dataset, band_ids, *, masked, **kwargs):
+    import numpy as np
+
+    values = dataset.read(band_ids, masked=masked, **kwargs)
+    if masked and np.iscomplexobj(values):
+        raise RasterFailure("复数栅格需先显式提取幅度或相位")
+    values = values.astype("float64", copy=False)
+    return values.filled(np.nan) if masked else values
+
+
+def _sample_dataset_bands(dataset, band_ids: list[int], grid_n: int = 16, patch_px: int = 4, *, masked=False) -> dict[int, object]:
     """Sample band values quickly using internal overviews or sparse window reads."""
     import numpy as np
     from rasterio.enums import Resampling
@@ -168,11 +259,10 @@ def _sample_dataset_bands(dataset, band_ids: list[int], grid_n: int = 16, patch_
     has_overviews = all(bool(dataset.overviews(b)) for b in band_ids)
     if has_overviews or dataset.width * dataset.height <= SPARSE_INSPECT_PIXEL_THRESHOLD:
         sample_h, sample_w = min(dataset.height, 256), min(dataset.width, 256)
-        arr = dataset.read(
-            band_ids,
-            out_shape=(len(band_ids), sample_h, sample_w),
-            resampling=Resampling.nearest,
-        ).astype("float64", copy=False)
+        arr = _read_float_samples(
+            dataset, band_ids, masked=masked,
+            out_shape=(len(band_ids), sample_h, sample_w), resampling=Resampling.nearest,
+        )
         return {b: arr[i] for i, b in enumerate(band_ids)}
 
     chunks: list[list[object]] = [[] for _ in band_ids]
@@ -183,7 +273,7 @@ def _sample_dataset_bands(dataset, band_ids: list[int], grid_n: int = 16, patch_
         ys = np.linspace(0, max(0, dataset.height - ph), min(grid_n, dataset.height), dtype=int)
         for y in ys:
             for x in xs:
-                block = dataset.read(band_ids, window=Window(int(x), int(y), pw, ph)).astype("float64", copy=False)
+                block = _read_float_samples(dataset, band_ids, masked=masked, window=Window(int(x), int(y), pw, ph))
                 for i in range(len(band_ids)):
                     chunks[i].append(block[i].ravel())
     else:
@@ -191,12 +281,12 @@ def _sample_dataset_bands(dataset, band_ids: list[int], grid_n: int = 16, patch_
         out_w = min(dataset.width, 256)
         ys = np.linspace(0, dataset.height - 1, rows_n, dtype=int)
         for y in ys:
-            row_arr = dataset.read(
-                band_ids,
+            row_arr = _read_float_samples(
+                dataset, band_ids, masked=masked,
                 window=Window(0, int(y), dataset.width, 1),
                 out_shape=(len(band_ids), 1, out_w),
                 resampling=Resampling.nearest,
-            ).astype("float64", copy=False)
+            )
             for i in range(len(band_ids)):
                 chunks[i].append(row_arr[i].ravel())
 
@@ -204,6 +294,46 @@ def _sample_dataset_bands(dataset, band_ids: list[int], grid_n: int = 16, patch_
         b: np.concatenate(chunks[i]) if chunks[i] else np.empty(0, dtype="float64")
         for i, b in enumerate(band_ids)
     }
+
+
+def _shared_rgb_range(dataset, file_key: _RasterFileKey, band_ids: list[int]) -> tuple[float, float]:
+    import numpy as np
+
+    if all(dataset.dtypes[band - 1] == "uint8" and dataset.scales[band - 1] == 1.0
+           and dataset.offsets[band - 1] == 0.0 for band in band_ids):
+        return 0.0, 255.0
+
+    # The shared range is invariant under reordering the three channels.
+    key = file_key, tuple(sorted(band_ids))
+    if key in _QUANTILE_CACHE:
+        _QUANTILE_CACHE.move_to_end(key)
+        return _QUANTILE_CACHE[key]
+
+    sampled = _sample_dataset_bands(dataset, band_ids, masked=True)
+    raw = np.stack([sampled[band] for band in band_ids])
+    valid = np.all(np.isfinite(raw), axis=0)
+    for channel, band in enumerate(band_ids):
+        nodata = dataset.nodatavals[band - 1]
+        if nodata is not None:
+            valid &= raw[channel] != nodata
+    try:
+        calibrated, _ = calibrate(dataset, band_ids, raw, valid)
+    except ValueError as exc:
+        raise RasterFailure("RGB 波段校准参数无效", "invalid_raster_render", 422) from exc
+    values = calibrated[:, valid]
+    if values.size:
+        with np.errstate(over="ignore", invalid="ignore"):
+            low, high = map(float, np.percentile(values, [2, 98]))
+        if not math.isfinite(low) or not math.isfinite(high):
+            low, high = float(values.min()), float(values.max())
+    else:
+        # Sparse samples can miss small valid regions. Keep their tile pixels
+        # visible in neutral gray rather than making up per-channel bounds.
+        low = high = 0.0
+    limits = _QUANTILE_CACHE[key] = (low, high)
+    if len(_QUANTILE_CACHE) > _QUANTILE_CACHE_MAX:
+        _QUANTILE_CACHE.popitem(last=False)
+    return limits
 
 
 def _read_coarse_band_grid(dataset, band_ids: list[int], col_off: int, row_off: int, width: int, height: int, grid_n: int = 20) -> dict[int, object]:
@@ -224,7 +354,7 @@ def _read_coarse_band_grid(dataset, band_ids: list[int], col_off: int, row_off: 
         grids = {b: np.empty((rows_n, cols_n), dtype="float64") for b in band_ids}
         for r, y in enumerate(ys):
             for c, x in enumerate(xs):
-                cell = dataset.read(band_ids, window=Window(int(x), int(y), 1, 1)).astype("float64", copy=False)
+                cell = _read_float_samples(dataset, band_ids, masked=True, window=Window(int(x), int(y), 1, 1))
                 for i, b in enumerate(band_ids):
                     grids[b][r, c] = cell[i, 0, 0]
     else:
@@ -233,12 +363,12 @@ def _read_coarse_band_grid(dataset, band_ids: list[int], col_off: int, row_off: 
         ys = np.linspace(row_off, row_off + height - 1, rows_n, dtype=int)
         grids = {b: np.empty((rows_n, cols_n), dtype="float64") for b in band_ids}
         for r, y in enumerate(ys):
-            row_arr = dataset.read(
-                band_ids,
+            row_arr = _read_float_samples(
+                dataset, band_ids, masked=True,
                 window=Window(col_off, int(y), width, 1),
                 out_shape=(len(band_ids), 1, cols_n),
                 resampling=Resampling.nearest,
-            ).astype("float64", copy=False)
+            )
             for i, b in enumerate(band_ids):
                 grids[b][r, :] = row_arr[i, 0, :]
 
@@ -304,7 +434,7 @@ def _inspect(path: Path, rasterio):
         except Exception:
             bounds_wgs84 = None
         return {
-            "driver": "GTiff", "width": dataset.width, "height": dataset.height, "pixel_count": pixels,
+            "driver": dataset.driver, "width": dataset.width, "height": dataset.height, "pixel_count": pixels,
             "crs": dataset.crs.to_string() if dataset.crs else None,
             "bounds": [_finite(value) for value in dataset.bounds], "bounds_wgs84": bounds_wgs84,
             "transform": [_finite(value) for value in tuple(dataset.transform)[:6]],
@@ -471,7 +601,8 @@ def _tile(path: Path, rasterio, request):
     if not isinstance(rendering, dict) or rendering.get("mode") not in {"singleband", "rgb", "fixed"}:
         raise RasterFailure("栅格渲染参数无效", "invalid_raster_render", 400)
     overview_path = request.get("overview_path")
-    dataset = _open_cached_dataset(path, rasterio)
+    file_key = _file_key(path)
+    dataset = _open_cached_dataset(path, rasterio, key=file_key)
     if True:
         _validate_dataset(dataset)
         if dataset.crs is None:
@@ -581,25 +712,25 @@ def _tile(path: Path, rasterio, request):
 
             total_pixels = dataset.width * dataset.height
             if src_win_pixels >= 0.45 * total_pixels:
-                st = path.stat()
-                missing = [
-                    number for number in band_numbers
-                    if (str(path), st.st_mtime_ns, st.st_size, number) not in _OVERVIEW_CACHE
-                ]
+                grids = {}
+                missing = []
+                for number in band_numbers:
+                    key = file_key, number
+                    if key in _OVERVIEW_CACHE:
+                        grids[number] = _OVERVIEW_CACHE[key]
+                        _OVERVIEW_CACHE.move_to_end(key)
+                    else:
+                        missing.append(number)
                 if missing:
-                    coarse_missing = _read_coarse_band_grid(
-                        dataset, missing, 0, 0, dataset.width, dataset.height, grid_n=24,
-                    )
-                    for number in missing:
-                        o_key = (str(path), st.st_mtime_ns, st.st_size, number)
-                        _OVERVIEW_CACHE[o_key] = coarse_missing[number]
+                    new_grids = _read_coarse_band_grid(dataset, missing, 0, 0, dataset.width, dataset.height, grid_n=24)
+                    grids.update(new_grids)
+                    for number, coarse in new_grids.items():
+                        _OVERVIEW_CACHE[file_key, number] = coarse
                         if len(_OVERVIEW_CACHE) > _OVERVIEW_CACHE_MAX:
                             _OVERVIEW_CACHE.popitem(last=False)
                 out = []
                 for number in band_numbers:
-                    o_key = (str(path), st.st_mtime_ns, st.st_size, number)
-                    coarse = _OVERVIEW_CACHE[o_key]
-                    _OVERVIEW_CACHE.move_to_end(o_key)
+                    coarse = grids[number]
                     target = np.full(dst_shape, np.nan, dtype="float64")
                     reproject(
                         source=coarse, destination=target,
@@ -690,62 +821,13 @@ def _tile(path: Path, rasterio, request):
                 raise RasterFailure("RGB渲染必须指定三个不同波段", "invalid_raster_render", 400)
             band_ids = rendering["bands"]
             continuous = _is_continuous_resampling(dataset, band_ids)
-            values = [_resample_gcj(item, bilinear=continuous) for item in render_bands(band_ids, continuous=continuous)]
-            valid = np.logical_and.reduce([np.isfinite(item) for item in values])
-            is_native_uint8 = all(
-                dataset.dtypes[num - 1] == "uint8"
-                and dataset.scales[num - 1] == 1.0
-                and dataset.offsets[num - 1] == 0.0
-                for num in band_ids
-            )
-            if is_native_uint8:
-                band_limits: tuple[tuple[float, float], ...] = ((0.0, 255.0), (0.0, 255.0), (0.0, 255.0))
-            else:
-                st = path.stat()
-                q_key = (str(path), st.st_mtime_ns, st.st_size, tuple(band_ids))
-                cached_q = _QUANTILE_CACHE.get(q_key)
-                if cached_q is not None:
-                    _QUANTILE_CACHE.move_to_end(q_key)
-                    band_limits = cached_q
-                else:
-                    sampled_rgb = _sample_dataset_bands(dataset, band_ids)
-                    computed_limits: list[tuple[float, float]] = []
-                    for num in band_ids:
-                        arr = sampled_rgb[num]
-                        nd = dataset.nodatavals[num - 1]
-                        mask = np.isfinite(arr)
-                        if nd is not None and not (isinstance(nd, float) and math.isnan(nd)):
-                            mask &= (arr != float(nd))
-                        scaled_arr = arr * dataset.scales[num - 1] + dataset.offsets[num - 1]
-                        v = scaled_arr[mask]
-                        v = v[np.isfinite(v)]
-                        if v.size:
-                            low_val, high_val = np.percentile(v, [2, 98])
-                            ch_low, ch_high = float(low_val), float(high_val)
-                            if not (math.isfinite(ch_low) and math.isfinite(ch_high) and ch_low < ch_high):
-                                ch_low, ch_high = float(v.min()), float(v.max())
-                        else:
-                            ch_low, ch_high = 0.0, 1.0
-                        if not (math.isfinite(ch_low) and math.isfinite(ch_high) and ch_low < ch_high):
-                            try:
-                                dinfo = np.iinfo(dataset.dtypes[num - 1])
-                                sc, off = dataset.scales[num - 1], dataset.offsets[num - 1]
-                                ch_low = min(dinfo.min * sc + off, dinfo.max * sc + off)
-                                ch_high = max(dinfo.min * sc + off, dinfo.max * sc + off)
-                            except ValueError:
-                                ch_low, ch_high = (ch_low - 1.0, ch_low + 1.0) if math.isfinite(ch_low) else (0.0, 1.0)
-                        if not math.isfinite(ch_low) or not math.isfinite(ch_high) or ch_low >= ch_high:
-                            raise RasterFailure("RGB波段显示范围无效", "invalid_raster_render", 422)
-                        computed_limits.append((ch_low, ch_high))
-                    band_limits = tuple(computed_limits)
-                    _QUANTILE_CACHE[q_key] = band_limits
-                    if len(_QUANTILE_CACHE) > _QUANTILE_CACHE_MAX:
-                        _QUANTILE_CACHE.popitem(last=False)
-            for index, item in enumerate(values):
-                ch_low, ch_high = band_limits[index]
-                scaled = np.clip((item - ch_low) / (ch_high - ch_low), 0, 1)
-                rgba[:, :, index] = np.where(valid, scaled * 255, 0).astype("uint8")
-            rgba[:, :, 3] = valid.astype("uint8") * 255
+            values = np.stack([
+                _resample_gcj(item, bilinear=continuous) for item in render_bands(band_ids, continuous=continuous)
+            ])
+            valid = np.all(np.isfinite(values), axis=0)
+            limits = _shared_rgb_range(dataset, file_key, band_ids)
+            alpha = np.full(valid.shape, 255, dtype=np.uint8)
+            rgba = rgba_with_mask(continuous_rgb(values, limits, gamma=1), alpha, valid)
         return _png(rgba)
 
 
@@ -780,30 +862,229 @@ def _point(path: Path, rasterio, request):
         return {"inside": True, "column": column, "row": row, "crs": dataset.crs.to_string(), "bands": bands}
 
 
+def _zonal(path: Path, rasterio, request):
+    import numpy as np
+    from pyproj import Transformer
+    from rasterio.enums import Resampling
+    from rasterio.features import geometry_mask
+    from rasterio.transform import from_bounds
+    from rasterio.windows import Window, bounds as win_bounds, from_bounds as win_from_bounds
+    import shapely
+    from shapely.geometry import shape
+    import shapely.ops
+
+    geom_raw = request.get("geometry")
+    if not isinstance(geom_raw, dict):
+        raise RasterFailure("区域统计几何无效", "invalid_zonal_geometry", 400)
+    try:
+        geom = shapely.force_2d(shape(geom_raw))
+    except Exception as exc:
+        raise RasterFailure("区域统计多边形无法解析", "invalid_zonal_geometry", 400) from exc
+    if geom is None or geom.is_empty or geom.geom_type not in {"Polygon", "MultiPolygon"}:
+        raise RasterFailure("区域统计仅支持 Polygon 或 MultiPolygon 几何", "invalid_zonal_geometry", 400)
+    n_pts = int(shapely.get_num_coordinates(geom))
+    if n_pts > 20_000:
+        raise RasterFailure("区域统计多边形顶点数超过 20,000 上限", "invalid_zonal_geometry", 400)
+    gx0, gy0, gx1, gy1 = (float(v) for v in geom.bounds)
+    if not all(math.isfinite(v) for v in (gx0, gy0, gx1, gy1)) or gx0 < -180.001 or gx1 > 180.001 or gy0 < -90.001 or gy1 > 90.001:
+        raise RasterFailure("区域统计多边形必须为有效 WGS84 经纬度范围", "invalid_zonal_geometry", 400)
+
+    dataset = _open_cached_dataset(path, rasterio)
+    _validate_dataset(dataset)
+    if dataset.crs is None:
+        raise RasterFailure("栅格缺少已定义CRS，无法执行区域统计", "raster_crs_required", 422)
+
+    req_bands = request.get("bands")
+    if req_bands is None:
+        band_ids = list(range(1, min(dataset.count, 16) + 1))
+    else:
+        if not isinstance(req_bands, list) or not 1 <= len(req_bands) <= 16:
+            raise RasterFailure("区域统计波段参数无效", "invalid_raster_render", 400)
+        band_ids = []
+        for b in req_bands:
+            if type(b) is not int or not 1 <= b <= dataset.count:
+                raise RasterFailure("区域统计波段编号无效", "invalid_raster_render", 400)
+            if b not in band_ids:
+                band_ids.append(b)
+
+    transformer = Transformer.from_crs("EPSG:4326", dataset.crs, always_xy=True)
+    reproj_geom = shapely.ops.transform(lambda xs, ys: transformer.transform(xs, ys), geom)
+    if not reproj_geom.is_valid:
+        try:
+            repaired = shapely.make_valid(reproj_geom)
+            if not repaired.is_empty:
+                reproj_geom = repaired
+        except Exception:
+            pass
+    rb = reproj_geom.bounds
+    if not all(math.isfinite(v) for v in rb):
+        raise RasterFailure("多边形投影至栅格 CRS 后坐标无效", "invalid_zonal_geometry", 422)
+
+    cl_left = max(rb[0], dataset.bounds.left)
+    cl_bottom = max(rb[1], dataset.bounds.bottom)
+    cl_right = min(rb[2], dataset.bounds.right)
+    cl_top = min(rb[3], dataset.bounds.top)
+    if cl_left >= cl_right or cl_bottom >= cl_top:
+        return {
+            "crs": dataset.crs.to_string(),
+            "intersects": False,
+            "sampled": False,
+            "all_touched_used": False,
+            "bands": [],
+        }
+
+    src_win = win_from_bounds(cl_left, cl_bottom, cl_right, cl_top, transform=dataset.transform)
+    col_off = max(0, min(dataset.width - 1, int(math.floor(src_win.col_off))))
+    row_off = max(0, min(dataset.height - 1, int(math.floor(src_win.row_off))))
+    col_end = max(col_off + 1, min(dataset.width, int(math.ceil(src_win.col_off + src_win.width))))
+    row_end = max(row_off + 1, min(dataset.height, int(math.ceil(src_win.row_off + src_win.height))))
+    win_w = col_end - col_off
+    win_h = row_end - row_off
+    if win_w <= 0 or win_h <= 0:
+        return {
+            "crs": dataset.crs.to_string(),
+            "intersects": False,
+            "sampled": False,
+            "all_touched_used": False,
+            "bands": [],
+        }
+
+    win = Window(col_off, row_off, win_w, win_h)
+    max_zonal_pixels = 16_000_000
+    sampled = (win_w * win_h) > max_zonal_pixels
+    if sampled:
+        scale = min(1.0, 4096.0 / max(win_w, win_h))
+        out_w = max(1, int(round(win_w * scale)))
+        out_h = max(1, int(round(win_h * scale)))
+        while out_w * out_h > max_zonal_pixels:
+            out_w = max(1, out_w // 2)
+            out_h = max(1, out_h // 2)
+    else:
+        out_w, out_h = win_w, win_h
+
+    wb = win_bounds(win, dataset.transform)
+    win_transform = from_bounds(*wb, out_w, out_h)
+    all_touched = bool(request.get("all_touched", False))
+    poly_mask = geometry_mask(
+        [reproj_geom],
+        out_shape=(out_h, out_w),
+        transform=win_transform,
+        invert=True,
+        all_touched=all_touched,
+    )
+    all_touched_used = all_touched
+    if not all_touched and int(poly_mask.sum()) == 0:
+        poly_mask = geometry_mask(
+            [reproj_geom],
+            out_shape=(out_h, out_w),
+            transform=win_transform,
+            invert=True,
+            all_touched=True,
+        )
+        if int(poly_mask.sum()) > 0:
+            all_touched_used = True
+
+    total_pixels = int(poly_mask.sum())
+    if total_pixels == 0:
+        return {
+            "crs": dataset.crs.to_string(),
+            "intersects": False,
+            "sampled": sampled,
+            "all_touched_used": all_touched_used,
+            "bands": [],
+        }
+
+    band_results: list[dict] = []
+    for b in band_ids:
+        idx = b - 1
+        if sampled:
+            resamp = Resampling.average if _is_continuous_resampling(dataset, [b]) else Resampling.nearest
+            raw = dataset.read(b, window=win, out_shape=(out_h, out_w), resampling=resamp)
+        else:
+            raw = dataset.read(b, window=win)
+        vals = raw[poly_mask].astype("float64", copy=False)
+        nd = dataset.nodatavals[idx]
+        valid_mask = np.isfinite(vals)
+        if nd is not None and not (isinstance(nd, float) and math.isnan(float(nd))):
+            valid_mask &= (vals != float(nd))
+        scaled = vals[valid_mask] * float(dataset.scales[idx]) + float(dataset.offsets[idx])
+        scaled = scaled[np.isfinite(scaled)]
+        valid_pixels = int(scaled.size)
+        valid_ratio = round(valid_pixels / total_pixels, 4) if total_pixels > 0 else 0.0
+        raw_desc = (dataset.descriptions[idx] if dataset.descriptions and idx < len(dataset.descriptions) else None)
+        entry = {
+            "band": b,
+            "description": raw_desc[:120] if raw_desc else None,
+            "unit": dataset.units[idx],
+            "total_pixels": total_pixels,
+            "valid_pixels": valid_pixels,
+            "valid_ratio": valid_ratio,
+            "min": None,
+            "max": None,
+            "mean": None,
+            "std": None,
+            "sum": None,
+            "p10": None,
+            "p25": None,
+            "p50": None,
+            "p75": None,
+            "p90": None,
+        }
+        if valid_pixels > 0:
+            pcts = np.percentile(scaled, [10, 25, 50, 75, 90])
+            entry.update({
+                "min": _finite(scaled.min()),
+                "max": _finite(scaled.max()),
+                "mean": _finite(scaled.mean()),
+                "std": _finite(scaled.std()),
+                "sum": _finite(scaled.sum()),
+                "p10": _finite(pcts[0]),
+                "p25": _finite(pcts[1]),
+                "p50": _finite(pcts[2]),
+                "p75": _finite(pcts[3]),
+                "p90": _finite(pcts[4]),
+            })
+        band_results.append(entry)
+
+    return {
+        "crs": dataset.crs.to_string(),
+        "intersects": True,
+        "sampled": sampled,
+        "all_touched_used": all_touched_used,
+        "bands": band_results,
+    }
+
+
 def _run(request):
     if not isinstance(request, dict) or not isinstance(request.get("path"), str):
         raise RasterFailure("栅格请求无效")
-    path = _path(request["path"])
+    allowed_root = request.get("allowed_root")
+    if allowed_root is not None and not isinstance(allowed_root, str):
+        raise RasterFailure("栅格请求无效")
+    path = _path(request["path"], allowed_root=allowed_root)
     try:
         import rasterio
     except ImportError as exc:
         raise RasterFailure("栅格预览需要可选依赖rasterio；不会自动安装", "raster_not_ready", 503) from exc
-    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_PAM_ENABLED="NO", PROJ_NETWORK="OFF"):
+    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_PAM_ENABLED="NO", GDAL_VRT_ENABLE_PYTHON="NO", PROJ_NETWORK="OFF"):
         mode = request.get("mode", "info")
-        if mode == "info" and set(request) == {"mode", "path"}:
+        keys = set(request)
+        if mode == "info" and {"mode", "path"} <= keys <= {"mode", "path", "allowed_root"}:
             return _inspect(path, rasterio)
-        if mode == "tile" and {"mode", "path", "z", "x", "y", "rendering"} <= set(request) <= {"mode", "path", "z", "x", "y", "rendering", "datum", "overview_path"}:
+        if mode == "tile" and {"mode", "path", "z", "x", "y", "rendering"} <= keys <= {"mode", "path", "z", "x", "y", "rendering", "datum", "overview_path", "allowed_root"}:
             return {"png": base64.b64encode(_tile(path, rasterio, request)).decode("ascii")}
-        if mode == "point" and set(request) == {"mode", "path", "longitude", "latitude"} \
+        if mode == "point" and {"mode", "path", "longitude", "latitude"} <= keys <= {"mode", "path", "longitude", "latitude", "allowed_root"} \
                 and isinstance(request["longitude"], (int, float)) and not isinstance(request["longitude"], bool) \
                 and isinstance(request["latitude"], (int, float)) and not isinstance(request["latitude"], bool):
             return _point(path, rasterio, request)
+        if mode == "zonal" and {"mode", "path", "geometry"} <= keys <= {"mode", "path", "geometry", "bands", "all_touched", "allowed_root"}:
+            return _zonal(path, rasterio, request)
     raise RasterFailure("栅格处理模式或参数无效")
 
 
 def _handle_payload(raw_bytes: bytes) -> str:
     try:
-        if len(raw_bytes) > 8192:
+        if len(raw_bytes) > MAX_RASTER_REQUEST_BYTES:
             raise RasterFailure("栅格请求参数超过限制", "invalid_raster", 400)
         request = json.loads(raw_bytes)
         response = _run(request)
@@ -824,13 +1105,13 @@ def main():
         pass
     if "--loop" in sys.argv[1:]:
         while True:
-            line = sys.stdin.buffer.readline(8194)
+            line = sys.stdin.buffer.readline(MAX_RASTER_REQUEST_BYTES + 2)
             if not line:
                 break
             sys.stdout.write(_handle_payload(line.rstrip(b"\r\n")) + "\n")
             sys.stdout.flush()
         return
-    sys.stdout.write(_handle_payload(sys.stdin.buffer.read(8193)))
+    sys.stdout.write(_handle_payload(sys.stdin.buffer.read(MAX_RASTER_REQUEST_BYTES + 1)))
 
 
 if __name__ == "__main__":

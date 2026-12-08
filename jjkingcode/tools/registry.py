@@ -9,6 +9,7 @@ import hashlib
 import json
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional
 
@@ -88,8 +89,7 @@ _registry_lock = threading.RLock()
 # --------------- result cache (read-only tools only) ---------------
 
 _CACHE_MAX = 64  # max cached entries
-_cache: Dict[str, ToolOutcome] = {}   # bounded content with trusted metadata
-_cache_order: list[str] = []  # LRU eviction order
+_cache: OrderedDict[str, ToolOutcome] = OrderedDict()   # bounded content with trusted metadata
 _cache_lock = threading.RLock()
 _pending_images_lock = threading.Lock()
 _cache_generation = 0
@@ -143,7 +143,6 @@ def clear_tool_cache() -> None:
     global _cache_generation
     with _cache_lock:
         _cache.clear()
-        _cache_order.clear()
         _cache_generation += 1
 
 
@@ -293,14 +292,10 @@ def _cache_put(key: str, value: ToolOutcome, generation: int) -> None:
     with _cache_lock:
         if generation != _cache_generation:
             return
-        if key in _cache:
-            if key in _cache_order:
-                _cache_order.remove(key)
         _cache[key] = value
-        _cache_order.append(key)
-        while len(_cache_order) > _CACHE_MAX:
-            old = _cache_order.pop(0)
-            _cache.pop(old, None)
+        _cache.move_to_end(key)
+        while len(_cache) > _CACHE_MAX:
+            _cache.popitem(last=False)
 
 
 def execute_tool_outcome(
@@ -364,9 +359,7 @@ def execute_tool_outcome(
         with _cache_lock:
             cached = _cache.get(key)
             if cached is not None:
-                if key in _cache_order:
-                    _cache_order.remove(key)
-                _cache_order.append(key)
+                _cache.move_to_end(key)
             generation = _cache_generation
         if cached is not None:
             cached_images = cached.meta.get("_attached_images") if cached.meta else None

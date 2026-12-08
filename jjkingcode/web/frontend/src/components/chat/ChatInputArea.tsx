@@ -14,7 +14,6 @@ import { ErrorNotice } from '@/components/Feedback';
 import { UploadControls, UploadQueue } from './UploadPanel';
 import { FileReferences } from './FileReferences';
 import { ComposerMediaAttachments } from './ComposerMediaAttachments';
-import { MediaPanel } from './MediaPanel';
 import { VoiceInputControls } from './VoiceInputControls';
 import { VoiceInputButton } from './VoiceInputButton';
 import { MapReference } from './MapReference';
@@ -33,7 +32,6 @@ export function ChatInputArea() {
   const selectedFiles = useReferenceStore((state) => chat.activeSessionId ? state.sessions[chat.activeSessionId] ?? EMPTY_FILE_SELECTION : EMPTY_FILE_SELECTION);
   const selectedMap = useMapStore((state) => chat.activeSessionId ? state.sessions[chat.activeSessionId]?.reference : null);
   const mapWaiting = useMapStore((state) => !!(chat.activeSessionId && state.sessions[chat.activeSessionId]?.pending));
-  const hasPendingMediaReview = Boolean(media.error) || media.attachments.some((info) => !(info.id in media.selected));
   const field = useRef<HTMLTextAreaElement>(null);
   const rollbackFocusNonce = useChatStore((state) => state.rollbackFocusNonce);
   const [error, setError] = useState<string | null>(null);
@@ -151,6 +149,8 @@ export function ChatInputArea() {
     const identity = useChatStore.getState().identityVersion;
     const navigation = useChatStore.getState().navigationVersion;
     setPreparing(true); setError(null);
+    let dispatched = false;
+    let dispatchedSid: string | null = null;
     try {
       await useVoiceInputStore.getState().stop();
       const current = useChatStore.getState();
@@ -182,19 +182,27 @@ export function ChatInputArea() {
       const allFileRefs = [...fileRefs, ...extraMapFiles];
       const mapSummaries = mapReferences.map((ref) => mapSummary(ref.packet)).join('、');
       const display = displayUserPrompt(raw, references.map((info) => info!.filename), skill, entries.map((value) => value.filename), mapSummaries || undefined);
-      const key = primaryMapRef ? await chat.sendPrompt(raw, ids, display, allFileRefs, primaryMapRef)
-        : allFileRefs.length ? await chat.sendPrompt(raw, ids, display, allFileRefs) : await chat.sendPrompt(raw, ids, display);
-      if (identity === useChatStore.getState().identityVersion && key) {
-        useMediaStore.getState().markSent(sid, key, selection);
-        useReferenceStore.getState().markSent(sid, key, files);
-        if (mapReferences.length) useMapStore.getState().markSent(sid, key, mapReferences);
-      }
+      dispatched = true;
+      dispatchedSid = sid;
+      useMediaStore.getState().clearSession(sid);
+      useReferenceStore.getState().clearSession(sid);
+      if (mapReferences.length) useMapStore.getState().removeReference(sid);
+      if (primaryMapRef) await chat.sendPrompt(raw, ids, display, allFileRefs, primaryMapRef);
+      else if (allFileRefs.length) await chat.sendPrompt(raw, ids, display, allFileRefs);
+      else await chat.sendPrompt(raw, ids, display);
     } catch (cause) {
       const current = useChatStore.getState();
       if (identity === current.identityVersion && navigation === current.navigationVersion) {
         setError(cause instanceof Error ? cause.message : '发送失败，草稿已保留。');
       }
-    } finally { setPreparing(false); }
+    } finally {
+      if (dispatched && dispatchedSid && identity === useChatStore.getState().identityVersion) {
+        useMediaStore.getState().clearSession(dispatchedSid);
+        useReferenceStore.getState().clearSession(dispatchedSid);
+        useMapStore.getState().removeReference(dispatchedSid);
+      }
+      setPreparing(false);
+    }
   };
   const handlePaste = async (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const clipboardData = event.clipboardData;
@@ -254,7 +262,6 @@ export function ChatInputArea() {
           <ComposerMediaAttachments sid={chat.activeSessionId} />
           <UploadQueue sid={chat.activeSessionId} compact={true} />
         </div>
-        {hasPendingMediaReview && <MediaPanel />}
 
         <VoiceInputControls field={field} />
         {chat.activeSkill && <div id="active-skill" className="flex flex-wrap items-center gap-2 text-xs text-primary"><Sparkles className="size-3.5" /><span>使用技能：{chat.activeSkill}</span><Button size="sm" variant="ghost" onClick={() => chat.setActiveSkill(null)}>恢复自动</Button></div>}
@@ -263,7 +270,7 @@ export function ChatInputArea() {
           <Button id="agri-record-guide-close" size="sm" variant="ghost" className="mt-1" onClick={() => { chat.setGuide(false); field.current?.focus(); }}><X />收起</Button>
         </section>}
       </div>
-      <ErrorNotice message={error} />
+      <ErrorNotice message={error ?? media.error} />
       <div className="@container relative rounded-2xl border border-border/90 bg-card px-2.5 @sm:px-3.5 pt-2.5 @sm:pt-3 pb-2 @sm:pb-2.5 shadow-[0_2px_12px_-4px_rgba(25,24,21,0.08),0_1px_2px_rgba(25,24,21,0.04)] transition-[border-color,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] focus-within:border-foreground/30 focus-within:shadow-[0_10px_28px_-12px_rgba(25,24,21,0.16),0_1px_3px_rgba(25,24,21,0.06)] dark:shadow-[0_4px_20px_-8px_rgba(0,0,0,0.45)]">
         <SlashCommandMenu
           open={slashMenuOpen}

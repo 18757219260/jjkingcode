@@ -9,7 +9,7 @@ import json
 import math
 from pathlib import Path
 
-from jjkingcode.common.media import MediaError
+from jjkingcode.common.media import IMAGE_EXTENSIONS, MediaError
 from .file_responses import AUDIO_MIME_BY_SUFFIX
 from .gis_constants import RASTER_SUFFIXES
 
@@ -31,7 +31,7 @@ _TEXT_PREVIEW_SUFFIXES = frozenset({
     ".yaml", ".yml", ".toml", ".xml", ".sql", ".sh", ".r",
     ".ini", ".cfg", ".css", ".ipynb", ".svg",
 })
-_IMAGE_PREVIEW_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+_IMAGE_PREVIEW_SUFFIXES = IMAGE_EXTENSIONS
 _IMAGE_MIME_BY_SUFFIX = {
     ".png": "image/png",
     ".jpg": "image/jpeg",

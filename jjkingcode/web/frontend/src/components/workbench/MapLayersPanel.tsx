@@ -3,9 +3,11 @@ import {
   BarChart3,
   Check,
   ChevronDown,
+  Download,
   Eye,
   EyeOff,
   FileUp,
+  FolderOutput,
   Layers,
   Link2,
   Locate,
@@ -20,15 +22,23 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { Geometry } from 'geojson';
+import type { Feature, Geometry } from 'geojson';
 import type { VectorFieldStats, VectorSearchItem, VectorSearchResult } from '@/generated/protocol';
-import type { MapLayer, MapVectorTileLayer } from '@/types/map';
+import type { MapLayer, MapRasterLayer, MapVectorTileLayer } from '@/types/map';
 import { apiRequest } from '@/lib/api';
 import { extractAgriPlotId, isAgriLayerId } from '@/lib/mapConstants';
 import { useMapStore } from '@/store/useMapStore';
+import { useProjectStore } from '@/store/useProjectStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { computeBoundsCenterAndZoom, computeFeatureCollectionAreaMu, computeGeometryAreaMu, extractFeatureDisplayName } from '@/lib/mapCoordinates';
-import { parseVectorFieldStats, parseVectorPoint, parseVectorSearchResult } from '@/lib/previews';
+import { parseRasterInfo, parseVectorFieldStats, parseVectorPoint, parseVectorSearchResult } from '@/lib/previews';
+import {
+  buildCleanFeatureCollection,
+  downloadFeaturesAsGeoJson,
+  downloadFeaturesAsKml,
+  sanitizeExportFilename,
+  serializeGeoJson,
+} from '@/lib/vectorExport';
 import {
   defaultBandRange,
   extractIdentifiedFeatureName,
@@ -113,6 +123,91 @@ export function MapLayersPanel({
   const [tileSearchData, setTileSearchData] = useState<Record<string, VectorSearchResult>>({});
   const [tileSearchLoading, setTileSearchLoading] = useState<Record<string, boolean>>({});
   const [rasterControlsOpen, setRasterControlsOpen] = useState<Record<string, boolean>>({});
+  const [rasterTemporalLoading, setRasterTemporalLoading] = useState<Record<string, boolean>>({});
+  const [rasterTemporalError, setRasterTemporalError] = useState<Record<string, string | null>>({});
+  const activeProjectId = useProjectStore((state) => state.activeProjectId);
+
+  const handleTemporalRasterChange = async (raster: MapRasterLayer, nextVariable: string, nextTimeIndex: number) => {
+    if (!raster.infoUrlBase) return;
+    setRasterTemporalLoading((prev) => ({ ...prev, [raster.id]: true }));
+    setRasterTemporalError((prev) => ({ ...prev, [raster.id]: null }));
+    try {
+      const sep = raster.infoUrlBase.includes('?') ? '&' : '?';
+      const qs = new URLSearchParams({
+        variable: nextVariable,
+        time_index: String(nextTimeIndex),
+      });
+      const info = parseRasterInfo(await apiRequest<unknown>(`${raster.infoUrlBase}${sep}${qs}`));
+      useMapStore.getState().updateRasterTemporal(sid, raster.id, {
+        variable: nextVariable,
+        timeIndex: nextTimeIndex,
+        info,
+      });
+    } catch (err) {
+      setRasterTemporalError((prev) => ({
+        ...prev,
+        [raster.id]: err instanceof Error ? err.message : '时空切片加载失败。',
+      }));
+    } finally {
+      setRasterTemporalLoading((prev) => ({ ...prev, [raster.id]: false }));
+    }
+  };
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportSaving, setExportSaving] = useState(false);
+
+  const collectMergedFeatures = (sourceLayers: MapLayer[]): Feature[] =>
+    sourceLayers.flatMap((layer) =>
+      layer.data.features.map((feat, idx) => ({
+        ...feat,
+        properties: {
+          ...(feat.properties ?? {}),
+          name: extractFeatureDisplayName(feat, layer.label, idx, layer.data.features.length),
+          ...(layer.agriMeta?.computed_area_mu != null && feat.properties?.area_mu == null
+            ? { area_mu: layer.agriMeta.computed_area_mu }
+            : {}),
+        },
+      })),
+    );
+
+  const exportLayersGroup = (sourceLayers: MapLayer[], stem: string, format: 'geojson' | 'kml') => {
+    const merged = collectMergedFeatures(sourceLayers);
+    if (!merged.length) return;
+    if (format === 'kml') {
+      downloadFeaturesAsKml(merged, stem);
+    } else {
+      downloadFeaturesAsGeoJson(merged, stem);
+    }
+  };
+
+  const saveDrawingsToProject = async () => {
+    if (!activeProjectId || !handDrawnLayers.length || exportSaving) return;
+    const merged = collectMergedFeatures(handDrawnLayers);
+    if (!merged.length) return;
+    const now = new Date();
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const stamp = `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}_${pad2(now.getHours())}${pad2(now.getMinutes())}`;
+    const stem = handDrawnLayers.length === 1 ? handDrawnLayers[0].label : `手绘地块合集_${stamp}`;
+    const filename = sanitizeExportFilename(stem, 'geojson');
+    const relPath = `maps/${filename}`;
+    setExportSaving(true);
+    setExportNotice(null);
+    try {
+      const content = serializeGeoJson(buildCleanFeatureCollection(merged));
+      await apiRequest(`/api/projects/${encodeURIComponent(activeProjectId)}/file`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          path: relPath,
+          text: content,
+          create_parents: true,
+        }),
+      });
+      setExportNotice(`已保存到项目 ${relPath}`);
+    } catch (cause) {
+      setExportNotice(cause instanceof Error ? cause.message : '保存到项目失败。');
+    } finally {
+      setExportSaving(false);
+    }
+  };
 
   const totalCount =
     (hasDraft ? 1 : 0) +
@@ -597,6 +692,20 @@ export function MapLayersPanel({
                   <Button
                     size="icon"
                     variant="ghost"
+                    className="h-6 w-6 rounded-md text-muted-foreground hover:text-foreground"
+                    onClick={() => exportLayersGroup([layer], layer.label, 'geojson')}
+                    aria-label={`下载图层 ${layer.label}`}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">下载 GeoJSON</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="ghost"
                     className="h-6 w-6 rounded-md text-muted-foreground hover:text-destructive"
                     onClick={() => useMapStore.getState().removeLayer(sid, layer.id)}
                     aria-label={`移除图层 ${layer.label}`}
@@ -850,6 +959,26 @@ export function MapLayersPanel({
           </label>
         )}
 
+        <label className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+          <span className="shrink-0 text-muted-foreground">
+            文字标注 <span className="text-[10px] opacity-75">Z≥{tileLayer.labelMinZoom ?? 13}</span>
+          </span>
+          <select
+            aria-label={`${tileLayer.label} 标注字段`}
+            className="h-6 max-w-40 rounded border bg-background px-1.5 text-[11px]"
+            value={tileLayer.labelField ?? ''}
+            onChange={(e) => useMapStore.getState().setVectorTileLabel(sid, tileLayer.id, e.target.value || null)}
+          >
+            <option value="">关闭</option>
+            <option value="__default__">默认标注{tileLayer.defaultLabelField ? ` (${tileLayer.defaultLabelField})` : ''}</option>
+            {tileLayer.fields.map((field) => (
+              <option key={field.name} value={field.name}>
+                {field.name}
+              </option>
+            ))}
+          </select>
+        </label>
+
         {activeCatFieldObj && (
           <div className="space-y-1.5 border-t border-border/40 px-1 pt-1.5 text-[11px]">
             <div className="flex items-center justify-between gap-1.5">
@@ -1077,11 +1206,32 @@ export function MapLayersPanel({
               {/* 农事地块边界 */}
               {agriPlotLayers.length > 0 && (
                 <div className="space-y-2 p-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
                     <span className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
                       <Sprout className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
                       农事地块 ({agriPlotLayers.length})
                     </span>
+                    <div className="flex items-center gap-1">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-5 gap-0.5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                        onClick={() => exportLayersGroup(agriPlotLayers, '农事地块合集', 'geojson')}
+                      >
+                        <Download className="h-2.5 w-2.5" />
+                        GeoJSON
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                        onClick={() => exportLayersGroup(agriPlotLayers, '农事地块合集', 'kml')}
+                      >
+                        KML
+                      </Button>
+                    </div>
                   </div>
                   <div className="space-y-1.5">
                     {agriPlotLayers.map((layer) => {
@@ -1224,12 +1374,53 @@ export function MapLayersPanel({
               {/* 手绘图形 */}
               {(hasDraft || handDrawnLayers.length > 0) && (
                 <div className="space-y-2 p-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
                     <span className="flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
                       <PenTool className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400" />
                       手绘图形 ({handDrawnLayers.length + (hasDraft ? 1 : 0)})
                     </span>
+                    {handDrawnLayers.length > 0 && (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-5 gap-0.5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                          onClick={() => exportLayersGroup(handDrawnLayers, handDrawnLayers.length === 1 ? handDrawnLayers[0].label : '手绘地块合集', 'geojson')}
+                        >
+                          <Download className="h-2.5 w-2.5" />
+                          GeoJSON
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                          onClick={() => exportLayersGroup(handDrawnLayers, handDrawnLayers.length === 1 ? handDrawnLayers[0].label : '手绘地块合集', 'kml')}
+                        >
+                          KML
+                        </Button>
+                        {activeProjectId && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-5 gap-0.5 px-1.5 text-[10px] text-muted-foreground hover:text-foreground"
+                            disabled={exportSaving}
+                            onClick={() => { void saveDrawingsToProject(); }}
+                          >
+                            <FolderOutput className="h-2.5 w-2.5" />
+                            存到项目
+                          </Button>
+                        )}
+                      </div>
+                    )}
                   </div>
+                  {exportNotice && (
+                    <p role="status" className="rounded bg-muted/50 px-2 py-1 text-[10px] text-foreground">
+                      {exportNotice}
+                    </p>
+                  )}
 
                   {hasDraft && (
                     <div className="flex items-center justify-between rounded-lg border border-amber-600/30 bg-amber-500/5 p-2">
@@ -1312,7 +1503,9 @@ export function MapLayersPanel({
                                 {raster.label}
                               </div>
                               <div className="text-[11px] text-muted-foreground">
-                                {raster.mode === 'rgb' ? 'GeoTIFF · 真彩色' : 'GeoTIFF · 瓦片'}
+                                {raster.temporal
+                                  ? `${raster.temporal.driver ?? 'Temporal'} · ${raster.variable ?? raster.temporal.selected_variable}${raster.temporal.selected_time_label ? ` · ${raster.temporal.selected_time_label}` : ''}`
+                                  : (raster.mode === 'rgb' ? 'GeoTIFF · 真彩色' : 'GeoTIFF · 瓦片')}
                               </div>
                             </div>
                           </div>
@@ -1368,6 +1561,84 @@ export function MapLayersPanel({
                             {Math.round((raster.opacity ?? 1) * 100)}%
                           </span>
                         </div>
+
+                        {raster.temporal && raster.infoUrlBase && (
+                          <div className="space-y-1 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+                            <label className="flex items-center justify-between gap-1.5">
+                              <span className="shrink-0 text-muted-foreground">变量</span>
+                              <select
+                                aria-label={`${raster.label} 时空变量`}
+                                className="h-6 max-w-44 rounded border bg-background px-1 text-[11px]"
+                                disabled={Boolean(rasterTemporalLoading[raster.id])}
+                                value={raster.variable ?? raster.temporal.selected_variable}
+                                onChange={(e) => {
+                                  void handleTemporalRasterChange(raster, e.target.value, 0);
+                                }}
+                              >
+                                {(raster.temporal.variables ?? []).map((v) => (
+                                  <option key={v.name} value={v.name}>
+                                    {v.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            {(raster.temporal.time_count ?? 1) > 1 && (
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-5 px-1.5 text-[10px]"
+                                  aria-label={`${raster.label} 上一时间片`}
+                                  disabled={Boolean(rasterTemporalLoading[raster.id]) || (raster.timeIndex ?? 0) <= 0}
+                                  onClick={() => {
+                                    const curVar = raster.variable ?? raster.temporal!.selected_variable;
+                                    void handleTemporalRasterChange(raster, curVar, Math.max(0, (raster.timeIndex ?? 0) - 1));
+                                  }}
+                                >
+                                  ‹
+                                </Button>
+                                <input
+                                  type="range"
+                                  aria-label={`${raster.label} 时间片`}
+                                  min={0}
+                                  max={Math.max(0, (raster.temporal.time_count ?? 1) - 1)}
+                                  value={Math.min(raster.timeIndex ?? 0, Math.max(0, (raster.temporal.time_count ?? 1) - 1))}
+                                  disabled={Boolean(rasterTemporalLoading[raster.id])}
+                                  onChange={(e) => {
+                                    const curVar = raster.variable ?? raster.temporal!.selected_variable;
+                                    void handleTemporalRasterChange(raster, curVar, Number(e.target.value));
+                                  }}
+                                  className="h-1.5 flex-1 cursor-pointer accent-primary"
+                                />
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-5 px-1.5 text-[10px]"
+                                  aria-label={`${raster.label} 下一时间片`}
+                                  disabled={
+                                    Boolean(rasterTemporalLoading[raster.id]) ||
+                                    (raster.timeIndex ?? 0) >= (raster.temporal.time_count ?? 1) - 1
+                                  }
+                                  onClick={() => {
+                                    const curVar = raster.variable ?? raster.temporal!.selected_variable;
+                                    const maxIdx = Math.max(0, (raster.temporal!.time_count ?? 1) - 1);
+                                    void handleTemporalRasterChange(raster, curVar, Math.min(maxIdx, (raster.timeIndex ?? 0) + 1));
+                                  }}
+                                >
+                                  ›
+                                </Button>
+                                <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                  {(raster.timeIndex ?? 0) + 1}/{raster.temporal.time_count}
+                                </span>
+                              </div>
+                            )}
+                            {rasterTemporalError[raster.id] && (
+                              <p className="text-[10px] text-destructive">{rasterTemporalError[raster.id]}</p>
+                            )}
+                          </div>
+                        )}
 
                         {raster.tileUrlBase && raster.bandDetails && raster.bandDetails.length > 0 && (
                           <div className="space-y-1.5 border-t border-border/40 px-1 pt-1.5 text-[11px]">

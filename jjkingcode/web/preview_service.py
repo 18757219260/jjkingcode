@@ -16,7 +16,7 @@ from .artifact_protocol import PREVIEW_RESPONSE
 from .file_responses import AUDIO_MIME_BY_SUFFIX
 from .gis_constants import (
     CRS_IMPORT_HINT,
-    RASTER_SUFFIXES,
+    DIRECT_RASTER_SUFFIXES,
     SHP_SIDECAR_SUFFIXES,
     VECTOR_DOWNLOAD_SUFFIXES,
 )
@@ -24,6 +24,25 @@ from .gis_runtime import run_gis_worker
 from .uploads import UploadService
 from .vector_formats import MAX_SOURCE_BYTES as MAX_VECTOR_BYTES
 from .workspace import Workspace
+
+
+def _is_geoparquet_stream(source) -> bool:
+    try:
+        pos = source.tell()
+    except Exception:
+        return False
+    try:
+        import pyarrow.parquet as pq
+        source.seek(0)
+        schema = pq.read_schema(source)
+        return bool(schema.metadata and b"geo" in schema.metadata)
+    except Exception:
+        return False
+    finally:
+        try:
+            source.seek(pos)
+        except Exception:
+            pass
 
 
 class PreviewService:
@@ -45,7 +64,12 @@ class PreviewService:
             size_bytes = original["size_bytes"]
             suffix = Path(original["filename"]).suffix.lower()
             too_large = False
-            is_vector_download = (kind == "download" and suffix in VECTOR_DOWNLOAD_SUFFIXES) or suffix == ".geojson"
+            is_geoparquet = suffix == ".parquet" and _is_geoparquet_stream(source)
+            is_vector_download = (
+                (kind == "download" and suffix in VECTOR_DOWNLOAD_SUFFIXES)
+                or suffix == ".geojson"
+                or is_geoparquet
+            )
             is_audio = kind == "audio" or suffix in AUDIO_MIME_BY_SUFFIX
             if is_audio:
                 data = b""
@@ -124,9 +148,10 @@ class PreviewService:
         with source:
             self._version(record.sha256, sha256)
             suffix = Path(record.filename).suffix.lower()
-            raster = suffix in RASTER_SUFFIXES
+            is_geoparquet = suffix == ".parquet" and _is_geoparquet_stream(source)
+            raster = suffix in DIRECT_RASTER_SUFFIXES
             audio = suffix in AUDIO_MIME_BY_SUFFIX
-            vector = suffix in VECTOR_DOWNLOAD_SUFFIXES or suffix == ".geojson"
+            vector = suffix in VECTOR_DOWNLOAD_SUFFIXES or suffix == ".geojson" or is_geoparquet
             prefix = suffix in (artifact_preview._TEXT_PREVIEW_SUFFIXES | {".csv", ".tsv"})
             doc_cap = PDF_PREVIEW_BYTES if suffix == ".pdf" else DOCUMENT_BYTES
             if raster or audio:
@@ -298,8 +323,25 @@ class PreviewService:
                     names = [item.filename.lower() for item in archive.infolist() if not item.is_dir()]
             except Exception:
                 return {"kind": "download", "reason": "此格式仅提供下载。", "truncated": False}
-            if not any(name.endswith((".shp", ".geojson", ".kml", ".gpx", ".gpkg")) for name in names):
+            has_gdb = any(".gdb/" in name for name in names)
+            has_geoparquet = any(name.endswith(".geoparquet") for name in names)
+            if not has_gdb and not has_geoparquet and not any(
+                name.endswith((".shp", ".geojson", ".kml", ".gpx", ".gpkg")) for name in names
+            ):
                 return {"kind": "download", "reason": "此压缩包不包含可预览的矢量文件，请下载查看。", "truncated": False}
+            if has_gdb or has_geoparquet:
+                return self._try_tiled_asset(
+                    uid, source_kind=source_kind, asset_id=asset_id, sha256=sha256,
+                    filename=filename, fallback_reason="压缩包包含大型矢量数据集，请通过矢量瓦片引擎预览。",
+                    vector_tiles=vector_tiles,
+                )
+
+        if suffix in {".geoparquet", ".parquet"}:
+            return self._try_tiled_asset(
+                uid, source_kind=source_kind, asset_id=asset_id, sha256=sha256,
+                filename=filename, fallback_reason="GeoParquet 需通过矢量瓦片引擎解析。",
+                vector_tiles=vector_tiles,
+            )
 
         from .protocol import FileReference
         extra_refs: list[FileReference] = []
@@ -321,7 +363,7 @@ class PreviewService:
                     "reason": "Shapefile 缺少同名的 .shx / .dbf 配套文件，无法单独预览；请打包为 .zip 或在地图页同时多选 .shp/.shx/.dbf/.prj 上传。",
                     "truncated": False,
                 }
-            for ext, cand in matched.items():
+            for _, cand in matched.items():
                 if cand.get("id") and cand.get("sha256"):
                     extra_refs.append(FileReference(kind="data", id=cand["id"], sha256=cand["sha256"]))
             total = len(data)

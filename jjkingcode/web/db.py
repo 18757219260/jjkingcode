@@ -17,7 +17,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Iterable, Iterator, Optional
 
 try:
     from cryptography.exceptions import InvalidTag
@@ -43,7 +43,7 @@ from jjkingcode.common import logging_utils
 
 from jjkingcode.web.models import (
     ApiCredential, Artifact, ArtifactResource, Base, ChatSessionRow, Folder, Message,
-    Project, RunEvent, SchemaMeta, UserInteraction, WebCompactionCheckpoint,
+    Project, RunEvent, UserInteraction, WebCompactionCheckpoint,
     WebPreference, WebRun, PendingApproval, WebTurnCheckpoint,
 )
 from jjkingcode.web.upload_repository import UploadRepository
@@ -532,6 +532,19 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 "last_active": row.last_active,
                 "config": cfg,
             }
+
+    @staticmethod
+    def existing_session_ids(session_ids: Iterable[str], user_id: int = 1) -> set[str]:
+        ids = [sid for sid in dict.fromkeys(session_ids) if isinstance(sid, str) and sid]
+        if not ids:
+            return set()
+        found: set[str] = set()
+        with session_scope() as db:
+            for offset in range(0, len(ids), 500):
+                chunk = ids[offset:offset + 500]
+                rows = db.scalars(select(ChatSessionRow.id).where(ChatSessionRow.id.in_(chunk))).all()
+                found.update(rows)
+        return found
 
     @staticmethod
     def rename_session(session_id: str, user_id: int = 1, title: str = "") -> bool:

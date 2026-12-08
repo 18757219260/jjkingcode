@@ -1,20 +1,9 @@
-import { FileText, FileCode, FileArchive, FileSpreadsheet, Image as ImageIcon, FileCheck, File, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { useReferenceStore, EMPTY_FILE_SELECTION } from '@/store/useReferenceStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { Button } from '@/components/ui/button';
 import { ErrorNotice } from '@/components/Feedback';
 import { FileIcon } from './FileIcon';
-
-export function getFileIcon(filename: string) {
-  const ext = filename.toLowerCase().split('.').pop() ?? '';
-  if (['md', 'txt', 'log'].includes(ext)) return FileText;
-  if (['geojson', 'json', 'kml', 'gpx'].includes(ext)) return FileCode;
-  if (['zip', 'tar', 'gz', 'shp'].includes(ext)) return FileArchive;
-  if (['csv', 'xlsx', 'xls'].includes(ext)) return FileSpreadsheet;
-  if (['png', 'jpg', 'jpeg', 'webp', 'gif', 'svg'].includes(ext)) return ImageIcon;
-  if (['pdf'].includes(ext)) return FileCheck;
-  return File;
-}
 
 export function FileReferences({ sid }: { sid: string | null }) {
   const selected = useReferenceStore((state) => sid ? state.sessions[sid] ?? EMPTY_FILE_SELECTION : EMPTY_FILE_SELECTION);

@@ -1,6 +1,7 @@
 import schema from '@/generated/preview.schema.json';
 import rasterInfoSchema from '@/generated/raster-info.schema.json';
 import rasterPointSchema from '@/generated/raster-point.schema.json';
+import rasterZonalResultSchema from '@/generated/raster-zonal-result.schema.json';
 import vectorTileInfoSchema from '@/generated/vector-tile-info.schema.json';
 import vectorPointSchema from '@/generated/vector-point.schema.json';
 import vectorFieldStatsSchema from '@/generated/vector-field-stats.schema.json';
@@ -9,6 +10,7 @@ import type {
   PreviewResponse,
   RasterInfo,
   RasterPointInfo,
+  RasterZonalResult,
   VectorFieldStats,
   VectorPointInfo,
   VectorSearchResult,
@@ -20,6 +22,7 @@ import { compileLazy } from './ajv';
 const validate = compileLazy<PreviewResponse>(schema);
 const validateRasterInfo = compileLazy<RasterInfo>(rasterInfoSchema);
 const validateRasterPoint = compileLazy<RasterPointInfo>(rasterPointSchema);
+const validateRasterZonalResult = compileLazy<RasterZonalResult>(rasterZonalResultSchema);
 const validateVectorTileInfo = compileLazy<VectorTileInfo>(vectorTileInfoSchema);
 const validateVectorPoint = compileLazy<VectorPointInfo>(vectorPointSchema);
 const validateVectorFieldStats = compileLazy<VectorFieldStats>(vectorFieldStatsSchema);
@@ -30,6 +33,10 @@ export function parseRasterInfo(value: unknown): RasterInfo {
 }
 export function parseRasterPoint(value: unknown): RasterPointInfo {
   if (!validateRasterPoint(value)) throw new Error('像元数据加载失败，无法显示。');
+  return value;
+}
+export function parseRasterZonalResult(value: unknown): RasterZonalResult {
+  if (!validateRasterZonalResult(value)) throw new Error('栅格区域统计加载失败，无法显示。');
   return value;
 }
 export function parseVectorTileInfo(value: unknown): VectorTileInfo {

@@ -1523,6 +1523,18 @@
           "title": "Bounds Wgs84",
           "type": "array"
         },
+        "default_label_field": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Default Label Field"
+        },
         "feature_count": {
           "minimum": 0,
           "title": "Feature Count",
@@ -1550,6 +1562,11 @@
           },
           "title": "Geometry Types",
           "type": "array"
+        },
+        "label_min_zoom": {
+          "default": 13,
+          "title": "Label Min Zoom",
+          "type": "integer"
         },
         "layers": {
           "items": {

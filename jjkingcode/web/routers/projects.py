@@ -12,7 +12,12 @@ from jjkingcode.web import api, db
 from jjkingcode.web.file_responses import download_file, stream_media_range
 from jjkingcode.web.project_files import ProjectFiles
 from jjkingcode.web.protocol import PublicModel
-from jjkingcode.web.raster_protocol import RasterInfo, RasterPointInfo
+from jjkingcode.web.raster_protocol import (
+    RasterInfo,
+    RasterPointInfo,
+    RasterZonalRequest,
+    RasterZonalResult,
+)
 from jjkingcode.web.vector_tile_protocol import VectorTileInfo
 
 router = APIRouter(tags=["projects"])
@@ -243,8 +248,12 @@ def project_raster_info(
     pid: ProjectId,
     request: Request,
     path: str = Query(min_length=1, max_length=1024),
+    variable: str | None = Query(default=None, max_length=128),
+    time_index: int = Query(default=0, ge=0, le=10000),
 ):
-    return request.app.state.raster.project_info(pid, path)
+    return request.app.state.raster.project_info(
+        pid, path, variable=variable, time_index=time_index,
+    )
 
 
 @router.get("/api/projects/{pid}/raster-tiles/{z}/{x}/{y}.png")
@@ -263,10 +272,13 @@ def project_raster_tile(
     bands: str | None = Query(default=None, max_length=16),
     display: str | None = Query(default=None, max_length=7500),
     datum: Literal["wgs84", "gcj02"] = "wgs84",
+    variable: str | None = Query(default=None, max_length=128),
+    time_index: int = Query(default=0, ge=0, le=10000),
 ):
     data = request.app.state.raster.project_tile(
         pid, path, z, x, y,
-        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display, datum=datum,
+        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands,
+        display=display, datum=datum, variable=variable, time_index=time_index,
     )
     return Response(
         data,
@@ -282,8 +294,22 @@ def project_raster_point(
     latitude: float = Query(ge=-90, le=90),
     request: Request = None,
     path: str = Query(min_length=1, max_length=1024),
+    variable: str | None = Query(default=None, max_length=128),
+    time_index: int = Query(default=0, ge=0, le=10000),
 ):
-    return request.app.state.raster.project_point(pid, path, longitude, latitude)
+    return request.app.state.raster.project_point(
+        pid, path, longitude, latitude, variable=variable, time_index=time_index,
+    )
+
+
+@router.post("/api/projects/{pid}/raster-zonal", response_model=RasterZonalResult)
+def project_raster_zonal(
+    pid: ProjectId,
+    body: RasterZonalRequest,
+    request: Request,
+    path: str = Query(min_length=1, max_length=1024),
+):
+    return request.app.state.raster.project_zonal(pid, path, body)
 
 
 @router.get("/api/projects/{pid}/vector-info", response_model=VectorTileInfo)

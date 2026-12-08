@@ -113,14 +113,14 @@ describe('multi-file and recovery UI', () => {
       URL.revokeObjectURL = origRevoke;
     }
   });
-  it('mounts MediaPanel inside ChatInputArea when pending media review exists', () => {
+  it('never mounts MediaPanel inside ChatInputArea even when media errors or unselected attachments exist', () => {
     useMediaStore.setState({
       sessions: {
         s: { ...EMPTY_MEDIA, error: '待确认媒体识别错误' },
       },
     });
     render(<ChatInputArea />);
-    expect(screen.getByLabelText('附件校对')).toBeTruthy();
+    expect(screen.queryByLabelText('附件校对')).toBeNull();
     expect(screen.getByText('待确认媒体识别错误')).toBeTruthy();
   });
 });

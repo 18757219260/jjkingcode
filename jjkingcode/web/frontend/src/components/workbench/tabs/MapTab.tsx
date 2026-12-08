@@ -4,7 +4,7 @@ import { apiRequest } from '@/lib/api';
 import { DEFAULT_CHINA_VIEW, extractAgriPlotId, isAgriLayerId } from '@/lib/mapConstants';
 import { computeGeoJsonCenterAndZoom, computeGeometryAreaMu, extractFeatureDisplayName } from '@/lib/mapCoordinates';
 import { finishDrawing } from '@/lib/mapDrawing';
-import { parseRasterPoint, parseVectorPoint } from '@/lib/previews';
+import { parseRasterPoint, parseRasterZonalResult, parseVectorPoint } from '@/lib/previews';
 import {
   buildVectorTileUrl,
   computeFeatureChoroplethColor,
@@ -21,19 +21,21 @@ import { useUploadStore, uploadIsActive } from '@/store/useUploadStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import { featureKey, geometryVertices, mapLayerCollection, mapSnapshot, parseMapCapabilities } from '@/lib/maps';
+import { downloadFeaturesAsGeoJson } from '@/lib/vectorExport';
+import { extractSelectedPolygonGeometry, formatZonalStatsMarkdown } from '@/lib/zonalSummary';
 import type { MapPreviewState } from '@/types/preview';
 import { ErrorNotice, Loading, display } from '@/components/Feedback';
 import { MapFloatingToolbar } from '../MapFloatingToolbar';
 import { MapSearchBar } from '../MapSearchBar';
 import { MapLayersPanel, type InitialLinkTarget } from '../MapLayersPanel';
 import { VectorImportPanel } from './VectorImportPanel';
-import { Check, ChevronDown, Link2, Loader2, Locate, LocateFixed, Minus, Pencil, Plus, Scan, Send, Sprout, Trash2, X } from 'lucide-react';
+import { BarChart3, Check, ChevronDown, Download, Link2, Loader2, Locate, LocateFixed, Minus, Pencil, Plus, Scan, Send, Sprout, Trash2, X } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import type { MapLocation, RemovedMapFeature } from '@/types/map';
-import type { GisProviderInfo, VectorFieldInfo } from '@/generated/protocol';
+import type { GisProviderInfo, RasterZonalResult, VectorFieldInfo } from '@/generated/protocol';
 import { MapViewer, type MapViewerActionHandle } from '@/components/viewers/MapViewer';
 
 function polygon(geometry: Geometry | null): boolean {
@@ -59,6 +61,10 @@ function MapSession({ sid }: { sid: string }) {
   const [activePopover, setActivePopover] = useState<'layers' | 'basemap' | null>(null);
   const [pendingLinkTarget, setPendingLinkTarget] = useState<InitialLinkTarget | null>(null);
   const [attrsOpen, setAttrsOpen] = useState(false);
+  const [zonalOpen, setZonalOpen] = useState(false);
+  const [zonalLoading, setZonalLoading] = useState(false);
+  const [zonalError, setZonalError] = useState<string | null>(null);
+  const [zonalResults, setZonalResults] = useState<Array<{ layerId: string; layerLabel: string; result: RasterZonalResult }>>([]);
   const [advancedImportOpen, setAdvancedImportOpen] = useState(false);
   const activeMapUploads = useUploadStore((state) =>
     state.items.filter((item) => item.sid === sid && item.target === 'map' && uploadIsActive(item)).length,
@@ -591,6 +597,10 @@ function MapSession({ sid }: { sid: string }) {
     () => (draft.rasterLayers ?? []).filter((r) => r.visible && Boolean(r.pointUrl)),
     [draft.rasterLayers],
   );
+  const visibleZonalRasters = useMemo(
+    () => (draft.rasterLayers ?? []).filter((r) => r.visible && Boolean(r.zonalUrl)),
+    [draft.rasterLayers],
+  );
 
   const activeRasters = useMemo(() => {
     const rasters = (draft.rasterLayers ?? [])
@@ -609,6 +619,8 @@ function MapSession({ sid }: { sid: string }) {
         styleField: v.styleField,
         filterField: v.filterField,
         filterValue: v.filterValue,
+        labelField: v.labelField,
+        labelMinZoom: v.labelMinZoom,
       }),
       opacity: v.opacity ?? 1,
       zIndex: v.zIndex ?? 350,
@@ -789,6 +801,10 @@ function MapSession({ sid }: { sid: string }) {
   useEffect(() => {
     setBarRenaming(null);
     setAttrsOpen(false);
+    setZonalOpen(false);
+    setZonalLoading(false);
+    setZonalError(null);
+    setZonalResults([]);
   }, [
     singleSelectedFeatureKey,
     draft.identifiedTileFeature?.layerId,
@@ -810,6 +826,73 @@ function MapSession({ sid }: { sid: string }) {
       geometry: item.geometry as Geometry | null,
     };
   }, [selectedContext, draft.identifiedTileFeature]);
+
+  const selectedPolygonGeometry = useMemo(() => {
+    if (selectedContext) {
+      return extractSelectedPolygonGeometry(selectedContext.features.map((f) => f.geometry));
+    }
+    if (tileIdentifyContext?.geometry) {
+      return extractSelectedPolygonGeometry([tileIdentifyContext.geometry]);
+    }
+    return null;
+  }, [selectedContext, tileIdentifyContext]);
+
+  const handleRunZonalStats = async () => {
+    if (!selectedPolygonGeometry || visibleZonalRasters.length === 0) return;
+    if (zonalOpen && zonalResults.length > 0 && !zonalLoading) {
+      setZonalOpen(false);
+      return;
+    }
+    setZonalOpen(true);
+    setZonalLoading(true);
+    setZonalError(null);
+    try {
+      const items = await Promise.all(
+        visibleZonalRasters.map(async (raster) => {
+          const res = parseRasterZonalResult(
+            await apiRequest<unknown>(raster.zonalUrl!, {
+              method: 'POST',
+              body: JSON.stringify({
+                geometry: selectedPolygonGeometry,
+                variable: raster.variable ?? null,
+                time_index: raster.timeIndex ?? 0,
+              }),
+            }),
+          );
+          return { layerId: raster.id, layerLabel: raster.label, result: res };
+        }),
+      );
+      if (alive.current) {
+        setZonalResults(items);
+      }
+    } catch (err) {
+      if (alive.current) {
+        setZonalError(err instanceof Error ? err.message : '区域统计计算失败。');
+      }
+    } finally {
+      if (alive.current) {
+        setZonalLoading(false);
+      }
+    }
+  };
+
+  const handleSendZonalToChat = async () => {
+    if (zonalResults.length === 0) return;
+    if (canQuote) {
+      await useMapStore.getState().quote(sid);
+    }
+    const regionLabel = selectedContext
+      ? (selectedContext.single ? selectedContext.single.label : `已选 ${selectedContext.count} 项`)
+      : (tileIdentifyContext?.label ?? '所选地块');
+    const areaMu = selectedContext ? selectedContext.totalAreaMu : (tileIdentifyContext?.areaMu ?? null);
+    const md = formatZonalStatsMarkdown({ regionLabel, areaMu, results: zonalResults });
+    const chat = useChatStore.getState();
+    const curDraft = chat.sessions[sid]?.draft ?? '';
+    const sep = curDraft && !curDraft.endsWith('\n') ? '\n\n' : '';
+    chat.setDraft(`${curDraft}${sep}${md}`);
+    useWorkbenchStore.getState().setMobileView('chat');
+    requestAnimationFrame(() => document.getElementById('prompt-input')?.focus());
+  };
 
   const activePropEntries = useMemo(() => {
     if (selectedContext?.single) {
@@ -1507,6 +1590,21 @@ function MapSession({ sid }: { sid: string }) {
                       </Button>
                     )}
 
+                    {selectedPolygonGeometry && visibleZonalRasters.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={zonalOpen ? 'secondary' : 'outline'}
+                        className="h-7 gap-1 px-2 text-xs"
+                        aria-expanded={zonalOpen}
+                        disabled={zonalLoading}
+                        onClick={() => { void handleRunZonalStats(); }}
+                      >
+                        {zonalLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <BarChart3 className="h-3 w-3" />}
+                        区域统计
+                      </Button>
+                    )}
+
                     {selectedContext.single?.isAgri && selectedContext.single.agriPlotId && (
                       <Button
                         type="button"
@@ -1567,6 +1665,31 @@ function MapSession({ sid }: { sid: string }) {
                           <TooltipContent side="top">重命名</TooltipContent>
                         </Tooltip>
                       )}
+
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            type="button"
+                            size="icon"
+                            variant="ghost"
+                            className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                            aria-label="下载所选矢量"
+                            onClick={() => {
+                              const stem = selectedContext.single
+                                ? selectedContext.single.label
+                                : `${selectedContext.items[0]?.label ?? '选区'}等${selectedContext.count}项`;
+                              const feats = selectedContext.items.map((m) => ({
+                                ...m.feature,
+                                properties: { ...(m.feature.properties ?? {}), name: m.label },
+                              }));
+                              downloadFeaturesAsGeoJson(feats, stem);
+                            }}
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">下载 GeoJSON</TooltipContent>
+                      </Tooltip>
 
                       <Tooltip>
                         <TooltipTrigger asChild>
@@ -1674,6 +1797,21 @@ function MapSession({ sid }: { sid: string }) {
                       </Button>
                     )}
 
+                    {selectedPolygonGeometry && visibleZonalRasters.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={zonalOpen ? 'secondary' : 'outline'}
+                        className="h-7 gap-1 px-2 text-xs"
+                        aria-expanded={zonalOpen}
+                        disabled={zonalLoading}
+                        onClick={() => { void handleRunZonalStats(); }}
+                      >
+                        {zonalLoading ? <Loader2 className="h-3 w-3 animate-spin" /> : <BarChart3 className="h-3 w-3" />}
+                        区域统计
+                      </Button>
+                    )}
+
                     {tileIdentifyContext.geometry && (
                       <Button
                         type="button"
@@ -1698,6 +1836,38 @@ function MapSession({ sid }: { sid: string }) {
                     )}
 
                     <div className="flex shrink-0 items-center gap-0.5">
+                      {tileIdentifyContext.geometry && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                              aria-label="下载所选矢量"
+                              onClick={() => {
+                                downloadFeaturesAsGeoJson(
+                                  [
+                                    {
+                                      type: 'Feature',
+                                      properties: {
+                                        ...draft.identifiedTileFeature?.properties,
+                                        name: tileIdentifyContext.label,
+                                      },
+                                      geometry: tileIdentifyContext.geometry!,
+                                    },
+                                  ],
+                                  tileIdentifyContext.label,
+                                );
+                              }}
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent side="top">下载 GeoJSON</TooltipContent>
+                        </Tooltip>
+                      )}
+
                       <Tooltip>
                         <TooltipTrigger asChild>
                           <Button
@@ -1828,6 +1998,89 @@ function MapSession({ sid }: { sid: string }) {
                         </tbody>
                       </table>
                     )}
+                  </div>
+                )}
+                {zonalOpen && (selectedContext || tileIdentifyContext) && (zonalLoading || zonalError || zonalResults.length > 0) && (
+                  <div
+                    role="region"
+                    aria-label="区域统计结果"
+                    className="basis-full max-h-56 space-y-2 overflow-auto rounded-lg border border-border/75 bg-muted/25 p-2 text-[11px]"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-medium text-foreground">区域遥感统计（可见栅格图层）</span>
+                      <div className="flex items-center gap-1">
+                        {zonalResults.length > 0 && !zonalLoading && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="default"
+                            className="h-6 gap-1 px-2 text-[11px]"
+                            onClick={() => { void handleSendZonalToChat(); }}
+                          >
+                            <Send className="h-2.5 w-2.5" />
+                            带入对话
+                          </Button>
+                        )}
+                        <Button
+                          type="button"
+                          size="icon"
+                          variant="ghost"
+                          className="h-6 w-6 text-muted-foreground hover:text-foreground"
+                          aria-label="关闭区域统计"
+                          onClick={() => setZonalOpen(false)}
+                        >
+                          <X className="h-3 w-3" />
+                        </Button>
+                      </div>
+                    </div>
+                    {zonalLoading && <p className="text-muted-foreground">正在计算区域统计…</p>}
+                    {zonalError && <p className="text-destructive">{zonalError}</p>}
+                    {!zonalLoading && zonalResults.map(({ layerId, layerLabel, result }) => (
+                      <div key={layerId} className="space-y-1 rounded border border-border/60 bg-background/70 p-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-1 font-medium text-foreground">
+                          <span>
+                            {layerLabel}
+                            {result.variable ? ` · ${result.variable}` : ''}
+                            {result.time_label ? ` (${result.time_label})` : ''}
+                          </span>
+                          {(result.sampled || result.all_touched_used) && (
+                            <span className="text-[10px] font-normal text-muted-foreground">
+                              {[result.sampled ? '降采样' : '', result.all_touched_used ? 'all_touched' : ''].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
+                        </div>
+                        {!result.intersects ? (
+                          <p className="text-muted-foreground">未与影像重叠</p>
+                        ) : (
+                          <table className="w-full text-left">
+                            <thead>
+                              <tr className="border-b text-muted-foreground">
+                                <th className="py-0.5 pr-2 font-medium">波段</th>
+                                <th className="py-0.5 pr-2 font-medium">有效像元</th>
+                                <th className="py-0.5 pr-2 font-medium">最小</th>
+                                <th className="py-0.5 pr-2 font-medium">均值</th>
+                                <th className="py-0.5 pr-2 font-medium">最大</th>
+                                <th className="py-0.5 pr-2 font-medium">标准差</th>
+                                <th className="py-0.5 font-medium">P50</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {(result.bands ?? []).map((b) => (
+                                <tr key={b.band} className="border-t first:border-t-0">
+                                  <td className="py-0.5 pr-2 font-mono">B{b.band}{b.unit ? ` (${b.unit})` : ''}</td>
+                                  <td className="py-0.5 pr-2 font-mono">{b.valid_pixels}/{b.total_pixels} ({Math.round((b.valid_ratio ?? 0) * 100)}%)</td>
+                                  <td className="py-0.5 pr-2 font-mono">{b.min != null ? display(b.min) : '—'}</td>
+                                  <td className="py-0.5 pr-2 font-mono">{b.mean != null ? display(b.mean) : '—'}</td>
+                                  <td className="py-0.5 pr-2 font-mono">{b.max != null ? display(b.max) : '—'}</td>
+                                  <td className="py-0.5 pr-2 font-mono">{b.std != null ? display(b.std) : '—'}</td>
+                                  <td className="py-0.5 font-mono">{b.p50 != null ? display(b.p50) : '—'}</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

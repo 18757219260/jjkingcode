@@ -165,8 +165,8 @@ def command_model(args: str, ctx: CommandContext):
         emit("Use /model provider/model; /model ollama lists local models.")
         return
     if model == "ollama":
-        from jjkingcode.core.providers import list_ollama_models
-        models = list_ollama_models(ctx.config.get("ollama_base_url", "http://localhost:11434"))
+        from jjkingcode.core.providers import DEFAULT_OLLAMA_BASE_URL, list_ollama_models
+        models = list_ollama_models(ctx.config.get("ollama_base_url", DEFAULT_OLLAMA_BASE_URL))
         emit("Available Ollama models: " + ", ".join(models) if models else "No local Ollama models found.")
         return
     if "/" not in model and ":" in model:

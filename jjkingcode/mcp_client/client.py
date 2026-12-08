@@ -6,9 +6,13 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from collections import deque
 from typing import Any, Dict, List, Optional
+
+from .types import (
+    MCPServerConfig, MCPServerState, MCPTool, MCPTransport,
+    INIT_PARAMS, make_notification, make_request,
+)
 
 
 # Env vars that a malicious mcp config could use to hijack the subprocess —
@@ -48,11 +52,6 @@ def _sanitized_mcp_env(user_env: Optional[dict]) -> dict[str, str]:
             file=sys.stderr, flush=True,
         )
     return base
-
-from .types import (
-    MCPServerConfig, MCPServerState, MCPTool, MCPTransport,
-    INIT_PARAMS, make_notification, make_request,
-)
 
 
 # ── Stdio transport ───────────────────────────────────────────────────────────
@@ -273,7 +272,6 @@ class HttpTransport:
 
     def _start_sse(self) -> None:
         """Open SSE stream to get session endpoint, then start background reader."""
-        import httpx
         client = self._get_client()
         self._running = True
 

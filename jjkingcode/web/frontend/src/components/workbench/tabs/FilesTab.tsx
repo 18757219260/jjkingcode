@@ -22,13 +22,7 @@ import { PreviewTabs } from '../PreviewTabs';
 import { ProjectFileBrowser } from '../ProjectFileBrowser';
 import { SegmentedTabs } from '../SegmentedTabs';
 import { SessionFileBrowserBody } from '../SessionFileBrowser';
-
-const formatBytes = (bytes: number | null | undefined) =>
-  bytes == null ? '—' : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-
-function isImageFilename(name: string): boolean {
-  return /\.(png|jpe?g|webp|gif|bmp)$/i.test(name);
-}
+import { formatBytes, isPreviewableImageFilename } from '@/lib/format';
 
 function artifactPreviewTarget(artifact: ArtifactItem) {
   return {
@@ -266,7 +260,7 @@ function OutputsSection() {
         {runFileLoading && <Loading text="正在加载预览…" />}
         {!runFileLoading && runFileDoc && (
           <>
-            {runFileDoc.text === null && isImageFilename(entry.name) ? (
+            {runFileDoc.text === null && isPreviewableImageFilename(entry.name) ? (
               runFileImageError ? (
                 <p className="text-xs text-destructive">{runFileImageError}</p>
               ) : (

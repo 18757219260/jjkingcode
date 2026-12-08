@@ -138,6 +138,7 @@ def _parse_skill_file(path: Path, source: str = "user") -> Optional[SkillDef]:
 
 _BUILTIN_SKILLS: list[SkillDef] = []
 _SKILL_CACHE_LOCK = threading.Lock()
+_SKILL_FILE_CACHE_MAX = 256
 _SKILL_FILE_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int] | None, int, Optional[SkillDef]]] = {}
 _LOAD_SKILLS_CACHE: dict[tuple, tuple[SkillDef, ...]] = {}
 _FAST_PLUGIN_CACHE: dict[tuple, tuple[tuple[tuple[str, Path, tuple[int, int, int] | None], ...], tuple[SkillDef, ...]]] = {}
@@ -162,7 +163,10 @@ def _parse_skill_file_cached(path: Path, source: str, sig: tuple[int, int, int] 
     parsed = _parse_skill_file(path, source=source)
     if sig is not None:
         with _SKILL_CACHE_LOCK:
+            _SKILL_FILE_CACHE.pop(cache_key, None)
             _SKILL_FILE_CACHE[cache_key] = (sig, parser_id, parsed)
+            while len(_SKILL_FILE_CACHE) > _SKILL_FILE_CACHE_MAX:
+                _SKILL_FILE_CACHE.pop(next(iter(_SKILL_FILE_CACHE)))
     return parsed
 
 

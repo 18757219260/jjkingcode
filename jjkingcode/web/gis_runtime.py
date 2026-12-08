@@ -15,12 +15,15 @@ import threading
 import time
 
 from jjkingcode.common.media import MediaError
+from .gis_constants import MAX_RASTER_REQUEST_BYTES
 
 _slots = threading.BoundedSemaphore(4)
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
 _WORKER_POOL_LOCK = threading.Lock()
 _WORKER_POOL: queue.LifoQueue | None = None
 _WORKER_SCRIPT = str(Path(__file__).with_name("raster_worker.py"))
+_RASTER_TIMEOUT_S = 20.0
+_MAX_RASTER_RESPONSE_BYTES = 2 * 1024 * 1024
 _POOL_HOME: tempfile.TemporaryDirectory | None = None
 
 
@@ -35,6 +38,7 @@ def _raster_env(directory: str) -> dict[str, str]:
         "PROJ_NETWORK": "OFF",
         "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
         "GDAL_PAM_ENABLED": "NO",
+        "GDAL_VRT_ENABLE_PYTHON": "NO",
         "GDAL_CACHEMAX": "128",
         "CPL_VSIL_CURL_ALLOWED_EXTENSIONS": "",
         "OPENBLAS_NUM_THREADS": "1",
@@ -69,21 +73,24 @@ def _spawn_raster_worker() -> subprocess.Popen[bytes]:
 def _close_worker(proc: subprocess.Popen[bytes] | None) -> None:
     if proc is None:
         return
+    # A live pipe reader/writer can hold the buffered stream's lock. Reap
+    # the child first so closing those streams cannot wait on a stalled I/O.
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1.5)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=1.5)
+            except (OSError, subprocess.TimeoutExpired):
+                if proc.poll() is None:
+                    return
     for stream in (proc.stdin, proc.stdout):
         if stream is not None:
             try:
                 stream.close()
             except OSError:
-                pass
-    if proc.poll() is None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=1.5)
-        except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=1.5)
-            except Exception:
                 pass
 
 
@@ -109,27 +116,34 @@ def shutdown_raster_workers() -> None:
 atexit.register(shutdown_raster_workers)
 
 
-def _read_worker_line(proc: subprocess.Popen[bytes], timeout_s: float) -> bytes:
-    """Read one JSON response line from worker stdout within bounded wall-clock timeout."""
-    result_box: list[bytes] = []
-    err_box: list[BaseException] = []
+def _exchange_raster_request(proc: subprocess.Popen[bytes], request: bytes, deadline: float) -> bytes:
+    """Bound both pipe operations, including writes larger than the pipe buffer."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired("raster_worker", _RASTER_TIMEOUT_S)
+    response = b""
+    error: Exception | None = None
 
-    def _reader() -> None:
+    def exchange() -> None:
+        nonlocal response, error
         try:
-            assert proc.stdout is not None
-            result_box.append(proc.stdout.readline(2 * 1024 * 1024 + 2))
-        except BaseException as exc:
-            err_box.append(exc)
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(request)
+            proc.stdin.flush()
+            response = proc.stdout.readline(_MAX_RASTER_RESPONSE_BYTES + 1)
+        except Exception as exc:
+            error = exc
 
-    t = threading.Thread(target=_reader, daemon=True)
-    t.start()
-    t.join(timeout_s)
-    if t.is_alive():
-        _close_worker(proc)
-        raise subprocess.TimeoutExpired("raster_worker", timeout_s)
-    if err_box:
-        raise err_box[0]
-    return result_box[0] if result_box else b""
+    thread = threading.Thread(target=exchange, daemon=True)
+    thread.start()
+    thread.join(remaining)
+    if thread.is_alive():
+        raise subprocess.TimeoutExpired("raster_worker", _RASTER_TIMEOUT_S)
+    if error is not None:
+        raise error
+    if not response:
+        raise EOFError("empty worker response")
+    return response
 
 
 def gis_dependencies() -> dict[str, bool]:
@@ -147,9 +161,9 @@ def run_raster_worker(path: Path, request: dict) -> dict:
         encoded = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, RecursionError) as exc:
         raise MediaError("栅格请求参数无效", code="invalid_raster", status=400) from exc
-    if len(encoded) > 8192:
+    if len(encoded) > MAX_RASTER_REQUEST_BYTES:
         raise MediaError("栅格请求参数超过限制", code="invalid_raster", status=400)
-    if not _slots.acquire(timeout=20):
+    if not _slots.acquire(timeout=_RASTER_TIMEOUT_S):
         raise MediaError("GIS解析正在处理其他数据，请稍后重试", code="gis_busy", status=503)
     proc: subprocess.Popen[bytes] | None = None
     reusable = False
@@ -167,64 +181,48 @@ def run_raster_worker(path: Path, request: dict) -> dict:
                 proc = candidate
                 break
             _close_worker(candidate)
-        if proc is None:
-            proc = _spawn_raster_worker()
-        try:
-            assert proc.stdin is not None
-            proc.stdin.write(encoded + b"\n")
-            proc.stdin.flush()
-            stdout = _read_worker_line(proc, 20.0)
-            if not stdout and proc.poll() is None:
-                raise EOFError("empty worker response")
-        except subprocess.TimeoutExpired as exc:
-            _close_worker(proc)
-            proc = None
-            raise MediaError("栅格处理超时，未完成", code="raster_timeout", status=422) from exc
-        except (OSError, EOFError, BrokenPipeError):
-            _close_worker(proc)
-            proc = _spawn_raster_worker()
+        wire = encoded + b"\n"
+        deadline = time.monotonic() + _RASTER_TIMEOUT_S
+        for attempt in range(2):
             try:
-                assert proc.stdin is not None
-                proc.stdin.write(encoded + b"\n")
-                proc.stdin.flush()
-                stdout = _read_worker_line(proc, 20.0)
+                if time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired("raster_worker", _RASTER_TIMEOUT_S)
+                if proc is None:
+                    proc = _spawn_raster_worker()
+                stdout = _exchange_raster_request(proc, wire, deadline)
+                break
             except subprocess.TimeoutExpired as exc:
-                _close_worker(proc)
-                proc = None
                 raise MediaError("栅格处理超时，未完成", code="raster_timeout", status=422) from exc
-            except Exception as exc:
+            except (OSError, EOFError) as exc:
+                if attempt:
+                    raise MediaError("栅格处理响应无效或超限", code="invalid_raster", status=422) from exc
                 _close_worker(proc)
                 proc = None
-                raise MediaError("栅格处理响应无效或超限", code="invalid_raster", status=422) from exc
-        if len(stdout) > 2 * 1024 * 1024 or not stdout.endswith(b"\n"):
-            _close_worker(proc)
-            proc = None
+        if len(stdout) > _MAX_RASTER_RESPONSE_BYTES or not stdout.endswith(b"\n"):
             raise MediaError("栅格处理响应无效或超限", code="invalid_raster", status=422)
-        reusable = proc.poll() is None
         try:
             result = json.loads(stdout)
-        except (ValueError, UnicodeError) as exc:
+        except ValueError as exc:
             raise MediaError("栅格处理响应无效", code="invalid_raster", status=422) from exc
         if not isinstance(result, dict):
             raise MediaError("栅格处理响应无效", code="invalid_raster", status=422)
+        reusable = proc.poll() is None
         if "error" in result:
             raise MediaError(result["error"], code=result["code"], status=result["status"])
         return result
     finally:
-        if proc is not None:
-            if reusable:
-                with _WORKER_POOL_LOCK:
-                    pool = _WORKER_POOL
-                if pool is not None:
+        if proc is not None and reusable:
+            with _WORKER_POOL_LOCK:
+                if _WORKER_POOL is pool:
                     try:
                         pool.put_nowait(proc)
+                        proc = None
                     except queue.Full:
-                        _close_worker(proc)
-                else:
-                    _close_worker(proc)
-            else:
-                _close_worker(proc)
-        _slots.release()
+                        pass
+        try:
+            _close_worker(proc)
+        finally:
+            _slots.release()
 
 
 def run_gis_worker(request: dict) -> dict:

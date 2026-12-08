@@ -146,6 +146,134 @@
       ],
       "title": "RasterBandInfo",
       "type": "object"
+    },
+    "RasterTemporalMeta": {
+      "additionalProperties": false,
+      "properties": {
+        "driver": {
+          "default": "netCDF",
+          "title": "Driver",
+          "type": "string"
+        },
+        "selected_time_label": {
+          "default": "",
+          "title": "Selected Time Label",
+          "type": "string"
+        },
+        "selected_variable": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Selected Variable",
+          "type": "string"
+        },
+        "time_count": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Time Count",
+          "type": "integer"
+        },
+        "time_index": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Time Index",
+          "type": "integer"
+        },
+        "time_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Time Labels",
+          "type": "array"
+        },
+        "variables": {
+          "items": {
+            "$ref": "#/$defs/RasterTemporalVariable"
+          },
+          "title": "Variables",
+          "type": "array"
+        }
+      },
+      "required": [
+        "selected_variable"
+      ],
+      "title": "RasterTemporalMeta",
+      "type": "object"
+    },
+    "RasterTemporalVariable": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "maxLength": 120,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "dims": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Dims",
+          "type": "array"
+        },
+        "label": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "shape": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Shape",
+          "type": "array"
+        },
+        "time_count": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Time Count",
+          "type": "integer"
+        },
+        "time_labels": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Time Labels",
+          "type": "array"
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Unit"
+        }
+      },
+      "required": [
+        "name",
+        "label"
+      ],
+      "title": "RasterTemporalVariable",
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -234,6 +362,17 @@
       "title": "Sha256",
       "type": "string"
     },
+    "temporal": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RasterTemporalMeta"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
     "transform": {
       "items": {
         "type": "number"
@@ -254,13 +393,10 @@
     "asset_id",
     "filename",
     "sha256",
-    "driver",
     "width",
     "height",
     "pixel_count",
-    "crs",
     "bounds",
-    "bounds_wgs84",
     "transform",
     "bands"
   ],

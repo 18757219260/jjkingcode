@@ -15,6 +15,7 @@ import stat
 import warnings
 from pathlib import Path
 
+from jjkingcode.common.media import IMAGE_EXTENSIONS
 from jjkingcode.core import runtime
 import jjkingcode.tools.file_state as file_state
 from jjkingcode.tools.documents import extract_document  # noqa: F401
@@ -40,7 +41,7 @@ _SUMMARIZE_MIN_CHUNK_TOKENS = 2000
 _RASTER_EXTS = frozenset({".tif", ".tiff", ".geotiff", ".dem"})
 _VECTOR_EXTS = frozenset({".shp", ".gpkg", ".geojson", ".gdb", ".kml", ".gpx"})
 _SPREADSHEET_EXTS = frozenset({".xlsx", ".xls", ".csv", ".tsv"})
-_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"})
+_IMAGE_EXTS = IMAGE_EXTENSIONS
 
 # Second layer: formats blocked with actionable error guiding to Bash
 _PURE_BINARY_EXTS = {

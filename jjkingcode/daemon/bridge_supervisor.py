@@ -6,7 +6,7 @@ per RFC 0002 §F-5 / §F-6.
 from __future__ import annotations
 
 import logging
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List
 
 _logger = logging.getLogger("jjkingcode.daemon.bridge_supervisor")
 

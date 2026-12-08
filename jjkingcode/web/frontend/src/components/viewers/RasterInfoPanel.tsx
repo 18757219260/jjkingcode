@@ -4,13 +4,30 @@ import { parseRasterInfo } from '@/lib/previews';
 import type { RasterInfo } from '@/generated/protocol';
 import { ErrorNotice, Loading } from '@/components/Feedback';
 
-type Source = { kind: 'artifact' | 'data' | 'resource' | 'project'; assetId: string; sha256: string; parentId?: string; projectPath?: string };
+type Source = {
+  kind: 'artifact' | 'data' | 'resource' | 'project';
+  assetId: string;
+  sha256: string;
+  parentId?: string;
+  projectPath?: string;
+  variable?: string | null;
+  timeIndex?: number;
+};
 
 function pathFor(source: Source) {
-  if (source.kind === 'project') {
-    return `/api/projects/${encodeURIComponent(source.assetId)}/raster-info?path=${encodeURIComponent(source.projectPath ?? '')}`;
+  const temporal = new URLSearchParams();
+  if (source.variable) {
+    temporal.set('variable', source.variable);
+    temporal.set('time_index', String(source.timeIndex ?? 0));
+  } else if (typeof source.timeIndex === 'number' && source.timeIndex > 0) {
+    temporal.set('time_index', String(source.timeIndex));
   }
-  const query = `?sha256=${source.sha256}`;
+  const extra = temporal.toString();
+  if (source.kind === 'project') {
+    const base = `/api/projects/${encodeURIComponent(source.assetId)}/raster-info?path=${encodeURIComponent(source.projectPath ?? '')}`;
+    return extra ? `${base}&${extra}` : base;
+  }
+  const query = extra ? `?sha256=${source.sha256}&${extra}` : `?sha256=${source.sha256}`;
   if (source.kind === 'resource') return `/api/artifacts/${encodeURIComponent(source.parentId!)}/resources/${encodeURIComponent(source.assetId)}/raster-info${query}`;
   const collection = source.kind === 'artifact' ? 'artifacts' : 'data-assets';
   return `/api/${collection}/${encodeURIComponent(source.assetId)}/raster-info${query}`;

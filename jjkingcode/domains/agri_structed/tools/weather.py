@@ -20,6 +20,17 @@ RETRIES = 1
 USER_AGENT = "agri-structure-note-skill/1.0"
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def http_get_json(url, params):
     return http_json(url, params, timeout=TIMEOUT, retries=RETRIES, user_agent=USER_AGENT)
 
@@ -142,7 +153,7 @@ def do_update(ref, lon, lat, from_date, to_date, finalize):
     save_ref(ref, obj)
     result = {"found": True, "ref": str(ref), "status": obj["status"], "covered_until": obj["covered_until"],
               "appended": appended, "daily_total": len(obj["daily"]), "network_fetched": appended > 0,
-              "archive_sha256": hashlib.sha256(Path(ref).read_bytes()).hexdigest(),
+              "archive_sha256": _sha256_file(Path(ref)),
               "window": obj["window"], "reference": obj.get("reference", {"kind": "legacy_archive_reference", "provider": obj.get("source")})}
     result["data"] = reference_data({"weather_ref": str(Path(ref).resolve())}, result, "weather")
     return result

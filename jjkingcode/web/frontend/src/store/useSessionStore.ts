@@ -16,7 +16,7 @@ interface SessionState {
   setActiveFolderId: (id: number | null) => void;
   setActiveSessionId: (id: string | null) => void;
   fetchSessionsAndFolders: (projectId?: string | null) => Promise<void>;
-  createSession: (title?: string) => Promise<string>;
+  createSession: (title?: string, folderId?: number | null) => Promise<string | null>;
   renameSession: (id: string, title: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   moveSession: (id: string, folderId: number | null) => Promise<void>;
@@ -27,6 +27,7 @@ interface SessionState {
 }
 
 let revision = 0;
+let scopeVersion = 0;
 let controller: AbortController | null = null;
 const initial = {
   sessions: [] as Session[],
@@ -37,15 +38,33 @@ const initial = {
   error: null,
 };
 
+// Pending mutations can complete on the server, but only their original
+// workspace may apply the replies. This also covers switching away and back.
+function captureScope() {
+  const version = scopeVersion;
+  return () => version === scopeVersion;
+}
+
+async function requestInScope<T>(stillCurrent: () => boolean, path: string, options: RequestInit) {
+  try {
+    const response = await apiRequest<T>(path, options);
+    return stillCurrent() ? response : undefined;
+  } catch (error) {
+    if (stillCurrent()) throw error;
+    return undefined;
+  }
+}
+
 async function mutate(path: string, options: RequestInit): Promise<boolean> {
-  const identity = useChatStore.getState().identityVersion;
-  await apiRequest(path, options);
-  return identity === useChatStore.getState().identityVersion;
+  const stillCurrent = captureScope();
+  await requestInScope(stillCurrent, path, options);
+  return stillCurrent();
 }
 
 export const useSessionStore = create<SessionState>((set, get) => ({
   ...initial,
   reset() {
+    scopeVersion++;
     revision++;
     controller?.abort();
     controller = null;
@@ -58,10 +77,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     else useChatStore.getState().disconnect();
   },
   async fetchSessionsAndFolders(explicitProjectId) {
-    const uid = useChatStore.getState().userId;
-    const identity = useChatStore.getState().identityVersion;
-    const projectId = explicitProjectId ?? useProjectStore.getState().activeProjectId;
-    if (uid === null) return;
+    const activeProjectId = useProjectStore.getState().activeProjectId;
+    const projectId = explicitProjectId ?? activeProjectId;
+    if (useChatStore.getState().userId === null || projectId !== activeProjectId) return;
     const ticket = ++revision;
     controller?.abort();
     controller = new AbortController();
@@ -73,42 +91,43 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         apiRequest<{ sessions: Session[] }>(`/api/sessions${qs}`, { signal }),
         apiRequest<{ folders: Folder[] }>(`/api/folders${qs}`, { signal }),
       ]);
-      if (ticket === revision && uid === useChatStore.getState().userId && identity === useChatStore.getState().identityVersion) {
+      if (ticket === revision) {
         set({ sessions: sessions.sessions, folders: folders.folders, loading: false });
       }
     } catch (error) {
-      if (ticket !== revision || uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) return;
+      if (ticket !== revision) return;
       set({ loading: false, error: error instanceof Error ? error.message : '加载对话列表失败。' });
     }
   },
-  async createSession(title = 'New chat') {
-    const uid = useChatStore.getState().userId;
-    const identity = useChatStore.getState().identityVersion;
+  async createSession(title = 'New chat', folderId = get().activeFolderId) {
+    const stillCurrent = captureScope();
     const projectId = useProjectStore.getState().activeProjectId;
-    const before = useChatStore.getState().activeSessionId;
-    const response = await apiRequest<{ session: { id: string } }>('/api/sessions', {
+    const navigation = useChatStore.getState().navigationVersion;
+    const response = await requestInScope<{ session: { id: string } }>(stillCurrent, '/api/sessions', {
       method: 'POST',
       body: JSON.stringify({ title, ...(projectId ? { project_id: projectId } : {}) }),
     });
-    if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) return response.session.id;
-    if (useChatStore.getState().activeSessionId === before) {
-      useChatStore.getState().connectSession(response.session.id);
+    if (!response || !stillCurrent()) return null;
+    const id = response.session.id;
+    if (useChatStore.getState().navigationVersion === navigation) {
+      useChatStore.getState().connectSession(id);
     }
-    if (get().activeFolderId !== null) {
-      await get().moveSession(response.session.id, get().activeFolderId);
+    if (folderId !== null) {
+      await get().moveSession(id, folderId);
+    } else {
+      await get().fetchSessionsAndFolders(projectId);
     }
-    await get().fetchSessionsAndFolders(projectId);
-    return response.session.id;
+    return stillCurrent() ? id : null;
   },
   async renameSession(id, title) {
     if (!await mutate(`/api/sessions/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ title }) })) return;
     await get().fetchSessionsAndFolders();
   },
   async deleteSession(id) {
-    const uid = useChatStore.getState().userId;
-    const identity = useChatStore.getState().identityVersion;
-    await apiRequest(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) return;
+    const stillCurrent = captureScope();
+    const result = await requestInScope<{ ok: boolean }>(stillCurrent, `/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!result || !stillCurrent()) return;
+    if (!result.ok) throw new Error('无法删除该对话，可能仍有任务在运行。');
     useChatStore.getState().evictSession(id);
     await get().fetchSessionsAndFolders();
   },
@@ -131,17 +150,19 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     await get().fetchSessionsAndFolders();
   },
   async deleteFolder(id) {
-    if (!await mutate(`/api/folders/${id}`, { method: 'DELETE' })) return;
+    const stillCurrent = captureScope();
+    const result = await requestInScope<{ ok: boolean }>(stillCurrent, `/api/folders/${id}`, { method: 'DELETE' });
+    if (!result || !stillCurrent()) return;
+    if (!result.ok) throw new Error('无法删除该文件夹。');
     if (get().activeFolderId === id) set({ activeFolderId: null });
     await get().fetchSessionsAndFolders();
   },
   async batchDelete(ids) {
-    const uid = useChatStore.getState().userId;
-    const identity = useChatStore.getState().identityVersion;
-    const result = await apiRequest<{ deleted: number; failed: string[] }>('/api/sessions/batch_delete', {
+    const stillCurrent = captureScope();
+    const result = await requestInScope<{ deleted: number; failed: string[] }>(stillCurrent, '/api/sessions/batch_delete', {
       method: 'POST', body: JSON.stringify({ ids }),
     });
-    if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) return;
+    if (!result || !stillCurrent()) return;
     const failed = new Set(result.failed);
     for (const id of ids) {
       if (!failed.has(id)) useChatStore.getState().evictSession(id);

@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { Feature, FeatureCollection, Geometry } from 'geojson';
-import type { GisProviderInfo, MapPacketRequest } from '@/generated/protocol';
+import type { GisProviderInfo, MapPacketRequest, RasterInfo } from '@/generated/protocol';
 import type {
   IdentifiedRasterPoint,
   IdentifiedTileFeature,
@@ -89,12 +89,18 @@ interface State {
       rgbBands?: [number, number, number];
     },
   ) => void;
+  updateRasterTemporal: (
+    sid: string,
+    id: string,
+    update: { variable: string; timeIndex: number; info: RasterInfo },
+  ) => void;
   addVectorTileLayer: (sid: string, layer: MapVectorTileLayer) => boolean;
   removeVectorTileLayer: (sid: string, id: string) => void;
   setVectorTileVisible: (sid: string, id: string, visible: boolean) => void;
   setVectorTileOpacity: (sid: string, id: string, opacity: number) => void;
   setVectorTileStyle: (sid: string, id: string, styleField: string | null) => void;
   setVectorTileFilter: (sid: string, id: string, filterField: string | null, filterValue: string | null) => void;
+  setVectorTileLabel: (sid: string, id: string, labelField: string | null) => void;
   focusVectorTileLayer: (sid: string, id: string) => boolean;
   setIdentifiedTileFeature: (sid: string, feature: IdentifiedTileFeature | null) => void;
   setIdentifiedRasterPoint: (sid: string, point: IdentifiedRasterPoint | null) => void;
@@ -492,6 +498,8 @@ export const useMapStore = create<State>((set, get) => {
                   vmax: nextVmax,
                   palette: nextPalette,
                   rgbBands: nextRgbBands,
+                  variable: layer.variable,
+                  timeIndex: layer.timeIndex,
                 })
               : layer.url;
           return {
@@ -503,6 +511,71 @@ export const useMapStore = create<State>((set, get) => {
             palette: nextPalette,
             rgbBands: nextRgbBands,
             url: nextUrl,
+          };
+        }),
+      });
+    },
+    updateRasterTemporal(sid, id, update) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      patch(sid, {
+        rasterLayers: draft.rasterLayers.map((layer) => {
+          if (layer.id !== id) return layer;
+          const variableChanged = update.variable !== layer.variable;
+          const nextBandDetails = update.info.bands;
+          const nextBands = nextBandDetails.map((b) => ({ index: b.index, dtype: b.dtype }));
+          const firstValidBand = nextBandDetails.find((b) => (b.valid_pixels ?? 1) > 0) ?? nextBandDetails[0];
+          let nextBand = layer.band ?? (firstValidBand?.index ?? 1);
+          let nextVmin = layer.vmin ?? 0;
+          let nextVmax = layer.vmax ?? 1;
+          if (variableChanged && firstValidBand) {
+            nextBand = firstValidBand.index;
+            [nextVmin, nextVmax] = defaultBandRange(firstValidBand);
+          }
+          const nextMode = layer.mode ?? 'singleband';
+          const nextPalette = layer.palette ?? 'viridis';
+          const nextRgbBands = layer.rgbBands ?? [1, 2, 3];
+          const validSingleband =
+            nextMode === 'singleband' && Number.isFinite(nextVmin) && Number.isFinite(nextVmax) && nextVmin < nextVmax;
+          const nextUrl =
+            layer.tileUrlBase && (nextMode === 'rgb' || validSingleband)
+              ? buildRasterLayerUrl(layer.tileUrlBase, {
+                  mode: nextMode,
+                  band: nextBand,
+                  vmin: nextVmin,
+                  vmax: nextVmax,
+                  palette: nextPalette,
+                  rgbBands: nextRgbBands,
+                  variable: update.variable,
+                  timeIndex: update.timeIndex,
+                })
+              : layer.url;
+          let nextPointUrl = layer.pointUrl;
+          if (nextPointUrl) {
+            const qIndex = nextPointUrl.indexOf('?');
+            const pathPart = qIndex >= 0 ? nextPointUrl.slice(0, qIndex) : nextPointUrl;
+            const params = new URLSearchParams(qIndex >= 0 ? nextPointUrl.slice(qIndex + 1) : '');
+            if (update.variable) {
+              params.set('variable', update.variable);
+              params.set('time_index', String(update.timeIndex));
+            } else {
+              params.delete('variable');
+              params.delete('time_index');
+            }
+            const qs = params.toString();
+            nextPointUrl = qs ? `${pathPart}?${qs}` : pathPart;
+          }
+          return {
+            ...layer,
+            variable: update.variable,
+            timeIndex: update.timeIndex,
+            temporal: update.info.temporal ?? layer.temporal ?? null,
+            bands: nextBands,
+            bandDetails: nextBandDetails,
+            band: nextBand,
+            vmin: nextVmin,
+            vmax: nextVmax,
+            url: nextUrl,
+            pointUrl: nextPointUrl,
           };
         }),
       });
@@ -556,6 +629,15 @@ export const useMapStore = create<State>((set, get) => {
           l.id === id ? { ...l, filterField, filterValue } : l,
         ),
         ...clearIdentified,
+      });
+    },
+    setVectorTileLabel(sid, id, labelField) {
+      const draft = get().sessions[sid]; if (!draft) return;
+      const existing = draft.vectorTileLayers ?? [];
+      patch(sid, {
+        vectorTileLayers: existing.map((l) =>
+          l.id === id ? { ...l, labelField } : l,
+        ),
       });
     },
     focusVectorTileLayer(sid, id) {
@@ -823,7 +905,7 @@ export const useMapStore = create<State>((set, get) => {
         if (!current() || controller.signal.aborted) return false;
         const geomType = draft.view?.geometry?.type
           || draft.layers.find((l) => draft.selected.some((s) => s.startsWith(l.id)))?.data.features[0]?.geometry?.type;
-        const newSelection: MapSelection = { packet, revision: ++revision, geomType, label: draft.label };
+        const newSelection: MapSelection = { packet, revision: ++revision, geomType, label: packet.label || draft.label };
         const currentDraft = get().sessions[sid];
         const existingRefs = currentDraft?.references ?? (currentDraft?.reference ? [currentDraft.reference] : []);
         const existsIndex = existingRefs.findIndex((r) => r.packet.reference.packet_id === packet.reference.packet_id);

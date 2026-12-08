@@ -21,7 +21,7 @@ from .amap_protocol import AMAP_LAUNCH
 from .search_protocol import MAP_SEARCH_REQUEST, MAP_SEARCH_RESPONSE
 from .speech_protocol import SPEECH_CLIENT_MESSAGE, SPEECH_EVENT
 from .upload_protocol import UPLOAD_CREATE, UPLOAD_RESPONSE
-from .raster_protocol import RasterInfo, RasterPointInfo
+from .raster_protocol import RasterInfo, RasterPointInfo, RasterZonalRequest, RasterZonalResult
 from .vector_tile_protocol import (
     VectorFieldStats,
     VectorPointInfo,
@@ -103,6 +103,8 @@ def render_contracts() -> dict[str, str]:
     map_search_response = standard_schema(MAP_SEARCH_RESPONSE.json_schema(mode="serialization"))
     raster_info = standard_schema(RasterInfo.model_json_schema(mode="serialization"))
     raster_point = standard_schema(RasterPointInfo.model_json_schema(mode="serialization"))
+    raster_zonal_request = standard_schema(RasterZonalRequest.model_json_schema(mode="validation"))
+    raster_zonal_result = standard_schema(RasterZonalResult.model_json_schema(mode="serialization"))
     vector_tile_info = standard_schema(VectorTileInfo.model_json_schema(mode="serialization"))
     vector_point = standard_schema(VectorPointInfo.model_json_schema(mode="serialization"))
     vector_field_stats = standard_schema(VectorFieldStats.model_json_schema(mode="serialization"))
@@ -124,6 +126,7 @@ def render_contracts() -> dict[str, str]:
                    **gis_config.get("$defs", {}), **gis_providers.get("$defs", {}),
                    **map_search_request.get("$defs", {}), **map_search_response.get("$defs", {}),
                    **raster_info.get("$defs", {}), **raster_point.get("$defs", {}),
+                   **raster_zonal_request.get("$defs", {}), **raster_zonal_result.get("$defs", {}),
                    **vector_tile_info.get("$defs", {}), **vector_point.get("$defs", {}),
                    **vector_field_stats.get("$defs", {}), **vector_search.get("$defs", {}),
                    **interaction_view.get("$defs", {}), **interaction_response.get("$defs", {})}
@@ -156,6 +159,8 @@ def render_contracts() -> dict[str, str]:
         "export type AmapLaunch = " + typescript(amap_launch) + ";",
         "export type RasterInfo = " + typescript(raster_info) + ";",
         "export type RasterPointInfo = " + typescript(raster_point) + ";",
+        "export type RasterZonalRequest = " + typescript(raster_zonal_request) + ";",
+        "export type RasterZonalResult = " + typescript(raster_zonal_result) + ";",
         "export type VectorPointInfo = " + typescript(vector_point) + ";",
         "export type VectorFieldStats = " + typescript(vector_field_stats) + ";",
         "export type VectorSearchResult = " + typescript(vector_search) + ";",
@@ -178,6 +183,8 @@ def render_contracts() -> dict[str, str]:
                                                ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         "raster-point.schema.json": json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", **raster_point},
                                                 ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        "raster-zonal-result.schema.json": json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", **raster_zonal_result},
+                                                       ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         "vector-tile-info.schema.json": json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", **vector_tile_info},
                                                     ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         "vector-point.schema.json": json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", **vector_point},

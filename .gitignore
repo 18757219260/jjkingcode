@@ -2,6 +2,7 @@
 # 1. 运行时与临时开发工具状态
 # ==========================================
 .jjkingcode/
+jjkingcode_workspace/
 .claude/
 .codex/
 docs/.superpowers/

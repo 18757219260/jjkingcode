@@ -28,7 +28,7 @@ describe('explicit file reference composer', () => {
     expect(screen.getByRole('button', { name: '发送' }).hasAttribute('disabled')).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
     await waitFor(() => expect(send).toHaveBeenCalledWith('', [], '请处理所选资料文件。\n\n资料：source.csv', [reference]));
-    expect(Object.values(useReferenceStore.getState().sessions.s)).toHaveLength(1); // No accepted receipt yet.
+    expect(Object.values(useReferenceStore.getState().sessions.s ?? {})).toHaveLength(0);
   });
   it('does not execute file-looking names or remove any server file when unquoting', () => {
     useReferenceStore.getState().add('s', reference, '<img src=x onerror=bad>.csv', 50);
@@ -39,14 +39,14 @@ describe('explicit file reference composer', () => {
     expect(useReferenceStore.getState().sessions.s).toEqual({});
     expect(fetch).not.toHaveBeenCalled();
   });
-  it('keeps files selected and the draft intact when sending is rejected', async () => {
+  it('clears file references while keeping the text draft intact when sending is rejected', async () => {
     useChatStore.getState().setDraft('原始任务'); useReferenceStore.getState().add('s', reference, 'source.csv', 50);
     const send = vi.fn(async () => { throw new Error('版本已变化，请核对'); }); useChatStore.setState({ sendPrompt: send });
     render(<ChatInputArea />);
     fireEvent.click(screen.getByRole('button', { name: '发送' }));
     await screen.findByText('版本已变化，请核对');
     expect(useChatStore.getState().sessions.s.draft).toBe('原始任务');
-    expect(Object.values(useReferenceStore.getState().sessions.s)).toHaveLength(1);
+    expect(Object.values(useReferenceStore.getState().sessions.s ?? {})).toHaveLength(0);
   });
   it('opens the unified file workbench directly when clicking 选择已有文件', () => {
     render(<ChatInputArea />);

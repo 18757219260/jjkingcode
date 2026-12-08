@@ -6,7 +6,7 @@ import {
 import type { GeoJsonObject } from 'geojson';
 import type { ProjectFileDocument, ProjectFileEntry, ProjectFileListing } from '@/types/project';
 import { ApiError, apiRequest } from '@/lib/api';
-import { isSpatialFilename, openProjectSpatialInMap } from '@/lib/openInMap';
+import { isGdbDirectoryName, isSpatialFilename, openProjectSpatialInMap } from '@/lib/openInMap';
 import { useChatStore } from '@/store/useChatStore';
 import { useProjectStore } from '@/store/useProjectStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
@@ -18,13 +18,7 @@ import { TableViewer } from '@/components/viewers/TableViewer';
 import { RasterAssetViewer } from '@/components/viewers/RasterAssetViewer';
 import { VectorAssetViewer } from '@/components/viewers/VectorAssetViewer';
 import { VectorTileAssetViewer } from '@/components/viewers/VectorTileAssetViewer';
-
-function formatSize(bytes: number | null): string {
-  if (bytes === null) return '目录';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
+import { formatBytes } from '@/lib/format';
 
 export function ProjectFileBrowser() {
   const { projects, activeProjectId } = useProjectStore();
@@ -56,6 +50,7 @@ export function ProjectFileBrowser() {
   const [refreshTick, setRefreshTick] = useState(0);
   const [csvEditMode, setCsvEditMode] = useState(false);
   const [pdfMode, setPdfMode] = useState<'page' | 'text'>('page');
+  const [temporalPreviewMode, setTemporalPreviewMode] = useState<'meta' | 'map'>('meta');
   const [pdfPageDraft, setPdfPageDraft] = useState('1');
   const [pdfPageError, setPdfPageError] = useState<string | null>(null);
   const [listCollapsed, setListCollapsed] = useState(false);
@@ -124,6 +119,7 @@ export function ProjectFileBrowser() {
     setSaveNotice(null);
     setCreatingTemplate(false);
     setCsvEditMode(false);
+    setTemporalPreviewMode('meta');
     setLoadingFile(true);
     try {
       const params = new URLSearchParams({ path: relPath });
@@ -298,7 +294,7 @@ export function ProjectFileBrowser() {
     if (!selectedPath) return null;
     return (
       <>
-        {((doc?.kind === 'geojson' && doc.data) || (doc?.kind === 'vector_tiles' && doc.vector_tile) || (doc?.kind === 'raster' && doc.sha256)) && (
+        {((doc?.kind === 'geojson' && doc.data) || (doc?.kind === 'vector_tiles' && doc.vector_tile) || (doc?.kind === 'raster' && doc.sha256) || (doc?.kind === 'text' && doc.raster_capable && doc.sha256)) && (
           <Button size="sm" className="h-7 gap-1 px-2 text-xs" disabled={openingMap} onClick={() => void handleOpenInMap()}>
             <MapPin className="size-3.5" />
             {openingMap ? '打开中…' : '在地图中打开'}
@@ -338,24 +334,64 @@ export function ProjectFileBrowser() {
 
         {!loadingFile && (doc?.kind === 'text' || (doc?.kind === 'table' && doc.editable && csvEditMode)) && (
           <div className="flex min-h-0 flex-1 flex-col gap-2">
-            {doc.kind === 'table' && doc.columns && doc.rows && (
-              <div className="flex shrink-0 justify-end">
-                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setCsvEditMode(false)}>
-                  返回表格视图
+            {doc.kind === 'text' && doc.raster_capable && doc.sha256 && (
+              <div className="flex shrink-0 items-center gap-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={temporalPreviewMode === 'meta' ? 'secondary' : 'outline'}
+                  className="h-7 px-2 text-xs"
+                  onClick={() => setTemporalPreviewMode('meta')}
+                >
+                  元数据
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={temporalPreviewMode === 'map' ? 'secondary' : 'outline'}
+                  className="h-7 px-2 text-xs"
+                  onClick={() => setTemporalPreviewMode('map')}
+                >
+                  地图预览
                 </Button>
               </div>
             )}
-            <Textarea
-              value={draftText}
-              onChange={(e) => {
-                setDraftText(e.target.value);
-                setSaveNotice(null);
-              }}
-              readOnly={!doc.editable}
-              spellCheck={false}
-              aria-label="项目文本编辑器"
-              className="min-h-64 flex-1 resize-none overflow-y-auto font-mono text-xs leading-relaxed"
-            />
+            {doc.kind === 'text' && doc.raster_capable && doc.sha256 && temporalPreviewMode === 'map' ? (
+              <RasterAssetViewer
+                target={{
+                  source: 'project',
+                  id: activeProjectId,
+                  projectPath: selectedPath,
+                  sha256: doc.sha256,
+                }}
+                mapClassName={
+                  isFullscreen
+                    ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
+                    : 'h-[380px] min-h-[280px] w-full rounded-lg border bg-muted'
+                }
+              />
+            ) : (
+              <>
+                {doc.kind === 'table' && doc.columns && doc.rows && (
+                  <div className="flex shrink-0 justify-end">
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setCsvEditMode(false)}>
+                      返回表格视图
+                    </Button>
+                  </div>
+                )}
+                <Textarea
+                  value={draftText}
+                  onChange={(e) => {
+                    setDraftText(e.target.value);
+                    setSaveNotice(null);
+                  }}
+                  readOnly={!doc.editable}
+                  spellCheck={false}
+                  aria-label="项目文本编辑器"
+                  className="min-h-64 flex-1 resize-none overflow-y-auto font-mono text-xs leading-relaxed"
+                />
+              </>
+            )}
           </div>
         )}
 
@@ -649,7 +685,8 @@ export function ProjectFileBrowser() {
             {loadingList && !listing && <Loading text="正在读取目录…" />}
             {listing?.entries.map((entry: ProjectFileEntry) => {
               const active = selectedPath === entry.path;
-              const isSpatial = entry.kind === 'file' && isSpatialFilename(entry.name);
+              const isGdbDir = entry.kind === 'directory' && isGdbDirectoryName(entry.name);
+              const isSpatial = isGdbDir || (entry.kind === 'file' && isSpatialFilename(entry.name));
               const isRowOpening = openingPath === entry.path;
               return (
                 <div
@@ -662,7 +699,7 @@ export function ProjectFileBrowser() {
                     type="button"
                     className="flex min-w-0 flex-1 items-center gap-2 rounded px-1.5 py-1 text-left"
                     onClick={() => {
-                      if (entry.kind === 'directory') setDirPath(entry.path);
+                      if (entry.kind === 'directory' && !isGdbDir) setDirPath(entry.path);
                       else void openFile(entry.path);
                     }}
                   >
@@ -672,7 +709,7 @@ export function ProjectFileBrowser() {
                       <FileText className="size-3.5 shrink-0 text-muted-foreground" />
                     )}
                     <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-                    <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">{formatSize(entry.size_bytes)}</span>
+                    <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">{formatBytes(entry.size_bytes, '目录')}</span>
                   </button>
                   {isSpatial && (
                     <Button

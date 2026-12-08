@@ -1,7 +1,6 @@
 """Adapt the existing owner-scoped domain routes without duplicating business logic."""
 from __future__ import annotations
 
-import json
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool

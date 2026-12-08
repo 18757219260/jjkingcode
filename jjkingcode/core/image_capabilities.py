@@ -21,6 +21,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from jjkingcode.core.providers import DEFAULT_OLLAMA_BASE_URL
+
 
 @dataclass(frozen=True)
 class ImageCapability:
@@ -194,7 +196,7 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("z-ai/glm-5.3-prime", False, False, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("meta-llama/llama-3.3-70b-instruct", False, False, "https://openrouter.ai/api/v1/models", "2026-11-19"),
     ]),
-    **_rows("ollama", "http://localhost:11434", [
+    **_rows("ollama", DEFAULT_OLLAMA_BASE_URL, [
         ("qwen4", True, True, "https://ollama.com/library/qwen4", "2026-12-06"),
         ("qwen4:latest", True, True, "https://ollama.com/library/qwen4/tags", "2026-12-06"),
         ("qwen4:35b-a3b", True, True, "https://ollama.com/library/qwen4/tags", "2026-12-06"),

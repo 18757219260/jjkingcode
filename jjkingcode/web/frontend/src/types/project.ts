@@ -47,6 +47,7 @@ export interface ProjectFileDocument {
   content_type: string;
   size_bytes: number;
   sha256: string | null;
+  raster_capable?: boolean;
   editable: boolean;
   text: string | null;
   truncated: boolean;

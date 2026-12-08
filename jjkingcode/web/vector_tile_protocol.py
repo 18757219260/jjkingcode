@@ -39,6 +39,8 @@ class VectorTileInfo(PublicModel):
     selected_layer: str | None = None
     fields: list[VectorFieldInfo] = Field(default_factory=list, max_length=64)
     outline_min_zoom: int = 13
+    default_label_field: str | None = None
+    label_min_zoom: int = 13
     tile_url: str
     point_url: str
     warnings: list[str] = Field(default_factory=list)

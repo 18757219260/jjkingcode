@@ -21,6 +21,14 @@ _inflight = set()
 _revisions = {}
 
 
+def _pick_gateway_limit(item: dict, limits: dict, *names: str) -> int | None:
+    for name in names:
+        value = item.get(name, limits.get(name))
+        if type(value) is int and 1 <= value <= 10**7:
+            return value
+    return None
+
+
 def invalidate_owner(owner):
     with _lock:
         _revisions[owner] = _revisions.get(owner, 0) + 1
@@ -185,16 +193,11 @@ def _fetch(provider, api_key):
                 continue
             seen.add(ident)
             limits = item.get('limits') if isinstance(item.get('limits'), dict) else {}
-            def limit(*names):
-                for name in names:
-                    value = item.get(name, limits.get(name))
-                    if type(value) is int and 1 <= value <= 10**7:
-                        return value
-                return None
             image_input, with_tools = _parse_gateway_capabilities(provider, item)
             supports_reasoning, supported_efforts = _parse_gateway_reasoning(provider, item)
-            models.append({'id': ident, 'context_window': limit('context_window', 'context_length'),
-                           'max_output_tokens': limit('max_output_tokens', 'max_completion_tokens'),
+            models.append({'id': ident,
+                           'context_window': _pick_gateway_limit(item, limits, 'context_window', 'context_length'),
+                           'max_output_tokens': _pick_gateway_limit(item, limits, 'max_output_tokens', 'max_completion_tokens'),
                            'image_input': image_input, 'with_tools': with_tools,
                            'supports_reasoning': supports_reasoning,
                            'supported_efforts': supported_efforts,

@@ -33,13 +33,17 @@ describe('explicit file reference snapshots', () => {
     expect(useChatStore.getState().sessions.s.draft).toBe('original draft');
     expect(useChatStore.getState().sessions.s.activeSkill).toBe('helper');
   });
-  it('does not clear a selected file merely because delivery is unknown or rejected', () => {
+  it('clears a sent selection revision when delivery is rejected or unknown and supports clearSession', () => {
     useReferenceStore.getState().add('s', reference, 'source.csv', 50);
     waiting('file-request-key');
     useReferenceStore.getState().markSent('s', 'file-request-key', { ...useReferenceStore.getState().sessions.s });
     expect(Object.keys(useReferenceStore.getState().sessions.s)).toHaveLength(1);
     receipt('file-request-key', 'rejected');
-    expect(Object.keys(useReferenceStore.getState().sessions.s)).toHaveLength(1);
+    expect(useReferenceStore.getState().sessions.s).toEqual({});
+
+    useReferenceStore.getState().add('s', reference, 'source.csv', 50);
+    useReferenceStore.getState().clearSession('s');
+    expect(useReferenceStore.getState().sessions.s).toBeUndefined();
   });
   it('clears only the exact accepted selection revision', () => {
     useReferenceStore.getState().add('s', reference, 'source.csv', 50); waiting('file-request-key');

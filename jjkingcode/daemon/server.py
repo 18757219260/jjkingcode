@@ -14,10 +14,8 @@ from __future__ import annotations
 import json
 import os
 import queue as _queue
-import socket
 import socketserver
 import threading
-import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path

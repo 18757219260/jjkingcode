@@ -20,7 +20,6 @@ that want to show individual context blocks (e.g. ``/doctor``).
 """
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import threading

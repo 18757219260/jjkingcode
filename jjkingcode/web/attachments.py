@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import uuid
 
-from jjkingcode.common.media import MediaError, MediaManager
+from jjkingcode.common.media import IMAGE_EXTENSIONS, MediaError, MediaManager
 from jjkingcode.tools import documents, file
 from jjkingcode.voice.asr_backends import BACKENDS, LIVE_SETTING, LOCAL_BACKEND_ID, RECORDING_SETTING, mode_view, selected
 from jjkingcode.voice.streaming_asr import MAX_TEXT_CHARS
@@ -328,7 +328,7 @@ class AttachmentStore:
             metadata = row["metadata"]
             reviewed = row["status"] == "transcript_reviewed"
             suffix = Path(row["filename"]).suffix.lower()
-            is_image = row["content_type"].startswith("image/") or suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg"}
+            is_image = (row["content_type"].startswith("image/") and "svg" not in row["content_type"].lower()) or suffix in IMAGE_EXTENSIONS
             if metadata.get("review_required") and not reviewed:
                 raise MediaError("请先校对并保存识别文字，再作为来源", code="attachment_not_reviewed")
             if not is_image:

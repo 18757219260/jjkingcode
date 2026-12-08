@@ -20,7 +20,7 @@ import os
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -327,7 +327,7 @@ class AgentRunner:
 
     def _run_loop(self) -> None:
         from jjkingcode.core.agent import AgentState, PermissionRequest, TurnDone
-        from jjkingcode.core.agent import TextChunk, ToolStart, ToolEnd
+        from jjkingcode.core.agent import TextChunk, ToolStart
 
         state = AgentState()
         config = self._config.copy()

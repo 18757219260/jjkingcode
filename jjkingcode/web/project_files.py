@@ -8,14 +8,16 @@ from pathlib import Path
 import stat
 import uuid
 
-from jjkingcode.common.media import MediaError
+from jjkingcode.common.media import IMAGE_EXTENSIONS, MediaError
 from . import artifact_preview, db
 from .file_responses import AUDIO_MIME_BY_SUFFIX
 from .gis_constants import (
     CRS_IMPORT_HINT,
+    DIRECT_RASTER_SUFFIXES,
     FAST_FILE_HASH_THRESHOLD,
     RASTER_SUFFIXES,
     SHP_ALL_SUFFIXES,
+    TEMPORAL_RASTER_SUFFIXES,
     VECTOR_PREVIEW_SUFFIXES,
 )
 from .gis_runtime import run_gis_worker
@@ -172,6 +174,48 @@ class ProjectFiles:
     ) -> dict:
         _, root = self._project_root(project_id)
         rel, target = self._safe_target(root, rel_path)
+        if target.is_dir() and target.suffix.lower() == ".gdb":
+            if vector_tiles is None:
+                return {
+                    "path": rel,
+                    "name": target.name,
+                    "kind": "download",
+                    "content_type": "application/octet-stream",
+                    "size_bytes": 0,
+                    "sha256": None,
+                    "editable": False,
+                    "text": None,
+                    "truncated": False,
+                    "reason": "FileGDB 目录需要矢量瓦片服务支持；请等待地图服务就绪。",
+                }
+            try:
+                tile_info = vector_tiles.project_info(project_id, rel, layer=layer)
+            except MediaError as exc:
+                return {
+                    "path": rel,
+                    "name": target.name,
+                    "kind": "download",
+                    "content_type": "application/octet-stream",
+                    "size_bytes": 0,
+                    "sha256": None,
+                    "editable": False,
+                    "text": None,
+                    "truncated": False,
+                    "reason": exc.message,
+                }
+            return {
+                "path": rel,
+                "name": target.name,
+                "kind": "vector_tiles",
+                "content_type": "application/json",
+                "size_bytes": 0,
+                "sha256": None,
+                "editable": False,
+                "text": None,
+                "truncated": False,
+                "reason": "",
+                "vector_tile": tile_info,
+            }
         if not target.is_file():
             raise MediaError("目标不是普通文件", status=400)
         st = target.stat()
@@ -179,7 +223,7 @@ class ProjectFiles:
         suffix = target.suffix.lower()
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
 
-        if suffix in RASTER_SUFFIXES:
+        if suffix in DIRECT_RASTER_SUFFIXES:
             if suffix == ".dem" and not _has_tiff_magic(target):
                 return {
                     "path": rel,
@@ -193,6 +237,23 @@ class ProjectFiles:
                     "truncated": False,
                     "reason": "非 GeoTIFF 编码的 .dem 暂不支持地图直览；可下载或交由 Agent 读取分析。",
                 }
+            if suffix == ".vrt":
+                from .raster_worker import RasterFailure, validate_safe_vrt
+                try:
+                    validate_safe_vrt(target, root)
+                except (MediaError, RasterFailure) as exc:
+                    return {
+                        "path": rel,
+                        "name": target.name,
+                        "kind": "download",
+                        "content_type": ctype,
+                        "size_bytes": size_bytes,
+                        "sha256": None,
+                        "editable": False,
+                        "text": None,
+                        "truncated": False,
+                        "reason": exc.message,
+                    }
             sha = self.raster_version_digest(project_id, {
                 "path": rel,
                 "size_bytes": size_bytes,
@@ -201,11 +262,15 @@ class ProjectFiles:
                 "st_mtime_ns": st.st_mtime_ns,
                 "target": target,
             })
+            raster_ctype = (
+                "image/jp2" if suffix == ".jp2"
+                else ("application/xml" if suffix == ".vrt" else "image/tiff")
+            )
             return {
                 "path": rel,
                 "name": target.name,
                 "kind": "raster",
-                "content_type": "image/tiff",
+                "content_type": raster_ctype,
                 "size_bytes": size_bytes,
                 "sha256": sha,
                 "editable": False,
@@ -220,7 +285,58 @@ class ProjectFiles:
                 layer=layer, vector_tiles=vector_tiles,
             )
 
-        if suffix in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}:
+        if suffix == ".zip" and size_bytes > 0:
+            import zipfile
+            try:
+                with zipfile.ZipFile(target) as archive:
+                    names = [item.filename.lower() for item in archive.infolist() if not item.is_dir()]
+            except Exception:
+                names = []
+            has_gdb = any(".gdb/" in name for name in names)
+            has_geoparquet = any(name.endswith(".geoparquet") for name in names)
+            has_vector = has_gdb or has_geoparquet or any(
+                name.endswith((".shp", ".geojson", ".kml", ".gpx", ".gpkg")) for name in names
+            )
+            if has_vector:
+                if has_gdb or has_geoparquet or size_bytes > MAX_VECTOR_BYTES:
+                    if vector_tiles is not None:
+                        try:
+                            tile_info = vector_tiles.project_info(project_id, rel, layer=layer)
+                            return {
+                                "path": rel,
+                                "name": target.name,
+                                "kind": "vector_tiles",
+                                "content_type": "application/json",
+                                "size_bytes": size_bytes,
+                                "sha256": None,
+                                "editable": False,
+                                "text": None,
+                                "truncated": False,
+                                "reason": "",
+                                "vector_tile": tile_info,
+                            }
+                        except MediaError as exc:
+                            msg = exc.message
+                            if any(k in msg for k in ("坐标系", "CRS", ".prj", "编码")):
+                                msg = f"{msg}{CRS_IMPORT_HINT}"
+                            return {
+                                "path": rel,
+                                "name": target.name,
+                                "kind": "download",
+                                "content_type": ctype,
+                                "size_bytes": size_bytes,
+                                "sha256": None,
+                                "editable": False,
+                                "text": None,
+                                "truncated": False,
+                                "reason": msg,
+                            }
+                return self._read_vector_preview(
+                    project_id, root, rel, target, suffix, ctype, size_bytes,
+                    layer=layer, vector_tiles=vector_tiles,
+                )
+
+        if suffix in IMAGE_EXTENSIONS:
             return {
                 "path": rel,
                 "name": target.name,
@@ -277,6 +393,25 @@ class ProjectFiles:
             }
 
         if suffix == ".parquet":
+            from .vector_tiles import inspect_geoparquet_meta
+            if inspect_geoparquet_meta(target) is not None and vector_tiles is not None:
+                try:
+                    tile_info = vector_tiles.project_info(project_id, rel, layer=layer)
+                    return {
+                        "path": rel,
+                        "name": target.name,
+                        "kind": "vector_tiles",
+                        "content_type": "application/json",
+                        "size_bytes": size_bytes,
+                        "sha256": None,
+                        "editable": False,
+                        "text": None,
+                        "truncated": False,
+                        "reason": "",
+                        "vector_tile": tile_info,
+                    }
+                except MediaError:
+                    pass
             from jjkingcode.tools.scientific import preview_parquet_table
             try:
                 doc = preview_parquet_table(file_path=target)
@@ -292,9 +427,10 @@ class ProjectFiles:
                 "text": None, **doc,
             }
 
-        if suffix in {".nc", ".h5", ".hdf"}:
+        if suffix in TEMPORAL_RASTER_SUFFIXES:
             from jjkingcode.tools.registry import ToolOutcome
             from jjkingcode.tools.scientific import inspect_hdf5, inspect_netcdf
+            from .temporal_raster import inspect_temporal_raster
             res = inspect_netcdf(target) if suffix == ".nc" else inspect_hdf5(target)
             if isinstance(res, ToolOutcome):
                 return {
@@ -302,6 +438,20 @@ class ProjectFiles:
                     "content_type": ctype, "size_bytes": size_bytes, "sha256": None,
                     "editable": False, "text": None, "truncated": False, "reason": str(res),
                 }
+            temporal_meta = inspect_temporal_raster(target)
+            raster_capable = temporal_meta is not None
+            sha = (
+                self.raster_version_digest(project_id, {
+                    "path": rel,
+                    "size_bytes": size_bytes,
+                    "st_dev": st.st_dev,
+                    "st_ino": st.st_ino,
+                    "st_mtime_ns": st.st_mtime_ns,
+                    "target": target,
+                })
+                if raster_capable
+                else None
+            )
             encoded = res.encode("utf-8")
             return {
                 "path": rel,
@@ -309,7 +459,8 @@ class ProjectFiles:
                 "kind": "text",
                 "content_type": "application/x-netcdf" if suffix == ".nc" else "application/x-hdf5",
                 "size_bytes": size_bytes,
-                "sha256": None,
+                "sha256": sha,
+                "raster_capable": raster_capable,
                 "editable": False,
                 "text": encoded[:artifact_preview.TEXT_BYTES].decode("utf-8", errors="ignore"),
                 "truncated": len(encoded) > artifact_preview.TEXT_BYTES,
@@ -419,7 +570,17 @@ class ProjectFiles:
         if target.exists():
             if not target.is_file():
                 raise MediaError("目标不是普通文件", status=400)
-            current = target.read_bytes()
+            st = target.stat()
+            if st.st_size > TEXT_EDIT_BYTES:
+                with target.open("rb") as fh:
+                    head = fh.read(8192)
+                if b"\0" in head:
+                    raise MediaError("二进制文件不可通过文本编辑器覆盖", status=415)
+                raise MediaError("现有文件超过 1 MB，不可通过文本编辑器覆盖", status=413)
+            with target.open("rb") as fh:
+                current = fh.read(TEXT_EDIT_BYTES + 1)
+            if len(current) > TEXT_EDIT_BYTES:
+                raise MediaError("现有文件超过 1 MB，不可通过文本编辑器覆盖", status=413)
             if b"\0" in current:
                 raise MediaError("二进制文件不可通过文本编辑器覆盖", status=415)
             try:
@@ -602,6 +763,8 @@ class ProjectFiles:
 
         if size_bytes <= 0:
             return fallback_download("空矢量文件无法预览。")
+        if suffix == ".geoparquet":
+            return try_tiled("GeoParquet 需通过矢量瓦片引擎解析。")
         if size_bytes > MAX_VECTOR_BYTES:
             return try_tiled(f"矢量文件超过 {max_vector_mib} MiB 在线预览上限，请下载或简化后查看。")
 

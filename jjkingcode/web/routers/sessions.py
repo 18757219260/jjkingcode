@@ -106,9 +106,10 @@ def post_session(request: Request, body: SessionCreateReq, uid: int = Depends(re
 @router.post("/api/sessions/batch_delete")
 def post_batch_delete(body: BatchIdsReq, request: Request, uid: int = Depends(require_user)):
     result = api.batch_remove_chat_sessions(body.ids, uid)
-    for sid in set(body.ids):
-        if db.repo.get_session(sid, uid) is None:
-            request.app.state.gis.clear(uid=uid, sid=sid)
+    unique_ids = set(body.ids)
+    still_present = db.repo.existing_session_ids(unique_ids, uid)
+    for sid in unique_ids - still_present:
+        request.app.state.gis.clear(uid=uid, sid=sid)
     return result
 
 

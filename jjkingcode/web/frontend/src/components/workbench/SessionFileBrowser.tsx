@@ -24,8 +24,8 @@ import { RasterAssetViewer } from '@/components/viewers/RasterAssetViewer';
 import { VectorAssetViewer } from '@/components/viewers/VectorAssetViewer';
 import { VectorTileAssetViewer } from '@/components/viewers/VectorTileAssetViewer';
 import { ArtifactPreview } from './ArtifactPreview';
+import { formatBytes, isPreviewableImageFilename } from '@/lib/format';
 
-const sizes = (bytes: number | null) => bytes === null ? '—' : bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 const sourceNames: Record<BrowserEntry['source'], string> = { folder: '目录', input: '输入', run: '输出文件', artifact: '输出文件', history: '历史导出', upload: '上传资料', attachment: '媒体附件' };
 const rootFolderDisplay: Record<string, { label: string; hint: string; order: number }> = {
   artifacts: { label: '输出文件', hint: '最终产出文件', order: 0 },
@@ -55,7 +55,7 @@ export function formatSessionRootEntries(entries: BrowserEntry[]): BrowserEntry[
 
 function isImageEntry(entry: BrowserEntry): boolean {
   return (entry.content_type.startsWith('image/') && !entry.content_type.includes('svg'))
-    || /\.(png|jpe?g|webp|gif|bmp)$/i.test(entry.name);
+    || isPreviewableImageFilename(entry.name);
 }
 
 function isAudioEntry(entry: BrowserEntry): boolean {
@@ -478,7 +478,7 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
               <FileIcon filename={entry.name} isDirectory={entry.kind === 'directory'} className="size-3.5 shrink-0" />
               <span className="min-w-0 flex-1 truncate">{rootMeta?.label ?? entry.name}</span>
               {!rootMeta && <span className="shrink-0 text-[11px] text-muted-foreground">
-                {entry.kind === 'directory' ? '目录' : sizes(entry.size_bytes)}
+                {entry.kind === 'directory' ? '目录' : formatBytes(entry.size_bytes)}
               </span>}
             </button>
             {canQuickOpenMap && (
@@ -504,7 +504,7 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-1.5">
             <div className="min-w-0 flex-1">
               <h3 className="truncate text-sm font-medium" title={selected.name}>{selected.name}</h3>
-              <p className="text-[11px] text-muted-foreground">{sourceNames[selected.source]} · {sizes(selected.size_bytes)}</p>
+              <p className="text-[11px] text-muted-foreground">{sourceNames[selected.source]} · {formatBytes(selected.size_bytes)}</p>
             </div>
             <div className="flex flex-wrap items-center gap-1">
               {renderActionButtons()}

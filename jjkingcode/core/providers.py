@@ -3,15 +3,15 @@ Multi-provider support for JjKingCode.
 
 Supported providers:
   anthropic  — Claude (claude-opus-4-6, claude-sonnet-4-6, ...)
-  openai     — GPT (gpt-4o, o3-mini, ...)
-  gemini     — Google Gemini (gemini-2.0-flash, gemini-1.5-pro, ...)
-  kimi       — Moonshot AI (moonshot-v1-8k/32k/128k)
-  qwen       — Alibaba DashScope (qwen-max, qwen-plus, ...)
-  zhipu      — Zhipu GLM (glm-4, glm-4-plus, ...)
-  deepseek   — DeepSeek (deepseek-v4-flash, deepseek-v4-pro, deepseek-chat, deepseek-reasoner)
+  openai     — GPT (gpt-5, o3, gpt-4.1, ...)
+  gemini     — Google Gemini (gemini-2.5-flash, gemini-3.8-flash, ...)
+  kimi       — Moonshot AI (kimi-k3.1-pro, kimi-k2.5, ...)
+  qwen       — Alibaba DashScope (qwen3.8-max, qwen3.8-flash, ...)
+  zhipu      — Zhipu GLM (glm-5.3, glm-5.3-flash, ...)
+  deepseek   — DeepSeek (deepseek-v4-flash, deepseek-v4-pro, ...)
   openrouter — OpenRouter (openrouter/deepseek/deepseek-v4-flash, ...)
-  minimax    — MiniMax (MiniMax-Text-01, abab6.5s-chat, ...)
-  ollama     — Local Ollama (llama3.3, qwen2.5-coder, ...)
+  minimax    — MiniMax (MiniMax-M4, MiniMax-M3.1-Flash, ...)
+  ollama     — Local Ollama (qwen4:35b-a3b, gemma4:e4b, ...)
   lmstudio   — Local LM Studio (any loaded model)
   custom     — Any OpenAI-compatible endpoint
 
@@ -32,12 +32,19 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 import urllib.request
 from typing import Generator
 
 from jjkingcode.core.inference import accounted_adapter
+
+DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
+DEFAULT_LMSTUDIO_BASE_URL = "http://localhost:1234/v1"
+_MODEL_PROBE_MAX_BYTES = 2 * 1024 * 1024
+_CUSTOM_CTX_MAX_ENDPOINTS = 64
+_CUSTOM_CTX_MAX_SKIPS = 256
 
 # ── Provider registry ──────────────────────────────────────────────────────
 
@@ -192,7 +199,7 @@ PROVIDERS: dict[str, dict] = {
     "ollama": {
         "type":       "ollama",
         "api_key_env": None,
-        "base_url":   "http://localhost:11434",
+        "base_url":   DEFAULT_OLLAMA_BASE_URL,
         "api_key":    "ollama",
         "context_limit": 128000,
         "models": [
@@ -203,7 +210,7 @@ PROVIDERS: dict[str, dict] = {
     "lmstudio": {
         "type":       "openai",
         "api_key_env": None,
-        "base_url":   "http://localhost:1234/v1",
+        "base_url":   DEFAULT_LMSTUDIO_BASE_URL,
         "api_key":    "lm-studio",
         "context_limit": 128000,
         "models": [],   # dynamic, depends on loaded model
@@ -681,6 +688,7 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
 }
 
 # Cache: base_url → {model_id → max_model_len}
+_custom_ctx_lock = threading.Lock()
 _custom_ctx_cache: dict[str, dict[str, int]] = {}
 # (base_url, model) → time.monotonic() before which /models is not asked again.
 # Kept apart from the cache above so that one only ever holds real limits.
@@ -689,6 +697,17 @@ _custom_ctx_cache: dict[str, dict[str, int]] = {}
 # but not before every model and tool call while the endpoint is down or slow.
 _custom_ctx_skip_until: dict[tuple[str, str], float] = {}
 _CUSTOM_CTX_FAILURE_RETRY_S = 30.0
+
+
+def _read_bounded_response(resp, max_bytes: int = _MODEL_PROBE_MAX_BYTES) -> bytes:
+    """Read an HTTP response body up to ``max_bytes``, supporting 0-arg test doubles."""
+    try:
+        raw = resp.read(max_bytes + 1)
+    except TypeError:
+        raw = resp.read()
+    if len(raw) > max_bytes:
+        raise ValueError("response exceeds size limit")
+    return raw
 
 
 def _cached_custom_limit(cache: dict[str, int], model: str) -> int | None:
@@ -709,16 +728,16 @@ def _cached_custom_limit(cache: dict[str, int], model: str) -> int | None:
 def _fetch_custom_model_limit(base_url: str, model: str, api_key: str) -> int | None:
     """Query /v1/models on a custom (vLLM/etc.) endpoint for the TOTAL context
     window (max_model_len). Returns None on any failure. Results cached per
-    base_url. Also backfills PROVIDERS['custom']['context_limit'] in-memory the
-    first time it succeeds, so compaction.get_context_limit() — which doesn't
-    have direct access to base_url — sees the real limit instead of the stale
-    128000 default.
+    base_url without mutating the global PROVIDERS['custom'] fallback.
     """
-    cache = _custom_ctx_cache.setdefault(base_url, {})
-    cached = _cached_custom_limit(cache, model)
-    if cached is not None:
-        return cached
-    if time.monotonic() < _custom_ctx_skip_until.get((base_url, model), 0.0):
+    with _custom_ctx_lock:
+        cache = _custom_ctx_cache.get(base_url)
+        if cache is not None:
+            cached = _cached_custom_limit(cache, model)
+            if cached is not None:
+                return cached
+        skip_until = _custom_ctx_skip_until.get((base_url, model), 0.0)
+    if time.monotonic() < skip_until:
         return None
     try:
         url = base_url.rstrip("/") + "/models"
@@ -726,28 +745,38 @@ def _fetch_custom_model_limit(base_url: str, model: str, api_key: str) -> int | 
             url, headers={"Authorization": f"Bearer {api_key or 'dummy'}"}
         )
         with urllib.request.urlopen(req, timeout=3) as resp:
-            data = json.loads(resp.read())
+            data = json.loads(_read_bounded_response(resp))
+        parsed_limits: dict[str, int] = {}
         for entry in data.get("data", []):
             mid = entry.get("id", "")
             limit = entry.get("max_model_len") or entry.get("context_window")
             if limit:
-                cache[mid] = int(limit)
-        result = _cached_custom_limit(cache, model)
-        if result is None:
-            # The endpoint answered but doesn't describe this model (llama-server
-            # and LiteLLM report no max_model_len): remember that, or /models is
-            # re-fetched before every call.
-            _custom_ctx_skip_until[(base_url, model)] = math.inf
-        # Backfill provider-level default with the most conservative value seen.
-        # Compaction reads PROVIDERS[provider]['context_limit'] without knowing
-        # base_url, so this makes the threshold see the real limit.
-        if cache:
-            PROVIDERS.setdefault("custom", {})["context_limit"] = min(cache.values())
+                parsed_limits[mid] = int(limit)
+        with _custom_ctx_lock:
+            _custom_ctx_cache.pop(base_url, None)
+            _custom_ctx_cache[base_url] = parsed_limits
+            while len(_custom_ctx_cache) > _CUSTOM_CTX_MAX_ENDPOINTS:
+                _custom_ctx_cache.pop(next(iter(_custom_ctx_cache)))
+            result = _cached_custom_limit(parsed_limits, model)
+            if result is None:
+                # The endpoint answered but doesn't describe this model (llama-server
+                # and LiteLLM report no max_model_len): remember that, or /models is
+                # re-fetched before every call.
+                skip_key = (base_url, model)
+                _custom_ctx_skip_until.pop(skip_key, None)
+                _custom_ctx_skip_until[skip_key] = math.inf
+                while len(_custom_ctx_skip_until) > _CUSTOM_CTX_MAX_SKIPS:
+                    _custom_ctx_skip_until.pop(next(iter(_custom_ctx_skip_until)))
         return result
     except Exception:
-        _custom_ctx_skip_until[(base_url, model)] = (
-            time.monotonic() + _CUSTOM_CTX_FAILURE_RETRY_S
-        )
+        with _custom_ctx_lock:
+            skip_key = (base_url, model)
+            _custom_ctx_skip_until.pop(skip_key, None)
+            _custom_ctx_skip_until[skip_key] = (
+                time.monotonic() + _CUSTOM_CTX_FAILURE_RETRY_S
+            )
+            while len(_custom_ctx_skip_until) > _CUSTOM_CTX_MAX_SKIPS:
+                _custom_ctx_skip_until.pop(next(iter(_custom_ctx_skip_until)))
         return None
 
 
@@ -1005,19 +1034,18 @@ _GEMMA_QUOTE_TOKEN_FIXES = (
     ("<|'|>", "'"),
 )
 
-import re as _re_native
-_NATIVE_FORMAT_V1 = _re_native.compile(
+_NATIVE_FORMAT_V1 = re.compile(
     r"<\|?tool_call\|?>\s*(\{.*?\})\s*<\|?(?:end_)?(?:/)?tool_call\|?>",
-    _re_native.DOTALL,
+    re.DOTALL,
 )
 # Format 2: <|tool_call>call:NAME{json}<tool_call|>
-_NATIVE_FORMAT_V2 = _re_native.compile(
+_NATIVE_FORMAT_V2 = re.compile(
     r"<\|?tool_call\|?>\s*call:\s*(\w+)\s*(\{.*?\})\s*<\|?(?:end_)?(?:/)?tool_call\|?>",
-    _re_native.DOTALL,
+    re.DOTALL,
 )
-_NATIVE_FORMAT_MISTRAL = _re_native.compile(
+_NATIVE_FORMAT_MISTRAL = re.compile(
     r"\[TOOL_CALLS\]\s*(\[.*?\])",
-    _re_native.DOTALL,
+    re.DOTALL,
 )
 
 
@@ -1046,7 +1074,7 @@ def _extract_native_tool_calls(buf: str) -> list[dict]:
     out: list[dict] = []
 
     # Format 2 first (more specific — has explicit name)
-    for i, m in enumerate(_NATIVE_FORMAT_V2.finditer(buf)):
+    for _, m in enumerate(_NATIVE_FORMAT_V2.finditer(buf)):
         name, body = m.group(1), m.group(2)
         try:
             args = json.loads(body)
@@ -1103,20 +1131,20 @@ def _extract_native_tool_calls(buf: str) -> list[dict]:
 #   `<|channel|>commentary to=WebSearch <|message|>{"query":"x"}<|im_end|>`
 #   `<|channel|>commentary tool=WebSearch <|message|>{...}<|im_end|>`
 #   `<|channel|>thought<|channel|> ... call:WebSearch{"query":"x"}`
-_GEMMA_CHANNEL_RE = _re_native.compile(
+_GEMMA_CHANNEL_RE = re.compile(
     r"<\|?channel\|?>\s*\w+\s+(?:to|tool|name)\s*=\s*(\w+)\s*"
     r"<\|?message\|?>\s*(\{.*?\})",
-    _re_native.DOTALL,
+    re.DOTALL,
 )
-_GEMMA_LOOSE_CALL_RE = _re_native.compile(
+_GEMMA_LOOSE_CALL_RE = re.compile(
     r"\bcall\s*:\s*(\w+)\s*(\{.*?\})",
-    _re_native.DOTALL,
+    re.DOTALL,
 )
 # Asymmetric Gemma 4 form without `call:` prefix:
 #   `<|tool_call>WebSearch{"query":"x"}<tool_call|>`
-_GEMMA_INLINE_NAME_RE = _re_native.compile(
+_GEMMA_INLINE_NAME_RE = re.compile(
     r"<\|?tool_call\|?>\s*(\w+)\s*(\{.*?\})\s*<\|?(?:end_)?(?:/)?tool_call\|?>",
-    _re_native.DOTALL,
+    re.DOTALL,
 )
 
 
@@ -2507,8 +2535,8 @@ def list_ollama_models(base_url: str) -> list[str]:
     try:
         url = f"{base_url.rstrip('/')}/api/tags"
         with urllib.request.urlopen(url, timeout=3) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_bounded_response(resp).decode("utf-8"))
             # Ollama returns {"models": [{"name": "llama3:latest", ...}, ...]}
             return [m["name"] for m in data.get("models", [])]
-    except (OSError, urllib.error.URLError, json.JSONDecodeError):
+    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
         return []

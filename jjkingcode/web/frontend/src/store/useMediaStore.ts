@@ -26,6 +26,7 @@ interface State {
   acceptUploaded: (sid: string, attachment: AttachmentInfo, identity: number) => void;
   selectAttachment: (sid: string, aid: string) => void;
   removeAttachment: (sid: string, aid: string) => void;
+  clearSession: (sid: string) => void;
   toggleReference: (sid: string, aid: string) => void;
   openEditor: (sid: string, aid: string) => void;
   setDraft: (sid: string, aid: string, text: string) => void;
@@ -126,11 +127,21 @@ export const useMediaStore = create<State>((set, get) => ({
     select(sid, aid);
   },
   removeAttachment(sid, aid) {
-    unselect(sid, aid);
-    patch(sid, (value) => ({
-      ...value,
-      attachments: value.attachments.filter((item) => item.id !== aid),
-    }));
+    patch(sid, (value) => {
+      const selected = { ...value.selected };
+      delete selected[aid];
+      const editors = { ...value.editors };
+      delete editors[aid];
+      return {
+        ...value,
+        selected,
+        editors,
+        attachments: value.attachments.filter((item) => item.id !== aid),
+      };
+    });
+  },
+  clearSession(sid) {
+    patch(sid, (value) => ({ ...value, attachments: [], selected: {}, editors: {}, error: null }));
   },
   async upload(file, sid) {
     const identity = useChatStore.getState().identityVersion;
@@ -306,17 +317,28 @@ function clearAcceptedSelections() {
   for (const [key, snapshot] of sent) {
     if (snapshot.identity !== state.identityVersion) { sent.delete(key); continue; }
     const receipt = state.sessions[snapshot.sid]?.receipts[key];
-    if (receipt === 'rejected') { sent.delete(key); continue; }
-    if (receipt === 'accepted') {
-      patch(snapshot.sid, (value) => {
-        const selected = { ...value.selected };
-        for (const [id, nonce] of Object.entries(snapshot.selection)) if (selected[id] === nonce) delete selected[id];
-        return { ...value, selected };
-      });
-      sent.delete(key);
-    } else if (!state.sessions[snapshot.sid]?.outbox[key]) {
-      sent.delete(key);
-    }
+    const settled = receipt === 'accepted' || receipt === 'rejected' || !state.sessions[snapshot.sid]?.outbox[key];
+    if (!settled) continue;
+    patch(snapshot.sid, (value) => {
+      const selected = { ...value.selected };
+      const clearedIds = new Set<string>();
+      for (const [id, nonce] of Object.entries(snapshot.selection)) {
+        if (selected[id] === nonce) {
+          delete selected[id];
+          clearedIds.add(id);
+        }
+      }
+      if (clearedIds.size === 0) return value;
+      const editors = { ...value.editors };
+      for (const id of clearedIds) delete editors[id];
+      return {
+        ...value,
+        selected,
+        attachments: value.attachments.filter((item) => !clearedIds.has(item.id)),
+        editors,
+      };
+    });
+    sent.delete(key);
   }
 }
 const unsubscribe = useChatStore.subscribe((state, previous) => {

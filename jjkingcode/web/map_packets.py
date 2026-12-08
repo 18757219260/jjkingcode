@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import uuid
 
 from pydantic import ValidationError
@@ -19,6 +20,26 @@ from .uploads import UploadService
 from .workspace import Workspace
 
 
+def _aoi_filename(label: str, existing_names: set[str] | None = None) -> str:
+    """Turn a user-visible map selection label into a unique safe .geojson filename."""
+    clean = (label or "").strip()
+    clean = re.sub(r"\.(?:geo)?json$", "", clean, flags=re.IGNORECASE).strip()
+    clean = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", clean)
+    clean = re.sub(r"\s+", " ", clean).strip(" ._")
+    if not clean or clean == "地图范围":
+        stem = "aoi"
+    else:
+        stem = clean[:60].rstrip(" ._") or "aoi"
+    used = existing_names or set()
+    candidate = f"{stem}.geojson"
+    if candidate.casefold() not in used:
+        return candidate
+    suffix = 2
+    while f"{stem}_{suffix}.geojson".casefold() in used:
+        suffix += 1
+    return f"{stem}_{suffix}.geojson"
+
+
 class MapPackets:
     def __init__(self, workspace=None):
         self.workspace = workspace or Workspace()
@@ -33,10 +54,18 @@ class MapPackets:
             packet_file=FileReference(kind="data", id=row["id"], sha256=row["sha256"]),
             aoi_file=FileReference(kind="data", id=row["aoi_asset_id"], sha256=row["aoi_sha256"]))
 
-    def _read_asset(self, uid, sid, identifier, expected, filename):
+    def _read_asset(self, uid, sid, identifier, expected, filename=None, *, expected_role=None):
         metadata, source = self.uploads.open_asset(uid, identifier)
         with source:
-            if metadata.scope != "input" or metadata.session_id != sid or metadata.filename != filename \
+            role_ok = True
+            if expected_role == "aoi":
+                meta_dict = metadata.metadata if isinstance(metadata.metadata, dict) else {}
+                meta_role = meta_dict.get("role")
+                name_ok = metadata.filename.lower().endswith(".geojson") and (meta_role is None or meta_role == "aoi")
+                role_ok = name_ok
+            else:
+                name_ok = metadata.filename == filename
+            if metadata.scope != "input" or metadata.session_id != sid or not name_ok or not role_ok \
                     or metadata.sha256 != expected or metadata.size_bytes > MAX_MAP_BYTES:
                 raise MediaError("地图输入版本或归属不一致", code="map_packet_changed", status=409)
             data = source.read(MAX_MAP_BYTES + 1)
@@ -51,7 +80,7 @@ class MapPackets:
         if row["sha256"] != reference.sha256:
             raise MediaError("地图引用版本不一致", code="map_packet_changed", status=409)
         packet = self._read_asset(uid, sid, row["id"], row["sha256"], "packet.json")
-        aoi = self._read_asset(uid, sid, row["aoi_asset_id"], row["aoi_sha256"], "aoi.geojson")
+        aoi = self._read_asset(uid, sid, row["aoi_asset_id"], row["aoi_sha256"], expected_role="aoi")
         try:
             snapshot = MapSnapshot.model_validate(_json(packet))
         except ValidationError as exc:
@@ -93,6 +122,13 @@ class MapPackets:
             if usage["files"] + 2 > MAX_SESSION_INPUTS or db.repo.data_asset_usage(uid) + total > self.uploads.user_asset_bytes:
                 raise MediaError("地图输入或用户资料存储配额不足", code="input_quota", status=413)
             identifier, aoi_id = uuid.uuid4().hex, uuid.uuid4().hex
+            existing_assets = db.repo.list_data_assets(uid, sid, scope="input", limit=1000)
+            existing_names = {
+                str(item.get("filename") or "").casefold()
+                for item in existing_assets
+                if item.get("filename")
+            }
+            aoi_filename = _aoi_filename(command.snapshot.label, existing_names=existing_names)
             stats = validate_geojson(command.snapshot.features)
             values = {"id": identifier, "request_key": command.request_key, "sha256": checksum,
                       "aoi_asset_id": aoi_id, "aoi_sha256": hashlib.sha256(aoi).hexdigest(),
@@ -101,9 +137,9 @@ class MapPackets:
             assets = [{"id": identifier, "filename": "packet.json", "content_type": "application/json",
                        "size_bytes": len(packet), "sha256": checksum,
                        "metadata": {"purpose": "map_packet", "packet_id": identifier, "role": "packet"}},
-                      {"id": aoi_id, "filename": "aoi.geojson", "content_type": "application/geo+json",
+                      {"id": aoi_id, "filename": aoi_filename, "content_type": "application/geo+json",
                        "size_bytes": len(aoi), "sha256": values["aoi_sha256"],
-                       "metadata": {"purpose": "map_packet", "packet_id": identifier, "role": "aoi"}}]
+                       "metadata": {"purpose": "map_packet", "packet_id": identifier, "role": "aoi", "label": command.snapshot.label}}]
             _, directory = self.workspace._directory(asset_parts(uid, sid, "input"))
             temporary, staged, keep = [], [], False
             try:

@@ -413,7 +413,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
       <Button
         className="new-btn ink-primary-btn h-9 w-full rounded-lg text-sm font-medium tracking-wide"
         disabled={pending}
-        onClick={() => { void act(async () => { await meta.createSession(); onCloseMobile?.(); workbench.setMobileView('chat'); }); }}
+        onClick={() => { void act(async () => { if (await meta.createSession() === null) return; onCloseMobile?.(); workbench.setMobileView('chat'); }); }}
       >
         <Plus className="size-4" />新对话
       </Button>
@@ -591,8 +591,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
                             className="h-5 w-5"
                             onClick={async () => {
                               await act(async () => {
-                                const newId = await meta.createSession();
-                                await meta.moveSession(newId, f.id);
+                                if (await meta.createSession(undefined, f.id) === null) return;
                                 onCloseMobile?.();
                                 workbench.setMobileView('chat');
                               });

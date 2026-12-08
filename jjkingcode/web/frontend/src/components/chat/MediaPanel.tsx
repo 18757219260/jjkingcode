@@ -138,10 +138,13 @@ function AttachmentCard({ info, sid }: { info: AttachmentInfo; sid: string }) {
 export function MediaPanel() {
   const { activeSessionId: sid } = useActiveChat();
   const media = useMediaStore((state) => sid ? state.sessions[sid] ?? EMPTY_MEDIA : EMPTY_MEDIA);
+  const pendingAttachments = media.attachments.filter(
+    (info) => !(info.id in media.selected) || Boolean(media.editors[info.id]?.open),
+  );
   return <section className="space-y-2" aria-label="附件校对">
     <ErrorNotice message={media.error} />
     <div className="max-h-[26dvh] space-y-2 overflow-auto lg:max-h-[38dvh]">
-      {sid && media.attachments.map((info) => <AttachmentCard key={info.id} info={info} sid={sid} />)}
+      {sid && pendingAttachments.map((info) => <AttachmentCard key={info.id} info={info} sid={sid} />)}
     </div>
   </section>;
 }

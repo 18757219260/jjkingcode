@@ -5,7 +5,7 @@ import json
 import time
 from typing import Annotated, Literal, Union
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from .interaction_protocol import InteractionView
 
 PROTOCOL_VERSION = "1.0.0"

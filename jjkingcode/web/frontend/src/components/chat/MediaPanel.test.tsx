@@ -115,4 +115,74 @@ describe('media consent UI parity', () => {
     const post = vi.mocked(fetch).mock.calls.find(([, options]) => options?.method === 'POST');
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ cloud_consent: false, backend: 'fixture_local' });
   });
+  it('does not pop up MediaPanel after an uploaded image is sent and accepted', async () => {
+    const img: AttachmentInfo = {
+      id: 'img-1', session_id: 's', filename: 'pasted.png', content_type: 'image/png',
+      size: 200, status: 'uploaded_pending', text: null, metadata: {},
+    };
+    const originalSend = useChatStore.getState().sendPrompt;
+    const sendPrompt = vi.fn(async () => {
+      useChatStore.setState((state) => ({
+        sessions: {
+          ...state.sessions,
+          s: { ...state.sessions.s, receipts: { ...state.sessions.s.receipts, 'req-img-1': 'accepted' } },
+        },
+      }));
+      return 'req-img-1';
+    });
+    useChatStore.setState({ sendPrompt });
+    try {
+      useMediaStore.getState().acceptUploaded('s', img, useChatStore.getState().identityVersion);
+      render(<ChatInputArea />);
+      expect(screen.queryByLabelText('附件校对')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await waitFor(() => expect(sendPrompt).toHaveBeenCalled());
+      await waitFor(() => expect(useMediaStore.getState().sessions.s.attachments).toEqual([]));
+      expect(screen.queryByLabelText('附件校对')).toBeNull();
+      expect(screen.queryByRole('link', { name: '打开原文件' })).toBeNull();
+      expect(screen.queryByRole('button', { name: '云端识图' })).toBeNull();
+      expect(screen.queryByRole('button', { name: '本地识字' })).toBeNull();
+    } finally {
+      useChatStore.setState({ sendPrompt: originalSend });
+    }
+  });
+  it('renders only pending/unselected attachments in MediaPanel when a selected image and unreviewed audio coexist', () => {
+    const img: AttachmentInfo = {
+      id: 'img-selected', session_id: 's', filename: 'field.png', content_type: 'image/png',
+      size: 200, status: 'uploaded_pending', text: null, metadata: {},
+    };
+    const audio: AttachmentInfo = {
+      id: 'aud-pending', session_id: 's', filename: 'note.wav', content_type: 'audio/wav',
+      size: 300, status: 'uploaded_pending', text: null, metadata: {},
+    };
+    const identity = useChatStore.getState().identityVersion;
+    useMediaStore.getState().acceptUploaded('s', img, identity);
+    useMediaStore.getState().acceptUploaded('s', audio, identity);
+    render(<MediaPanel />);
+    expect(screen.queryByText('field.png')).toBeNull();
+    expect(screen.getByText('note.wav')).toBeTruthy();
+  });
+  it('immediately clears image attachments and never pops up MediaPanel even when sendPrompt rejects', async () => {
+    const img: AttachmentInfo = {
+      id: 'img-reject', session_id: 's', filename: 'pasted-reject.png', content_type: 'image/png',
+      size: 200, status: 'uploaded_pending', text: null, metadata: {},
+    };
+    const originalSend = useChatStore.getState().sendPrompt;
+    const sendPrompt = vi.fn(async () => { throw new Error('当前有任务正在运行，请稍候'); });
+    useChatStore.setState({ sendPrompt });
+    try {
+      useChatStore.getState().setDraft('保留文本草稿');
+      useMediaStore.getState().acceptUploaded('s', img, useChatStore.getState().identityVersion);
+      render(<ChatInputArea />);
+      expect(screen.queryByLabelText('附件校对')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '发送' }));
+      await screen.findByText('当前有任务正在运行，请稍候');
+      expect(useMediaStore.getState().sessions.s.attachments).toEqual([]);
+      expect(useMediaStore.getState().sessions.s.selected).toEqual({});
+      expect(useChatStore.getState().sessions.s.draft).toBe('保留文本草稿');
+      expect(screen.queryByLabelText('附件校对')).toBeNull();
+    } finally {
+      useChatStore.setState({ sendPrompt: originalSend });
+    }
+  });
 });

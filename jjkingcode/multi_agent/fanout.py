@@ -22,7 +22,7 @@ oversize one — compacting older history doesn't free room for it.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable
 
 

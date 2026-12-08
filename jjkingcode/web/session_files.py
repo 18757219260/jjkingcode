@@ -5,6 +5,7 @@ calculations, choose a Skill or execute a script.
 """
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 import codecs
 import datetime as dt
@@ -172,7 +173,31 @@ class SessionFiles:
     def pin_all(self, uid: int, sid: str, references, *, cancelled=None) -> list[dict]:
         return [self.pin(uid, sid, reference, cancelled=cancelled) for reference, _ in self.references(uid, references)]
 
+    @staticmethod
+    def _resolve_run_inputs_prefix(directory: int) -> str | None:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            ws_fd = os.open("jjkingcode_workspace", flags, dir_fd=directory)
+        except OSError:
+            ws_fd = None
+        if ws_fd is not None:
+            try:
+                os.stat("inputs", dir_fd=ws_fd, follow_symlinks=False)
+                return "jjkingcode_workspace/inputs"
+            except OSError:
+                pass
+            finally:
+                os.close(ws_fd)
+        try:
+            os.stat("inputs", dir_fd=directory, follow_symlinks=False)
+            return "inputs"
+        except OSError:
+            return None
+
     def _run_has_input_files(self, uid: int, sid: str, run_id: str) -> bool:
+        storage = db.repo.run_storage(uid, run_id)
+        if storage is None or storage["session_id"] != sid or storage["layout"] == "project":
+            return False
         try:
             _, directory = self.workspace._run_directory(uid, sid, run_id)
         except (FileNotFoundError, MediaError):
@@ -238,7 +263,15 @@ class SessionFiles:
             entries.append(BrowserEntry(name="messages.jsonl", path="messages.jsonl", kind="file", source="history", content_type="application/x-ndjson"))
         elif path == "skill_inputs":
             assets = db.repo.list_data_assets(uid, sid, scope="input", limit=501)
-            pinned_entries = [self._entry(asset, scope="input") for asset in assets[:499]]
+            pinned_entries = [
+                self._entry(asset, scope="input")
+                for asset in assets[:499]
+                if not (
+                    isinstance(asset.get("metadata"), dict)
+                    and asset["metadata"].get("purpose") == "map_packet"
+                    and asset["metadata"].get("role") == "packet"
+                )
+            ]
             pinned_source_ids = {
                 (asset.get("metadata") or {}).get("source_id")
                 for asset in assets
@@ -267,16 +300,7 @@ class SessionFiles:
                     reference=FileReference(kind="data", id=asset["id"], sha256=asset["sha256"]),
                 )))
             extra_combined.sort(key=lambda item: item[0], reverse=True)
-            has_run_inputs = any(
-                self._run_has_input_files(uid, sid, run["id"])
-                for run in self._run_index(uid, sid)[:50]
-            )
             combined_entries = [*pinned_entries, *(entry for _, entry in extra_combined)]
-            if has_run_inputs:
-                combined_entries.append(BrowserEntry(
-                    name="attachments（按任务保留的附件副本）",
-                    path="skill_inputs/attachments", kind="directory", source="folder",
-                ))
             entries = combined_entries[:500]
             truncated = len(assets) > 499 or len(combined_entries) > 500
         elif path == "skill_inputs/attachments":
@@ -291,17 +315,13 @@ class SessionFiles:
                 raise MediaError("任务不属于当前会话", status=404)
             _, directory = self.workspace._run_directory(uid, sid, parts[2])
             try:
-                try:
-                    os.stat("inputs", dir_fd=directory, follow_symlinks=False)
-                    present = True
-                except FileNotFoundError:
-                    present = False
+                prefix = self._resolve_run_inputs_prefix(directory)
             finally:
                 os.close(directory)
-            if present:
-                relative = "/".join(["inputs", *parts[3:]])
+            if prefix:
+                relative = "/".join([prefix, *parts[3:]])
                 listing = self.workspace.list_files(uid, parts[2], relative)
-                entries = [BrowserEntry(name=entry["name"], path="skill_inputs/attachments/" + parts[2] + "/" + entry["path"][len("inputs/"):],
+                entries = [BrowserEntry(name=entry["name"], path="skill_inputs/attachments/" + parts[2] + "/" + entry["path"][len(prefix) + 1:],
                     kind=entry["kind"], source="run", run_id=parts[2], size_bytes=entry["size_bytes"])
                     for entry in listing["entries"] if entry["readable"]]
                 truncated = listing["truncated"]
@@ -437,7 +457,12 @@ class SessionFiles:
                 except MediaError:
                     continue
                 parts = Path(rel).parts
-                if not parts or parts[0] == "inputs" or any(part in _NOISE_DIRS for part in parts):
+                if (
+                    not parts
+                    or parts[0] == "inputs"
+                    or parts[:2] == ("jjkingcode_workspace", "inputs")
+                    or any(part in _NOISE_DIRS for part in parts)
+                ):
                     continue
                 if rel in seen:
                     continue
@@ -470,10 +495,10 @@ class SessionFiles:
         if layout in {"session", "legacy"}:
             collected = []
             seen: set[str] = set()
-            queue = [""]
+            queue = deque([""])
             visited_dirs: set[str] = set()
             while queue and len(collected) < 500:
-                current_dir = queue.pop(0)
+                current_dir = queue.popleft()
                 if current_dir in visited_dirs:
                     continue
                 visited_dirs.add(current_dir)
@@ -598,7 +623,12 @@ class SessionFiles:
             run = self.workspace.owned_run(uid, parts[2])
             if run["session_id"] != sid:
                 raise MediaError("任务不属于当前会话", status=404)
-            return "run", (parts[2], "inputs/" + "/".join(parts[3:]))
+            _, directory = self.workspace._run_directory(uid, sid, parts[2])
+            try:
+                prefix = self._resolve_run_inputs_prefix(directory) or "inputs"
+            finally:
+                os.close(directory)
+            return "run", (parts[2], f"{prefix}/" + "/".join(parts[3:]))
         if len(parts) == 2 and parts[0] == "skill_inputs":
             asset = self.uploads.asset(uid, parts[1].split("_", 1)[0]).model_dump()
             if asset["scope"] != "input" or asset["session_id"] != sid or asset_name(asset["id"], asset["filename"], "input") != parts[1]:

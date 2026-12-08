@@ -552,11 +552,11 @@ class ChatSession:
     def submit_prompt(self, prompt: str, attachment_ids: list[str] | None = None,
                       skill_name: str | None = None, request_key: str | None = None, *,
                       parent_run_id: str | None = None, file_refs: list | None = None,
-                      map_context=None) -> bool:
+                      map_context=None, expected_attachments: list[dict] | None = None) -> bool:
         """Start one observed native run with server-owned inputs and workspace."""
         from jjkingcode.web.attachment_routes import get_attachments
         from jjkingcode.web.platform_routes import selected_skill
-        from jjkingcode.web.run_requests import agent_request, request_key as validate_key
+        from jjkingcode.web.run_requests import agent_request, attachment_versions, request_key as validate_key
         from jjkingcode.web.message_content import (
             ATTACHMENT_CONTEXT, ATTACHMENT_PROMPT, COMBINED_PROMPT, FILE_PROMPT,
             MAP_PROMPT, INPUT_PROMPT, user_message_text,
@@ -584,6 +584,8 @@ class ChatSession:
             default = INPUT_PROMPT if map_context is not None else COMBINED_PROMPT if file_refs else ATTACHMENT_PROMPT
             prompt = (prompt if prompt.strip() else default) + ATTACHMENT_CONTEXT + "\n\n".join(blocks)
             raw_attachments = [store.read(str(self.user_id), aid) for aid in dict.fromkeys(identifiers)]
+            if expected_attachments is not None and attachment_versions(raw_attachments) != expected_attachments:
+                raise MediaError("附件或校对版本已变化，请重新选择并发起任务", code="input_version_conflict", status=409)
         elif selected is not None and not prompt.strip():
             prompt = f"请使用 {selected.name}。"
         map_reference = map_info = map_summary = None
@@ -694,7 +696,7 @@ class ChatSession:
             self._busy.set()
 
         private_keys = ("_web_run_id", "_run_request_counter", "_worktree_cwd", "allowed_root", "_readonly_roots",
-                        "_input_files", "_cancel_check", "_on_stop_unconfirmed", "_attachment_ids", "_attachment_sources",
+                        "_workspace_layout", "_input_files", "_cancel_check", "_on_stop_unconfirmed", "_attachment_ids", "_attachment_sources",
                         "_on_process_output", "_on_process_exit", "_redact_process_output", "_resolve_run_output",
                         "_prepare_bash_checkpoint", "_prepare_native_file_checkpoint")
         previous = {name: self.config[name] for name in private_keys if name in self.config}
@@ -780,6 +782,8 @@ class ChatSession:
                                _resolve_run_output=resolve_run_output)
             self.config["_attachment_ids"] = list(dict.fromkeys(identifiers))
             self.config["_attachment_sources"] = list(sources)
+            if request["kind"] == "agent":
+                self._workspace.ensure_project_outputs_dir(self.config)
             self.config["_input_files"] = self._workspace.stage_inputs(self.config, list(raw_attachments)) if raw_attachments else []
             input_snapshot = request.get('interaction_context', {}).get('input_snapshot')
             if input_snapshot:
@@ -791,6 +795,7 @@ class ChatSession:
                 from jjkingcode.web.session_files import SessionFiles
                 pinned = SessionFiles(self._workspace).pin_all(self.user_id, self.session_id,
                     request["file_refs"], cancelled=self._cancel_event.is_set)
+                self._workspace.mirror_pinned_inputs(self.config, pinned)
                 descriptors = [{key: asset[key] for key in ("id", "filename", "path", "sha256", "size_bytes", "content_type")}
                                for asset in pinned]
                 self.config["_input_files"].extend(descriptors)
@@ -1055,6 +1060,7 @@ class ChatSession:
                     raise MediaError("附件或校对版本已变化，请重新选择并发起任务", code="input_version_conflict", status=409)
             accepted = self.submit_prompt(spec["prompt"], identifiers, spec.get("skill_name"), key,
                                           parent_run_id=source_run_id,
+                                          expected_attachments=references if references else None,
                                           **({"file_refs": spec.get("file_refs", [])} if spec["version"] in {2, 3} else {}),
                                           **({"map_context": spec["map_context"]} if spec["version"] == 3 else {}))
         elif spec.get("kind") == "command" and spec["version"] == 1 and spec.get("manifest") and spec.get("snapshot_run_id"):
@@ -1424,16 +1430,19 @@ class ChatSession:
                     "\n\n# Web execution workspace\n"
                     f"You are working directly inside the local project folder `{self.project_path}`.\n"
                     "Relative file paths read and write directly in this project directory. "
-                    "External files dropped by the user into chat are saved in `inputs/` under this project. "
+                    "External files dropped or uploaded by the user into chat are saved in `jjkingcode_workspace/inputs/` under this project. "
                     "Installed Skill assets may be read from their absolute asset paths. "
-                    "Write completed outputs cleanly inside this project directory. If PublishArtifact is in your "
-                    "allowed tools, use a relative file_path for one output or items for a batch "
+                    "Write all new chat-generated outputs, analysis results, charts, rasters, tables, reports, and temporary scripts under "
+                    "`jjkingcode_workspace/outputs/` (you may organize topic subdirectories such as `jjkingcode_workspace/outputs/ndvi/`). "
+                    "Do not create top-level `inputs/` or `outputs/` folders in the project root. "
+                    "Only modify existing project source/documentation files outside `jjkingcode_workspace/` when the user explicitly asks to edit them. "
+                    "If PublishArtifact is in your allowed tools, use a relative file_path for one output or items for a batch "
                     "to make completed outputs available as published snapshots. Batch receipt indices "
                     "refer to the declared items; report successful artifact ids and explain failed items. "
                     "An artifact is not confirmation of a Skill's business records. "
                     "If the user explicitly asks for a correctable XLSX summary, prepare a script and an adjacent review.json. "
                     "The declaration is {\"version\":1,\"output\":\"summary.xlsx\",\"cells\":[{\"sheet\":\"Summary\",\"cell\":\"B2\","
-                    "\"sources\":[{\"path\":\"inputs/data.xlsx\",\"sheet\":\"Sheet1\",\"cell\":\"B2\"}]}]}. "
+                    "\"sources\":[{\"path\":\"jjkingcode_workspace/inputs/data.xlsx\",\"sheet\":\"Sheet1\",\"cell\":\"B2\"}]}]}. "
                     "Use exact relative input paths, and declare any additional source cells that actually affect each result. "
                     "The script must read only its declared local inputs and write the result to a new relative path. "
                     "Guide the user to open the script in this task's working files, select its dependencies, and supply review.json in the review declaration field. "
@@ -1591,7 +1600,6 @@ class ChatSession:
             }
             if (error is None and has_turn_done and not cancelled) else None
         )
-        usage_attached = False
         usage_msg_id: str | None = None
         if trailing_text.strip() or (not saved_any_assistant and error is None and not cancelled):
             self._append_msg({
@@ -1601,7 +1609,6 @@ class ChatSession:
                 **({"usage": turn_usage} if turn_usage else {}),
             })
             saved_any_assistant = True
-            usage_attached = True
             usage_msg_id = self._view_message_id
         elif turn_usage and saved_any_assistant:
             target_db_id: int | None = None
@@ -1615,9 +1622,11 @@ class ChatSession:
                         break
             if isinstance(target_db_id, int):
                 try:
-                    db.repo.set_message_usage(target_db_id, turn_usage)
-                except Exception:
-                    pass
+                    from jjkingcode.web import db as _db
+                    _db.repo.set_message_usage(target_db_id, turn_usage)
+                except Exception as exc:
+                    from jjkingcode.web.logging_setup import get_logger
+                    get_logger("api").warning("set_message_usage failed: %s", exc)
         compaction_seq_after = int(getattr(self._agent_state, "_compaction_seq", 0))
         if (compaction_seq_after > compaction_seq_before
                 and error is None and not cancelled and self._agent_state is not None):
@@ -1986,10 +1995,9 @@ class ChatSession:
             provider: bool(self.config.get(cfg_key) or user_creds.get(provider, ""))
             for provider, cfg_key in _API_KEY_CONFIG_MAP.items()
         }
-        result["custom_base_url"] = self.config.get("custom_base_url", "")
-        result["ollama_base_url"] = self.config.get("ollama_base_url",
-                                                     "http://localhost:11434")
-        result.setdefault("max_model_requests_per_run", 50)
+        from jjkingcode.core.providers import DEFAULT_OLLAMA_BASE_URL
+        result.setdefault("custom_base_url", "")
+        result.setdefault("ollama_base_url", DEFAULT_OLLAMA_BASE_URL)
         result.setdefault("max_model_requests_per_run", 50)
         try:
             from jjkingcode.core.providers import PROVIDERS, bare_model, detect_provider, provider_endpoint

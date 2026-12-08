@@ -19,24 +19,24 @@ function OwnedWorkspace() {
   const sessionIds = useSessionStore(useShallow((state) => state.sessions.map((item) => item.id)));
   const sessionLoading = useSessionStore((state) => state.loading);
   const sessionError = useSessionStore((state) => state.error);
-  const restoredForProject = useRef<string | null>(null);
+  const restoration = useRef<{ projectId: string | null; done: boolean }>({ projectId: null, done: false });
 
   useEffect(() => {
     void useProjectStore.getState().fetchProjects(defaultProjectId);
   }, [defaultProjectId]);
 
   useEffect(() => {
-    if (!activeProjectId) return;
-    if (restoredForProject.current === activeProjectId || sessionLoading || sessionError || !sessionIds.length) return;
-    restoredForProject.current = activeProjectId;
+    if (restoration.current.projectId !== activeProjectId) {
+      restoration.current = { projectId: activeProjectId, done: false };
+    }
+    if (!activeProjectId || restoration.current.done || sessionLoading || sessionError || !sessionIds.length) return;
+    restoration.current.done = true;
+    if (useChatStore.getState().activeSessionId) return;
+    let saved: string | null = null;
     try {
-      const saved = sessionStorage.getItem(`cc.last-session.${activeProjectId}`);
-      if (!useChatStore.getState().activeSessionId && saved && sessionIds.includes(saved)) {
-        useChatStore.getState().connectSession(saved);
-      } else if (!useChatStore.getState().activeSessionId && sessionIds[0]) {
-        useChatStore.getState().connectSession(sessionIds[0]);
-      }
+      saved = sessionStorage.getItem(`cc.last-session.${activeProjectId}`);
     } catch { /* Browsing state is optional; messages are not stored here. */ }
+    useChatStore.getState().connectSession(saved && sessionIds.includes(saved) ? saved : sessionIds[0]);
   }, [activeProjectId, sessionIds, sessionLoading, sessionError]);
 
   useEffect(() => {

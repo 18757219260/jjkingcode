@@ -5,7 +5,6 @@ import asyncio
 import copy
 import errno
 import os
-import secrets
 import socket
 from contextlib import asynccontextmanager
 from pathlib import Path

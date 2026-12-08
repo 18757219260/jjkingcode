@@ -112,13 +112,18 @@ def _sources(rows):
     return list(unique.values())
 
 
+EVENT_CATEGORY_LABELS = {
+    "fertilization": "施肥", "irrigation": "灌排", "protection": "植保", "observation": "巡田",
+    "phenology": "生育期", "harvest": "收获", "tillage": "整地作业", "cost": "费用", "sale": "销售",
+}
+
 LABELS = {
     "basic_info": "地块", "plot_name": "管理分区", "field_location": "位置", "area_mu": "面积（亩）",
     "season_info": "作季", "season_label": "作季名称", "crop_type": "作物", "wheat_type": "小麦亚类", "crop_year": "收获年份", "season_role": "季别", "cropping_system": "种植制度", "variety_name": "品种",
     "tillage_info": "整地", "previous_crop": "前茬", "straw_management": "秸秆处理", "straw_quantity": "秸秆数量",
     "sowing_info": "建植", "planting_method": "种植方式", "nursery_method": "育秧方式", "nursery_sowing_date": "育秧落谷日期", "field_sowing_date": "大田直播日期", "transplanting_date": "移栽日期", "seed_quantity": "播种用量", "seed_quantity_scope": "播量面积范围", "sowing_depth_cm": "播深（cm）", "transplanting_depth_cm": "插秧深度（cm）", "row_spacing_cm": "行距（cm）", "plant_spacing_cm": "穴距（cm）", "plants_per_hill": "每穴株数", "hills_per_sqm": "穴数/平方米", "base_seedlings_wan_per_mu": "基本苗（万株/亩）",
     "water_management": "水浆", "irrigation_mode": "全季灌溉模式", "management_notes": "水浆管理描述",
-    "fertilization": "施肥", "irrigation": "灌排", "protection": "植保", "observation": "巡田", "phenology": "生育期", "harvest": "收获", "tillage": "整地作业", "cost": "费用", "sale": "销售",
+    "fertilization": "施肥", "irrigation": "灌排", "protection": "植保", "phenology": "生育期", "harvest": "收获", "tillage": "整地作业", "cost": "费用", "sale": "销售",
     "date": "日期", "date_raw": "时间原述", "end_date": "结束日期", "growth_stage": "作业时生育期", "notes": "备注", "period": "施肥时期", "fertilizer_name": "肥料", "quantity": "数量", "application_method": "作业方式", "npk_ratio": "N-P₂O₅-K₂O配比", "operation": "操作", "method": "方式", "depth_cm": "深度（cm）", "water_depth_description": "灌排水深描述", "water_layer_after_cm": "操作后水层（cm）", "water_quantity": "灌排水量", "duration_days": "持续天数", "purpose": "防治用途", "target": "对象", "pesticide_name": "药剂", "dosage": "药剂用量", "spray_water_quantity": "配药水量", "leaf_age": "叶龄", "observation": "巡田记录", "issue_type": "问题类别", "stage": "生育阶段", "harvest_method": "收获方式", "harvested_area_mu": "本次收获面积（亩）", "moisture_content_pct": "含水量（%）", "category": "类别", "amount": "金额", "unit_price": "销售单价", "reported_revenue": "报告收入",
     "extensions": "扩展", "soil_info": "土壤", "texture": "土质", "soil_test_available": "是否测土", "organic_matter_g_per_kg": "有机质（g/kg）", "available_n_mg_per_kg": "碱解氮（mg/kg）", "available_p_mg_per_kg": "有效磷（mg/kg）", "available_k_mg_per_kg": "速效钾（mg/kg）", "ph": "pH", "bulk_density_g_per_cm3": "容重（g/cm³）", "data_source": "来源", "gis_ref": "地块空间资料", "weather_ref": "天气资料",
 }
@@ -161,7 +166,8 @@ def _markdown(preview):
     lines = ["### 农事记录核对（尚未保存）", f"本次保存方式：**{mode}**", "| 项目 | 内容 |", "|---|---|"]
     lines.extend(rows(without_events(preview["record"])))
     for event in events_from_record(preview["record"]):
-        lines.append(f"| **{cell(LABELS[event['category']])}** | {cell(event.get('date') or event.get('date_raw') or '日期未提供')} |")
+        cat_label = EVENT_CATEGORY_LABELS.get(event['category'], LABELS.get(event['category'], event['category']))
+        lines.append(f"| **{cell(cat_label)}** | {cell(event.get('date') or event.get('date_raw') or '日期未提供')} |")
         lines.extend(rows({key: value for key, value in event.items() if key != "category"}))
     calculations = preview["calculated"]
     for path, value in calculations["measurements"].items():

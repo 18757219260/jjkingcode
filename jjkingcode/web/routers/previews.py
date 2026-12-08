@@ -10,7 +10,12 @@ from jjkingcode.web.artifact_protocol import PreviewResponse
 from jjkingcode.web.artifact_preview import PREVIEW_BYTES, describe, static_report
 from jjkingcode.web.platform_routes import _HTML_CSP
 from jjkingcode.web.preview_service import DOCUMENT_BYTES, PreviewService
-from jjkingcode.web.raster_protocol import RasterInfo, RasterPointInfo
+from jjkingcode.web.raster_protocol import (
+    RasterInfo,
+    RasterPointInfo,
+    RasterZonalRequest,
+    RasterZonalResult,
+)
 from jjkingcode.web.vector_tile_protocol import VectorTileInfo
 from jjkingcode.web.security import require_user
 from jjkingcode.web.uploads import UploadService
@@ -30,6 +35,8 @@ TileValue = Annotated[float | None, Query()]
 TilePalette = Annotated[str | None, Query(max_length=16)]
 TileBands = Annotated[str | None, Query(max_length=16)]
 TileDatum = Annotated[Literal["wgs84", "gcj02"], Query()]
+TileVariable = Annotated[str | None, Query(max_length=128)]
+TileTimeIndex = Annotated[int, Query(ge=0, le=10000)]
 Longitude = Annotated[float, Query(ge=-180, le=180)]
 Latitude = Annotated[float, Query(ge=-90, le=90)]
 
@@ -117,68 +124,103 @@ def data_media(aid: AssetId, request: Request, sha256: Version | None = None,
 
 
 @router.get("/api/artifacts/{aid}/raster-info", response_model=RasterInfo)
-def artifact_raster_info(aid: AssetId, sha256: Version, request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.artifact(uid, aid, sha256)
+def artifact_raster_info(aid: AssetId, sha256: Version, request: Request,
+                         variable: TileVariable = None, time_index: TileTimeIndex = 0,
+                         uid: int = Depends(require_user)):
+    return request.app.state.raster.artifact(uid, aid, sha256, variable=variable, time_index=time_index)
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-info", response_model=RasterInfo)
 def resource_raster_info(aid: AssetId, resource_id: AssetId, sha256: Version, request: Request,
+                         variable: TileVariable = None, time_index: TileTimeIndex = 0,
                          uid: int = Depends(require_user)):
-    return request.app.state.raster.resource(uid, aid, resource_id, sha256)
+    return request.app.state.raster.resource(uid, aid, resource_id, sha256, variable=variable, time_index=time_index)
 
 
 @router.get("/api/data-assets/{aid}/raster-info", response_model=RasterInfo)
-def data_raster_info(aid: AssetId, sha256: Version, request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.data(uid, aid, sha256)
+def data_raster_info(aid: AssetId, sha256: Version, request: Request,
+                     variable: TileVariable = None, time_index: TileTimeIndex = 0,
+                     uid: int = Depends(require_user)):
+    return request.app.state.raster.data(uid, aid, sha256, variable=variable, time_index=time_index)
 
 
 def _tile_response(data: bytes):
     return Response(data, media_type="image/png", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
-def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum="wgs84"):
+def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum="wgs84", variable=None, time_index=0):
     return request.app.state.raster.tile(uid, kind, asset_id, parent_id, sha256, z, x, y,
-        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display, datum=datum)
+        mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display, datum=datum,
+        variable=variable, time_index=time_index)
 
 
 @router.get("/api/artifacts/{aid}/raster-tiles/{z}/{x}/{y}.png")
 def artifact_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
                          mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
-                         palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user), display: TileDisplay = None, datum: TileDatum = "wgs84"):
-    return _tile_response(_tile(request, uid, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum))
+                         palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user),
+                         display: TileDisplay = None, datum: TileDatum = "wgs84",
+                         variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return _tile_response(_tile(request, uid, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index))
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-tiles/{z}/{x}/{y}.png")
 def resource_raster_tile(aid: AssetId, resource_id: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version,
                          request: Request, mode: TileMode, band: TileBand = None, vmin: TileValue = None,
                          vmax: TileValue = None, palette: TilePalette = None, bands: TileBands = None,
-                         uid: int = Depends(require_user), display: TileDisplay = None, datum: TileDatum = "wgs84"):
-    return _tile_response(_tile(request, uid, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum))
+                         uid: int = Depends(require_user), display: TileDisplay = None, datum: TileDatum = "wgs84",
+                         variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return _tile_response(_tile(request, uid, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index))
 
 
 @router.get("/api/data-assets/{aid}/raster-tiles/{z}/{x}/{y}.png")
 def data_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
                      mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
-                     palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user), display: TileDisplay = None, datum: TileDatum = "wgs84"):
-    return _tile_response(_tile(request, uid, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum))
+                     palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user),
+                     display: TileDisplay = None, datum: TileDatum = "wgs84",
+                     variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return _tile_response(_tile(request, uid, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index))
 
 
 @router.get("/api/artifacts/{aid}/raster-point", response_model=RasterPointInfo)
 def artifact_raster_point(aid: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
-                          request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.point(uid, "artifact", aid, None, sha256, longitude, latitude)
+                          request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0,
+                          uid: int = Depends(require_user)):
+    return request.app.state.raster.point(uid, "artifact", aid, None, sha256, longitude, latitude,
+                                          variable=variable, time_index=time_index)
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-point", response_model=RasterPointInfo)
 def resource_raster_point(aid: AssetId, resource_id: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
-                          request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.point(uid, "resource", resource_id, aid, sha256, longitude, latitude)
+                          request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0,
+                          uid: int = Depends(require_user)):
+    return request.app.state.raster.point(uid, "resource", resource_id, aid, sha256, longitude, latitude,
+                                          variable=variable, time_index=time_index)
 
 
 @router.get("/api/data-assets/{aid}/raster-point", response_model=RasterPointInfo)
 def data_raster_point(aid: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
+                      request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0,
+                      uid: int = Depends(require_user)):
+    return request.app.state.raster.point(uid, "data", aid, None, sha256, longitude, latitude,
+                                          variable=variable, time_index=time_index)
+
+
+@router.post("/api/artifacts/{aid}/raster-zonal", response_model=RasterZonalResult)
+def artifact_raster_zonal(aid: AssetId, sha256: Version, body: RasterZonalRequest,
+                          request: Request, uid: int = Depends(require_user)):
+    return request.app.state.raster.zonal(uid, "artifact", aid, None, sha256, body)
+
+
+@router.post("/api/artifacts/{aid}/resources/{resource_id}/raster-zonal", response_model=RasterZonalResult)
+def resource_raster_zonal(aid: AssetId, resource_id: AssetId, sha256: Version, body: RasterZonalRequest,
+                          request: Request, uid: int = Depends(require_user)):
+    return request.app.state.raster.zonal(uid, "resource", resource_id, aid, sha256, body)
+
+
+@router.post("/api/data-assets/{aid}/raster-zonal", response_model=RasterZonalResult)
+def data_raster_zonal(aid: AssetId, sha256: Version, body: RasterZonalRequest,
                       request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.point(uid, "data", aid, None, sha256, longitude, latitude)
+    return request.app.state.raster.zonal(uid, "data", aid, None, sha256, body)
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/preview", response_model=PreviewResponse)

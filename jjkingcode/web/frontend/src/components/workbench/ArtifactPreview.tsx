@@ -5,7 +5,7 @@ import type { PreviewResponse } from '@/generated/protocol';
 import type { PreviewTab, PreviewViewState } from '@/types/preview';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import { parsePreview, previewUrl } from '@/lib/previews';
-import { openAssetSpatialInMap } from '@/lib/openInMap';
+import { isTemporalRasterFilename, openAssetSpatialInMap } from '@/lib/openInMap';
 import { useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { Button } from '@/components/ui/button';
@@ -56,6 +56,7 @@ export function ArtifactPreview({
   const [imageError, setImageError] = useState<string | null>(null);
   const [pdfPageDraft, setPdfPageDraft] = useState<string>('');
   const [pdfPageError, setPdfPageError] = useState<string | null>(null);
+  const [temporalMapView, setTemporalMapView] = useState(false);
   const raw = preview.data;
   const mismatch = raw && (raw.asset.id !== target.id || raw.asset.source !== target.source || (target.sha256 && raw.asset.sha256 !== target.sha256));
   const value = !mismatch && !preview.error ? raw : undefined;
@@ -78,6 +79,7 @@ export function ArtifactPreview({
   useEffect(() => {
     setImageError(null);
     setPdfPageError(null);
+    setTemporalMapView(false);
   }, [target.key]);
   const docPage = value?.kind === 'document' ? value.page : undefined;
   useEffect(() => {
@@ -90,10 +92,12 @@ export function ArtifactPreview({
     ? review as WorkbookRevision : null;
   const version = asset ? { ...target, sha256: asset.sha256 } : target;
 
+  const isTemporalText = value?.kind === 'text' && isTemporalRasterFilename(asset?.filename ?? '');
+
   const handleOpenInMap = async () => {
     const sid = useChatStore.getState().activeSessionId;
     if (!sid || !value) return;
-    if (value.kind !== 'geojson' && value.kind !== 'raster' && value.kind !== 'vector_tiles') return;
+    if (value.kind !== 'geojson' && value.kind !== 'raster' && value.kind !== 'vector_tiles' && !isTemporalText) return;
     try {
       await openAssetSpatialInMap({
         sid,
@@ -101,7 +105,7 @@ export function ArtifactPreview({
         assetId: target.id,
         sha256: value.asset.sha256,
         filename: asset?.filename ?? target.label,
-        kindHint: value.kind,
+        kindHint: value.kind === 'text' ? 'raster' : value.kind,
         existingGeoJson: value.kind === 'geojson' ? value.data : undefined,
         existingVectorTile: value.kind === 'vector_tiles' ? value.info : undefined,
       });
@@ -114,7 +118,7 @@ export function ArtifactPreview({
     {!embedded && <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="ghost" onClick={() => useWorkbenchStore.getState().backToArtifacts()}><ArrowLeft />文件列表</Button>
-        {(value?.kind === 'geojson' || value?.kind === 'raster' || value?.kind === 'vector_tiles') && (
+        {(value?.kind === 'geojson' || value?.kind === 'raster' || value?.kind === 'vector_tiles' || isTemporalText) && (
           <Button size="sm" variant="default" onClick={handleOpenInMap}>
             <MapPin className="mr-1 h-3.5 w-3.5" /> 在地图中打开
           </Button>
@@ -149,7 +153,40 @@ export function ArtifactPreview({
       </Suspense>
       {value.kind === 'table' && <TableViewer columns={value.columns} rows={value.rows}
         initialPage={activeView.tablePage} onPageChange={(tablePage) => save({ tablePage })} />}
-      {value.kind === 'text' && (asset!.filename.toLowerCase().endsWith('.md') || asset!.content_type.includes('markdown')
+      {value.kind === 'text' && isTemporalText ? (
+        <div className="space-y-2">
+          <div className="flex items-center gap-1">
+            <Button
+              type="button"
+              size="sm"
+              variant={!temporalMapView ? 'secondary' : 'outline'}
+              className="h-7 px-2 text-xs"
+              onClick={() => setTemporalMapView(false)}
+            >
+              元数据
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={temporalMapView ? 'secondary' : 'outline'}
+              className="h-7 px-2 text-xs"
+              onClick={() => setTemporalMapView(true)}
+            >
+              地图预览
+            </Button>
+          </div>
+          {temporalMapView ? (
+            <RasterAssetViewer
+              target={{ ...target, sha256: value.asset.sha256 }}
+              initialState={activeView.map}
+              onStateChange={(map) => save({ map })}
+              mapClassName={mapClassName}
+            />
+          ) : (
+            <pre className="max-h-[65dvh] overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/30 p-3 font-mono text-xs">{value.text}</pre>
+          )}
+        </div>
+      ) : value.kind === 'text' && (asset!.filename.toLowerCase().endsWith('.md') || asset!.content_type.includes('markdown')
         ? <MarkdownContent content={value.text} /> : <pre className="max-h-[65dvh] overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/30 p-3 font-mono text-xs">{value.text}</pre>)}
       {value.kind === 'html' && <SafeHtmlFrame artifactId={target.id} contentUrl={previewUrl(version, 'content')} title={asset!.filename} />}
       {value.kind === 'image' && <img src={previewUrl(version, 'content')} alt={asset!.filename} className="max-w-full rounded-lg border" onError={() => setImageError('图片无法读取，请检查权限或重新加载。')} />}

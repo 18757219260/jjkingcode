@@ -15,6 +15,7 @@ _register_builtins() which wires all built-ins into the tool registry.
 """
 from __future__ import annotations
 
+import importlib as _il
 from pathlib import Path as _Path
 from typing import Callable, Optional
 
@@ -671,7 +672,7 @@ for _mod_name in _EXTENSION_MODULES:
     except Exception:
         pass  # Extension loading is best-effort; never crash startup
 
-from jjkingcode.multi_agent.tools import get_agent_manager as _get_agent_manager  # noqa: F401
+from jjkingcode.multi_agent.tools import get_agent_manager as _get_agent_manager  # noqa: E402, F401
 
 try:
     from jjkingcode.plugin.loader import register_plugin_tools as _reg_plugin_tools
@@ -686,7 +687,6 @@ except Exception:
     pass
 
 # Sub-modules within tools/ package (self-registering on import)
-import importlib as _il
 for _sub in ("browser", "artifacts"):
     try:
         _il.import_module(f"jjkingcode.tools.{_sub}")

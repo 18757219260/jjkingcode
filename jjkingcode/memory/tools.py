@@ -8,11 +8,11 @@ from datetime import datetime
 
 from jjkingcode.tools.registry import ToolDef, register_tool
 from .store import (
-    MemoryEntry, save_memory, delete_memory, load_index, check_conflict,
+    MemoryEntry, save_memory, delete_memory, check_conflict,
     touch_last_used, mark_verified,
 )
 from .context import find_relevant_memories
-from .scan import scan_all_memories, format_memory_manifest, trust_recency
+from .scan import trust_recency
 
 
 # ── Tool implementations ───────────────────────────────────────────────────

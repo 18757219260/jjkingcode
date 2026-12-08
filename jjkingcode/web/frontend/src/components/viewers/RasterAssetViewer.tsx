@@ -51,12 +51,19 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
   const identity = useChatStore((state) => state.identityVersion);
   const [basemap, setBasemap] = useState<Parameters<typeof MapViewer>[0]['basemap']>(null);
   const [info, setInfo] = useState<RasterInfo | null>(null);
+  const [selectedVariable, setSelectedVariable] = useState<string | null>(null);
+  const [timeIndex, setTimeIndex] = useState(0);
   const initialized = useRef('');
   const receiveInfo = useCallback((value: RasterInfo) => {
     setInfo(value);
-    const key = `${value.asset_id}:${value.sha256}`;
+    const activeVar = value.temporal?.selected_variable ?? '';
+    const key = `${value.asset_id}:${value.sha256}:${activeVar}`;
     if (initialized.current === key) return;
     initialized.current = key;
+    if (value.temporal) {
+      setSelectedVariable(value.temporal.selected_variable);
+      setTimeIndex(value.temporal.time_index ?? 0);
+    }
     const firstValid = value.bands.find((item) => (item.valid_pixels ?? 1) > 0)?.index ?? 1;
     setBand(String(firstValid));
     setRange(defaultRange(value, firstValid));
@@ -69,7 +76,14 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
   const [rgbBands, setRgbBands] = useState('1,2,3');
   const [tileReload, setTileReload] = useState<string | null>(null);
   const [renderPanelOpen, setRenderPanelOpen] = useState(false);
-  useEffect(() => { setBasemap(null); setInfo(null); setRenderPanelOpen(false); initialized.current = ''; }, [target.id, target.sha256, target.projectPath, identity]);
+  useEffect(() => {
+    setBasemap(null);
+    setInfo(null);
+    setSelectedVariable(null);
+    setTimeIndex(0);
+    setRenderPanelOpen(false);
+    initialized.current = '';
+  }, [target.id, target.sha256, target.projectPath, identity]);
   const base = target.source === 'project'
     ? `/api/projects/${encodeURIComponent(target.id)}`
     : target.source === 'artifact'
@@ -83,6 +97,11 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
     const query = target.source === 'project'
       ? new URLSearchParams({ path: target.projectPath ?? '', sha256: target.sha256 })
       : new URLSearchParams({ sha256: target.sha256 });
+    const activeVar = selectedVariable ?? info?.temporal?.selected_variable;
+    if (activeVar) {
+      query.set('variable', activeVar);
+      query.set('time_index', String(timeIndex));
+    }
     if (mode === 'singleband') {
       const low = Number(range[0]), high = Number(range[1]);
       if (!Number.isFinite(low) || !Number.isFinite(high) || low >= high || !/^\d+$/.test(band)) return null;
@@ -93,7 +112,7 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
       query.set('mode', mode); query.set('bands', values.join(','));
     }
     return { url: `${base}/raster-tiles/{z}/{x}/{y}.png?${query}`, params: query };
-  }, [base, target.source, target.projectPath, target.sha256, mode, band, range, palette, rgbBands]);
+  }, [base, target.source, target.projectPath, target.sha256, selectedVariable, info?.temporal?.selected_variable, timeIndex, mode, band, range, palette, rgbBands]);
   const rasterLayers = useMemo(() => !info?.crs || !rendering ? [] : [
     {
       id: 'raster-preview',
@@ -115,12 +134,17 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
     const params = target.source === 'project'
       ? new URLSearchParams({ path: target.projectPath ?? '', longitude: String(longitude), latitude: String(latitude) })
       : new URLSearchParams({ sha256: target.sha256, longitude: String(longitude), latitude: String(latitude) });
+    const activeVar = selectedVariable ?? info?.temporal?.selected_variable;
+    if (activeVar) {
+      params.set('variable', activeVar);
+      params.set('time_index', String(timeIndex));
+    }
     void apiRequest<unknown>(`${base}/raster-point?${params}`, { signal: controller.signal }).then(parseRasterPoint).then((value) => {
       if (value.asset_id !== target.id || value.sha256 !== target.sha256 || value.longitude !== longitude || value.latitude !== latitude)
         throw new Error('查询结果与当前文件不匹配，请重试。');
       if (!controller.signal.aborted) setPoint(value);
     }).catch((error) => { if (!controller.signal.aborted) setPointError(error instanceof Error ? error.message : '像元查询失败。'); });
-  }, [info?.crs, rendering, base, target.source, target.projectPath, target.id, target.sha256]);
+  }, [info?.crs, info?.temporal?.selected_variable, rendering, base, target.source, target.projectPath, target.id, target.sha256, selectedVariable, timeIndex]);
   const selectedBandInfo = info?.bands.find((item) => String(item.index) === band);
   const changeBand = (value: string) => { setBand(value); if (info && /^\d+$/.test(value)) setRange(defaultRange(info, Number(value))); };
   const isAmapRaster = basemap?.renderer === 'amap' && rasterLayers.length > 0;
@@ -187,6 +211,65 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
         {mode === 'singleband' && <p className="text-[11px] text-muted-foreground">默认按 P2–P98 自动拉伸，可手动调整范围；点击地图查询像元值。</p>}
       </div>
     )}
+    {info?.temporal && (
+      <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/15 px-2.5 py-1.5 text-xs">
+        <label className="flex items-center gap-1.5">
+          <span className="text-muted-foreground">变量</span>
+          <select
+            aria-label="选择时空变量"
+            className="h-7 rounded border bg-background px-2 text-xs"
+            value={selectedVariable ?? info.temporal.selected_variable}
+            onChange={(e) => {
+              setSelectedVariable(e.target.value);
+              setTimeIndex(0);
+              setPoint(null);
+            }}
+          >
+            {(info.temporal.variables ?? []).map((v) => (
+              <option key={v.name} value={v.name}>{v.label}</option>
+            ))}
+          </select>
+        </label>
+        {(info.temporal.time_count ?? 1) > 1 && (
+          <div className="flex min-w-48 flex-1 flex-wrap items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-xs"
+              aria-label="上一时间片"
+              disabled={timeIndex <= 0}
+              onClick={() => { setTimeIndex((i) => Math.max(0, i - 1)); setPoint(null); }}
+            >
+              ‹
+            </Button>
+            <input
+              type="range"
+              aria-label="时间片滑块"
+              min={0}
+              max={Math.max(0, (info.temporal.time_count ?? 1) - 1)}
+              value={Math.min(timeIndex, Math.max(0, (info.temporal.time_count ?? 1) - 1))}
+              onChange={(e) => { setTimeIndex(Number(e.target.value)); setPoint(null); }}
+              className="h-1.5 min-w-24 flex-1 cursor-pointer accent-primary"
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-xs"
+              aria-label="下一时间片"
+              disabled={timeIndex >= (info.temporal.time_count ?? 1) - 1}
+              onClick={() => { setTimeIndex((i) => Math.min((info.temporal?.time_count ?? 1) - 1, i + 1)); setPoint(null); }}
+            >
+              ›
+            </Button>
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground">
+              {info.temporal.selected_time_label || `#${timeIndex + 1}`} ({timeIndex + 1}/{info.temporal.time_count})
+            </span>
+          </div>
+        )}
+      </div>
+    )}
     {isAmapRaster && (
       <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
         <span>当前使用高德底图，影像已自动对齐显示（原数据保持 WGS84）。</span>
@@ -210,6 +293,16 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
         </tbody></table></div>
       </> : <p>该坐标位于栅格范围之外。</p>}
     </section>}
-    <RasterInfoPanel source={{ kind: target.source, assetId: target.id, sha256: target.sha256, projectPath: target.projectPath }} onInfo={receiveInfo} />
+    <RasterInfoPanel
+      source={{
+        kind: target.source,
+        assetId: target.id,
+        sha256: target.sha256,
+        projectPath: target.projectPath,
+        variable: selectedVariable,
+        timeIndex,
+      }}
+      onInfo={receiveInfo}
+    />
   </section>;
 }

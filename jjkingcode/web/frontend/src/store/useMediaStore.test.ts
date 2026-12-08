@@ -62,7 +62,7 @@ describe('reviewed attachment text', () => {
     expect(useMediaStore.getState().sessions.s.selected).toEqual({});
     expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body)).text).toBe('clicked review');
   });
-  it('clearing an unknown delivery hint is not proof of accepted attachment references', () => {
+  it('clears sent attachment selections on unknown or rejected delivery hints', () => {
     seed({ ...info, status: 'text_extracted' });
     useMediaStore.getState().toggleReference('s', info.id);
     const selection = { ...useMediaStore.getState().sessions.s.selected };
@@ -70,8 +70,10 @@ describe('reviewed attachment text', () => {
     view.outbox.key123456 = { command: { type: 'prompt', session_id: 's', prompt: '', request_key: 'key123456', attachment_ids: [info.id], skill_name: null }, draft: '', displayText: '', delivery: 'unknown', echoed: false };
     useChatStore.setState({ sessions: { s: view } });
     useMediaStore.getState().markSent('s', 'key123456', selection);
-    useChatStore.getState().discardPending('key123456');
     expect(info.id in useMediaStore.getState().sessions.s.selected).toBe(true);
+    useChatStore.getState().discardPending('key123456');
+    expect(useMediaStore.getState().sessions.s.selected).toEqual({});
+    expect(useMediaStore.getState().sessions.s.attachments).toEqual([]);
   });
   it('releases microphone tracks when MediaRecorder construction fails', async () => {
     const stop = vi.fn();
@@ -120,5 +122,49 @@ describe('reviewed attachment text', () => {
     reply.resolve(json({ attachment: { ...info, text: 'PRIVATE OLD USER RESULT', status: 'transcribed_unreviewed' } }));
     await pending;
     expect(useMediaStore.getState().sessions).toEqual({});
+  });
+  it('clears sent attachments, selections, and editors on both accepted and rejected receipts and via clearSession', () => {
+    const img: AttachmentInfo = {
+      id: 'img-1', session_id: 's', filename: 'photo.png', content_type: 'image/png',
+      size: 120, status: 'uploaded_pending', text: null, metadata: {},
+    };
+    const identity = useChatStore.getState().identityVersion;
+    useMediaStore.getState().acceptUploaded('s', img, identity);
+    useMediaStore.getState().openEditor('s', img.id);
+    const selection = { ...useMediaStore.getState().sessions.s.selected };
+    expect(img.id in selection).toBe(true);
+
+    // Rejected receipt also removes sent attachment from selected, attachments, and editors.
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        s: { ...state.sessions.s, receipts: { ...state.sessions.s.receipts, 'req-rejected': 'rejected' } },
+      },
+    }));
+    useMediaStore.getState().markSent('s', 'req-rejected', selection);
+    expect(useMediaStore.getState().sessions.s.selected).toEqual({});
+    expect(useMediaStore.getState().sessions.s.attachments).toEqual([]);
+    expect(useMediaStore.getState().sessions.s.editors).toEqual({});
+
+    // Re-upload and test accepted receipt + clearSession.
+    useMediaStore.getState().acceptUploaded('s', img, identity);
+    useMediaStore.getState().openEditor('s', img.id);
+    const selection2 = { ...useMediaStore.getState().sessions.s.selected };
+    useChatStore.setState((state) => ({
+      sessions: {
+        ...state.sessions,
+        s: { ...state.sessions.s, receipts: { ...state.sessions.s.receipts, 'req-accepted': 'accepted' } },
+      },
+    }));
+    useMediaStore.getState().markSent('s', 'req-accepted', selection2);
+    expect(useMediaStore.getState().sessions.s.selected).toEqual({});
+    expect(useMediaStore.getState().sessions.s.attachments).toEqual([]);
+    expect(useMediaStore.getState().sessions.s.editors).toEqual({});
+
+    useMediaStore.getState().acceptUploaded('s', img, identity);
+    useMediaStore.getState().clearSession('s');
+    expect(useMediaStore.getState().sessions.s.selected).toEqual({});
+    expect(useMediaStore.getState().sessions.s.attachments).toEqual([]);
+    expect(useMediaStore.getState().sessions.s.editors).toEqual({});
   });
 });

@@ -10,6 +10,7 @@ interface State {
   error: string | null;
   add: (sid: string, reference: FileReference, filename: string, size: number) => boolean;
   remove: (sid: string, key: string) => void;
+  clearSession: (sid: string) => void;
   markSent: (sid: string, key: string, selection: FileSelection) => void;
   reset: () => void;
 }
@@ -35,6 +36,11 @@ export const useReferenceStore = create<State>((set, get) => ({
     const selection = { ...(get().sessions[sid] ?? {}) }; delete selection[key];
     set({ sessions: { ...get().sessions, [sid]: selection }, error: null });
   },
+  clearSession(sid) {
+    const sessions = { ...get().sessions };
+    delete sessions[sid];
+    set({ sessions, error: null });
+  },
   markSent(sid, key, selection) {
     if (!key || !Object.keys(selection).length) return;
     sent.set(key, { sid, identity: useChatStore.getState().identityVersion, selection });
@@ -48,13 +54,12 @@ function clearAccepted() {
   for (const [key, original] of sent) {
     if (chat.identityVersion !== original.identity) { sent.delete(key); continue; }
     const receipt = chat.sessions[original.sid]?.receipts[key];
-    if (receipt === 'rejected') { sent.delete(key); continue; }
-    if (receipt === 'accepted') {
-      const state = useReferenceStore.getState(), selected = { ...(state.sessions[original.sid] ?? {}) };
-      for (const [id, value] of Object.entries(original.selection)) if (selected[id]?.revision === value.revision) delete selected[id];
-      useReferenceStore.setState({ sessions: { ...state.sessions, [original.sid]: selected } });
-      sent.delete(key);
-    } else if (!chat.sessions[original.sid]?.outbox[key]) sent.delete(key);
+    const settled = receipt === 'accepted' || receipt === 'rejected' || !chat.sessions[original.sid]?.outbox[key];
+    if (!settled) continue;
+    const state = useReferenceStore.getState(), selected = { ...(state.sessions[original.sid] ?? {}) };
+    for (const [id, value] of Object.entries(original.selection)) if (selected[id]?.revision === value.revision) delete selected[id];
+    useReferenceStore.setState({ sessions: { ...state.sessions, [original.sid]: selected } });
+    sent.delete(key);
   }
 }
 const unsubscribe = useChatStore.subscribe((state, previous) => {

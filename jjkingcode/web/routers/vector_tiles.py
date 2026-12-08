@@ -43,6 +43,8 @@ def vector_tile_png(
     style_field: str | None = Query(default=None, max_length=128),
     filter_field: str | None = Query(default=None, max_length=128),
     filter_value: str | None = Query(default=None, max_length=256),
+    label_field: str | None = Query(default=None, max_length=128),
+    label_min_zoom: int = Query(default=13, ge=10, le=22),
     datum: TileDatum = "wgs84",
     uid: int = Depends(require_user),
 ):
@@ -56,6 +58,8 @@ def vector_tile_png(
         style_field=style_field,
         filter_field=filter_field,
         filter_value=filter_value,
+        label_field=label_field,
+        label_min_zoom=label_min_zoom,
         datum=datum,
     )
     return Response(

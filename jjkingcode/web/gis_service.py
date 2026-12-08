@@ -9,7 +9,7 @@ import time
 import uuid
 
 from jjkingcode.common.media import MediaError
-from .gis_cache import CACHE_MAX_BYTES, GisCache, cache_lifetime
+from .gis_cache import GisCache, cache_lifetime
 from .gis_http import fetch_amap, fetch_tile, validate_tile
 from .amap_protocol import AmapLaunch
 from .amap_proxy import amap_parameters, amap_response, amap_target, validate_amap

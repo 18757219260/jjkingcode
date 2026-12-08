@@ -170,7 +170,13 @@ export type RasterLayer = { "id": string; "title": string; "visible": boolean; "
 
 export type RasterPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "raster" };
 
+export type RasterTemporalMeta = { "driver"?: string; "variables"?: Array<RasterTemporalVariable>; "selected_variable": string; "time_index"?: number; "time_count"?: number; "time_labels"?: Array<string>; "selected_time_label"?: string };
+
+export type RasterTemporalVariable = { "name": string; "label": string; "unit"?: (string | null); "description"?: (string | null); "dims"?: Array<string>; "shape"?: Array<number>; "time_count"?: number; "time_labels"?: Array<string> };
+
 export type RasterViz = { "kind": "viz.gis.raster"; "version": 1; "payload": RasterLayer };
+
+export type RasterZonalBandStats = { "band": number; "description"?: (string | null); "unit"?: (string | null); "total_pixels": number; "valid_pixels": number; "valid_ratio": number; "min"?: (number | null); "max"?: (number | null); "mean"?: (number | null); "std"?: (number | null); "sum"?: (number | null); "p10"?: (number | null); "p25"?: (number | null); "p50"?: (number | null); "p75"?: (number | null); "p90"?: (number | null) };
 
 export type RawQualityMask = { "band": number; "valid_values": Array<number> };
 
@@ -284,7 +290,7 @@ export type VectorSearchItem = { "fid": number; "label": string; "area_mu"?: (nu
 
 export type VectorStyle = { "color": string; "fill_color": string; "weight": number; "radius": number; "fill_opacity": number };
 
-export type VectorTileInfo = { "tile_id": string; "filename": string; "format": string; "source_crs"?: (string | null); "bounds_wgs84": Array<number>; "feature_count": number; "vertex_count": number; "geometry_types"?: Array<string>; "layers"?: Array<string>; "selected_layer"?: (string | null); "fields"?: Array<VectorFieldInfo>; "outline_min_zoom"?: number; "tile_url": string; "point_url": string; "warnings"?: Array<string> };
+export type VectorTileInfo = { "tile_id": string; "filename": string; "format": string; "source_crs"?: (string | null); "bounds_wgs84": Array<number>; "feature_count": number; "vertex_count": number; "geometry_types"?: Array<string>; "layers"?: Array<string>; "selected_layer"?: (string | null); "fields"?: Array<VectorFieldInfo>; "outline_min_zoom"?: number; "default_label_field"?: (string | null); "label_min_zoom"?: number; "tile_url": string; "point_url": string; "warnings"?: Array<string> };
 
 export type VectorTilesPreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "vector_tiles"; "info": VectorTileInfo };
 
@@ -354,9 +360,13 @@ export type MapSearchResponse = (MapSearchInfo | MapSearchResult);
 
 export type AmapLaunch = { "session_id": string; "provider": "amap-vector" | "amap-imagery"; "revision": string; "public_key": string; "service_host": string; "expires_at": number };
 
-export type RasterInfo = { "asset_id": string; "filename": string; "sha256": string; "driver": string; "width": number; "height": number; "pixel_count": number; "crs": (string | null); "bounds": Array<number>; "bounds_wgs84": (Array<number> | null); "transform": Array<number>; "bands": Array<RasterBandInfo> };
+export type RasterInfo = { "asset_id": string; "filename": string; "sha256": string; "driver"?: string; "width": number; "height": number; "pixel_count": number; "crs"?: (string | null); "bounds": Array<number>; "bounds_wgs84"?: (Array<number> | null); "transform": Array<number>; "bands": Array<RasterBandInfo>; "temporal"?: (RasterTemporalMeta | null) };
 
 export type RasterPointInfo = { "asset_id": string; "filename": string; "sha256": string; "longitude": number; "latitude": number; "crs": (string | null); "inside": boolean; "column": (number | null); "row": (number | null); "bands": Array<RasterBandValue> };
+
+export type RasterZonalRequest = { "geometry": Record<string, JsonValue>; "bands"?: (Array<number> | null); "all_touched"?: boolean; "variable"?: (string | null); "time_index"?: number };
+
+export type RasterZonalResult = { "asset_id": string; "filename": string; "sha256": string; "crs"?: (string | null); "intersects": boolean; "sampled"?: boolean; "all_touched_used"?: boolean; "variable"?: (string | null); "time_label"?: (string | null); "bands"?: Array<RasterZonalBandStats> };
 
 export type VectorPointInfo = { "tile_id": string; "found": boolean; "longitude": number; "latitude": number; "fid"?: (number | null); "label"?: string; "area_mu"?: (number | null); "geometry"?: (Record<string, JsonValue> | null); "properties"?: Record<string, JsonValue> };
 

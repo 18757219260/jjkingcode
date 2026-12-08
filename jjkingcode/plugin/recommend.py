@@ -4,10 +4,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
-from .types import PluginManifest, PluginScope
-from .store import list_plugins, USER_PLUGIN_DIR
+from .store import list_plugins
 
 
 # ── Marketplace ───────────────────────────────────────────────────────────────

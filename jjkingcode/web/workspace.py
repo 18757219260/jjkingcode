@@ -24,6 +24,9 @@ from .run_requests import content_hash, relative_path
 TEXT_EDIT_BYTES = 1024 * 1024
 SNAPSHOT_BYTES = 64 * 1024 * 1024
 SNAPSHOT_FILES = 1000
+PROJECT_WORKSPACE_DIR = "jjkingcode_workspace"
+PROJECT_INPUTS_REL = f"{PROJECT_WORKSPACE_DIR}/inputs"
+PROJECT_OUTPUTS_REL = f"{PROJECT_WORKSPACE_DIR}/outputs"
 _CREDENTIAL_NAMES = {".env", ".netrc", ".pgpass", ".ssh", ".aws", ".gnupg", ".kube",
                      ".docker", ".git", "id_rsa", "id_ed25519", "id_dsa", "credentials", "secrets.json"}
 _NOISE_DIRS = frozenset({
@@ -179,7 +182,7 @@ class Workspace:
             return run
         if layout == "project":
             db.repo.touch_project(sess["project_id"])
-            return {**run, "workspace": str(project_path), "project_id": sess["project_id"]}
+            return {**run, "workspace": str(project_path), "project_id": sess["project_id"], "workspace_layout": layout}
         try:
             self.ensure_session(uid, sid)
             path, fd = self._run_directory(uid, sid, rid, create=True)
@@ -187,13 +190,14 @@ class Workspace:
         except OSError as exc:
             db.repo.append_run_event(uid, rid, "run_status", {"state": "failed"}, status="failed")
             raise MediaError("无法创建私有任务工作目录", code="workspace_unavailable", status=503) from exc
-        return {**run, "workspace": str(path), "project_id": sess["project_id"]}
+        return {**run, "workspace": str(path), "project_id": sess["project_id"], "workspace_layout": layout}
 
     def configure(self, config: dict, run: dict) -> None:
         config["_web_run_id"] = run["id"]
         config["_single_user_local"] = True
         if run.get("project_id"):
             config["_project_id"] = run["project_id"]
+        config["_workspace_layout"] = run.get("workspace_layout") or "project"
         config["_project_root"] = run["workspace"]
         config["_worktree_cwd"] = run["workspace"]
         config["allowed_root"] = run["workspace"]
@@ -208,43 +212,154 @@ class Workspace:
         from jjkingcode.tools.bwrap import bwrap_configuration
         config["_bwrap_runner"] = bwrap_configuration()
 
+    @staticmethod
+    def _open_project_subdir(root: Path, *segments: str) -> tuple[Path, int]:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        cur_fd = os.open(str(root), flags)
+        cur_path = root
+        try:
+            for seg in segments:
+                try:
+                    os.mkdir(seg, mode=0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(seg, flags | getattr(os, "O_NOFOLLOW", 0), dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+                cur_path = cur_path / seg
+            return cur_path, cur_fd
+        except Exception:
+            os.close(cur_fd)
+            raise
+
+    @staticmethod
+    def _safe_project_input_name(raw_name: str) -> str:
+        name = Path(raw_name).name
+        safe_base = re.sub(r"[\\/:*?\"<>|\x00-\x1f\x7f]", "_", name).strip() or "input"
+        if len(safe_base) > 100:
+            stem = Path(safe_base).stem[:80]
+            suffix = Path(safe_base).suffix[:20]
+            safe_base = f"{stem}{suffix}"
+        return safe_base
+
+    @staticmethod
+    def _existing_file_sha256(directory_fd: int, filename: str) -> str | None:
+        try:
+            st = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if not (stat.S_ISREG(st.st_mode) and st.st_nlink == 1):
+            return None
+        fd = os.open(filename, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=directory_fd)
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb") as handle:
+            while chunk := handle.read(512 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def ensure_project_outputs_dir(self, config: dict) -> str | None:
+        project_root = config.get("_project_root")
+        if not project_root or config.get("_workspace_layout", "project") != "project":
+            return None
+        _, fd = self._open_project_subdir(Path(project_root), PROJECT_WORKSPACE_DIR, "outputs")
+        os.close(fd)
+        return PROJECT_OUTPUTS_REL
+
+    def mirror_pinned_inputs(self, config: dict, pinned_assets: list[dict]) -> list[str]:
+        project_root = config.get("_project_root")
+        if not project_root or config.get("_workspace_layout", "project") != "project" or not pinned_assets:
+            return []
+        _, directory_fd = self._open_project_subdir(Path(project_root), PROJECT_WORKSPACE_DIR, "inputs")
+        mirrored: list[str] = []
+        try:
+            for asset in pinned_assets:
+                meta = asset.get("metadata")
+                if isinstance(meta, dict) and meta.get("purpose") == "map_packet" and meta.get("role") == "packet":
+                    continue
+                safe_base = self._safe_project_input_name(asset["filename"])
+                expected_sha = asset.get("sha256")
+                candidate = safe_base
+                existing_sha = self._existing_file_sha256(directory_fd, candidate)
+                if existing_sha is not None:
+                    if existing_sha == expected_sha:
+                        mirrored.append(f"{PROJECT_INPUTS_REL}/{candidate}")
+                        continue
+                    stem = Path(safe_base).stem[:70]
+                    suffix = Path(safe_base).suffix[:20]
+                    candidate = f"{stem}_{asset['id'][:6]}{suffix}"
+                    alt_sha = self._existing_file_sha256(directory_fd, candidate)
+                    if alt_sha is not None and alt_sha == expected_sha:
+                        mirrored.append(f"{PROJECT_INPUTS_REL}/{candidate}")
+                        continue
+                src_path = Path(asset["path"])
+                tmp_name = f".mirror-{uuid.uuid4().hex}.tmp"
+                try:
+                    out_fd = os.open(
+                        tmp_name,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                        0o644,
+                        dir_fd=directory_fd,
+                    )
+                    with src_path.open("rb") as src, os.fdopen(out_fd, "wb") as dst:
+                        while chunk := src.read(512 * 1024):
+                            dst.write(chunk)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    os.replace(tmp_name, candidate, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+                    mirrored.append(f"{PROJECT_INPUTS_REL}/{candidate}")
+                finally:
+                    try:
+                        os.unlink(tmp_name, dir_fd=directory_fd)
+                    except FileNotFoundError:
+                        pass
+        finally:
+            os.close(directory_fd)
+        return mirrored
+
     def stage_inputs(self, config: dict, attachments: list[dict]) -> list[dict]:
         uid, sid, rid = identity(config)
         project_root = config.get("_project_root")
-        if project_root:
-            root = Path(project_root)
-            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-            root_fd = os.open(str(root), flags)
-            try:
-                try:
-                    os.mkdir("inputs", mode=0o755, dir_fd=root_fd)
-                except FileExistsError:
-                    pass
-                directory_fd = os.open("inputs", flags | getattr(os, "O_NOFOLLOW", 0), dir_fd=root_fd)
-            finally:
-                os.close(root_fd)
-            inputs_root = root / "inputs"
+        if project_root and config.get("_workspace_layout", "project") == "project":
+            inputs_root, directory_fd = self._open_project_subdir(Path(project_root), PROJECT_WORKSPACE_DIR, "inputs")
             manager = MediaManager(inputs_root)
             files = []
             try:
                 for item in attachments:
                     attachment = item["attachment"]
-                    raw_name = Path(attachment["filename"]).name
-                    safe_base = re.sub(r"[\\/:*?\"<>|\x00-\x1f\x7f]", "_", raw_name).strip() or "input"
-                    if len(safe_base) > 100:
-                        stem = Path(safe_base).stem[:80]
-                        suffix = Path(safe_base).suffix[:20]
-                        safe_base = f"{stem}{suffix}"
+                    safe_base = self._safe_project_input_name(attachment["filename"])
+                    expected_sha = hashlib.sha256(item["data"]).hexdigest()
                     candidate = safe_base
+                    existing_sha = self._existing_file_sha256(directory_fd, candidate)
+                    if existing_sha == expected_sha:
+                        files.append({"attachment_id": attachment["id"], "path": f"{PROJECT_INPUTS_REL}/{candidate}",
+                                      "content_type": attachment["content_type"]})
+                        continue
                     try:
                         os.stat(candidate, dir_fd=directory_fd, follow_symlinks=False)
+                        exists = True
+                    except FileNotFoundError:
+                        exists = False
+                    if exists or existing_sha is not None:
                         stem = Path(safe_base).stem[:70]
                         suffix = Path(safe_base).suffix[:20]
                         candidate = f"{stem}_{attachment['id'][:6]}{suffix}"
-                    except FileNotFoundError:
-                        pass
+                        alt_sha = self._existing_file_sha256(directory_fd, candidate)
+                        if alt_sha == expected_sha:
+                            files.append({"attachment_id": attachment["id"], "path": f"{PROJECT_INPUTS_REL}/{candidate}",
+                                          "content_type": attachment["content_type"]})
+                            continue
+                        try:
+                            os.stat(candidate, dir_fd=directory_fd, follow_symlinks=False)
+                            candidate = f"{stem}_{attachment['id'][:6]}_{rid[:6]}{suffix}"
+                            try:
+                                os.stat(candidate, dir_fd=directory_fd, follow_symlinks=False)
+                                candidate = f"{stem}_{attachment['id'][:6]}_{uuid.uuid4().hex[:6]}{suffix}"
+                            except FileNotFoundError:
+                                pass
+                        except FileNotFoundError:
+                            pass
                     manager.write(candidate, item["data"], directory_fd=directory_fd)
-                    files.append({"attachment_id": attachment["id"], "path": "inputs/" + candidate,
+                    files.append({"attachment_id": attachment["id"], "path": f"{PROJECT_INPUTS_REL}/{candidate}",
                                   "content_type": attachment["content_type"]})
             finally:
                 os.close(directory_fd)
