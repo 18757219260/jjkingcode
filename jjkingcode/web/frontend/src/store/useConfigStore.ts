@@ -54,7 +54,7 @@ export interface SafeConfig {
   api_keys_configured: Record<string, boolean>;
 }
 export interface ProviderInfo {
-  provider: string; models: string[]; context_limit: number;
+  provider: string; models: string[]; vision_models?: string[]; context_limit: number;
   needs_api_key: boolean; has_api_key: boolean; configured_in_app?: boolean;
 }
 interface State {

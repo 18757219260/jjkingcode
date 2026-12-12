@@ -5,6 +5,7 @@ import { apiRequest } from '@/lib/api';
 import { SPEECH_MAX_TEXT_CHARS, readySpeechBackend, RecordingUnavailable } from '@/lib/speechProtocol';
 import type { SpeechBackend } from '@/lib/speechProtocol';
 import { useMediaStore, EMPTY_MEDIA, referenceReady } from '@/store/useMediaStore';
+import { openImageLightbox } from '@/store/useImageLightboxStore';
 import type { AttachmentInfo, TextSnapshot } from '@/store/useMediaStore';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -94,7 +95,7 @@ function AttachmentCard({ info, sid }: { info: AttachmentInfo; sid: string }) {
     <div className="flex flex-wrap items-center justify-between gap-2"><strong className="break-all">{info.filename}</strong><Badge variant="outline">{statusNames[info.status] ?? info.status}</Badge></div>
     <p className="text-muted-foreground">{(info.size / 1024).toFixed(1)} KB</p>
     {audio && <audio controls preload="none" src={`/api/attachments/${encodeURIComponent(info.id)}`} className="h-9 w-full" />}
-    {image && <details><summary className="cursor-pointer">查看图片</summary><img src={`/api/attachments/${encodeURIComponent(info.id)}`} alt={info.filename} loading="lazy" className="mt-2 max-h-48 max-w-full rounded" /></details>}
+    {image && <details><summary className="cursor-pointer">查看图片</summary><img src={`/api/attachments/${encodeURIComponent(info.id)}`} alt={info.filename} title="点击放大预览" loading="lazy" className="mt-2 max-h-48 max-w-full cursor-zoom-in rounded transition-opacity hover:opacity-90" onClick={() => openImageLightbox({ src: `/api/attachments/${encodeURIComponent(info.id)}`, alt: info.filename })} /></details>}
     <div className="flex flex-wrap gap-2">
       <Button size="sm" variant="outline" asChild><a href={`/api/attachments/${encodeURIComponent(info.id)}`} target="_blank" rel="noopener noreferrer">打开原文件</a></Button>
       {audio && <Button size="sm" variant="outline" disabled={busy || checkingSpeech} onClick={() => { void requestTranscription(); }}>录音转写</Button>}

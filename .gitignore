@@ -47,7 +47,7 @@ data/
 storage/
 
 # ==========================================
-# 5. 测试与评估临时缓存
+# 5. 测试、夹具与评估临时缓存
 # ==========================================
 .pytest_cache/
 .coverage
@@ -55,18 +55,24 @@ htmlcov/
 eval_results/
 tmp/
 skill_outputs/
-/tests
+/tests/
+**/tests/
+**/test_*.py
+**/*_test.py
+**/*.test.ts
+**/*.test.tsx
+**/*.spec.ts
+**/*.spec.tsx
+jjkingcode/web/frontend/src/test/
 /inputs
 
 # ==========================================
 # 6. 本地实验与个人研究笔记（按需保留）
 # ==========================================
-pcse_learning/
 learning/
 plot/
 uv.lock
 !jjkingcode/web/frontend/package-lock.json
-课题.md
-rea_antigravity
+docs/课题.md
 geo_data/
-MULTIMODAL_AND_SPEECH_API_REFERENCE.md
+docs/MULTIMODAL_AND_SPEECH_API_REFERENCE.md

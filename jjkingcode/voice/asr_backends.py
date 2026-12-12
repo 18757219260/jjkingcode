@@ -12,9 +12,9 @@ from urllib.parse import urlsplit
 
 from jjkingcode.common.media import MediaError
 
-from . import qwen_asr, stt, ws_adapters, xasr
+from . import qwen_asr, sensevoice, stt, ws_adapters, xasr
 from .keyterms import resolve_speech_keyterms
-from .streaming_asr import MAX_TEXT_CHARS
+from .streaming_asr import MAX_TRANSCRIPT_CHARS
 
 SPEECH_SETTING = "speech_backend"
 RECORDING_SETTING = "speech_recording_backend"
@@ -49,6 +49,8 @@ class SpeechBackend:
     credential_fields: tuple[CredentialField, ...] = ()
     reuse_llm_provider: str | None = None
     verified: bool = False
+    model_field: str | None = None
+    model_options: tuple[str, ...] = ()
 
     def _reuse_allowed(self, config: dict | None) -> bool:
         raw = (config or {}).get("speech_reuse_llm_keys")
@@ -140,8 +142,9 @@ class SpeechBackend:
             base = ws_adapters.OPENAI_REALTIME_URL.split("?", 1)[0].removeprefix("wss://")
             endpoint = f"{base} · {lm} / {fm}"
         elif self.id == "gemini_live":
-            model = creds.get("model") or ws_adapters.DEFAULT_GEMINI_LIVE_MODEL
-            endpoint = f"{ws_adapters.GEMINI_LIVE_HOST} · {model}"
+            lm = creds.get("model") or ws_adapters.DEFAULT_GEMINI_LIVE_MODEL
+            fm = creds.get("file_model") or ws_adapters.DEFAULT_GEMINI_FILE_MODEL
+            endpoint = f"{ws_adapters.GEMINI_LIVE_HOST} · {lm} / {fm}"
         else:
             endpoint = self.id
         # Hash structured routing fields, not the display string alone. Never
@@ -157,7 +160,10 @@ class SpeechBackend:
         reuse_enabled = self._reuse_allowed(config)
         endpoint_display, fingerprint = self.target_info(config)
         consent_granted = (not self.cloud) or (
-            bool(fingerprint) and (config or {}).get("speech_cloud_consent_target") == fingerprint
+            bool(fingerprint) and (
+                bool(status.get("configured"))
+                or (config or {}).get("speech_cloud_consent_target") == fingerprint
+            )
         )
         fields_view = [
             {
@@ -194,6 +200,10 @@ class SpeechBackend:
             "cloud_consent_granted": consent_granted,
             "verified": self.verified,
             "connection_verified": False,
+            "model_field": self.model_field,
+            "model_options": list(self.model_options),
+            "active_model": creds.get(self.model_field, "") if self.model_field else "",
+            **({"file_engine": status["engine"]} if "engine" in status else {}),
         }
 
 
@@ -205,16 +215,39 @@ def _has_httpx() -> bool:
     return importlib.util.find_spec("httpx") is not None
 
 
-def _local_transcribe(filename: str, data: bytes, _config: dict) -> dict:
+def _local_file_probe(config: dict) -> dict:
+    sv = sensevoice.readiness(config)
+    if sv.get("available"):
+        return {
+            "configured": True,
+            "sdk": True,
+            "available": True,
+            "reason": "",
+            "engine": "sensevoice",
+        }
+    xa = xasr.readiness(config)
+    return {
+        **xa,
+        "engine": "xasr" if xa.get("available") else "none",
+        "reason": xa.get("reason") or sv.get("reason") or "",
+    }
+
+
+def _local_transcribe(filename: str, data: bytes, config: dict) -> dict:
     pcm = stt._audio_file_to_pcm(data, Path(filename).suffix)
-    segments = xasr.transcribe_pcm(pcm)
-    text = "\n".join(segment["raw"] for segment in segments)
+    if sensevoice.readiness(config).get("available"):
+        segments = sensevoice.transcribe_pcm(pcm, config)
+        engine = "sensevoice"
+    else:
+        segments = xasr.transcribe_pcm(pcm)
+        engine = "xasr"
+    text = "\n".join(segment["raw"] for segment in segments if segment.get("raw"))
     if not text:
         raise MediaError("录音没有可转写的文字。", code="empty_recognition", status=400)
-    if len(text) > MAX_TEXT_CHARS:
+    if len(text) > MAX_TRANSCRIPT_CHARS:
         raise MediaError("转写文字超过上限，请拆分录音。", code="recognition_too_large", status=413)
     return {"text": text, "segments": segments, "processor": "local_asr",
-            "model": "xasr", "complete": True, "status": "transcribed_unreviewed"}
+            "model": engine, "complete": True, "status": "transcribed_unreviewed"}
 
 
 def _ws_probe(backend_id: str, config: dict) -> dict:
@@ -277,12 +310,26 @@ def _openai_file(filename: str, data: bytes, config: dict) -> dict:
     return ws_adapters.transcribe_openai_file(filename, data, config, creds, terms)
 
 
+def _gemini_file_probe(config: dict) -> dict:
+    creds, _ = BACKENDS["gemini_live"].resolve_credentials(config)
+    configured = bool(creds.get("api_key"))
+    sdk = _has_httpx()
+    return {"configured": configured, "sdk": sdk, "available": configured and sdk}
+
+
+def _gemini_file(filename: str, data: bytes, config: dict) -> dict:
+    creds, _ = BACKENDS["gemini_live"].resolve_credentials(config)
+    terms = resolve_speech_keyterms(config, cloud=True, limit=100)
+    return ws_adapters.transcribe_gemini_file(filename, data, config, creds, terms)
+
+
 BACKENDS: dict[str, SpeechBackend] = {
     LOCAL_BACKEND_ID: SpeechBackend(
         id=LOCAL_BACKEND_ID,
-        label="本地 X-ASR",
+        label="本地语音（SenseVoice / X-ASR）",
         cloud=False,
         probe=xasr.readiness,
+        recording_probe=_local_file_probe,
         transcribe=_local_transcribe,
         live_factory=xasr.XasrWorker,
         supports_file=True,
@@ -303,6 +350,12 @@ BACKENDS: dict[str, SpeechBackend] = {
         hotword_mode="vocabulary",
         hotword_limit=50,
         reuse_llm_provider="qwen",
+        model_field="model",
+        model_options=(
+            "qwen-audio-3.1-asr-flash-streaming",
+            "paraformer-realtime-v2",
+            "fun-asr-realtime",
+        ),
         credential_fields=(
             CredentialField("api_key", "DashScope API Key", secret=True, required=True, placeholder="sk-..."),
             CredentialField("workspace_id", "Workspace ID（可选）", secret=False, required=False, placeholder="新百炼端点可选"),
@@ -390,6 +443,8 @@ BACKENDS: dict[str, SpeechBackend] = {
         supports_partial=True,
         hotword_mode="keywords",
         hotword_limit=100,
+        model_field="model",
+        model_options=("nova-3", "nova-2"),
         credential_fields=(
             CredentialField("api_key", "Deepgram API Key", secret=True, required=True),
             CredentialField("model", "模型", secret=False, required=False, default=ws_adapters.DEFAULT_DEEPGRAM_MODEL),
@@ -409,6 +464,13 @@ BACKENDS: dict[str, SpeechBackend] = {
         hotword_mode="keywords",
         hotword_limit=100,
         reuse_llm_provider="openai",
+        model_field="file_model",
+        model_options=(
+            "gpt-transcribe",
+            "gpt-4o-transcribe",
+            "gpt-4o-mini-transcribe",
+            "whisper-1",
+        ),
         credential_fields=(
             CredentialField("api_key", "OpenAI API Key", secret=True, required=True),
             CredentialField("live_model", "实时模型", secret=False, required=False, default=ws_adapters.DEFAULT_OPENAI_LIVE_MODEL),
@@ -417,19 +479,24 @@ BACKENDS: dict[str, SpeechBackend] = {
     ),
     "gemini_live": SpeechBackend(
         id="gemini_live",
-        label="Google Gemini Live",
+        label="Google Gemini",
         cloud=True,
         probe=lambda cfg: _ws_probe("gemini_live", cfg),
+        recording_probe=_gemini_file_probe,
+        transcribe=_gemini_file,
         live_factory=lambda: ws_adapters.CloudWebSocketWorker("gemini_live"),
         supports_live=True,
-        supports_file=False,
+        supports_file=True,
         supports_partial=True,
         hotword_mode="vocabulary",
         hotword_limit=100,
         reuse_llm_provider="gemini",
+        model_field="file_model",
+        model_options=("gemini-2.5-flash", "gemini-2.5-pro"),
         credential_fields=(
             CredentialField("api_key", "Gemini API Key", secret=True, required=True),
             CredentialField("model", "Live 模型", secret=False, required=False, default=ws_adapters.DEFAULT_GEMINI_LIVE_MODEL),
+            CredentialField("file_model", "文件转写模型", secret=False, required=False, default=ws_adapters.DEFAULT_GEMINI_FILE_MODEL),
         ),
     ),
 }

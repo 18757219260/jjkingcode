@@ -42,13 +42,9 @@ export function ModelLimitsSettings({ sid, config }: { sid: string; config: Safe
   const update = useConfigStore.getState().updateConfig;
 
   return (
-    <section className="space-y-3 rounded-xl border border-border/80 bg-background/55 p-4 text-xs">
-      <h4 className="text-sm font-semibold">模型请求限制</h4>
-      <p className="text-muted-foreground">
-        限制单次任务最多调用模型的次数（避免反复尝试），并可调整当前模型的上下文与输出长度。
-      </p>
+    <div className="space-y-3 text-xs">
       <form
-        className="space-y-3"
+        className="flex items-end gap-2"
         onSubmit={(e) => {
           e.preventDefault();
           void save(async () => {
@@ -60,7 +56,7 @@ export function ModelLimitsSettings({ sid, config }: { sid: string; config: Safe
           });
         }}
       >
-        <label className="grid gap-1">
+        <label className="grid flex-1 gap-1.5 text-xs font-medium text-foreground">
           单次任务请求上限
           <Input
             type="number"
@@ -69,19 +65,19 @@ export function ModelLimitsSettings({ sid, config }: { sid: string; config: Safe
             step="1"
             value={requests}
             onChange={(e) => setRequests(e.target.value)}
+            className="h-9 text-xs"
           />
         </label>
-        <Button type="submit" size="sm" disabled={busy}>
+        <Button type="submit" size="sm" variant="outline" disabled={busy} className="h-9">
           保存请求上限
         </Button>
       </form>
-      <details>
-        <summary className="cursor-pointer font-medium">上下文与输出长度限制</summary>
-        <p className="my-2 break-all text-muted-foreground">
-          为当前模型（{model || '未选择'}）设置上下文与输出长度上限。
-        </p>
+      <details className="group border-t pt-2.5">
+        <summary className="cursor-pointer font-medium text-muted-foreground hover:text-foreground select-none">
+          上下文与输出长度限制
+        </summary>
         <form
-          className="space-y-2"
+          className="mt-2 space-y-2"
           onSubmit={(e) => {
             e.preventDefault();
             void save(async () => {
@@ -104,32 +100,36 @@ export function ModelLimitsSettings({ sid, config }: { sid: string; config: Safe
             });
           }}
         >
-          <label className="grid gap-1">
-            上下文上限
-            <Input
-              type="number"
-              min="1"
-              step="1"
-              value={context}
-              onChange={(e) => setContext(e.target.value)}
-            />
-          </label>
-          <label className="grid gap-1">
-            最大输出长度
-            <Input
-              type="number"
-              min="1"
-              step="1"
-              value={output}
-              onChange={(e) => setOutput(e.target.value)}
-            />
-          </label>
-          <Button type="submit" size="sm" disabled={busy}>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="grid gap-1">
+              上下文上限
+              <Input
+                type="number"
+                min="1"
+                step="1"
+                value={context}
+                onChange={(e) => setContext(e.target.value)}
+                className="h-8 text-xs"
+              />
+            </label>
+            <label className="grid gap-1">
+              最大输出长度
+              <Input
+                type="number"
+                min="1"
+                step="1"
+                value={output}
+                onChange={(e) => setOutput(e.target.value)}
+                className="h-8 text-xs"
+              />
+            </label>
+          </div>
+          <Button type="submit" size="sm" variant="outline" disabled={busy}>
             保存模型限制
           </Button>
         </form>
       </details>
       <ErrorNotice message={error} />
-    </section>
+    </div>
   );
 }

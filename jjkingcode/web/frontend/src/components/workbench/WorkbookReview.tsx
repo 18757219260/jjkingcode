@@ -5,6 +5,7 @@ import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { display, ErrorNotice } from '@/components/Feedback';
 import { TableViewer } from '@/components/viewers/TableViewer';
 
@@ -110,17 +111,36 @@ function CorrectionForm({ endpoint, detail, source, disabled }: { endpoint: stri
       if (stillHere()) setError(cause instanceof Error ? cause.message : '提交未确认，请重试。');
     } finally { if (stillHere()) setPending(false); }
   };
-  return <form className="space-y-2 border-t pt-2" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-    <p>将修改 {source.sheet}!{source.cell} 并重新计算该表格。</p>
-    <label className="flex flex-wrap items-center gap-2">新值类型<select value={kind} className="rounded border bg-background p-1"
-      onChange={(event) => { setKind(event.target.value); if (event.target.value === 'boolean') setText('true'); }}>
-      <option value="number">数字</option><option value="string">文本</option><option value="boolean">真 / 假</option><option value="empty">空白</option>
-    </select></label>
-    {kind === 'boolean' ? <label>来源新值 <select value={text} onChange={(event) => setText(event.target.value)} className="rounded border bg-background p-1">
-      <option value="true">真</option><option value="false">假</option>
-    </select></label> : kind !== 'empty' && <label className="grid gap-1">来源新值<Input value={text} onChange={(event) => setText(event.target.value)} maxLength={512} /></label>}
-    <label className="grid gap-1">修改说明（选填）<Input value={reason} onChange={(event) => setReason(event.target.value)} maxLength={300} /></label>
+  return <form className="space-y-3 rounded-lg border border-border/80 bg-background/60 p-3" onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+    <p className="font-medium text-foreground">将修改 {source.sheet}!{source.cell} 并重新计算该表格。</p>
+    <div className="flex flex-wrap items-center gap-2">
+      <span className="text-muted-foreground">新值类型</span>
+      <Select value={kind} onValueChange={(next) => { setKind(next); if (next === 'boolean') setText('true'); }}>
+        <SelectTrigger aria-label="新值类型" size="sm" className="h-8 w-28 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="number">数字</SelectItem>
+          <SelectItem value="string">文本</SelectItem>
+          <SelectItem value="boolean">真 / 假</SelectItem>
+          <SelectItem value="empty">空白</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+    {kind === 'boolean' ? <div className="flex flex-wrap items-center gap-2">
+      <span className="text-muted-foreground">来源新值</span>
+      <Select value={text === 'false' ? 'false' : 'true'} onValueChange={setText}>
+        <SelectTrigger aria-label="来源新值" size="sm" className="h-8 w-24 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="true">真</SelectItem>
+          <SelectItem value="false">假</SelectItem>
+        </SelectContent>
+      </Select>
+    </div> : kind !== 'empty' && <label className="grid gap-1.5 font-medium">来源新值<Input className="h-8 text-xs font-normal" value={text} onChange={(event) => setText(event.target.value)} maxLength={512} /></label>}
+    <label className="grid gap-1.5 font-medium">修改说明（选填）<Input className="h-8 text-xs font-normal" value={reason} onChange={(event) => setReason(event.target.value)} maxLength={300} /></label>
     <ErrorNotice message={error} />
-    <Button size="sm" type="submit" disabled={pending || disabled}>{pending ? '提交中…' : '确认修改并重算'}</Button>
+    <Button size="sm" type="submit" className="ink-primary-btn h-8 px-4 text-xs" disabled={pending || disabled}>{pending ? '提交中…' : '确认修改并重算'}</Button>
   </form>;
 }

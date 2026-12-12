@@ -576,16 +576,34 @@ class ChatSession:
             raise MediaError("附件、资料和地图请随普通聊天消息发送，不与斜杠命令混用", code="invalid_attachments", status=400)
         sources, raw_attachments = [], []
         if identifiers:
+            from jjkingcode.voice.streaming_asr import MAX_TRANSCRIPT_CHARS
+            from jjkingcode.web.attachments import is_audio_attachment
             store = get_attachments()
             sources, texts = store.sources(str(self.user_id), self.session_id, identifiers)
-            if sum(len(value) for value in texts) > 32 * 1024:
-                raise MediaError("引用附件文字合计超过32K字符，请拆分", code="input_too_large", status=413)
-            blocks = [f"[附件 {identifier}]\n{value}" for identifier, value in zip(dict.fromkeys(identifiers), texts)]
+            if sum(len(value) for value in texts) > MAX_TRANSCRIPT_CHARS:
+                raise MediaError("引用附件文字合计超过128K字符，请拆分", code="input_too_large", status=413)
+            blocks = [f"[附件 {identifier}]\n{value}" for identifier, value in zip(dict.fromkeys(identifiers), texts) if value]
             default = INPUT_PROMPT if map_context is not None else COMBINED_PROMPT if file_refs else ATTACHMENT_PROMPT
-            prompt = (prompt if prompt.strip() else default) + ATTACHMENT_CONTEXT + "\n\n".join(blocks)
+            context_suffix = (ATTACHMENT_CONTEXT + "\n\n".join(blocks)) if blocks else ""
+            prompt = (prompt if prompt.strip() else default) + context_suffix
             raw_attachments = [store.read(str(self.user_id), aid) for aid in dict.fromkeys(identifiers)]
             if expected_attachments is not None and attachment_versions(raw_attachments) != expected_attachments:
                 raise MediaError("附件或校对版本已变化，请重新选择并发起任务", code="input_version_conflict", status=409)
+            untranscribed_audio = any(
+                is_audio_attachment(item["attachment"]["filename"], item["attachment"]["content_type"])
+                and not item["attachment"].get("text")
+                for item in raw_attachments
+            )
+            if untranscribed_audio:
+                from jjkingcode.voice.audio_routing import resolve_file_audio_plan
+                check_cfg = dict(self.config)
+                try:
+                    check_cfg["_speech_credentials"] = refresh_user_speech_credentials(self.user_id)
+                except Exception:
+                    pass
+                audio_plan = resolve_file_audio_plan(check_cfg, with_tools=not check_cfg.get("no_tools"))
+                if audio_plan["mode"] == "unavailable":
+                    raise MediaError(audio_plan["reason"], code="audio_routing_unavailable", status=409)
         elif selected is not None and not prompt.strip():
             prompt = f"请使用 {selected.name}。"
         map_reference = map_info = map_summary = None
@@ -843,6 +861,10 @@ class ChatSession:
                 self.config["_input_files"] = [{key: item[key] for key in ("path", "kind", "sha256", "size_bytes")}
                                                 for item in request["manifest"]]
             self._run_config = dict(self.config)
+            try:
+                self._run_config["_speech_credentials"] = refresh_user_speech_credentials(self.user_id)
+            except Exception:
+                pass
             if raw_attachments:
                 from jjkingcode.core.image_capabilities import image_input_support
                 if image_input_support(self._run_config, with_tools=not self._run_config.get('no_tools')) is True:
@@ -950,6 +972,60 @@ class ChatSession:
                             task_prompt += f"\n[附件 {image['id']}：本地 OCR，仅文字，非画面理解{suffix}]\n{snippet}"
                         else:
                             task_prompt += f"\n[附件 {image['id']}：当前未发送图片，且本地 OCR 无可用文字；不要声称已看过图片。]"
+                if raw_attachments:
+                    from jjkingcode.web.attachments import is_audio_attachment
+                    audio_items = [
+                        item for item in raw_attachments
+                        if is_audio_attachment(item['attachment']['filename'], item['attachment']['content_type'])
+                    ]
+                    if audio_items:
+                        import base64
+                        from pathlib import Path
+                        from jjkingcode.voice.asr_backends import BACKENDS
+                        from jjkingcode.voice.audio_routing import resolve_file_audio_plan
+                        from jjkingcode.voice.stt import _audio_file_to_compact_audio
+                        from jjkingcode.web.attachment_routes import get_attachments
+                        plan = resolve_file_audio_plan(self._run_config, with_tools=not self._run_config.get('no_tools'))
+                        if plan['mode'] == 'unavailable' and any(not item['attachment'].get('text') for item in audio_items):
+                            raise MediaError(plan['reason'], code='audio_routing_unavailable', status=409)
+                        input_audios: list[dict] = []
+                        store = get_attachments()
+                        for item in audio_items:
+                            if self._cancel_event.is_set():
+                                break
+                            att = item['attachment']
+                            aid = att['id']
+                            attached_raw = False
+                            if plan['attach_audio']:
+                                try:
+                                    compact_bytes, fmt = _audio_file_to_compact_audio(item['data'], Path(att['filename']).suffix)
+                                    b64 = base64.b64encode(compact_bytes).decode('ascii')
+                                    if sum(len(a['data']) for a in input_audios) + len(b64) <= 24 * 1024 * 1024:
+                                        input_audios.append({'data': b64, 'format': fmt})
+                                        attached_raw = True
+                                except MediaError as exc:
+                                    if not plan['asr_backend'] and not att.get('text'):
+                                        raise
+                                    task_prompt += f"\n[附件 {aid}：原生音频未能附带（{exc.message}），将使用转写文字。]"
+                            if not att.get('text') and plan['asr_backend']:
+                                backend = BACKENDS[plan['asr_backend']]
+                                try:
+                                    asr_res = backend.transcribe(att['filename'], item['data'], dict(self._run_config))
+                                    try:
+                                        store.store_auto_transcript(str(self.user_id), aid, asr_res)
+                                    except Exception:
+                                        pass
+                                    engine_label = f"{backend.label} ({plan['local_engine']})" if plan.get('local_engine') else backend.label
+                                    task_prompt += f"\n[附件 {aid} 语音转写（{engine_label}）]\n{asr_res['text']}"
+                                except MediaError as exc:
+                                    if attached_raw:
+                                        task_prompt += f"\n[附件 {aid}：辅助转写未完成（{exc.message}），已直接将原始音频送入多模态模型。]"
+                                    else:
+                                        raise
+                            elif attached_raw and not att.get('text'):
+                                task_prompt += f"\n[附件 {aid}：原始音频已随本轮直接送入多模态模型，请结合原声回答。]"
+                        if input_audios:
+                            self._run_config['_input_audios'] = input_audios
                 turn_done = self._run_command(task_prompt) if self._execution_spec else self._run_agent(task_prompt)
             except Exception as exc:
                 from jjkingcode.web.workspace import public_text
@@ -2025,6 +2101,13 @@ class ChatSession:
                 "custom_with_tools": bool(decl_active and decl.get("with_tools") is True),
                 "custom_declaration_active": decl_active,
             }
+            from jjkingcode.core.audio_capabilities import audio_capability
+            ac = audio_capability(self.config)
+            result["audio_status"] = {
+                "supported": ac.supported,
+                "source": ac.source,
+                "detail": ac.detail,
+            }
         except Exception:
             pass
         result.setdefault("show_thinking", True)
@@ -2042,10 +2125,28 @@ class ChatSession:
         if not isinstance(updates, dict):
             raise ValueError("Config update must be an object.")
         if 'image_vision_model' in updates:
-            from jjkingcode.core.image_capabilities import is_explicit_image_model
+            from jjkingcode.core.image_capabilities import image_input_support, is_explicit_image_model
+            from jjkingcode.core.providers import detect_provider, get_api_key
             value = updates['image_vision_model']
-            if value != '' and not is_explicit_image_model(value):
-                raise ValueError('识图模型须使用供应商/完整模型 ID，留空可清除。')
+            if value != '':
+                if not is_explicit_image_model(value):
+                    raise ValueError('识图模型须使用供应商/完整模型 ID，留空可清除。')
+                prov = detect_provider(value)
+                candidate_cfg = {**self.config, **updates}
+                if prov == 'custom' and not str(candidate_cfg.get('custom_base_url') or '').strip():
+                    raise ValueError('请先配置自定义模型接口地址，再设为备用识图模型。')
+                if prov not in {'ollama', 'lmstudio', 'custom'}:
+                    has_key = bool(get_api_key(prov, candidate_cfg))
+                    if not has_key:
+                        try:
+                            from jjkingcode.web import db as _db
+                            has_key = bool(_db.repo.get_credentials(self.user_id).get(prov))
+                        except Exception:
+                            pass
+                    if not has_key:
+                        raise ValueError(f'请先配置 {prov} 的 API Key，再设为备用识图模型。')
+                if image_input_support({**candidate_cfg, 'model': value}) is False:
+                    raise ValueError('该模型不支持图片输入，请选择支持识图的模型。')
         if 'model' in updates:
             from jjkingcode.core.providers import PROVIDERS, detect_provider, bare_model
             value = updates['model']
@@ -2093,6 +2194,14 @@ class ChatSession:
             from jjkingcode.core.image_capabilities import normalize_custom_vision_declaration
             norm_decl = normalize_custom_vision_declaration(updates["custom_vision_declaration"])
             updates = {**updates, "custom_vision_declaration": norm_decl}
+        if "custom_audio_declaration" in updates:
+            from jjkingcode.core.audio_capabilities import normalize_custom_audio_declaration
+            raw_audio_decl = updates["custom_audio_declaration"]
+            if raw_audio_decl is not None:
+                norm_audio_decl = normalize_custom_audio_declaration(raw_audio_decl)
+                if norm_audio_decl is None:
+                    raise ValueError("custom_audio_declaration must be unknown, supported, or unsupported")
+                updates = {**updates, "custom_audio_declaration": norm_audio_decl}
         normalized_features = None
         if "permission_mode" in updates:
             from jjkingcode.tools.permissions import normalize_permission_mode
@@ -2547,12 +2656,19 @@ def get_available_models(user_id: int | None = None) -> list[dict]:
             user_creds = _db.repo.get_credentials(user_id)
         except Exception:
             raise MediaError('无法读取供应商凭据配置状态', code='credential_store_unavailable', status=503) from None
+    from jjkingcode.core.image_capabilities import image_input_support
     result = []
     for name, info in PROVIDERS.items():
         configured = bool(user_creds.get(name, ""))
+        models_list = list(info.get("models", []))
+        vision_models = [
+            mid for mid in models_list
+            if image_input_support({"model": mid if mid.startswith(f"{name}/") else f"{name}/{mid}"}) is True
+        ]
         result.append({
             "provider": name,
-            "models": list(info.get("models", [])),
+            "models": models_list,
+            "vision_models": vision_models,
             "context_limit": info.get("context_limit", 128000),
             "catalogue_source": "static_candidates",
             "capabilities_verified": False,

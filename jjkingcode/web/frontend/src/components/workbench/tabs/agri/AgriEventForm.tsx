@@ -1,5 +1,6 @@
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { PlotItem, SeasonItem } from './agriTypes';
 import { EVENT_CONTENT_PLACEHOLDERS, EVENT_NAMES, QUANTITY_CATEGORIES } from './agriHelpers';
 
@@ -94,19 +95,19 @@ export function AgriEventForm(props: AgriEventFormProps) {
           + 新建
         </button>
       </div>
-      <select
-        aria-label="新增农事地块"
-        className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-        value={addPlotId}
-        onChange={(e) => onChangePlotId(e.target.value)}
-      >
-        {existingPlots.map((item) => (
-          <option key={item.id} value={item.id}>
-            {item.name}
-          </option>
-        ))}
-        <option value="__new__">+ 新建地块…</option>
-      </select>
+      <Select value={addPlotId} onValueChange={onChangePlotId}>
+        <SelectTrigger aria-label="新增农事地块" size="sm" className="h-8 w-full min-w-0 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {existingPlots.map((item) => (
+            <SelectItem key={item.id} value={item.id}>
+              {item.name}
+            </SelectItem>
+          ))}
+          <SelectItem value="__new__">+ 新建地块…</SelectItem>
+        </SelectContent>
+      </Select>
     </div>
   );
 
@@ -122,38 +123,38 @@ export function AgriEventForm(props: AgriEventFormProps) {
           + 新建
         </button>
       </div>
-      <select
-        aria-label="新增农事作季"
-        className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-        value={addSeasonId}
-        onChange={(e) => onChangeSeasonId(e.target.value)}
-      >
-        {availableSeasons.map((item) => (
-          <option key={item.id} value={item.id}>
-            {item.label}
-          </option>
-        ))}
-        <option value="__new__">+ 新建作季…</option>
-      </select>
+      <Select value={addSeasonId} onValueChange={onChangeSeasonId}>
+        <SelectTrigger aria-label="新增农事作季" size="sm" className="h-8 w-full min-w-0 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {availableSeasons.map((item) => (
+            <SelectItem key={item.id} value={item.id}>
+              {item.label}
+            </SelectItem>
+          ))}
+          <SelectItem value="__new__">+ 新建作季…</SelectItem>
+        </SelectContent>
+      </Select>
     </div>
   );
 
   const categorySelect = (
-    <label className="grid gap-1">
+    <div className="grid gap-1">
       <span className="text-muted-foreground">操作类别</span>
-      <select
-        aria-label="新增农事类别"
-        className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-        value={addCategory}
-        onChange={(e) => onChangeCategory(e.target.value)}
-      >
-        {Object.entries(EVENT_NAMES).map(([key, label]) => (
-          <option key={key} value={key}>
-            {label}
-          </option>
-        ))}
-      </select>
-    </label>
+      <Select value={addCategory} onValueChange={onChangeCategory}>
+        <SelectTrigger aria-label="新增农事类别" size="sm" className="h-8 w-full min-w-0 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {Object.entries(EVENT_NAMES).map(([key, label]) => (
+            <SelectItem key={key} value={key}>
+              {label}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
   );
 
   const dateInput = (
@@ -244,27 +245,28 @@ export function AgriEventForm(props: AgriEventFormProps) {
           onChange={(e) => onChangeNewSeasonLabel(e.target.value)}
         />
       </div>
-      <label className="grid gap-1">
+      <div className="grid gap-1">
         <span className="text-muted-foreground">作物</span>
-        <select
-          aria-label="新作季作物"
-          className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-          value={addNewSeasonCrop}
-          onChange={(e) => onChangeNewSeasonCrop(e.target.value)}
-        >
-          <option value="rice">水稻</option>
-          <option value="wheat">小麦</option>
-          <option value="winter_wheat">冬小麦</option>
-          <option value="spring_wheat">春小麦</option>
-        </select>
-      </label>
+        <Select value={addNewSeasonCrop} onValueChange={onChangeNewSeasonCrop}>
+          <SelectTrigger aria-label="新作季作物" size="sm" className="h-8 w-full min-w-0 text-xs">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="rice">水稻</SelectItem>
+            <SelectItem value="wheat">小麦</SelectItem>
+            <SelectItem value="winter_wheat">冬小麦</SelectItem>
+            <SelectItem value="spring_wheat">春小麦</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
     </div>
   );
 
   return (
     <form
       onSubmit={onSubmit}
-      className="space-y-3 rounded-xl border border-border bg-background/85 p-3.5 text-xs shadow-xs"
+      className="ink-card space-y-3 p-4 text-xs"
+      data-tone="agri"
     >
       <div className="flex items-center justify-between">
         <span className="font-serif text-sm font-bold text-foreground">手动新增农事</span>
@@ -360,19 +362,19 @@ export function AgriEventForm(props: AgriEventFormProps) {
               onChange={(e) => onChangeQtyUnit(e.target.value)}
             />
           </label>
-          <label className="grid gap-1">
+          <div className="grid gap-1">
             <span className="text-muted-foreground">统计基准</span>
-            <select
-              aria-label="新增农事基准"
-              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-              value={addQtyBasis}
-              onChange={(e) => onChangeQtyBasis(e.target.value as 'per_mu' | 'total' | 'unknown')}
-            >
-              <option value="total">总量</option>
-              <option value="per_mu">每亩</option>
-              <option value="unknown">基准未知</option>
-            </select>
-          </label>
+            <Select value={addQtyBasis} onValueChange={(value) => onChangeQtyBasis(value as 'per_mu' | 'total' | 'unknown')}>
+              <SelectTrigger aria-label="新增农事基准" size="sm" className="h-8 w-full min-w-0 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="total">总量</SelectItem>
+                <SelectItem value="per_mu">每亩</SelectItem>
+                <SelectItem value="unknown">基准未知</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
         </div>
       )}
 
@@ -387,12 +389,12 @@ export function AgriEventForm(props: AgriEventFormProps) {
         />
       </label>
 
-      <div className="flex flex-wrap items-center gap-2 pt-0.5">
-        <Button type="submit" size="sm" className="h-8 px-3.5 text-xs" disabled={saving}>
-          {saving ? '保存中…' : '保存新增'}
-        </Button>
+      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border/70 pt-2.5">
         <Button type="button" size="sm" variant="ghost" className="h-8 px-2.5 text-xs" onClick={onCancel} disabled={saving}>
           取消
+        </Button>
+        <Button type="submit" size="sm" className="ink-primary-btn h-8 px-4 text-xs" disabled={saving}>
+          {saving ? '保存中…' : '保存新增'}
         </Button>
       </div>
     </form>

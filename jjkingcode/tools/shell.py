@@ -179,6 +179,42 @@ def _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop,
             reader.join(timeout=0.2)
 
 
+def _active_python_env() -> tuple[Path | None, Path | None]:
+    """Return (bin_dir, virtual_env_prefix) when running inside an isolated Python env."""
+    bin_name = "Scripts" if sys.platform == "win32" else "bin"
+    prefix = Path(sys.prefix)
+    if sys.prefix != sys.base_prefix:
+        candidate = prefix / bin_name
+        bin_dir = candidate if candidate.is_dir() else Path(os.path.abspath(sys.executable)).parent
+        return (bin_dir if bin_dir.is_dir() else None), prefix
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix:
+        try:
+            if Path(conda_prefix).resolve() == prefix.resolve():
+                candidate = prefix / bin_name
+                bin_dir = candidate if candidate.is_dir() else Path(os.path.abspath(sys.executable)).parent
+                return (bin_dir if bin_dir.is_dir() else None), None
+        except OSError:
+            pass
+    return None, None
+
+
+def _bash_subprocess_env() -> dict[str, str] | None:
+    """Build a child env with the active virtual environment's bin dir prepended to PATH."""
+    bin_dir, venv_prefix = _active_python_env()
+    if bin_dir is None:
+        return None
+    env = os.environ.copy()
+    bin_str = str(bin_dir)
+    norm_bin = os.path.normcase(os.path.normpath(bin_str))
+    existing = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    filtered = [p for p in existing if os.path.normcase(os.path.normpath(p)) != norm_bin]
+    env["PATH"] = os.pathsep.join([bin_str, *filtered])
+    if venv_prefix is not None:
+        env["VIRTUAL_ENV"] = str(venv_prefix)
+    return env
+
+
 def _bash(command: str, timeout: int = 30, cwd: str = None,
           shell_policy: str = "allow", session_id: str = "default", cancel_check=None,
           on_unconfirmed_stop=None, on_output=None, on_exit=None, redact_output=None,
@@ -222,6 +258,9 @@ def _bash(command: str, timeout: int = 30, cwd: str = None,
             options = {key: kwargs[key] for key in ("stdout", "stderr", "cwd") if key in kwargs}
             proc = process_factory(command, **options)
         else:
+            env = _bash_subprocess_env()
+            if env is not None:
+                kwargs["env"] = env
             proc = subprocess.Popen(command, **kwargs)
         stdout, stderr, outcome = _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop, terminate_process)
         if callable(on_exit):

@@ -39,6 +39,7 @@ _VERTICES = 20_000
 _LAYERS = 128
 _FIELDS = 256
 _CELL_CHARS = 200
+_GPKG_COUNT_LIMIT = 10_000
 
 
 class VectorError(ValueError):
@@ -231,6 +232,11 @@ def _select_fields(fields, opts, data):
         raise VectorError(f"unknown attribute field(s): {sorted(missing)!r}; GeoJSON fields describe sampled properties only", "invalid_vector_options")
     data["fields"] = fields
     data["sample_fields"] = chosen
+    data["schema_summary"] = {
+        "reported_attribute_field_count": len(fields),
+        "scope": "sampled properties" if data["format"] == ".geojson" else "reported layer schema",
+        "sampled_field_count": 0 if opts["view"] == "metadata" else len(chosen),
+    }
     if len(chosen) < len(names):
         data["warnings"].append(f"Attributes sampled for {len(chosen)} of {len(names)} fields; select vector.fields explicitly for others.")
     return chosen
@@ -577,6 +583,7 @@ def _gpkg(path, opts, data, check):
         conn.set_progress_handler(progress, 1000)
         if hasattr(conn, "setlimit"):
             conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * _FEATURE_BYTES)
+        conn.execute("BEGIN")
         rows = conn.execute("SELECT substr(table_name,1,513),substr(data_type,1,33),srs_id,min_x,min_y,max_x,max_y FROM gpkg_contents ORDER BY table_name LIMIT ?", (_LAYERS + 1,)).fetchall()
         if any(not isinstance(r[0], str) or len(r[0]) > 512 or type(r[2]) is not int for r in rows):
             raise VectorError("invalid or oversized GeoPackage layer metadata")
@@ -636,6 +643,11 @@ def _gpkg(path, opts, data, check):
             raise VectorError("declared geometry column is missing from table")
         fields = [{"name": c[1], "type": c[2], "nullable": not bool(c[3]), "primary_key": bool(c[5]), "source": "declared SQLite schema"} for c in columns if c[1] != geometry_column]
         chosen = _select_fields(fields, opts, data)
+        data["schema_summary"].update(
+            scope="declared SQLite feature table",
+            attribute_field_count=len(fields), geometry_column_count=1, total_columns=len(columns),
+            primary_key_fields=[c[1] for c in sorted(columns, key=lambda c: c[5]) if c[5]],
+        )
         if opts["view"] == "metadata":
             data["total_features"] = {"value": None, "exact": False, "source": "not counted in metadata view"}
             return
@@ -679,7 +691,20 @@ def _gpkg(path, opts, data, check):
                 summary["invalid_geometries"] += 1
                 if summary["invalid_geometries"] <= 3:
                     data["warnings"].append(f"Sample feature {i}: {type(exc).__name__}: {str(exc)[:200]}; geometry excluded from sampled bounds.")
-        data["total_features"] = {"value": seen if not more else None, "exact": not more, "lower_bound": seen, "source": "bounded table row scan, no full COUNT(*)"}
+        cursor.close()
+        count_source = "bounded feature sample row scan"
+        if more and seen <= _GPKG_COUNT_LIMIT and time.monotonic() < deadline:
+            try:
+                with closing(conn.execute(f"SELECT 1 FROM {_quote(layer)} LIMIT ?", (_GPKG_COUNT_LIMIT + 1,))) as probe:
+                    counted = sum(1 for _ in probe)
+            except sqlite3.OperationalError as exc:
+                if "interrupted" not in str(exc).lower():
+                    raise
+                data["warnings"].append("Optional feature count exceeded the read budget; retaining the sample lower bound.")
+            else:
+                seen, more = max(seen, counted), counted > _GPKG_COUNT_LIMIT
+                count_source = f"bounded feature table probe (limit {_GPKG_COUNT_LIMIT + 1} rows)"
+        data["total_features"] = {"value": seen if not more else None, "exact": not more, "lower_bound": seen, "source": count_source}
         data["warnings"].append("GeoPackage geometry parsing uses Shapely; topology and M ordinates are not validated. SQL samples are not random or spatially representative.")
 
 
@@ -900,12 +925,15 @@ def _report(path, data, cap, error=None):
         lines.insert(0, f"Error: {error}")
     labels = {"layers": "Available Layers", "selected_layer": "Selected Layer", "crs": "Source CRS", "bounds": "Bounding Box (source XY units)",
               "declared_geometry": "Declared Geometry Type", "total_features": "Total Features (accuracy/source)",
-              "encoding": "DBF Encoding", "geometry_sample": "Sample Geometry Summary", "fields": "Fields (types and source)", "sample_fields": "Sampled Fields"}
+              "encoding": "DBF Encoding", "geometry_sample": "Sample Geometry Summary", "schema_summary": "Schema Summary",
+              "fields": "Fields (types and source)", "sample_fields": "Sampled Fields"}
     for key, label in labels.items():
         if key in data:
             lines.append(f"{label}: {json.dumps(data[key], ensure_ascii=False, allow_nan=False)}")
+            if key == "bounds" and data[key] is not None:
+                lines.append("Bounding box is a coordinate envelope, not feature area. Do not divide its area by the feature count. For area, measure actual geometries in a suitable projected CRS or with a geodesic method.")
     lines.extend(f"Warning: {warning}" for warning in data["warnings"])
-    lines.append("Attribute Preview (bounded sample; missing property differs from null; cell previews may be truncated):")
+    lines.append("Attribute Preview (bounded sample, not a whole-layer summary; missing property differs from null; cell previews may be truncated):")
     lines.extend(json.dumps(row, ensure_ascii=False, allow_nan=False) for row in data["sample"])
     report = "\n".join(lines)
     if len(report) > cap:

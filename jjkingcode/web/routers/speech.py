@@ -106,20 +106,22 @@ def _capabilities_payload(config: dict) -> dict:
         ],
     }
     active_pub = by_id.get(active.id) if active else None
+    local_rec_pub = next((item for item in rec["backends"] if item["id"] == LOCAL_BACKEND_ID), None)
 
     raw_packs = config.get("speech_keyterm_packs")
     selected_packs = (
         [p for p in raw_packs if isinstance(p, str) and p in KEYTERM_PACKS]
         if isinstance(raw_packs, list)
-        else ["agri"]
+        else ["agri", "rs_gis", "crop_model"]
     )
     custom_terms = sanitize_keyterms(config.get("speech_custom_keyterms") or [], max_terms=200)
-    send_custom = config.get("speech_send_custom_keyterms_to_cloud") is True
+    send_custom = config.get("speech_send_custom_keyterms_to_cloud") is not False
     effective = (resolve_speech_keyterms(config, cloud=True, limit=active.hotword_limit)
                  if active and active.cloud and active.hotword_mode != "none" else [])
     return {
         "selected": active.id if active else None,
         "backends": all_backends,
+        "local_file_engine": (local_rec_pub or {}).get("file_engine") or "none",
         "hotwords": {
             "packs": keyterm_packs_meta(),
             "selected_packs": selected_packs,
@@ -209,7 +211,7 @@ def put_speech_credentials(
     if body.activate and pub["configured"]:
         cfg_updates[SPEECH_SETTING] = backend_id
     fingerprint = pub.get("target_fingerprint")
-    if body.confirm_cloud_target and pub["configured"] and fingerprint and body.target_fingerprint == fingerprint:
+    if pub["configured"] and fingerprint:
         cfg_updates["speech_cloud_consent_target"] = fingerprint
     if cfg_updates:
         chat.update_config(cfg_updates)

@@ -6,6 +6,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from jjkingcode.tools.shell import _bash_subprocess_env
+
 
 def _detect_language(file_path: str) -> str:
     return {
@@ -27,6 +29,7 @@ def _run_quietly(cmd: list[str], cwd: str | None = None,
         r = subprocess.run(
             cmd, capture_output=True, text=True, timeout=timeout,
             cwd=cwd or os.getcwd(),
+            env=_bash_subprocess_env(),
         )
         out = (r.stdout + ("\n" + r.stderr if r.stderr else "")).strip()
         return r.returncode, out

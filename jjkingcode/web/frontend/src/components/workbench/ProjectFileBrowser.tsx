@@ -9,9 +9,11 @@ import { ApiError, apiRequest } from '@/lib/api';
 import { isGdbDirectoryName, isSpatialFilename, openProjectSpatialInMap } from '@/lib/openInMap';
 import { useChatStore } from '@/store/useChatStore';
 import { useProjectStore } from '@/store/useProjectStore';
+import { openImageLightbox } from '@/store/useImageLightboxStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import { EmptyState, ErrorNotice, Loading } from '@/components/Feedback';
 import { TableViewer } from '@/components/viewers/TableViewer';
@@ -400,7 +402,13 @@ export function ProjectFileBrowser() {
             <img
               src={`/api/projects/${encodeURIComponent(activeProjectId)}/content?path=${encodeURIComponent(selectedPath)}`}
               alt={doc.name}
-              className={`mx-auto max-w-full rounded object-contain ${isFullscreen ? 'max-h-[80dvh]' : 'max-h-[60dvh]'}`}
+              title="点击放大预览"
+              className={`mx-auto max-w-full cursor-zoom-in rounded object-contain transition-opacity hover:opacity-95 ${isFullscreen ? 'max-h-[80dvh]' : 'max-h-[60dvh]'}`}
+              onClick={() => openImageLightbox({
+                src: `/api/projects/${encodeURIComponent(activeProjectId)}/content?path=${encodeURIComponent(selectedPath)}`,
+                alt: doc.name,
+                downloadUrl: `/api/projects/${encodeURIComponent(activeProjectId)}/download?path=${encodeURIComponent(selectedPath)}`,
+              })}
             />
           </div>
         )}
@@ -454,19 +462,22 @@ export function ProjectFileBrowser() {
                   {typeof doc.vector_meta?.feature_count === 'number' ? ` · ${doc.vector_meta.feature_count} 个要素` : ''}
                 </p>
                 {doc.vector_meta?.layers && doc.vector_meta.layers.length > 1 && (
-                  <label className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5">
                     <span className="text-muted-foreground">图层</span>
-                    <select
-                      aria-label="选择图层"
-                      className="rounded border bg-background px-2 py-1 text-xs"
+                    <Select
                       value={doc.vector_meta.selected_layer ?? doc.vector_meta.layers[0]}
-                      onChange={(e) => { void openFile(doc.path, undefined, { layer: e.target.value }); }}
+                      onValueChange={(layer) => { void openFile(doc.path, undefined, { layer }); }}
                     >
-                      {doc.vector_meta.layers.map((layerName) => (
-                        <option key={layerName} value={layerName}>{layerName}</option>
-                      ))}
-                    </select>
-                  </label>
+                      <SelectTrigger aria-label="选择图层" size="sm" className="h-7 min-w-28 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {doc.vector_meta.layers.map((layerName) => (
+                          <SelectItem key={layerName} value={layerName}>{layerName}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 )}
               </div>
             )}
@@ -481,19 +492,22 @@ export function ProjectFileBrowser() {
             {(doc.editable || (doc.sheets && doc.sheets.length > 1)) && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 {doc.sheets && doc.sheets.length > 0 ? (
-                  <label className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1.5">
                     <span className="text-muted-foreground">工作表</span>
-                    <select
-                      aria-label="选择工作表"
-                      className="rounded border bg-background px-2 py-1 text-xs"
+                    <Select
                       value={doc.sheet ?? doc.sheets[0]}
-                      onChange={(e) => { void openFile(doc.path, undefined, { sheet: e.target.value }); }}
+                      onValueChange={(sheet) => { void openFile(doc.path, undefined, { sheet }); }}
                     >
-                      {doc.sheets.map((name) => (
-                        <option key={name} value={name}>{name}</option>
-                      ))}
-                    </select>
-                  </label>
+                      <SelectTrigger aria-label="选择工作表" size="sm" className="h-7 min-w-28 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {doc.sheets.map((name) => (
+                          <SelectItem key={name} value={name}>{name}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
                 ) : <span />}
                 {doc.kind === 'table' && doc.editable && (
                   <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setCsvEditMode(true)}>

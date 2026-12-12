@@ -48,9 +48,10 @@ AgriRecord
 
 ## 3. 增量载荷、路径定位与追问策略
 
-- **载荷结构**：`{record, events, field_meta, sources}` 与 `raw_inputs`，其中 `events[]` 含 `category` 与 `intent`（`add` / `supplement` / `correct`）。
+- **载荷结构**：`{record, events, field_meta, sources}`、`raw_inputs` 与可选 `assignment_hint`（`{recommended_action, candidate_plot_ids, reason}`），其中 `events[]` 含 `category` 与 `intent`（`add` / `supplement` / `correct`）。
+- **作季与作物缺省规则**：明确地块归属但农户未提具体作季名称时，可落入 `season_label="未分作季"`（`crop_type` 在已有明确归属时可选）；严禁未经确认直接 `Bash` 改库，档案增删改与批量归属统一走 `AgriManage` 经用户审批确认后执行。
 - **路径定位**：当次新增事件使用 `events[i].字段`，持久化或修改定位使用 `events["event_id"].字段`；已有有效值冲突时先核实，明确清空传 `null`。
 - **追问与静默策略（单轮合并不超过 2 问，均不阻塞保存）**：
-  1. **归属未定**：缺地块名/作物/作季时提示可存为 `unassigned`；
+  1. **归属未定**：缺地块名时提示可存为 `unassigned`，后续在对话或农事台账中批量归属至新建/已有地块；
   2. **关键缺失**：仅当施肥缺品名、植保缺药剂、或有用量缺单位/`basis=unknown` 时生成可选追问；其余未提及字段（面积、日期、品种、行株距、水深、费用等）静默留空；
   3. **已明确未知与异常隔离**：用户自述未知标记 `field_meta.state="unknown"` 继承静默；非法日期/负值/超限百分比自动隔离至 `field_meta.issue` 告警并保留 `raw`。

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import math
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,15 @@ RASTER_OPTIONS_SCHEMA = {
 
 _MAX_PIXELS = 1_000_000
 _MAX_BANDS = 64
+_SOURCE_READ_BYTES = 256 * 1024 * 1024
+_SOURCE_READ_BLOCKS = 4096
+_SPARSE_MAX_WINDOWS = 256
+_SPARSE_READ_BYTES = 128 * 1024 * 1024
+_MAX_WINDOW_BLOCK_BYTES = 4 * 1024 * 1024
+_QUALITY_LABELS = frozenset({
+    "scl", "qa", "qc", "quality", "mask", "classification", "class", "landcover",
+    "land cover", "flag", "validity", "scene classification", "scene classification layer",
+})
 
 
 @dataclass
@@ -197,9 +207,102 @@ def _select(src, info, opts, warnings):
     return selected, view, source
 
 
+def _block_decode_bytes(src, index):
+    import numpy as np
+
+    def itemsize(dtype):
+        try:
+            return np.dtype(dtype).itemsize
+        except TypeError:
+            return 16
+
+    # A window on a pixel-interleaved TIFF may decode every band of a block.
+    band_separate = getattr(src.interleaving, "value", None) == "band"
+    sizes = [itemsize(dtype) for dtype in src.dtypes]
+    data_size = sizes[index - 1] if band_separate else sum(sizes)
+    flags = {flag.name for flag in src.mask_flag_enums[index - 1]}
+    mask_size = max(sizes) if "alpha" in flags else int("all_valid" not in flags)
+    height, width = src.block_shapes[index - 1]
+    return height * width * (data_size + mask_size)
+
+
+def _full_read_within_budget(src, indexes, *, passes):
+    blocks = decoded = 0
+    for i in indexes:
+        bh, bw = src.block_shapes[i - 1]
+        count = ((src.height + bh - 1) // bh) * ((src.width + bw - 1) // bw) * passes
+        blocks += count
+        decoded += count * _block_decode_bytes(src, i)
+        if blocks > _SOURCE_READ_BLOCKS or decoded > _SOURCE_READ_BYTES:
+            return False
+    return True
+
+
+def _inspection_grid(src, indexes, passes, path, stack):
+    """Only claim overview I/O savings when opening and using that layer explicitly."""
+    if _full_read_within_budget(src, indexes, passes=passes):
+        return src, None
+    if src.driver == "GTiff":
+        import rasterio
+        levels = [src.overviews(i) for i in indexes]
+        for level, factor in enumerate(levels[0]):
+            if factor <= 1 or any(level >= len(b) or b[level] != factor for b in levels):
+                continue
+            with ExitStack() as candidate_stack:
+                try:
+                    candidate = candidate_stack.enter_context(rasterio.open(path, overview_level=level))
+                except rasterio.errors.RasterioIOError:
+                    continue
+                if (candidate.count == src.count and
+                        (candidate.width < src.width or candidate.height < src.height) and
+                        _full_read_within_budget(candidate, indexes, passes=passes)):
+                    stack.enter_context(candidate_stack.pop_all())
+                    return candidate, factor
+    return None, None
+
+
 def _read_band(src, index, shape, *, ignore_alpha=False):
     from rasterio.enums import Resampling
     return read_raw_band(src, index, ignore_alpha=ignore_alpha, out_shape=shape, resampling=Resampling.nearest)
+
+
+def _scanline_grid(src, indexes, selected, mask, pixels):
+    """Plan one shared full-extent grid using only individually budgeted TIFF rows."""
+    if src.driver != "GTiff" or any(src.block_shapes[i - 1] != (1, src.width) for i in indexes):
+        return None
+    # This path uses the same modest grid for the preview and its statistics.
+    reads = {i for i in indexes if "complex" not in src.dtypes[i - 1]}
+    mask_flags = src.mask_flag_enums
+    extra = set()
+    if selected:
+        _, stats_ignore, _ = alpha_policy(src, ())
+        _, display_ignore, _ = alpha_policy(src, selected)
+        if stats_ignore != display_ignore:
+            # Explicitly displaying alpha can change the validity mask on RGB/QA.
+            extra = {i for i in [*selected, mask] if i in reads
+                     and any(flag.name == "alpha" for flag in mask_flags[i - 1])}
+    shape = _shape(src.width, src.height, min(pixels, 65_536), side=256)
+    costs = [_block_decode_bytes(src, i) for i in sorted(reads) + sorted(extra)]
+    if (costs and max(costs) <= _MAX_WINDOW_BLOCK_BYTES
+            and len(costs) * shape[0] <= _SOURCE_READ_BLOCKS
+            and sum(costs) * shape[0] <= _SOURCE_READ_BYTES):
+        return shape
+    return None
+
+
+def _read_scanlines(src, index, shape, *, ignore_alpha=False):
+    import numpy as np
+    from rasterio.enums import Resampling
+    from rasterio.windows import Window
+
+    rows, cols = shape
+    data = np.empty(shape, dtype=np.float64)
+    for row in range(rows):
+        native_row = (2 * row + 1) * src.height // (2 * rows)
+        data[row, :] = read_raw_band(src, index, ignore_alpha=ignore_alpha,
+                                     window=Window(0, native_row, src.width, 1),
+                                     out_shape=(1, cols), resampling=Resampling.nearest)[0]
+    return data
 
 
 def _band_line(src, i, meta):
@@ -209,8 +312,18 @@ def _band_line(src, i, meta):
             f"nodata={src.nodatavals[i-1]!r}")
 
 
-def _statistics(src, info, pixels):
+def _stat_line(band):
     import numpy as np
+
+    valid = band[np.isfinite(band)]
+    if not valid.size:
+        return "  100.0% NoData/nonfinite in this sample"
+    p2, p50, p98 = np.percentile(valid, [2, 50, 98])
+    return f"  min={valid.min():.6g}, max={valid.max():.6g}, mean={valid.mean():.6g}, std={valid.std():.6g}, invalid={100*(1-valid.size/band.size):.1f}% | P2={p2:.6g}, P50={p50:.6g}, P98={p98:.6g}"
+
+
+def _statistics(src, info, pixels, *, read=None):
+    read = read or _read_band
     shape = _shape(src.width, src.height, min(pixels, 65_536), side=256)
     lines = [f"\nBand Statistics: raw values; nearest-neighbor sample {shape[1]} x {shape[0]}; not full-resolution statistics; no display/quality-mask filtering."]
     _, ignore_alpha, _ = alpha_policy(src, ())
@@ -218,27 +331,89 @@ def _statistics(src, info, pixels):
         lines.append(_band_line(src, i, meta))
         if "complex" in src.dtypes[i-1]:
             lines.append("  Complex values: scalar statistics skipped; choose amplitude/phase explicitly.")
-            continue
-        band = _read_band(src, i, shape, ignore_alpha=ignore_alpha)
-        valid = band[np.isfinite(band)]
-        if not valid.size:
-            lines.append("  100.0% NoData/nonfinite")
-            continue
-        p2, p50, p98 = np.percentile(valid, [2, 50, 98])
-        lines.append(f"  min={valid.min():.6g}, max={valid.max():.6g}, mean={valid.mean():.6g}, std={valid.std():.6g}, invalid={100*(1-valid.size/band.size):.1f}% | P2={p2:.6g}, P50={p50:.6g}, P98={p98:.6g}")
+        else:
+            lines.append(_stat_line(read(src, i, shape, ignore_alpha=ignore_alpha)))
     return lines
 
 
-def _render(src, info, opts, pixels, warnings):
+def _sparse_statistics(src, info):
+    import numpy as np
+    from rasterio.windows import Window
+
+    indexes = [i for i in info if "complex" not in src.dtypes[i - 1]]
+    costs = [_block_decode_bytes(src, i) for i in indexes]
+    count = 0
+    if costs and max(costs) <= _MAX_WINDOW_BLOCK_BYTES:
+        count = min(_SPARSE_MAX_WINDOWS // len(costs), _SPARSE_READ_BYTES // sum(costs))
+    if not count:
+        return ["\nSource Band Metadata (no pixel sampling; source-block budget exceeded):",
+                *(_band_line(src, i, meta) for i, meta in info.items())], 0, 0
+    ny = min(src.height, 16, math.isqrt(count))
+    nx = min(src.width, 16, count // ny)
+    windows = [Window((2*x+1) * src.width // (2*nx), (2*y+1) * src.height // (2*ny), 1, 1)
+               for y in range(ny) for x in range(nx)]
+    lines = [f"\nBand Statistics: sparse block-grid sample ({nx} x {ny} single-pixel windows per band); not full-raster statistics; no display/quality-mask filtering."]
+    _, ignore_alpha, _ = alpha_policy(src, ())
+    for i, meta in info.items():
+        lines.append(_band_line(src, i, meta))
+        if i not in indexes:
+            lines.append("  Complex values: scalar statistics skipped; choose amplitude/phase explicitly.")
+            continue
+        samples = np.fromiter((read_raw_band(src, i, window=w, ignore_alpha=ignore_alpha).item()
+                               for w in windows), dtype=np.float64, count=len(windows))
+        lines.append(_stat_line(samples))
+    return lines, len(windows), len(windows) * len(indexes)
+
+
+def _render(src, info, opts, shape, warnings, *, read=None):
     import numpy as np
     from PIL import Image
 
+    read = read or _read_band
     selected, view, source = _select(src, info, opts, warnings)
-    shape = _shape(src.width, src.height, pixels)
     mask = opts.get("mask")
-    raw, valid, alpha, alpha_band, conflict = display_inputs(
-        src, selected, lambda i, **kw: _read_band(src, i, shape, **kw), mask=mask,
-    )
+    implicit_scalar = source.startswith("fallback")
+    declared_opacity = alpha_policy(src, ())[0]
+    auxiliary = {declared_opacity} if declared_opacity is not None else set()
+    if mask:
+        auxiliary.add(mask["band"])
+    cached_aux = {}
+
+    def read_preview(index, *, ignore_alpha=False):
+        key = (index, ignore_alpha)
+        if key in cached_aux:
+            return cached_aux[key]
+        band = read(src, index, shape, ignore_alpha=ignore_alpha)
+        if index in auxiliary and len(cached_aux) < 3:
+            cached_aux[key] = band
+        return band
+
+    def prepare(bands, display_view):
+        raw, valid, alpha, alpha_band, conflict = display_inputs(src, bands, read_preview, mask=mask)
+        quality_hint = (implicit_scalar and opts["transform"] == "linear" and
+                        bool(info[bands[0]]["names"] & _QUALITY_LABELS))
+        calibration_mode = "none" if quality_hint else opts["calibration"]
+        if display_view == "categorical":
+            data, coefficients = None, None
+        else:
+            data, coefficients = calibrate(src, bands, raw, valid,
+                                          calibration=calibration_mode, transform=opts["transform"])
+        return raw, valid, alpha, alpha_band, conflict, data, coefficients, quality_hint, calibration_mode
+
+    state = prepare(selected, view)
+    if implicit_scalar and not state[1].any():
+        first = selected[0]
+        for index, meta in info.items():
+            if index == first or index in auxiliary or "complex" in src.dtypes[index - 1]:
+                continue
+            candidate_view = "categorical" if meta["color"] == "palette" else "gray"
+            candidate = prepare([index], candidate_view)
+            if candidate[1].any():
+                selected, view, state = [index], candidate_view, candidate
+                source = f"automatic file band {index}; band {first} has no valid pixels in the preview sample"
+                warnings.append(f"Band {first} has no valid pixels on the preview grid after masking; preview uses band {index}. No sensor band mapping inferred.")
+                break
+    raw, valid, alpha, alpha_band, conflict, data, calibration, quality_hint, calibration_mode = state
     if conflict:
         warnings.append("Alpha interpretation conflicts with a spectral band label; that band is not used as display opacity.")
     screening = (f"explicit raw-value mask: band {mask['band']}, valid_values={mask['valid_values']}; meaning supplied by caller"
@@ -249,6 +424,9 @@ def _render(src, info, opts, pixels, warnings):
         "sample_shape": list(shape), "resampling": "nearest",
         "quality_screening": screening, "alpha_band": alpha_band,
     }
+    if quality_hint:
+        recipe["band_role"] = "classification_or_quality"
+        warnings.append("The source label indicates a classification or quality band; displayed values are raw codes, not reflectance, natural color, or inferred class names.")
     if view == "categorical":
         if any(k in opts for k in ("range", "percentiles")) or opts["gamma"] != 1 or opts["transform"] != "linear":
             raise ValueError("categorical data cannot be stretched, gamma-corrected or log-transformed")
@@ -280,7 +458,6 @@ def _render(src, info, opts, pixels, warnings):
         recipe.update(calibration="raw category codes (scale/offset not applied)", stretch="source color table", legend=legend)
         warnings.append("Category legend lists up to 32 sampled codes; class names/meaning are not inferred. Source colors are preserved, not accessibility-validated.")
     else:
-        data, calibration = calibrate(src, selected, raw, valid, calibration=opts["calibration"], transform=opts["transform"])
         if opts["transform"] != "linear":
             warnings.append("dB conversion requested explicitly; nonpositive values are masked. Already-dB inputs must use transform=linear.")
         if not valid.any():
@@ -304,14 +481,14 @@ def _render(src, info, opts, pixels, warnings):
         rgb = continuous_rgb(data, (low, high), opts["gamma"])
         if opts["transform"] == "linear" and high > low and max(selected + ([mask["band"]] if mask else [])) <= 64:
             recipe["map_rendering"] = {"mode": "fixed", "bands": selected, "range": [float(low), float(high)],
-                                       "gamma": opts["gamma"], "calibration": opts["calibration"]}
+                                       "gamma": opts["gamma"], "calibration": calibration_mode}
             if mask:
                 recipe["map_rendering"]["mask"] = mask
         recipe.update(calibration=calibration, transform=opts["transform"], range=[float(low), float(high)],
                       stretch=stretch, gamma=opts["gamma"], units=[info[i]["unit"] for i in selected])
         if view == "rgb" and not native:
             warnings.append("RGB composite, not certified true color: shared bounds avoid independent channel equalization; black-point subtraction, clipping and gamma can still change color ratios.")
-        if opts["calibration"] == "metadata":
+        if calibration_mode == "metadata":
             warnings.append("Only stored scale/offset applied; identity defaults do not establish reflectance/radiometric calibration.")
     if not valid.any():
         raise ValueError("no valid pixels remain for preview")
@@ -325,9 +502,10 @@ def inspect_raster(path: Path | str, *, options: dict | None = None,
                    max_pixels: int = _MAX_PIXELS, preview: bool = True) -> RasterInspection:
     """Return bounded raw statistics plus an optional RGBA PNG and explicit recipe.
 
-    At most three image bands and a single quality band are sampled for display.
-    Statistics are read one band at a time (first 64 plus explicit integer bands).
-    No full-raster reads, sensor guessing, sidecar discovery or session mutation.
+    The output uses at most three image bands; automatic single-band fallback
+    stays within the inspected bands and the source-read budget. Oversized
+    sources without a suitable overview return sparse statistics or metadata
+    only. No sensor guessing, sidecar discovery or session mutation.
     """
     try:
         opts = _options(options)
@@ -343,10 +521,11 @@ def inspect_raster(path: Path | str, *, options: dict | None = None,
         return RasterInspection("GeoTIFF inspection requires rasterio and numpy; install with: pip install rasterio numpy", error="missing_raster_dependency")
     p = Path(path)
     try:
-        with rasterio.open(p) as src:
+        with rasterio.open(p) as src, ExitStack() as stack:
             bounds = src.bounds
+            title = "GeoTIFF Raster" if src.driver == "GTiff" else "Raster"
             lines = [
-                f"GeoTIFF Raster: {p.name} (Driver: {src.driver})",
+                f"{title}: {p.name} (Driver: {src.driver})",
                 f"Dimensions: {src.width} x {src.height} px | Bands: {src.count} | Resolution: {src.res}",
                 f"CRS: {src.crs or 'Unspecified (Local/Raw)'}",
                 f"Transform (affine): {tuple(src.transform)[:6]}",
@@ -365,13 +544,72 @@ def inspect_raster(path: Path | str, *, options: dict | None = None,
                 lines.extend(_band_line(src, i, meta) for i, meta in info.items())
                 lines.append("\nMetadata-only request: no image generated.")
                 return RasterInspection("\n".join(lines))
-            lines.extend(_statistics(src, info, pixels))
+            # Count potential preview fallback bands and auxiliary reads as well as statistics.
+            read_indexes = list(indexes)
+            if preview:
+                alpha = alpha_policy(src, ())[0]
+                mask = opts.get("mask", {}).get("band")
+                read_indexes.extend(i for i in (alpha, mask) if i is not None and i <= src.count)
+            grid, overview = _inspection_grid(src, sorted(read_indexes), 2 if preview else 1, p, stack)
+            scanline_shape = None
+            if grid is None:
+                selected = []
+                mask = None
+                if preview:
+                    try:
+                        selected, _, _ = _select(src, info, opts, [])
+                        mask = opts.get("mask", {}).get("band")
+                        if mask is not None and mask > src.count:
+                            raise ValueError("mask.band exceeds file band count")
+                    except ValueError as exc:
+                        return RasterInspection("\n".join([*lines, f"Preview unavailable: {exc}"]),
+                                                error="raster_preview_unavailable")
+                scanline_shape = _scanline_grid(src, set(read_indexes), selected, mask, pixels)
+                if scanline_shape is not None:
+                    grid = src
+            if grid is None:
+                stats, per_band, windows = _sparse_statistics(src, info)
+                lines.extend(stats)
+                lines.append("\nFull-extent PNG omitted: estimated source block decoding exceeds the read budget. Use the workbench map's on-demand tiles, or prepare a cropped copy or overviews for a full-extent preview.")
+                recipe = {"sampling_mode": "sparse_block_grid" if windows else "metadata_only",
+                          "sample_windows": windows, "sample_points_per_band": per_band,
+                          "preview_omitted": True, "full_extent": False}
+                return RasterInspection("\n".join(lines), recipe=recipe)
+
+            if overview is not None:
+                lines.append(f"\nSampling source: explicitly opened overview (decimation factor {overview}, {grid.width} x {grid.height}); values may already be resampled. Header above is from the native dataset.")
+            if scanline_shape is not None:
+                lines.append("\nSampling source: reduced full-extent nearest-neighbor grid, read as bounded scanlines. Fine details may be missed.")
+            preview_shape = scanline_shape or _shape(grid.width, grid.height, pixels)
+            shared = {}
+
+            def read(dataset, index, shape, *, ignore_alpha=False):
+                if scanline_shape is not None:
+                    # Only alpha-derived masks react to ignore_alpha in read_raw_band.
+                    bypass = ignore_alpha and any(flag.name == "alpha" for flag in dataset.mask_flag_enums[index - 1])
+                    key = (index, bypass)
+                    if key not in shared:
+                        shared[key] = _read_scanlines(dataset, index, scanline_shape, ignore_alpha=bypass)
+                    return shared[key]
+                key = (index, ignore_alpha)
+                if shape == preview_shape and key in shared:
+                    return shared[key]
+                band = _read_band(dataset, index, shape, ignore_alpha=ignore_alpha)
+                if preview and shape == preview_shape and band.size <= 65_536 and len(shared) < 4:
+                    shared[key] = band
+                return band
+
+            lines.extend(_statistics(grid, info, pixels, read=read))
             warnings = []
             try:
                 if not preview:
                     lines.append("\nPreview disabled by caller; no image generated.")
                     return RasterInspection("\n".join(lines))
-                png, recipe = _render(src, info, opts, pixels, warnings)
+                png, recipe = _render(grid, info, opts, preview_shape, warnings, read=read)
+                if scanline_shape is not None:
+                    recipe.update(sampling_mode="bounded_scanlines", full_extent=True)
+                if overview is not None:
+                    recipe["overview_factor"] = overview
             except Exception as exc:
                 lines.append(f"\nPreview unavailable: {type(exc).__name__}: {exc}. Metadata/raw statistics retained. Specify an explicit raster recipe or preprocess the product.")
                 lines.extend(f"Warning: {warning}" for warning in warnings)

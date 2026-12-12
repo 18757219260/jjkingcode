@@ -43,10 +43,10 @@ GeoJSON：
 - **Source CRS**：保留来源，解析名称、可识别的权威标识和轴单位。无法解析时标为 unresolved，缺失时标为 missing；自定义 CRS 无 EPSG 不等于无效。
 - **GeoPackage CRS**：用 `srs_id` 关联 `gpkg_spatial_ref_sys`，不把内部 ID 直接当 EPSG。声明冲突返回明确错误。
 - **GeoJSON CRS**：无 `crs` 成员时按 RFC 7946 的 OGC:CRS84（经度、纬度）规则解释，不是从坐标猜测。旧 `crs` 成员明确标注；不替非标准投影数据猜新 CRS。
-- **Bounding Box**：注明来源是 SHP 头部、GPKG 元数据、GeoJSON 声明，还是采样坐标。文件声明的范围可能过时；采样范围不等于全层范围。RFC 7946 声明的跨日界线 bbox 保留并标注。
+- **Bounding Box**：注明来源是 SHP 头部、GPKG 元数据、GeoJSON 声明，还是采样坐标。外包矩形不是要素面积；不能用它的面积除以要素数来估算平均地块面积。文件声明的范围可能过时；采样范围不等于全层范围。RFC 7946 声明的跨日界线 bbox 保留并标注。
 - **Declared Geometry / Sample Geometry Summary**：分别显示格式声明与样本实际发现的类型、空几何、null、结构/解析错误及顶点数量。混合数据不会被第一条记录的类型代表。
-- **Fields**：SHP/SQLite 展示声明的字段类型；GeoJSON 展示样本推断类型，并保留缺少属性和显式 null 的区别。默认只取前 20 个字段的属性值，字段省略有提示。
-- **Total Features**：GeoJSON 给出有界 JSON 容器中的记录数；SHP 给出 DBF 头部声明数量并说明删除记录；GPKG 只读取 `limit+1` 行，未读完整表时给出下界而不执行全表 `COUNT(*)`。metadata 模式不计数 GPKG 表。
+- **Fields / Schema Summary**：SHP/SQLite 展示声明的字段类型；GeoJSON 仅报告样本中观察到的属性及推断类型，不能当成全层字段总数。GPKG 区分非几何属性字段数（含主键）、几何列数、总列数，并单列主键。默认只取前 20 个字段的属性值，字段省略有提示；缺少属性不同于显式 null。
+- **Total Features**：GeoJSON 给出有界 JSON 容器中的记录数；SHP 给出 DBF 头部声明数量并说明删除记录；GPKG 几何和属性仍只读取 `limit+1` 行，较小的表在同一只读快照与 SQL 时间预算内最多探测 10,001 行以给出精确计数。超过行数或时间预算时报告下界，不执行无限制 `COUNT(*)`。metadata 模式不计数 GPKG 表。
 - **Attribute Preview**：保留数值、布尔、null；过长文本/嵌套 JSON 返回明确的截断预览，二进制属性只显示长度。几何列依据 `gpkg_geometry_columns` 排除。
 
 几何检查是有界样本的结构/解析检查，不是完整拓扑验证。SHP 类型是格式形状族，不能直接推断 Polygon/MultiPolygon 拓扑；WKB 使用 Shapely 解析。保留源 Z/M，摘要范围仅使用 XY，M 值不做语义验证。不会自动修复自交、多边形环向或投影问题。

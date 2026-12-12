@@ -1305,7 +1305,11 @@ def messages_to_anthropic(messages: list) -> list:
     return result
 
 
-def messages_to_openai(messages: list, ollama_native_images: bool = False) -> list:
+def messages_to_openai(
+    messages: list,
+    ollama_native_images: bool = False,
+    audio_data_uri: bool = False,
+) -> list:
     """Convert neutral messages → OpenAI API format.
 
     Args:
@@ -1316,6 +1320,8 @@ def messages_to_openai(messages: list, ollama_native_images: bool = False) -> li
                               If False (default), images are converted to the
                               OpenAI/Gemini multipart ``image_url`` format so they
                               reach vision-capable cloud models correctly.
+        audio_data_uri: if True, encode `input_audio.data` as a data URI
+                        (required by DashScope Qwen-Omni OpenAI-compat mode).
     """
     result = []
     for m in messages:
@@ -1323,16 +1329,34 @@ def messages_to_openai(messages: list, ollama_native_images: bool = False) -> li
 
         if role == "user":
             content = m["content"]
-            if ollama_native_images and m.get("images"):
+            images = m.get("images") or []
+            audios = m.get("audios") or []
+            if ollama_native_images and images and not audios:
                 # Ollama /api/chat native: bare base64 list on the message
-                msg_out = {"role": "user", "content": content, "images": m["images"]}
-            elif not ollama_native_images and m.get("images"):
-                # OpenAI / Gemini multipart vision format
+                msg_out = {"role": "user", "content": content, "images": images}
+            elif (not ollama_native_images and images) or audios:
+                # OpenAI / Gemini / Qwen-Omni multipart format
                 parts = [{"type": "text", "text": content}]
-                for img_b64 in m["images"]:
+                if not ollama_native_images:
+                    for img_b64 in images:
+                        parts.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                        })
+                for aud in audios:
+                    if isinstance(aud, dict):
+                        aud_fmt = str(aud.get("format") or "mp3").lower()
+                        aud_data = str(aud.get("data") or "")
+                    else:
+                        aud_fmt = "mp3"
+                        aud_data = str(aud or "")
+                    if not aud_data:
+                        continue
+                    if audio_data_uri and not aud_data.startswith("data:"):
+                        aud_data = f"data:audio/{aud_fmt};base64,{aud_data}"
                     parts.append({
-                        "type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                        "type": "input_audio",
+                        "input_audio": {"data": aud_data, "format": aud_fmt},
                     })
                 msg_out = {"role": "user", "content": parts}
             else:
@@ -1862,7 +1886,17 @@ def stream_openai_compat(
     config: dict,
 ) -> Generator:
     """Stream from any OpenAI-compatible API. Yields TextChunk, then AssistantTurn."""
-    oai_messages = [{"role": "system", "content": system}] + messages_to_openai(messages)
+    _prov = config.get("_provider_name") or detect_provider(model)
+    _audio_data_uri = False
+    if any(isinstance(m, dict) and m.get("audios") for m in messages):
+        from jjkingcode.core.audio_capabilities import audio_capability
+        _audio_data_uri = bool(
+            audio_capability({**config, "_provider_name": _prov, "model": model, "api_base": base_url}).data_uri
+        )
+    oai_messages = [{"role": "system", "content": system}] + messages_to_openai(
+        messages,
+        audio_data_uri=_audio_data_uri,
+    )
 
     kwargs: dict = {
         "model":    model,
@@ -1888,14 +1922,7 @@ def stream_openai_compat(
     _or_prov = config.get("_openrouter_provider")
     if _or_prov:
         kwargs.setdefault("extra_body", {})["provider"] = _or_prov
-    # `model` here already has the provider prefix stripped, so re-detecting
-    # from it mis-reads gateway routes: "deepseek/deepseek-v4-flash" is an
-    # *OpenRouter* model ID but resolves to the deepseek provider, which then
-    # injects DeepSeek-only request fields (extra_body.thinking,
-    # reasoning_effort) and applies DeepSeek's caps instead of OpenRouter's.
-    # stream() passes the real provider via _provider_name; detect_provider
-    # stays the fallback for direct callers (tests, embedders).
-    _prov = config.get("_provider_name") or detect_provider(model)
+    # See stream() for why `_provider_name` is consulted before `detect_provider`.
 
     from jjkingcode.core.thinking_capabilities import apply_openai_compat_thinking_params
     apply_openai_compat_thinking_params(

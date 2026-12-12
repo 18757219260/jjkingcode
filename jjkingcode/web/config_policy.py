@@ -17,7 +17,7 @@ SAFE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SPEECH_CONFIG_KEYS | frozenset({
     'thinking_budget', 'reasoning_effort', 'max_tool_output', 'max_agent_depth',
     'shell_policy', 'log_level', 'optional_features',
     'custom_base_url', 'ollama_base_url', 'always_allow', 'image_vision_model',
-    'custom_image_input', 'custom_vision_declaration',
+    'custom_image_input', 'custom_vision_declaration', 'custom_audio_declaration',
 })
 SECRET_KEYS = frozenset({
     'anthropic_api_key', 'openai_api_key', 'gemini_api_key',
@@ -30,7 +30,7 @@ WRITABLE_CONFIG_KEYS = BUDGET_CONFIG_KEYS | SPEECH_CONFIG_KEYS | SECRET_KEYS | f
     'model', 'permission_mode', 'thinking', 'show_thinking',
     'thinking_budget', 'reasoning_effort', 'max_tokens', 'optional_features',
     'custom_base_url', 'ollama_base_url', 'image_vision_model', 'custom_image_input',
-    'custom_vision_declaration',
+    'custom_vision_declaration', 'custom_audio_declaration',
 })
 API_KEY_CONFIG_MAP = {
     'anthropic': 'anthropic_api_key',

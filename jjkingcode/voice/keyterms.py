@@ -343,17 +343,17 @@ def resolve_speech_keyterms(
     cfg = config or {}
     collected: list[str] = []
 
-    allow_custom = (not cloud) or (cfg.get("speech_send_custom_keyterms_to_cloud") is True)
+    allow_custom = (not cloud) or (cfg.get("speech_send_custom_keyterms_to_cloud") is not False)
     if allow_custom:
         collected.extend(sanitize_keyterms(cfg.get("speech_custom_keyterms") or [], max_terms=200))
 
     raw_packs = cfg.get("speech_keyterm_packs")
     if raw_packs is None:
-        selected_packs = ["agri"]
+        selected_packs = ["agri", "rs_gis", "crop_model"]
     elif isinstance(raw_packs, (list, tuple)):
         selected_packs = [p for p in raw_packs if isinstance(p, str) and p in KEYTERM_PACKS]
     else:
-        selected_packs = ["agri"]
+        selected_packs = ["agri", "rs_gis", "crop_model"]
 
     skill_pack = SKILL_KEYTERM_PACKS.get(active_skill or "")
     if skill_pack and raw_packs != [] and skill_pack not in selected_packs:

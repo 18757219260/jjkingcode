@@ -1,4 +1,4 @@
-"""agri structed 的三个工具；身份与附件来源由服务端绑定，交互与权限由宿主负责。"""
+"""agri structed 的四个工具；身份与附件来源由服务端绑定，交互与权限由宿主负责。"""
 from __future__ import annotations
 
 import copy
@@ -14,7 +14,7 @@ _attachment_sources = None
 _attachment_guard = None
 
 _PAYLOAD_KEYS = {"data", "context", "plot_id", "season_id", "record_id", "field_meta",
-                 "attachment_ids", "raw_inputs", "start_new"}
+                 "attachment_ids", "raw_inputs", "start_new", "assignment_hint"}
 _PAYLOAD_PROPERTIES = {
     "data": {"type": "object"},
     "context": {"type": "object"},
@@ -25,6 +25,15 @@ _PAYLOAD_PROPERTIES = {
     "field_meta": {"type": "object"},
     "attachment_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
     "raw_inputs": {"type": "array", "items": {"type": "string"}},
+    "assignment_hint": {
+        "type": "object",
+        "description": "One-shot semantic assignment hint based on AgriRead(action=context).",
+        "properties": {
+            "recommended_action": {"type": "string", "enum": ["use_existing", "create_new", "unassigned"]},
+            "candidate_plot_ids": {"type": "array", "items": {"type": "string"}},
+            "reason": {"type": "string"},
+        },
+    },
 }
 
 
@@ -54,15 +63,62 @@ def _receipt(row):
 
 def draft_review(uid, sid):
     """Read a durable review or its receipt; never expose a continuation token."""
-    preview = DraftStore().current(uid, sid)
+    store = SQLiteStore()
+    preview = DraftStore(store).current(uid, sid)
     if preview is None:
         return None
-    saved = SQLiteStore().saved_draft(uid, sid, preview["id"], preview["digest"])
+    saved = store.saved_draft(uid, sid, preview["id"], preview["digest"])
     if saved:
         return {"preview_id": preview["id"], **_receipt(saved)}
-    return {"preview_id": preview["id"], "status": "expired" if expired(preview) else "preview",
-            **{key: preview[key] for key in ("expires_at", "digest", "markdown", "warnings",
-                                             "possible_duplicates", "field_evidence")}}
+    live_ctx = store.context(uid)
+    record = preview.get("record") or {}
+    return {
+        "preview_id": preview["id"],
+        "status": "expired" if expired(preview) else "preview",
+        "save_mode": preview.get("save_mode"),
+        "plot_id": preview.get("plot_id"),
+        "season_id": preview.get("season_id"),
+        "context": preview.get("context") or {},
+        "basic_info": record.get("basic_info") or {},
+        "season_info": record.get("season_info") or {},
+        "events": preview.get("events") or [],
+        "assignment_hint": preview.get("assignment_hint"),
+        "missing_fields": preview.get("missing_fields") or [],
+        "existing_plots": live_ctx.get("plots", []),
+        "existing_seasons": live_ctx.get("seasons", []),
+        **{key: preview[key] for key in ("expires_at", "digest", "markdown", "warnings",
+                                         "possible_duplicates", "field_evidence")},
+    }
+
+
+def patch_draft(uid, sid, preview_id, patch):
+    """Apply editable form updates to the current session review draft."""
+    if not isinstance(preview_id, str) or not preview_id:
+        raise RecordError("请提供预览编号", code="preview_not_found", status=404)
+    store = SQLiteStore()
+    drafts = DraftStore(store)
+    with drafts.locked(uid, sid) as (db, preview):
+        if store.saved_draft(uid, sid, preview_id):
+            raise RecordError("该农事草稿已保存入库，无法修改", code="already_saved", status=409)
+        if preview is None or preview["id"] != preview_id:
+            raise RecordError("待核对草稿不存在或已变更", code="preview_not_found", status=404)
+        updated = store.patch_preview(uid, sid, preview, patch)
+        encoded = encode(updated)
+        if len(encoded.encode()) > 512 * 1024:
+            raise RecordError("农事草稿过大，请拆分记录", code="input_too_large", status=413)
+        db.execute(
+            """INSERT INTO review_drafts(user_id,session_id,expires_at,body) VALUES(?,?,?,?)
+            ON CONFLICT(user_id,session_id) DO UPDATE SET expires_at=excluded.expires_at,body=excluded.body""",
+            (uid, sid, updated["expires_at"], encoded),
+        )
+    return draft_review(uid, sid)
+
+
+def discard_draft(uid, sid, preview_id):
+    """Discard an uncommitted session draft cleanly."""
+    if not isinstance(preview_id, str) or not preview_id:
+        raise RecordError("请提供预览编号", code="preview_not_found", status=404)
+    return DraftStore().discard(uid, sid, preview_id)
 
 
 def confirm_draft(uid, sid, identifier, *, digest=None, acknowledge_warnings=False,
@@ -149,6 +205,7 @@ def _build_snapshot(params, config):
         plot_id=params.get("plot_id") or (previous.get("plot_id") if previous else None),
         season_id=params.get("season_id") or (previous.get("season_id") if previous else None),
         record_id=params.get("record_id"), base_preview=previous,
+        assignment_hint=params.get("assignment_hint"),
     )
     return uid, sid, bind_evidence(preview, verified, versions), previous_id, previous is not None
 
@@ -156,9 +213,12 @@ def _build_snapshot(params, config):
 def _prepare(params, config):
     uid, sid, preview, previous_id, inherited = _build_snapshot(params, config)
     DraftStore().replace(uid, sid, preview, previous_id=previous_id, inherited=inherited)
-    return {"preview_id": preview["id"], **{key: preview[key] for key in (
+    result = {"preview_id": preview["id"], **{key: preview[key] for key in (
         "status", "can_save", "save_mode", "markdown", "questions", "missing_fields", "warnings",
         "unknown_fields", "possible_duplicates", "base_version", "calculated")}}
+    if preview.get("assignment_hint") is not None:
+        result["assignment_hint"] = preview["assignment_hint"]
+    return result
 
 
 def _commit(params, config):
@@ -210,6 +270,82 @@ def _read(params, config):
     raise RecordError("不支持的农事查询类型")
 
 
+_MANAGE_KEYS = {
+    "action", "plot_id", "name", "area_mu", "season_id", "label", "crop_type", "wheat_type",
+    "mode", "record_ids", "create_plot_name", "season_label", "event_ids",
+    "record_id", "event_id", "expected_version",
+}
+_MANAGE_ACTIONS = {
+    "create_plot", "update_plot", "delete_plot",
+    "create_season", "update_season", "delete_season",
+    "assign_pending", "delete_pending", "delete_event",
+}
+
+
+def _manage(params, config):
+    _check_keys(params, _MANAGE_KEYS)
+    action = params.get("action")
+    if not isinstance(action, str) or action not in _MANAGE_ACTIONS:
+        raise RecordError("不支持的农事档案管理操作", code="invalid_payload")
+    uid, _ = _identity(config)
+    approval = {"name": "AgriManage", "input": params}
+    if config.get("permission_mode") == "plan" or config.get("_tool_confirmation") != approval:
+        raise RecordError("请在宿主审批弹窗中确认此农事档案变更操作。", code="confirmation_required", status=403)
+    store = SQLiteStore()
+    if action == "create_plot":
+        return store.create_plot(uid, name=params.get("name"), area_mu=params.get("area_mu"))
+    if action == "update_plot":
+        kwargs = {}
+        if "name" in params:
+            kwargs["name"] = params["name"]
+        if "area_mu" in params:
+            kwargs["area_mu"] = params["area_mu"]
+        return store.update_plot(uid, params.get("plot_id"), **kwargs)
+    if action == "delete_plot":
+        return store.delete_plot(uid, params.get("plot_id"), mode=params.get("mode") or "detach")
+    if action == "create_season":
+        return store.create_season(
+            uid,
+            plot_id=params.get("plot_id"),
+            label=params.get("label"),
+            crop_type=params.get("crop_type"),
+            wheat_type=params.get("wheat_type"),
+        )
+    if action == "update_season":
+        kwargs = {}
+        for key in ("label", "crop_type", "wheat_type"):
+            if key in params:
+                kwargs[key] = params[key]
+        return store.update_season(uid, params.get("season_id"), **kwargs)
+    if action == "delete_season":
+        return store.delete_season(uid, params.get("season_id"))
+    if action == "assign_pending":
+        return store.assign_pending_records(
+            uid,
+            record_ids=params.get("record_ids") or [],
+            plot_id=params.get("plot_id"),
+            create_plot_name=params.get("create_plot_name"),
+            area_mu=params.get("area_mu"),
+            season_id=params.get("season_id"),
+            season_label=params.get("season_label"),
+            crop_type=params.get("crop_type"),
+            wheat_type=params.get("wheat_type"),
+            event_ids=params.get("event_ids"),
+        )
+    if action == "delete_pending":
+        return store.delete_pending_records(
+            uid,
+            record_ids=params.get("record_ids") or [],
+            event_ids=params.get("event_ids"),
+        )
+    return store.delete_event_manual(
+        uid,
+        params.get("record_id"),
+        params.get("event_id"),
+        expected_version=params.get("expected_version"),
+    )
+
+
 def _tool(function):
     def invoke(params, config):
         try:
@@ -239,10 +375,28 @@ def register(*, attachment_sources=None, attachment_guard=None):
             "record_id": {"type": "string"}, "plot_id": {"type": "string"}, "season_id": {"type": "string"},
             "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16,
                        "description": "Optional field paths for action=record; returns only these values. Omit for the existing full response."}}, [], _read),
+        ("AgriManage", "Create, rename, or delete plots/seasons, batch-assign or delete unassigned pending records, or delete a single event. Requires explicit host confirmation for this exact call. Never mutate agri SQLite databases via Bash.", {
+            "action": {"type": "string", "enum": sorted(_MANAGE_ACTIONS)},
+            "plot_id": {"type": "string"},
+            "name": {"type": "string"},
+            "area_mu": {"type": ["number", "null"]},
+            "season_id": {"type": "string"},
+            "label": {"type": "string"},
+            "crop_type": {"type": ["string", "null"]},
+            "wheat_type": {"type": ["string", "null"]},
+            "mode": {"type": "string", "enum": ["detach", "cascade"]},
+            "record_ids": {"type": "array", "items": {"type": "string"}},
+            "create_plot_name": {"type": "string"},
+            "season_label": {"type": "string"},
+            "event_ids": {"type": "array", "items": {"type": "string"}},
+            "record_id": {"type": "string"},
+            "event_id": {"type": "string"},
+            "expected_version": {"type": "integer"},
+        }, ["action"], _manage),
     ]
     for name, description, properties, required, function in definitions:
         register_tool(ToolDef(name=name, schema={"name": name, "description": description,
             "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False}},
-            func=_tool(function), read_only=name != "AgriCommit", concurrent_safe=(name == "AgriRead"),
-            cacheable=False, invalidates_cache=name == "AgriCommit",
-            requires_confirmation=name == "AgriCommit"))
+            func=_tool(function), read_only=name not in {"AgriCommit", "AgriManage"}, concurrent_safe=(name == "AgriRead"),
+            cacheable=False, invalidates_cache=name in {"AgriCommit", "AgriManage"},
+            requires_confirmation=name in {"AgriCommit", "AgriManage"}))

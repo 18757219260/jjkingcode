@@ -392,4 +392,6 @@ def image_input_support(config: dict, *, with_tools: bool = False) -> bool | Non
                     return img
                 wt = decl.get("with_tools")
                 return wt if isinstance(wt, bool) else False
+        # Clean HTTP/HTTPS custom/LM Studio endpoints default to image+tools unless explicitly overridden.
+        return True
     return None

@@ -15,6 +15,7 @@ import { useChatStore } from '@/store/useChatStore';
 import { MapViewer } from '@/components/viewers/MapViewer';
 import { BasemapDropdown } from '@/components/workbench/BasemapDropdown';
 import { Button } from '@/components/ui/button';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ErrorNotice, display } from '@/components/Feedback';
 
 const EMPTY_FEATURE_COLLECTION: FeatureCollection = { type: 'FeatureCollection', features: [] };
@@ -172,21 +173,21 @@ export function VectorTileAssetViewer({
         </div>
 
         {layers.length > 1 && onSelectLayer && (
-          <label className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5">
             <span className="text-muted-foreground">图层</span>
-            <select
-              aria-label="选择图层"
-              className="rounded border bg-background px-2 py-1 text-xs"
-              value={info.selected_layer ?? layers[0]}
-              onChange={(e) => onSelectLayer(e.target.value)}
-            >
-              {layers.map((layerName) => (
-                <option key={layerName} value={layerName}>
-                  {layerName}
-                </option>
-              ))}
-            </select>
-          </label>
+            <Select value={info.selected_layer ?? layers[0]} onValueChange={onSelectLayer}>
+              <SelectTrigger aria-label="选择图层" size="sm" className="h-7 min-w-28 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {layers.map((layerName) => (
+                  <SelectItem key={layerName} value={layerName}>
+                    {layerName}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
         )}
       </div>
 

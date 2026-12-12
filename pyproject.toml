@@ -5,26 +5,29 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "agri-structured-note"
 version = "0.1.0"
-description = "Add your description here"
+description = "农业农事信息结构化与科研 Agent 工作台"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "anthropic>=1.1.0",
-    "lightgbm>=4.7.0",
-    "matplotlib>=3.10.9",
-    "pcse>=6.0.13",
-    "pymoo>=0.6.2",
+    "fiona>=1.10.1",
     "python-dotenv>=1.2.3",
     "pyyaml>=6.0.3",
-    "scikit-learn>=1.7.2",
-    "scikit-optimize>=0.10.2",
-    "xgboost>=3.2.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
 [project.optional-dependencies]
+research = [
+    "lightgbm>=4.7.0",
+    "matplotlib>=3.10.9",
+    "pcse>=6.0.13",
+    "pymoo>=0.6.2",
+    "scikit-learn>=1.7.2",
+    "scikit-optimize>=0.10.2",
+    "xgboost>=3.2.0",
+]
 agent-web = [
     "openai>=1.30.0",
     "httpx>=0.27.0",

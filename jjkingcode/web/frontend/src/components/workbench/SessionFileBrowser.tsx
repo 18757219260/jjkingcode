@@ -9,6 +9,7 @@ import { apiRequest } from '@/lib/api';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
+import { openImageLightbox } from '@/store/useImageLightboxStore';
 import { useReferenceStore, referenceKey } from '@/store/useReferenceStore';
 import { draftDirty, fileKey, useFileStore } from '@/store/useFileStore';
 import { useMediaStore } from '@/store/useMediaStore';
@@ -402,7 +403,13 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
                   <img
                     src={fileBrowserUrl(sid, space, selected.path, 'content')}
                     alt={selected.name}
-                    className={`mx-auto max-w-full rounded object-contain ${isFullscreen ? 'max-h-[80dvh]' : 'max-h-[60dvh]'}`}
+                    title="点击放大预览"
+                    className={`mx-auto max-w-full cursor-zoom-in rounded object-contain transition-opacity hover:opacity-95 ${isFullscreen ? 'max-h-[80dvh]' : 'max-h-[60dvh]'}`}
+                    onClick={() => openImageLightbox({
+                      src: fileBrowserUrl(sid, space, selected.path, 'content'),
+                      alt: selected.name,
+                      downloadUrl: fileBrowserUrl(sid, space, selected.path, 'download'),
+                    })}
                     onError={() => setImageError('图片预览加载失败，可下载原文件查看。')}
                   />
                 </div>)

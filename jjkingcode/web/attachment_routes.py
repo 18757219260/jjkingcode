@@ -10,7 +10,7 @@ from urllib.parse import unquote
 from fastapi import HTTPException
 
 from jjkingcode.tools.registry import clear_tool_cache
-from .attachments import MAX_BYTES, AttachmentStore
+from .attachments import MAX_BYTES, AttachmentStore, attachment_size_limit
 from .file_responses import slice_media_bytes
 from .responses import RouteResponse, json_response as _json_response, error as _error, valid_id as _valid_id, failure as _failure
 
@@ -44,8 +44,9 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                 return _error(404, "对话不存在")
             if not isinstance(encoded, str) or not encoded:
                 return _error(400, "data_base64 is required")
-            if len(encoded) > ((MAX_BYTES + 2) // 3) * 4 + 4:
-                return _error(413, "附件超过8MB")
+            limit = attachment_size_limit(filename, mime) if isinstance(filename, str) and isinstance(mime, str) else MAX_BYTES
+            if len(encoded) > ((limit + 2) // 3) * 4 + 4:
+                return _error(413, f"附件超过{limit // (1024 * 1024)}MB")
             try:
                 data = base64.b64decode(encoded, validate=True)
             except (ValueError, binascii.Error):

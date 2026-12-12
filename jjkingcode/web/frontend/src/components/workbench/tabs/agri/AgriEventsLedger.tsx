@@ -1,6 +1,7 @@
 import { Pencil, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { display } from '@/components/Feedback';
 import type { EventEntry } from './agriTypes';
 import {
@@ -36,6 +37,8 @@ interface AgriEventsLedgerProps {
   onSaveEdit: (recordId: string, eventId: string, seasonId: string | null, category: string) => void;
   onCancelEdit: () => void;
   onDeleteEvent: (recordId: string, eventId: string, seasonId: string | null) => void;
+  selectedEventIds?: Set<string>;
+  onToggleSelectEvent?: (eventId: string) => void;
 }
 
 export function AgriEventsLedger({
@@ -60,6 +63,8 @@ export function AgriEventsLedger({
   onSaveEdit,
   onCancelEdit,
   onDeleteEvent,
+  selectedEventIds,
+  onToggleSelectEvent,
 }: AgriEventsLedgerProps) {
   return (
     <div className="overflow-x-auto rounded-xl border border-border/80 bg-background/60">
@@ -133,19 +138,19 @@ export function AgriEventsLedger({
                               onChange={(e) => onChangeEditQtyUnit(e.target.value)}
                             />
                           </label>
-                          <label className="grid gap-1">
+                          <div className="grid gap-1">
                             <span className="text-muted-foreground">统计基准</span>
-                            <select
-                              aria-label="编辑基准"
-                              className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-                              value={editQtyBasis}
-                              onChange={(e) => onChangeEditQtyBasis(e.target.value as 'per_mu' | 'total' | 'unknown')}
-                            >
-                              <option value="total">总量</option>
-                              <option value="per_mu">每亩</option>
-                              <option value="unknown">基准未知</option>
-                            </select>
-                          </label>
+                            <Select value={editQtyBasis} onValueChange={(value) => onChangeEditQtyBasis(value as 'per_mu' | 'total' | 'unknown')}>
+                              <SelectTrigger aria-label="编辑基准" size="sm" className="h-8 w-full min-w-0 text-xs">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="total">总量</SelectItem>
+                                <SelectItem value="per_mu">每亩</SelectItem>
+                                <SelectItem value="unknown">基准未知</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
                         </div>
                       )}
                       <label className="grid gap-1">
@@ -194,19 +199,32 @@ export function AgriEventsLedger({
               <tr key={id} className="group transition-colors hover:bg-muted/35">
                 {/* Column 1: Timing / Period */}
                 <td className="whitespace-nowrap px-3 py-2.5 align-top">
-                  <div className={`tabular-nums ${timing.isUnknownDate && !timing.secondary ? 'text-muted-foreground' : 'font-medium text-foreground'}`}>
-                    {timing.primary}
-                  </div>
-                  {timing.secondary && (
-                    <div className="mt-0.5 text-[11px] text-muted-foreground">{timing.secondary}</div>
-                  )}
-                  {(showPlotName || showSeasonSublabel) && (
-                    <div className="mt-0.5 max-w-36 truncate text-[11px] text-muted-foreground">
-                      {showPlotName
-                        ? `${display(entry.context.plot_name ?? '未关联地块')} · ${display(entry.context.season_label ?? '未关联作季')}`
-                        : display(entry.context.season_label ?? '未关联作季')}
+                  <div className="flex items-start gap-2">
+                    {onToggleSelectEvent && (
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 shrink-0"
+                        aria-label={`选择农事事件 ${mainTitle}`}
+                        checked={selectedEventIds?.has(id) ?? false}
+                        onChange={() => onToggleSelectEvent(id)}
+                      />
+                    )}
+                    <div>
+                      <div className={`tabular-nums ${timing.isUnknownDate && !timing.secondary ? 'text-muted-foreground' : 'font-medium text-foreground'}`}>
+                        {timing.primary}
+                      </div>
+                      {timing.secondary && (
+                        <div className="mt-0.5 text-[11px] text-muted-foreground">{timing.secondary}</div>
+                      )}
+                      {(showPlotName || showSeasonSublabel) && (
+                        <div className="mt-0.5 max-w-36 truncate text-[11px] text-muted-foreground">
+                          {showPlotName
+                            ? `${display(entry.context.plot_name ?? '未关联地块')} · ${display(entry.context.season_label ?? '未关联作季')}`
+                            : display(entry.context.season_label ?? '未关联作季')}
+                        </div>
+                      )}
                     </div>
-                  )}
+                  </div>
                 </td>
 
                 {/* Column 2: Category badge + Title + Rich Metadata Tags */}

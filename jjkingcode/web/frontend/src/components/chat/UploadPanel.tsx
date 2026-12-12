@@ -5,6 +5,7 @@ import {
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useUploadStore, uploadIsActive } from '@/store/useUploadStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
+import { openImageLightbox } from '@/store/useImageLightboxStore';
 import type { UploadItem, UploadPhase } from '@/store/useUploadStore';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -90,15 +91,23 @@ function UploadCard({ value, otherSession }: { value: UploadItem; otherSession: 
   const hashing = ['hashing', 'checking'].includes(value.phase) && value.hashed < value.size;
   const isImage = value.contentType.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(value.filename);
 
+  const serverUrl = isImage
+    ? value.kind === 'media' && value.intent?.asset_id
+      ? `/api/attachments/${encodeURIComponent(value.intent.asset_id)}`
+      : value.asset?.id
+        ? `/api/data-assets/${encodeURIComponent(value.asset.id)}/download`
+        : null
+    : null;
   const objectUrl = useObjectUrl(value.file, isImage);
-  let localUrl: string | null = objectUrl;
-  if (!localUrl && !value.file && isImage) {
-    if (value.kind === 'media' && value.intent?.asset_id) {
-      localUrl = `/api/attachments/${encodeURIComponent(value.intent.asset_id)}`;
+  const localUrl: string | null = objectUrl ?? serverUrl;
+
+  const openCompletedImage = () => {
+    if (localUrl) {
+      openImageLightbox({ src: localUrl, alt: value.filename, downloadUrl: serverUrl ?? localUrl });
     } else if (value.asset?.id) {
-      localUrl = `/api/data-assets/${encodeURIComponent(value.asset.id)}/download`;
+      useWorkbenchStore.getState().openPreview('data', value.asset.id, value.asset.sha256, value.filename);
     }
-  }
+  };
 
   // Compact tile for completed images
   if (value.phase === 'completed' && isImage) {
@@ -109,12 +118,16 @@ function UploadCard({ value, otherSession }: { value: UploadItem; otherSession: 
         className="group relative inline-flex flex-col items-center rounded-lg border bg-card p-1 shadow-xs select-none"
       >
         <div
-          className="h-14 w-14 rounded-md overflow-hidden bg-muted flex items-center justify-center cursor-pointer"
+          role="button"
+          tabIndex={0}
+          aria-label={`预览图片：${value.filename}`}
+          className="h-14 w-14 rounded-md overflow-hidden bg-muted flex items-center justify-center cursor-zoom-in focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-seal/25"
           title={`预览：${value.filename}`}
-          onClick={() => {
-            if (localUrl) window.open(localUrl, '_blank');
-            else if (value.asset?.id) {
-              useWorkbenchStore.getState().openPreview('data', value.asset.id, value.asset.sha256, value.filename);
+          onClick={openCompletedImage}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              openCompletedImage();
             }
           }}
         >

@@ -8,6 +8,7 @@ export const SPEECH_SAMPLE_RATE = 16000;
 export const SPEECH_MAX_SECONDS = 900;
 export const SPEECH_MAX_SEGMENTS = 1024;
 export const SPEECH_MAX_TEXT_CHARS = 32768;
+export const SPEECH_MAX_TRANSCRIPT_CHARS = 128000;
 export const speechModes = {
   recording: { setting: 'speech_recording_backend', label: '录音转写服务' },
   live: { setting: 'speech_live_backend', label: '实时语音服务' },
@@ -45,6 +46,10 @@ export type SpeechBackend = {
   target_fingerprint?: string;
   cloud_consent_granted?: boolean;
   verified?: boolean;
+  file_engine?: string;
+  model_field?: string | null;
+  model_options?: string[];
+  active_model?: string;
   credential_fields?: CredentialFieldMeta[];
 };
 
@@ -61,6 +66,7 @@ export type HotwordState = {
 export type SpeechCapabilities = {
   selected?: string | null;
   backends?: SpeechBackend[];
+  local_file_engine?: string;
   hotwords?: HotwordState;
   cloud_consent_required?: boolean;
   recording?: { selected: string | null; backends: SpeechBackend[] };

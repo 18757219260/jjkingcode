@@ -33,6 +33,10 @@
   --ochre: #9c6626;               /* 赭石 */
   --radius: 0.5rem;
   --ease-out-expo: cubic-bezier(0.22, 1, 0.36, 1);
+  --ink-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23faf9f5' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5l3 3 6-7'/%3E%3C/svg%3E");
+  --ink-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%235e5951' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  --ink-shadow-card: 0 2px 12px -4px rgba(25, 24, 21, 0.08), 0 1px 2px rgba(25, 24, 21, 0.04);
+  --ink-shadow-popover: 0 12px 32px -8px rgba(25, 24, 21, 0.18), 0 2px 6px -2px rgba(25, 24, 21, 0.06);
 }
 
 .dark {
@@ -60,6 +64,10 @@
   --agri: #5da683;
   --mineral: #6e98ba;
   --ochre: #d19b54;
+  --ink-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23141514' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3.5 8.5l3 3 6-7'/%3E%3C/svg%3E");
+  --ink-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23a39e94' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 6l4 4 4-4'/%3E%3C/svg%3E");
+  --ink-shadow-card: 0 4px 18px -6px rgba(0, 0, 0, 0.45), 0 1px 2px rgba(0, 0, 0, 0.3);
+  --ink-shadow-popover: 0 14px 36px -8px rgba(0, 0, 0, 0.65), 0 2px 8px -2px rgba(0, 0, 0, 0.35);
 }
 
 @theme inline {
@@ -118,6 +126,88 @@
   input[type="search"]::-webkit-search-cancel-button,
   input[type="search"]::-webkit-search-decoration { -webkit-appearance: none; appearance: none; display: none; }
   #root { height: 100dvh; }
+
+  /* 澄纸墨韵 native form controls: zero-specificity :where() so component classes remain overridable. */
+  :where(input[type="checkbox"], input[type="radio"]) {
+    appearance: none;
+    -webkit-appearance: none;
+    flex: none;
+    display: inline-grid;
+    place-content: center;
+    width: 1rem;
+    height: 1rem;
+    margin: 0;
+    border: 1.5px solid color-mix(in oklab, var(--muted-foreground) 48%, var(--border));
+    background: var(--card) center / 100% no-repeat;
+    transition: background-color 150ms var(--ease-out-expo), border-color 150ms var(--ease-out-expo), box-shadow 150ms var(--ease-out-expo);
+    vertical-align: -0.15em;
+    cursor: pointer;
+  }
+  :where(input[type="checkbox"]) { border-radius: 4px; }
+  :where(input[type="radio"]) { border-radius: 9999px; }
+  :where(input[type="checkbox"], input[type="radio"]):hover:not(:disabled) {
+    border-color: var(--foreground);
+  }
+  :where(input[type="checkbox"]):checked {
+    background-color: var(--primary);
+    border-color: var(--primary);
+    background-image: var(--ink-check);
+  }
+  :where(input[type="radio"]):checked {
+    background-color: var(--seal);
+    border-color: var(--seal);
+    box-shadow: inset 0 0 0 3.5px var(--card);
+  }
+  :where(input[type="checkbox"], input[type="radio"]):focus-visible {
+    outline: none;
+    border-color: var(--seal);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--seal) 18%, transparent);
+  }
+  :where(input[type="radio"]):checked:focus-visible {
+    box-shadow: inset 0 0 0 3.5px var(--card), 0 0 0 3px color-mix(in oklab, var(--seal) 18%, transparent);
+  }
+  :where(input[type="checkbox"], input[type="radio"]):disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  :where(select:not([multiple])) {
+    appearance: none;
+    -webkit-appearance: none;
+    background-color: var(--card);
+    color: var(--foreground);
+    background-image: var(--ink-chevron);
+    background-repeat: no-repeat;
+    background-position: right 0.55rem center;
+    background-size: 0.95rem;
+    padding-right: 1.85rem;
+    cursor: pointer;
+    transition: border-color 150ms var(--ease-out-expo), box-shadow 150ms var(--ease-out-expo);
+  }
+  :where(select:not([multiple])):hover:not(:disabled) {
+    border-color: color-mix(in oklab, var(--foreground) 35%, var(--border));
+  }
+  :where(select:not([multiple])):focus-visible {
+    outline: none;
+    border-color: color-mix(in oklab, var(--seal) 70%, transparent);
+    box-shadow: 0 0 0 3px color-mix(in oklab, var(--seal) 14%, transparent);
+  }
+  :where(select) option {
+    background: var(--popover);
+    color: var(--popover-foreground);
+  }
+  :where(input[type="range"]) { accent-color: var(--seal); }
+  :where(input[type="date"], input[type="time"], input[type="datetime-local"], input[type="month"])::-webkit-calendar-picker-indicator {
+    opacity: 0.55;
+    cursor: pointer;
+    transition: opacity 150ms var(--ease-out-expo);
+  }
+  :where(input[type="date"], input[type="time"], input[type="datetime-local"], input[type="month"])::-webkit-calendar-picker-indicator:hover {
+    opacity: 1;
+  }
+  :where(input[type="number"])::-webkit-inner-spin-button { opacity: 0.45; }
+  :where(input[type="number"]):hover::-webkit-inner-spin-button { opacity: 0.85; }
+  :where(fieldset) { border: 0; padding: 0; margin: 0; }
 }
 
 .markdown-content { overflow-wrap: anywhere; font-size: 0.9375rem; line-height: 1.82; }
@@ -153,6 +243,20 @@
 ::selection { background: color-mix(in oklab, var(--seal) 18%, transparent); }
 
 /* ---------- 澄纸墨韵 visual layer ---------- */
+
+/* Shared surface for in-chat interactive cards & native selects matching 澄纸墨韵. */
+.ink-card {
+  @apply relative overflow-hidden rounded-xl border border-border border-l-3 border-l-seal bg-card text-card-foreground;
+  box-shadow: var(--ink-shadow-card);
+}
+.ink-card[data-tone="agri"] { border-left-color: var(--agri); }
+.ink-card[data-tone="muted"] { border-left-color: color-mix(in oklab, var(--muted-foreground) 40%, var(--border)); }
+.ink-select {
+  @apply rounded-lg border border-input bg-card text-foreground outline-none transition-[border-color,box-shadow];
+  padding-right: 1.85rem !important;
+}
+.ink-select:hover:not(:disabled) { border-color: color-mix(in oklab, var(--foreground) 35%, var(--border)); }
+.ink-select:focus-visible { border-color: color-mix(in oklab, var(--seal) 70%, transparent); box-shadow: 0 0 0 3px color-mix(in oklab, var(--seal) 14%, transparent); }
 
 /* Subtle Xuan-paper fiber texture on the reading canvas. */
 .paper {

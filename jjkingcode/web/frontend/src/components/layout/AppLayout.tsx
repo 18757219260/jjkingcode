@@ -9,6 +9,7 @@ import { useMediaQuery } from '@/lib/useMediaQuery';
 import { Button } from '@/components/ui/button';
 import { SettingsDialog } from '@/components/workbench/tabs/SettingsTab';
 import { SessionFileBrowserDialog } from '@/components/workbench/SessionFileBrowser';
+import { GlobalImageLightbox } from '@/components/ui/image-lightbox';
 
 export function AppLayout() {
   const { isOpen, sidebarOpen, mobileView, setMobileView } = useWorkbenchStore();
@@ -53,5 +54,6 @@ export function AppLayout() {
     </nav>}
     <SettingsDialog />
     <SessionFileBrowserDialog />
+    <GlobalImageLightbox />
   </div>;
 }

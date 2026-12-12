@@ -33,6 +33,7 @@ import { BarChart3, Check, ChevronDown, Download, Link2, Loader2, Locate, Locate
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import type { MapLocation, RemovedMapFeature } from '@/types/map';
 import type { GisProviderInfo, RasterZonalResult, VectorFieldInfo } from '@/generated/protocol';
@@ -1400,18 +1401,21 @@ function MapSession({ sid }: { sid: string }) {
                       </Button>
                     </div>
                     {namingBar.linkMode === 'existing' ? (
-                      <select
-                        aria-label="命名条选择地块"
-                        className="h-7 w-full rounded-md border bg-background px-2 text-xs"
+                      <Select
                         value={namingBar.targetPlotId}
-                        onChange={(e) => setNamingBar((prev) => (prev ? { ...prev, targetPlotId: e.target.value } : null))}
+                        onValueChange={(value) => setNamingBar((prev) => (prev ? { ...prev, targetPlotId: value } : null))}
                       >
-                        {namingBar.availablePlots.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.name}{p.geometry_count ? `（已关联 ${p.geometry_count} 块）` : ''}
-                          </option>
-                        ))}
-                      </select>
+                        <SelectTrigger aria-label="命名条选择地块" size="sm" className="h-7 w-full text-xs">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {namingBar.availablePlots.map((p) => (
+                            <SelectItem key={p.id} value={p.id}>
+                              {p.name}{p.geometry_count ? `（已关联 ${p.geometry_count} 块）` : ''}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
                     ) : (
                       <Input
                         aria-label="命名条新建地块名称"

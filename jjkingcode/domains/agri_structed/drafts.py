@@ -91,3 +91,12 @@ class DraftStore:
                 (uid, sid, preview["expires_at"], encoded),
             )
             return True
+
+    def discard(self, uid, sid, preview_id):
+        if SQLiteStore().saved_draft(uid, sid, preview_id):
+            raise RecordError("该农事草稿已保存入库，无法放弃", code="already_saved", status=409)
+        with self.locked(uid, sid) as (db, current):
+            if current is None or current.get("id") != preview_id:
+                raise RecordError("待核对草稿不存在或已变更", code="preview_not_found", status=404)
+            db.execute("DELETE FROM review_drafts WHERE user_id=? AND session_id=?", (uid, sid))
+            return {"status": "discarded", "preview_id": preview_id}

@@ -260,9 +260,12 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
             : call.status === 'denied' || !call.permitted ? 'denied' as const : 'done' as const,
             result: call.result } : tool),
       };
-      if (call.name === 'AgriCommit' && call.permitted) {
+      if ((call.name === 'AgriCommit' || call.name === 'AgriManage') && call.permitted) {
         try {
-          if (JSON.parse(call.result).status === 'saved') next = { ...next, resourceVersion: next.resourceVersion + 1 };
+          const parsed = JSON.parse(call.result);
+          if (call.name === 'AgriCommit' ? parsed.status === 'saved' : parsed.status !== 'error') {
+            next = { ...next, resourceVersion: next.resourceVersion + 1 };
+          }
         } catch { /* Non-JSON tool output is still shown as plain text. */ }
       }
       return next;

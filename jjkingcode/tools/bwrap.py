@@ -114,8 +114,13 @@ class BwrapRunner:
                 args += ["--ro-bind", str(_directory(inputs)), str(inputs)]
         paths = [*(str(root / "bin") for root in self.runtime_roots), "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
         path_value = os.pathsep.join(dict.fromkeys(paths))
+        venv_args: list[str] = []
+        if sys.prefix != sys.base_prefix:
+            resolved_prefix = Path(sys.prefix).resolve()
+            if resolved_prefix in self.runtime_roots:
+                venv_args = ["--setenv", "VIRTUAL_ENV", str(resolved_prefix)]
         args += ["--chdir", "/workspace", "--clearenv", "--setenv", "HOME", "/workspace",
-                 "--setenv", "PATH", path_value, "--setenv", "LANG", "C.UTF-8",
+                 "--setenv", "PATH", path_value, *venv_args, "--setenv", "LANG", "C.UTF-8",
                  "--setenv", "TMPDIR", "/tmp", "--setenv", "PYTHON_DOTENV_DISABLED", "1",
                  "--setenv", "JJKINGCODE_DISABLE_PLUGINS", "1", "--setenv", "PROJ_NETWORK", "OFF",
                  "--setenv", "OPENBLAS_NUM_THREADS", "1", "--setenv", "OMP_NUM_THREADS", "1",

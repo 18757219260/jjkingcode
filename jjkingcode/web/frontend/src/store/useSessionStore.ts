@@ -1,8 +1,13 @@
 import { create } from 'zustand';
 import { apiRequest } from '@/lib/api';
 import type { Session, Folder } from '@/types/session';
+import { isBusy } from './chatReducer';
 import { useChatStore } from './useChatStore';
+import { useMapStore } from './useMapStore';
+import { useMediaStore } from './useMediaStore';
 import { useProjectStore } from './useProjectStore';
+import { useReferenceStore } from './useReferenceStore';
+import { uploadIsActive, useUploadStore } from './useUploadStore';
 
 interface SessionState {
   sessions: Session[];
@@ -61,6 +66,49 @@ async function mutate(path: string, options: RequestInit): Promise<boolean> {
   return stillCurrent();
 }
 
+function isSessionUnsentDraft(sid: string, sessions: Session[], targetFolderId: number | null): boolean {
+  const meta = sessions.find((item) => item.id === sid);
+  const view = useChatStore.getState().sessions[sid];
+  if (meta) {
+    if (meta.message_count > 0 || meta.busy || meta.title !== 'New chat') return false;
+    if ((meta.folder_id ?? null) !== targetFolderId) return false;
+  } else if (!view?.ready) {
+    return false;
+  }
+  if (view) {
+    if (
+      view.messages.length > 0
+      || Object.keys(view.outbox).length > 0
+      || Object.keys(view.receipts).length > 0
+      || isBusy(view)
+      || view.streamingContent.length > 0
+      || view.streamingThinking.length > 0
+      || view.toolCalls.length > 0
+      || view.userInteractions.length > 0
+      || view.interactions.length > 0
+      || view.pendingPermission !== null
+    ) {
+      return false;
+    }
+  }
+  if (useUploadStore.getState().items.some((item) => item.sid === sid && uploadIsActive(item))) {
+    return false;
+  }
+  return true;
+}
+
+function hasAnyStagedPayload(sid: string): boolean {
+  const chatView = useChatStore.getState().sessions[sid];
+  if (chatView?.draft.trim()) return true;
+  if (useUploadStore.getState().items.some((item) => item.sid === sid)) return true;
+  const media = useMediaStore.getState().sessions[sid];
+  if (media && (media.attachments.length > 0 || Object.keys(media.selected).length > 0)) return true;
+  if (Object.keys(useReferenceStore.getState().sessions[sid] ?? {}).length > 0) return true;
+  const mapDraft = useMapStore.getState().sessions[sid];
+  if (mapDraft && (mapDraft.reference || (mapDraft.references?.length ?? 0) > 0 || mapDraft.pending)) return true;
+  return false;
+}
+
 export const useSessionStore = create<SessionState>((set, get) => ({
   ...initial,
   reset() {
@@ -100,9 +148,27 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
   async createSession(title = 'New chat', folderId = get().activeFolderId) {
+    const targetFolderId = folderId ?? null;
+    const chatState = useChatStore.getState();
+    const activeSid = chatState.activeSessionId;
+    if (title === 'New chat') {
+      if (activeSid && isSessionUnsentDraft(activeSid, get().sessions, targetFolderId)) {
+        return activeSid;
+      }
+      const existingBlank = get().sessions.find((item) =>
+        item.id !== activeSid
+        && isSessionUnsentDraft(item.id, get().sessions, targetFolderId)
+        && !hasAnyStagedPayload(item.id),
+      );
+      if (existingBlank) {
+        chatState.connectSession(existingBlank.id);
+        return existingBlank.id;
+      }
+    }
     const stillCurrent = captureScope();
     const projectId = useProjectStore.getState().activeProjectId;
-    const navigation = useChatStore.getState().navigationVersion;
+    const navigation = chatState.navigationVersion;
+    const carriedHomeDraft = !activeSid ? chatState.homeDraft : '';
     const response = await requestInScope<{ session: { id: string } }>(stillCurrent, '/api/sessions', {
       method: 'POST',
       body: JSON.stringify({ title, ...(projectId ? { project_id: projectId } : {}) }),
@@ -111,6 +177,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const id = response.session.id;
     if (useChatStore.getState().navigationVersion === navigation) {
       useChatStore.getState().connectSession(id);
+      if (carriedHomeDraft) {
+        useChatStore.getState().setDraft(carriedHomeDraft);
+        useChatStore.setState({ homeDraft: '' });
+      }
     }
     if (folderId !== null) {
       await get().moveSession(id, folderId);

@@ -9,6 +9,7 @@ import { useMapStore } from '@/store/useMapStore';
 import { SessionFileBrowserBody } from '../SessionFileBrowser';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { ErrorNotice } from '@/components/Feedback';
 
@@ -77,24 +78,35 @@ export function VectorImportPanel({ sid, dependencies }: { sid: string; dependen
         !dependencies.topology && '拓扑校验',
       ].filter(Boolean)
     : [];
-  return <section className="space-y-3 rounded-lg border p-3" aria-label="矢量资料导入地图">
-    <h3 className="text-sm font-medium">矢量导入</h3>
-    <p className="text-xs text-muted-foreground">支持 GeoJSON、KML、GPX、GPKG、SHP（含配套文件）或 ZIP，总大小不超过 8 MB。</p>
-    {missingDeps.length > 0 && <p className="text-xs text-amber-700">部分解析组件未就绪：{missingDeps.join('、')}。</p>}
+  return <section className="space-y-3 rounded-xl border border-border/85 bg-background/60 p-3.5" aria-label="矢量资料导入地图">
+    <h3 className="font-serif text-sm font-bold text-foreground">矢量导入</h3>
+    <p className="text-xs leading-relaxed text-muted-foreground">支持 GeoJSON、KML、GPX、GPKG、SHP（含配套文件）或 ZIP，总大小不超过 8 MB。</p>
+    {missingDeps.length > 0 && <p className="text-xs text-ochre">部分解析组件未就绪：{missingDeps.join('、')}。</p>}
     <ErrorNotice message={error} />
-    <Button size="sm" variant="outline" disabled={busy} onClick={() => setOpen(true)}>从对话文件选择</Button>
-    {!!sources.length && <ul className="space-y-2 text-xs">{sources.map((entry) => <li key={`${entry.reference!.kind}:${entry.reference!.id}`} className="flex items-center gap-2">
+    <Button size="sm" variant="outline" className="h-8 text-xs" disabled={busy} onClick={() => setOpen(true)}>从对话文件选择</Button>
+    {!!sources.length && <ul className="space-y-1.5 text-xs">{sources.map((entry) => <li key={`${entry.reference!.kind}:${entry.reference!.id}`} className="flex items-center gap-2 rounded-lg border border-border/75 bg-card px-2.5 py-1.5">
       <span className="min-w-0 flex-1 break-all">{entry.name} · {((entry.size_bytes ?? 0) / 1024).toFixed(1)} KB</span>
-      <Button size="sm" variant="ghost" disabled={busy} onClick={() => setSources(sources.filter((value) => value !== entry))}>移除</Button>
+      <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" disabled={busy} onClick={() => setSources(sources.filter((value) => value !== entry))}>移除</Button>
     </li>)}</ul>}
-    <label className="block space-y-1 text-xs">图层名（多图层 GPKG 选填）<Input aria-label="矢量图层名" disabled={busy} value={layerName} maxLength={200} placeholder="留空则读取首个要素图层" onChange={(event) => setLayerName(event.target.value)} /></label>
-    <label className="block space-y-1 text-xs">源坐标系（SHP 缺 .prj 时填写）<Input aria-label="矢量源CRS" disabled={busy} value={crs} maxLength={20} placeholder="自动识别，或输入 EPSG:32650" onChange={(event) => setCrs(event.target.value)} /></label>
-    <label className="flex items-start gap-2 text-xs"><input type="checkbox" checked={override} disabled={busy} onChange={(event) => setOverride(event.target.checked)} />以所填 EPSG 覆盖文件自带坐标系</label>
-    <label className="flex flex-wrap items-center gap-2 text-xs">属性表编码<select aria-label="SHP属性编码" disabled={busy} className="rounded border bg-background p-2" value={encoding} onChange={(event) => setEncoding(event.target.value as typeof encoding)}>
-      <option value="UTF-8">UTF-8</option><option value="GBK">GBK</option><option value="CP1252">CP1252</option><option value="LATIN1">LATIN1</option>
-    </select></label>
-    <Button size="sm" disabled={busy || !sources.length} onClick={() => { void importFiles(); }}>{busy ? '导入中…' : '导入图层'}</Button>
-    {notice && <p role="status" className="text-xs">{notice}</p>}
+    <label className="block space-y-1.5 text-xs font-medium">图层名（多图层 GPKG 选填）<Input aria-label="矢量图层名" disabled={busy} value={layerName} maxLength={200} placeholder="留空则读取首个要素图层" className="h-8 text-xs font-normal" onChange={(event) => setLayerName(event.target.value)} /></label>
+    <label className="block space-y-1.5 text-xs font-medium">源坐标系（SHP 缺 .prj 时填写）<Input aria-label="矢量源CRS" disabled={busy} value={crs} maxLength={20} placeholder="自动识别，或输入 EPSG:32650" className="h-8 text-xs font-mono font-normal" onChange={(event) => setCrs(event.target.value)} /></label>
+    <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/75 bg-card/80 px-2.5 py-2 text-xs transition-colors hover:bg-secondary/45 has-[:checked]:border-seal/60 has-[:checked]:bg-seal/[0.04]"><input type="checkbox" className="mt-0.5" checked={override} disabled={busy} onChange={(event) => setOverride(event.target.checked)} /><span>以所填 EPSG 覆盖文件自带坐标系</span></label>
+    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+      <span className="font-medium text-foreground">属性表编码</span>
+      <Select value={encoding} disabled={busy} onValueChange={(value) => setEncoding(value as typeof encoding)}>
+        <SelectTrigger aria-label="SHP属性编码" size="sm" className="h-8 w-32 text-xs">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value="UTF-8">UTF-8</SelectItem>
+          <SelectItem value="GBK">GBK</SelectItem>
+          <SelectItem value="CP1252">CP1252</SelectItem>
+          <SelectItem value="LATIN1">LATIN1</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+    <Button size="sm" className="ink-primary-btn h-8 px-4 text-xs" disabled={busy || !sources.length} onClick={() => { void importFiles(); }}>{busy ? '导入中…' : '导入图层'}</Button>
+    {notice && <p role="status" className="text-xs font-medium text-agri">{notice}</p>}
     <Dialog open={open} onOpenChange={setOpen}><DialogContent className="flex h-[85dvh] w-[95vw] max-w-none flex-col overflow-hidden sm:max-w-5xl">
       <DialogHeader><DialogTitle>从对话文件选择</DialogTitle><DialogDescription>SHP 需同时选择同名 .shp/.shx/.dbf 等配套文件。已选 {sources.length}/10。</DialogDescription></DialogHeader>
       <ErrorNotice message={error} /><SessionFileBrowserBody sid={sid} initialSpace="uploads" onPick={pick} />

@@ -52,6 +52,9 @@ const jobs = new Map<string, Job>();
 const controlRequests = new Set<AbortController>();
 const terminal = new Set<UploadPhase>(['completed', 'cancelled', 'expired']);
 const autoMediaExtensions = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'wav', 'webm', 'ogg', 'mp3', 'm4a', 'mp4']);
+const AUDIO_MEDIA_EXTS = new Set(['wav', 'webm', 'ogg', 'mp3', 'm4a', 'mp4']);
+const MAX_AUDIO_MEDIA_BYTES = 100 * 1024 * 1024;
+const MAX_NON_AUDIO_MEDIA_BYTES = 32 * 1024 * 1024;
 const mediaMime: Record<string, string> = { txt: 'text/plain', log: 'text/plain', csv: 'text/csv', json: 'application/json',
   pdf: 'application/pdf', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   xls: 'application/vnd.ms-excel',
@@ -98,10 +101,15 @@ async function limits(): Promise<UploadLimits> {
   return limitsPending;
 }
 function validateFile(value: UploadItem, cap: UploadLimits) {
-  if (!value.size || value.size > (value.kind === 'media' ? cap.media_max_bytes : cap.data_max_bytes)) {
-    throw new Error(value.kind === 'media' ? '附件须非空且不超过 8 MB；大文件请改传资料。' : `文件须非空且不超过 ${Math.floor(cap.data_max_bytes / 1024 / 1024)} MB。`);
+  const suffix = value.filename.toLowerCase().split('.').pop() ?? '';
+  const isAudio = AUDIO_MEDIA_EXTS.has(suffix) || value.contentType.startsWith('audio/') || value.contentType.startsWith('video/');
+  const mediaLimit = isAudio ? cap.media_max_bytes : Math.min(cap.media_max_bytes, MAX_NON_AUDIO_MEDIA_BYTES);
+  const limit = value.kind === 'media' ? mediaLimit : cap.data_max_bytes;
+  if (!value.size || value.size > limit) {
+    const limitMB = Math.floor(limit / 1024 / 1024);
+    throw new Error(value.kind === 'media' ? `附件须非空且不超过 ${limitMB} MB；大文件请改传资料。` : `文件须非空且不超过 ${limitMB} MB。`);
   }
-  if (value.kind === 'media' && !mediaMime[value.filename.toLowerCase().split('.').pop() ?? '']) throw new Error('该类型请作为资料上传。');
+  if (value.kind === 'media' && !mediaMime[suffix]) throw new Error('该类型请作为资料上传。');
 }
 async function calculateSha256(blob: Blob): Promise<string> {
   if (typeof crypto !== 'undefined' && crypto.subtle) {
@@ -491,7 +499,9 @@ export const useUploadStore = create<State>((set, get) => ({
 
     const additions: UploadItem[] = files.map((file) => {
       const suffix = fileExt(file.name);
-      const kind = mode === 'auto' ? autoMediaExtensions.has(suffix) && file.size <= 8 * 1024 * 1024 ? 'media' : 'data' : mode;
+      const isAudioAuto = AUDIO_MEDIA_EXTS.has(suffix) || file.type.startsWith('audio/') || file.type.startsWith('video/');
+      const autoLimit = isAudioAuto ? MAX_AUDIO_MEDIA_BYTES : MAX_NON_AUDIO_MEDIA_BYTES;
+      const kind = mode === 'auto' ? autoMediaExtensions.has(suffix) && file.size <= autoLimit ? 'media' : 'data' : mode;
       const isShpSidecar = target === 'map' && SHP_SIDECAR_EXTS.has(suffix);
       const stem = isShpSidecar ? fileStem(file.name) : '';
       const exts = isShpSidecar ? shpStems.get(stem) : undefined;

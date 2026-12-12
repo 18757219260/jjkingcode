@@ -48,6 +48,7 @@ import {
 } from '@/lib/vectorStyling';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 
 export interface InitialLinkTarget {
@@ -519,23 +520,25 @@ export function MapLayersPanel({
           </div>
         ) : (
           <div className="space-y-1.5">
-            <select
-              aria-label="选择已有地块"
-              className="h-7 w-full rounded-md border bg-background px-2 text-xs"
+            <Select
               value={linkTargetPlotId}
-              onChange={(e) => {
-                const nextId = e.target.value;
+              onValueChange={(nextId) => {
                 setLinkTargetPlotId(nextId);
                 const nextPlot = availablePlots.find((p) => p.id === nextId);
                 setLinkApplyArea(nextPlot ? nextPlot.area_mu === null : false);
               }}
             >
-              {availablePlots.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}{p.geometry_count ? `（已关联 ${p.geometry_count} 块）` : ''}
-                </option>
-              ))}
-            </select>
+              <SelectTrigger aria-label="选择已有地块" size="sm" className="h-7 w-full text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {availablePlots.map((p) => (
+                  <SelectItem key={p.id} value={p.id}>
+                    {p.name}{p.geometry_count ? `（已关联 ${p.geometry_count} 块）` : ''}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             {estMu !== null && (
               <label className="flex cursor-pointer items-center gap-1.5 text-muted-foreground">
                 <input
@@ -720,22 +723,25 @@ export function MapLayersPanel({
         </div>
 
         {isUploaded && styleFields.length > 0 && (
-          <label className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+          <div className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
             <span className="shrink-0 text-muted-foreground">按属性着色</span>
-            <select
-              aria-label={`${layer.label} 着色字段`}
-              className="h-6 max-w-40 rounded border bg-background px-1.5 text-[11px]"
-              value={layer.styleField ?? ''}
-              onChange={(e) => useMapStore.getState().setLayerStyle(sid, layer.id, e.target.value || null)}
+            <Select
+              value={layer.styleField || '__none__'}
+              onValueChange={(value) => useMapStore.getState().setLayerStyle(sid, layer.id, value === '__none__' ? null : value)}
             >
-              <option value="">默认单色</option>
-              {styleFields.map((field) => (
-                <option key={field.name} value={field.name}>
-                  {field.name}
-                </option>
-              ))}
-            </select>
-          </label>
+              <SelectTrigger aria-label={`${layer.label} 着色字段`} size="sm" className="h-6 max-w-40 px-2 text-[11px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">默认单色</SelectItem>
+                {styleFields.map((field) => (
+                  <SelectItem key={field.name} value={field.name}>
+                    {field.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
         )}
 
         {isLinking && renderLinkSubform(estMu, () => void submitLinkLayer(layer))}
@@ -941,71 +947,80 @@ export function MapLayersPanel({
         </div>
 
         {tileLayer.fields.length > 0 && (
-          <label className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+          <div className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
             <span className="shrink-0 text-muted-foreground">按属性着色</span>
-            <select
-              aria-label={`${tileLayer.label} 着色字段`}
-              className="h-6 max-w-40 rounded border bg-background px-1.5 text-[11px]"
-              value={tileLayer.styleField ?? ''}
-              onChange={(e) => useMapStore.getState().setVectorTileStyle(sid, tileLayer.id, e.target.value || null)}
+            <Select
+              value={tileLayer.styleField || '__none__'}
+              onValueChange={(value) => useMapStore.getState().setVectorTileStyle(sid, tileLayer.id, value === '__none__' ? null : value)}
             >
-              <option value="">默认单色</option>
-              {tileLayer.fields.map((field) => (
-                <option key={field.name} value={field.name}>
-                  {field.name}
-                </option>
-              ))}
-            </select>
-          </label>
+              <SelectTrigger aria-label={`${tileLayer.label} 着色字段`} size="sm" className="h-6 max-w-40 px-2 text-[11px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">默认单色</SelectItem>
+                {tileLayer.fields.map((field) => (
+                  <SelectItem key={field.name} value={field.name}>
+                    {field.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
         )}
 
-        <label className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
+        <div className="flex items-center justify-between gap-2 border-t border-border/40 px-1 pt-1.5 text-[11px]">
           <span className="shrink-0 text-muted-foreground">
             文字标注 <span className="text-[10px] opacity-75">Z≥{tileLayer.labelMinZoom ?? 13}</span>
           </span>
-          <select
-            aria-label={`${tileLayer.label} 标注字段`}
-            className="h-6 max-w-40 rounded border bg-background px-1.5 text-[11px]"
-            value={tileLayer.labelField ?? ''}
-            onChange={(e) => useMapStore.getState().setVectorTileLabel(sid, tileLayer.id, e.target.value || null)}
+          <Select
+            value={tileLayer.labelField || '__none__'}
+            onValueChange={(value) => useMapStore.getState().setVectorTileLabel(sid, tileLayer.id, value === '__none__' ? null : value)}
           >
-            <option value="">关闭</option>
-            <option value="__default__">默认标注{tileLayer.defaultLabelField ? ` (${tileLayer.defaultLabelField})` : ''}</option>
-            {tileLayer.fields.map((field) => (
-              <option key={field.name} value={field.name}>
-                {field.name}
-              </option>
-            ))}
-          </select>
-        </label>
+            <SelectTrigger aria-label={`${tileLayer.label} 标注字段`} size="sm" className="h-6 max-w-40 px-2 text-[11px]">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="__none__">关闭</SelectItem>
+              <SelectItem value="__default__">默认标注{tileLayer.defaultLabelField ? ` (${tileLayer.defaultLabelField})` : ''}</SelectItem>
+              {tileLayer.fields.map((field) => (
+                <SelectItem key={field.name} value={field.name}>
+                  {field.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
 
         {activeCatFieldObj && (
           <div className="space-y-1.5 border-t border-border/40 px-1 pt-1.5 text-[11px]">
             <div className="flex items-center justify-between gap-1.5">
-              <label className="flex min-w-0 flex-1 items-center justify-between gap-1.5">
+              <div className="flex min-w-0 flex-1 items-center justify-between gap-1.5">
                 <span className="shrink-0 text-muted-foreground">筛选({activeCatFieldObj.name})</span>
-                <select
-                  aria-label={`${tileLayer.label} 筛选值`}
-                  className="h-6 max-w-32 rounded border bg-background px-1 text-[11px]"
-                  value={tileLayer.filterField === activeCatFieldObj.name ? (tileLayer.filterValue ?? '') : ''}
-                  onChange={(e) => {
-                    const val = e.target.value;
+                <Select
+                  value={tileLayer.filterField === activeCatFieldObj.name ? (tileLayer.filterValue || '__none__') : '__none__'}
+                  onValueChange={(val) => {
+                    const realVal = val === '__none__' ? '' : val;
                     useMapStore.getState().setVectorTileFilter(
                       sid,
                       tileLayer.id,
-                      val ? activeCatFieldObj.name : null,
-                      val || null,
+                      realVal ? activeCatFieldObj.name : null,
+                      realVal || null,
                     );
                   }}
                 >
-                  <option value="">全部</option>
-                  {(activeCatFieldObj.legend ?? []).map((item) => (
-                    <option key={item.label} value={item.label}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  <SelectTrigger aria-label={`${tileLayer.label} 筛选值`} size="sm" className="h-6 max-w-32 px-1.5 text-[11px]">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="__none__">全部</SelectItem>
+                    {(activeCatFieldObj.legend ?? []).map((item) => (
+                      <SelectItem key={item.label} value={item.label}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
               <Button
                 type="button"
                 size="sm"
@@ -1564,24 +1579,27 @@ export function MapLayersPanel({
 
                         {raster.temporal && raster.infoUrlBase && (
                           <div className="space-y-1 border-t border-border/40 px-1 pt-1.5 text-[11px]">
-                            <label className="flex items-center justify-between gap-1.5">
+                            <div className="flex items-center justify-between gap-1.5">
                               <span className="shrink-0 text-muted-foreground">变量</span>
-                              <select
-                                aria-label={`${raster.label} 时空变量`}
-                                className="h-6 max-w-44 rounded border bg-background px-1 text-[11px]"
+                              <Select
                                 disabled={Boolean(rasterTemporalLoading[raster.id])}
                                 value={raster.variable ?? raster.temporal.selected_variable}
-                                onChange={(e) => {
-                                  void handleTemporalRasterChange(raster, e.target.value, 0);
+                                onValueChange={(value) => {
+                                  void handleTemporalRasterChange(raster, value, 0);
                                 }}
                               >
-                                {(raster.temporal.variables ?? []).map((v) => (
-                                  <option key={v.name} value={v.name}>
-                                    {v.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
+                                <SelectTrigger aria-label={`${raster.label} 时空变量`} size="sm" className="h-6 max-w-44 px-2 text-[11px]">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {(raster.temporal.variables ?? []).map((v) => (
+                                    <SelectItem key={v.name} value={v.name}>
+                                      {v.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </div>
                             {(raster.temporal.time_count ?? 1) > 1 && (
                               <div className="flex items-center gap-1">
                                 <Button
@@ -1659,53 +1677,59 @@ export function MapLayersPanel({
                             </button>
 
                             {rasterControlsOpen[raster.id] && (
-                              <div className="space-y-1.5 rounded border border-border/60 bg-muted/20 p-1.5">
+                              <div className="space-y-1.5 rounded-lg border border-border/70 bg-muted/20 p-2">
                                 <div className="flex items-center justify-between gap-1.5">
                                   <span className="text-muted-foreground">渲染模式</span>
-                                  <select
-                                    aria-label={`${raster.label} 渲染模式`}
-                                    className="h-6 rounded border bg-background px-1.5 text-[11px]"
+                                  <Select
                                     value={raster.mode ?? 'singleband'}
-                                    onChange={(e) =>
+                                    onValueChange={(value) =>
                                       useMapStore.getState().updateRasterStyle(sid, raster.id, {
-                                        mode: e.target.value as 'singleband' | 'rgb',
+                                        mode: value as 'singleband' | 'rgb',
                                       })
                                     }
                                   >
-                                    <option value="singleband">单波段</option>
-                                    <option value="rgb" disabled={raster.bandDetails.length < 3}>
-                                      RGB真彩色
-                                    </option>
-                                  </select>
+                                    <SelectTrigger aria-label={`${raster.label} 渲染模式`} size="sm" className="h-6 px-2 text-[11px]">
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="singleband">单波段</SelectItem>
+                                      <SelectItem value="rgb" disabled={raster.bandDetails.length < 3}>
+                                        RGB真彩色
+                                      </SelectItem>
+                                    </SelectContent>
+                                  </Select>
                                 </div>
 
                                 {(raster.mode ?? 'singleband') === 'singleband' ? (
                                   <>
-                                    <label className="flex items-center justify-between gap-1.5">
+                                    <div className="flex items-center justify-between gap-1.5">
                                       <span className="shrink-0 text-muted-foreground">波段</span>
-                                      <select
-                                        aria-label={`${raster.label} 波段`}
-                                        className="h-6 max-w-40 rounded border bg-background px-1 text-[11px]"
-                                        value={raster.band ?? 1}
-                                        onChange={(e) =>
+                                      <Select
+                                        value={String(raster.band ?? 1)}
+                                        onValueChange={(value) =>
                                           useMapStore.getState().updateRasterStyle(sid, raster.id, {
-                                            band: Number(e.target.value),
+                                            band: Number(value),
                                           })
                                         }
                                       >
-                                        {raster.bandDetails.map((b) => (
-                                          <option key={b.index} value={b.index}>
-                                            波段 {b.index}{b.description ? ` (${b.description})` : ''}
-                                          </option>
-                                        ))}
-                                      </select>
-                                    </label>
+                                        <SelectTrigger aria-label={`${raster.label} 波段`} size="sm" className="h-6 max-w-40 px-2 text-[11px]">
+                                          <SelectValue />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                          {raster.bandDetails.map((b) => (
+                                            <SelectItem key={b.index} value={String(b.index)}>
+                                              波段 {b.index}{b.description ? ` (${b.description})` : ''}
+                                            </SelectItem>
+                                          ))}
+                                        </SelectContent>
+                                      </Select>
+                                    </div>
                                     <div className="flex items-center gap-1">
-                                      <input
+                                      <Input
                                         type="number"
                                         step="any"
                                         aria-label={`${raster.label} 最小值`}
-                                        className="h-6 w-20 rounded border bg-background px-1 text-[11px]"
+                                        className="h-6 w-20 px-1.5 text-[11px]"
                                         value={raster.vmin ?? 0}
                                         onChange={(e) => {
                                           const num = Number(e.target.value);
@@ -1715,11 +1739,11 @@ export function MapLayersPanel({
                                         }}
                                       />
                                       <span className="text-muted-foreground">~</span>
-                                      <input
+                                      <Input
                                         type="number"
                                         step="any"
                                         aria-label={`${raster.label} 最大值`}
-                                        className="h-6 w-20 rounded border bg-background px-1 text-[11px]"
+                                        className="h-6 w-20 px-1.5 text-[11px]"
                                         value={raster.vmax ?? 1}
                                         onChange={(e) => {
                                           const num = Number(e.target.value);
@@ -1742,52 +1766,58 @@ export function MapLayersPanel({
                                         P2-98
                                       </Button>
                                     </div>
-                                    <label className="flex items-center justify-between gap-1.5">
+                                    <div className="flex items-center justify-between gap-1.5">
                                       <span className="text-muted-foreground">色带</span>
-                                      <select
-                                        aria-label={`${raster.label} 色带`}
-                                        className="h-6 rounded border bg-background px-1.5 text-[11px]"
+                                      <Select
                                         value={raster.palette ?? 'viridis'}
-                                        onChange={(e) =>
+                                        onValueChange={(value) =>
                                           useMapStore.getState().updateRasterStyle(sid, raster.id, {
-                                            palette: e.target.value as RasterPalette,
+                                            palette: value as RasterPalette,
                                           })
                                         }
                                       >
-                                        {(['viridis', 'RdYlGn', 'terrain', 'hot', 'gray'] as const).map((pal) => (
-                                          <option key={pal} value={pal}>
-                                            {pal}
-                                          </option>
-                                        ))}
-                                      </select>
-                                    </label>
+                                        <SelectTrigger aria-label={`${raster.label} 色带`} size="sm" className="h-6 px-2 text-[11px]">
+                                          <SelectValue />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                          {(['viridis', 'RdYlGn', 'terrain', 'hot', 'gray'] as const).map((pal) => (
+                                            <SelectItem key={pal} value={pal}>
+                                              {pal}
+                                            </SelectItem>
+                                          ))}
+                                        </SelectContent>
+                                      </Select>
+                                    </div>
                                   </>
                                 ) : (
                                   <div className="flex items-center justify-between gap-1">
                                     {(['R', 'G', 'B'] as const).map((channelName, chIdx) => {
                                       const curBands = raster.rgbBands ?? [1, 2, 3];
                                       return (
-                                        <label key={channelName} className="flex items-center gap-0.5">
+                                        <div key={channelName} className="flex items-center gap-1">
                                           <span className="text-muted-foreground">{channelName}</span>
-                                          <select
-                                            aria-label={`${raster.label} ${channelName}波段`}
-                                            className="h-6 rounded border bg-background px-1 text-[11px]"
-                                            value={curBands[chIdx]}
-                                            onChange={(e) => {
+                                          <Select
+                                            value={String(curBands[chIdx])}
+                                            onValueChange={(value) => {
                                               const next: [number, number, number] = [...curBands] as [number, number, number];
-                                              next[chIdx] = Number(e.target.value);
+                                              next[chIdx] = Number(value);
                                               if (new Set(next).size === 3) {
                                                 useMapStore.getState().updateRasterStyle(sid, raster.id, { rgbBands: next });
                                               }
                                             }}
                                           >
-                                            {raster.bandDetails?.map((b) => (
-                                              <option key={b.index} value={b.index}>
-                                                B{b.index}
-                                              </option>
-                                            ))}
-                                          </select>
-                                        </label>
+                                            <SelectTrigger aria-label={`${raster.label} ${channelName}波段`} size="sm" className="h-6 px-1.5 text-[11px]">
+                                              <SelectValue />
+                                            </SelectTrigger>
+                                            <SelectContent>
+                                              {raster.bandDetails?.map((b) => (
+                                                <SelectItem key={b.index} value={String(b.index)}>
+                                                  B{b.index}
+                                                </SelectItem>
+                                              ))}
+                                            </SelectContent>
+                                          </Select>
+                                        </div>
                                       );
                                     })}
                                   </div>

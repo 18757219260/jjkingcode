@@ -14,6 +14,8 @@ export interface PlotItem {
   id: string;
   name: string;
   area_mu: number | null;
+  season_count?: number;
+  event_count?: number;
   has_geometry?: boolean;
   geometry_count?: number;
   total_computed_area_mu?: number | null;

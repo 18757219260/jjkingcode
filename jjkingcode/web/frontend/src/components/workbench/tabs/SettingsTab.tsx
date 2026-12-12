@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronRight,
@@ -78,54 +78,36 @@ function SettingsForm({ sid }: { sid: string }) {
   const config = useConfigStore((state) => state.bySession[sid]);
   const modelDirectory = useConfigStore((state) => state.models);
   const gatewayCatalogues = useConfigStore((state) => state.catalogues);
-  const imageModelListId = useId();
   const error = useConfigStore((state) => state.errors[sid]);
   const capabilities = useOwnedQuery<Capabilities>(
     `/api/platform/capabilities?session_id=${encodeURIComponent(sid)}`,
     { watch: JSON.stringify(config) }
   );
-
   const [localError, setLocalError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const [model, setModel] = useState('');
   const [maxTokens, setMaxTokens] = useState('');
   const [features, setFeatures] = useState('');
   const [activeTab, setActiveTab] = useState<'basic' | 'advanced'>('basic');
-
-  // Provider Management State
-  const [addedProviders, setAddedProviders] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem('jjkingcode_added_providers');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // ignore
-    }
-    return [];
-  });
-
-  const [isAdding, setIsAdding] = useState(false);
-  const [addProvider, setAddProvider] = useState('');
-  const [addCustomName, setAddCustomName] = useState('');
-  const [addKey, setAddKey] = useState('');
-  const [addModel, setAddModel] = useState('');
-  const [addBaseUrl, setAddBaseUrl] = useState('');
-
+  const [providerFormMode, setProviderFormMode] = useState<'closed' | 'add' | 'edit'>('closed');
   const [editingProvider, setEditingProvider] = useState<string | null>(null);
-  const [editKey, setEditKey] = useState('');
-  const [editModel, setEditModel] = useState('');
-  const [editBaseUrl, setEditBaseUrl] = useState('');
+  const [chatProvider, setChatProvider] = useState('');
+  const [chatModel, setChatModel] = useState('');
+  const [chatKey, setChatKey] = useState('');
+  const [chatBaseUrl, setChatBaseUrl] = useState('');
+  const [visionProvider, setVisionProvider] = useState('');
+  const [visionModel, setVisionModel] = useState('');
+  const [visionKey, setVisionKey] = useState('');
+  const [visionBaseUrl, setVisionBaseUrl] = useState('');
+  const syncedChatRef = useRef<string | null>(null);
+  const syncedVisionRef = useRef<string | null>(null);
+  const syncedBaseUrlRef = useRef<string | null>(null);
+  const formModeRef = useRef<'closed' | 'add' | 'edit'>('closed');
+  formModeRef.current = providerFormMode;
+
   const [checkingProvider, setCheckingProvider] = useState<Record<string, boolean>>({});
   const [checkResults, setCheckResults] = useState<
     Record<string, { ok: boolean; status: string; latency_ms: number; message: string }>
   >({});
-
-  const [customProviderLabel, setCustomProviderLabel] = useState<string>(() => {
-    try { return localStorage.getItem('jjkingcode_custom_provider_name') || ''; }
-    catch { return ''; }
-  });
 
   const [configViewerOpen, setConfigViewerOpen] = useState(false);
   const [copiedConfig, setCopiedConfig] = useState(false);
@@ -147,18 +129,142 @@ function SettingsForm({ sid }: { sid: string }) {
   }, [sid]);
 
   useEffect(() => {
-    if (!config?.api_keys_configured) return;
-    const configured = Object.keys(providerPresets).filter((provider) => config.api_keys_configured[provider]);
-    if (configured.length) {
-      setAddedProviders((current) => Array.from(new Set([...current, ...configured])));
-    }
-  }, [config?.api_keys_configured]);
-
-  useEffect(() => {
-    setModel(config?.model ?? '');
     setMaxTokens(String(config?.max_tokens ?? ''));
     setFeatures(JSON.stringify(config?.optional_features ?? {}, null, 2));
   }, [config]);
+
+  const modelIdFor = (provider: string, id: string) => (id.startsWith(`${provider}/`) ? id : `${provider}/${id}`);
+  const bareModelFor = (provider: string, id: string) =>
+    id.startsWith(`${provider}/`) ? id.slice(provider.length + 1) : id;
+  const providerDisplayName = (provider: string) =>
+    providerPresets[provider]?.name ??
+    (provider === 'ollama' ? 'Ollama 本地模型' : provider === 'lmstudio' ? 'LM Studio' : provider);
+  const isFreeformChatProvider = (provider: string) =>
+    provider === 'custom' || provider === 'lmstudio' || provider === 'requesty' || provider === 'runcrate';
+
+  const savedChatRaw = (config?.model ?? '').trim();
+  const savedChatProvider = savedChatRaw.includes('/') ? savedChatRaw.split('/', 1)[0] : '';
+
+  const chatModelsFor = (provider: string): string[] => {
+    if (!provider) return [];
+    const catalog = modelDirectory.find((item) => item.provider === provider)?.models ?? [];
+    const gw = gatewayCatalogues[`${sid}:${provider}`]?.models.map((m) => m.id) ?? [];
+    const combined = [...catalog, ...gw].map((id) => modelIdFor(provider, id));
+    if (savedChatProvider === provider && savedChatRaw && !combined.includes(savedChatRaw)) {
+      combined.push(savedChatRaw);
+    }
+    return Array.from(new Set(combined));
+  };
+
+  const hasOllamaInDir = modelDirectory.some((item) => item.provider === 'ollama');
+  const chatProviders = Array.from(
+    new Set([
+      ...Object.keys(providerPresets),
+      ...(hasOllamaInDir || savedChatProvider === 'ollama' ? ['ollama'] : []),
+      ...(savedChatProvider ? [savedChatProvider] : []),
+    ]),
+  );
+
+  const configuredChatProviders = Array.from(
+    new Set([
+      ...Object.keys(providerPresets).filter((p) => config?.api_keys_configured?.[p] === true),
+      ...(savedChatProvider && config?.api_keys_configured?.[savedChatProvider] === true
+        ? [savedChatProvider]
+        : []),
+    ]),
+  ).sort((a, b) => (a === savedChatProvider ? -1 : b === savedChatProvider ? 1 : 0));
+
+  const visibleChatRows = Array.from(
+    new Set([
+      ...(savedChatProvider ? [savedChatProvider] : []),
+      ...configuredChatProviders,
+    ]),
+  );
+
+  useEffect(() => {
+    if (!config) return;
+    const rawBaseUrl = String(config.custom_base_url ?? '');
+    if (syncedBaseUrlRef.current !== rawBaseUrl) {
+      syncedBaseUrlRef.current = rawBaseUrl;
+      setChatBaseUrl(rawBaseUrl);
+      setVisionBaseUrl(rawBaseUrl);
+    }
+    if (savedChatRaw !== syncedChatRef.current) {
+      syncedChatRef.current = savedChatRaw;
+      if (formModeRef.current === 'closed' && savedChatRaw && savedChatProvider) {
+        setChatProvider(savedChatProvider);
+        setChatModel(
+          isFreeformChatProvider(savedChatProvider)
+            ? bareModelFor(savedChatProvider, savedChatRaw)
+            : savedChatRaw,
+        );
+        return;
+      }
+    }
+    if (formModeRef.current === 'closed' && !chatProvider && chatProviders.length > 0) {
+      const preferred =
+        chatProviders.find((p) => config.api_keys_configured?.[p] === true) ?? chatProviders[0];
+      setChatProvider(preferred);
+      setChatModel(isFreeformChatProvider(preferred) ? '' : (chatModelsFor(preferred)[0] ?? ''));
+    } else if (chatProvider && !chatModel && !isFreeformChatProvider(chatProvider)) {
+      const firstModel = chatModelsFor(chatProvider)[0] ?? '';
+      if (firstModel) setChatModel(firstModel);
+    }
+  }, [config?.model, config?.custom_base_url, modelDirectory]);
+
+  const savedVisionRaw = (config?.image_vision_model ?? '').trim();
+  const savedVisionProvider = savedVisionRaw.includes('/') ? savedVisionRaw.split('/', 1)[0] : '';
+
+  const visionModelsFor = (provider: string): string[] => {
+    if (!provider) return [];
+    const entry = modelDirectory.find((item) => item.provider === provider);
+    const catalog = entry ? (entry.vision_models ?? entry.models) : [];
+    const gw = gatewayCatalogues[`${sid}:${provider}`]?.models.map((m) => m.id) ?? [];
+    const combined = [...catalog, ...gw].map((id) => modelIdFor(provider, id));
+    if (savedVisionProvider === provider && savedVisionRaw && !combined.includes(savedVisionRaw)) {
+      combined.push(savedVisionRaw);
+    }
+    return Array.from(new Set(combined));
+  };
+
+  const visionProviders = Array.from(
+    new Set([
+      ...modelDirectory
+        .filter(({ provider, models, vision_models }) => {
+          const isSupported = provider in providerPresets || provider === 'ollama' || provider === 'lmstudio';
+          if (!isSupported) return false;
+          const hasVisionModels = (vision_models ?? models).length > 0;
+          const gwHasModels = (gatewayCatalogues[`${sid}:${provider}`]?.models.length ?? 0) > 0;
+          return hasVisionModels || gwHasModels || provider === 'custom' || provider === 'requesty' || provider === 'runcrate';
+        })
+        .map((item) => item.provider),
+      ...(savedVisionProvider ? [savedVisionProvider] : []),
+      'custom',
+    ]),
+  );
+
+  useEffect(() => {
+    if (!config) return;
+    if (savedVisionRaw !== syncedVisionRef.current) {
+      syncedVisionRef.current = savedVisionRaw;
+      if (savedVisionRaw && savedVisionProvider) {
+        setVisionProvider(savedVisionProvider);
+        setVisionModel(
+          savedVisionProvider === 'custom' ? bareModelFor('custom', savedVisionRaw) : savedVisionRaw,
+        );
+        return;
+      }
+    }
+    if (!visionProvider && visionProviders.length > 0) {
+      const preferred =
+        visionProviders.find((p) => config.api_keys_configured?.[p] === true) ?? visionProviders[0];
+      setVisionProvider(preferred);
+      setVisionModel(preferred === 'custom' ? '' : (visionModelsFor(preferred)[0] ?? ''));
+    } else if (visionProvider && !visionModel && visionProvider !== 'custom') {
+      const firstModel = visionModelsFor(visionProvider)[0] ?? '';
+      if (firstModel) setVisionModel(firstModel);
+    }
+  }, [config?.image_vision_model, modelDirectory, gatewayCatalogues]);
 
   const update = async (key: string, value: JsonValue) => {
     setSaving(true);
@@ -172,128 +278,123 @@ function SettingsForm({ sid }: { sid: string }) {
     }
   };
 
-  const handleConfirmAdd = async () => {
-    if (!addProvider || !addKey.trim()) return;
+  const closeProviderForm = () => {
+    setProviderFormMode('closed');
+    setEditingProvider(null);
+    setChatKey('');
+  };
+
+  const openAddProvider = () => {
+    const nextProvider =
+      chatProviders.find((p) => p !== 'custom' && config?.api_keys_configured?.[p] !== true) ??
+      chatProviders[0] ??
+      '';
+    setEditingProvider(null);
+    setProviderFormMode('add');
+    setChatProvider(nextProvider);
+    setChatKey('');
+    setChatBaseUrl(String(config?.custom_base_url ?? ''));
+    setChatModel(isFreeformChatProvider(nextProvider) ? '' : (chatModelsFor(nextProvider)[0] ?? ''));
+  };
+
+  const openEditProvider = (targetProvider: string) => {
+    setEditingProvider(targetProvider);
+    setProviderFormMode('edit');
+    setChatProvider(targetProvider);
+    setChatKey('');
+    setChatBaseUrl(String(config?.custom_base_url ?? ''));
+    if (targetProvider === savedChatProvider && savedChatRaw) {
+      setChatModel(
+        isFreeformChatProvider(targetProvider)
+          ? bareModelFor(targetProvider, savedChatRaw)
+          : savedChatRaw,
+      );
+      return;
+    }
+    setChatModel(isFreeformChatProvider(targetProvider) ? '' : (chatModelsFor(targetProvider)[0] ?? ''));
+  };
+
+  const handleQuickActivate = async (targetProvider: string) => {
+    const candidates = chatModelsFor(targetProvider);
+    if (isFreeformChatProvider(targetProvider) || candidates.length === 0) {
+      openEditProvider(targetProvider);
+      return;
+    }
+    await update('model', candidates[0]);
+  };
+
+  const handleChatProviderChange = (nextProvider: string) => {
+    setChatProvider(nextProvider);
+    setChatKey('');
+    if (nextProvider === savedChatProvider && savedChatRaw) {
+      setChatModel(
+        isFreeformChatProvider(nextProvider) ? bareModelFor(nextProvider, savedChatRaw) : savedChatRaw,
+      );
+      return;
+    }
+    setChatModel(isFreeformChatProvider(nextProvider) ? '' : (chatModelsFor(nextProvider)[0] ?? ''));
+  };
+
+  const handleSaveChat = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!chatProvider) return;
     setSaving(true);
     setLocalError(null);
     try {
-      const preset = providerPresets[addProvider];
-      const keyName = preset?.keyName ?? `${addProvider}_api_key`;
-      let nextModel = routedModel(addProvider, addModel);
-      if (!nextModel) {
-        const currentProv = model.includes('/') ? model.split('/', 1)[0] : '';
-        const hasActiveConfiguredModel = Boolean(
-          currentProv && config?.api_keys_configured?.[currentProv] === true,
-        );
-        if (!hasActiveConfiguredModel) {
-          const fallbackChoices = modelsFor(addProvider);
-          if (fallbackChoices.length > 0) {
-            nextModel = routedModel(addProvider, fallbackChoices[0]);
-          }
+      const fullModelId = routedModel(chatProvider, chatModel);
+      if (!fullModelId) {
+        throw new Error('请选择或输入对话模型。');
+      }
+      if (chatProvider === 'custom') {
+        const trimmedUrl = chatBaseUrl.trim();
+        if (!trimmedUrl) {
+          throw new Error('请填写自定义模型接口地址。');
+        }
+        if (trimmedUrl !== (config?.custom_base_url ?? '').trim()) {
+          await useConfigStore.getState().updateConfig(sid, 'custom_base_url', trimmedUrl);
         }
       }
-      await useConfigStore.getState().updateConfig(sid, keyName, addKey.trim());
-      setAddKey('');
-
-      if (nextModel) {
-        await useConfigStore.getState().updateConfig(sid, 'model', nextModel);
-        setModel(nextModel);
-      }
-      if (addProvider === 'custom' && addBaseUrl.trim()) {
-        await useConfigStore.getState().updateConfig(sid, 'custom_base_url', addBaseUrl.trim());
-      }
-      if (addProvider === 'custom' && addCustomName.trim()) {
-        const trimmedLabel = addCustomName.trim();
-        setCustomProviderLabel(trimmedLabel);
-        try { localStorage.setItem('jjkingcode_custom_provider_name', trimmedLabel); } catch { /* ignore */ }
-      }
-
-      const nextProviders = Array.from(new Set([...addedProviders, addProvider]));
-      setAddedProviders(nextProviders);
-      try {
-        localStorage.setItem('jjkingcode_added_providers', JSON.stringify(nextProviders));
-      } catch {
-        // ignore
-      }
-
-      setCheckResults((prev) => {
-        if (!(addProvider in prev)) return prev;
-        const next = { ...prev };
-        delete next[addProvider];
-        return next;
-      });
-      setIsAdding(false);
-      setAddKey('');
-    } catch (cause) {
-      setLocalError(cause instanceof Error ? cause.message : '添加失败。');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleStartEdit = (p: string) => {
-    setEditingProvider(p);
-    setEditKey('');
-    const currentBare = model.startsWith(`${p}/`)
-      ? model.slice(p.length + 1)
-      : (modelsFor(p).includes(model) ? model : '');
-    setEditModel(currentBare);
-    setEditBaseUrl(String((config as unknown as Record<string, unknown>)?.custom_base_url ?? ''));
-  };
-
-  const handleSaveEdit = async () => {
-    if (!editingProvider) return;
-    const targetProvider = editingProvider;
-    setSaving(true);
-    setLocalError(null);
-    try {
-      const preset = providerPresets[targetProvider];
-      const keyName = preset?.keyName ?? `${targetProvider}_api_key`;
-
-      const nextModel = routedModel(targetProvider, editModel);
-      if (editKey.trim()) {
-        await useConfigStore.getState().updateConfig(sid, keyName, editKey.trim());
-        setEditKey('');
+      if (chatKey.trim()) {
+        const keyName = providerPresets[chatProvider]?.keyName ?? `${chatProvider}_api_key`;
+        await useConfigStore.getState().updateConfig(sid, keyName, chatKey.trim());
+        setChatKey('');
         setCheckResults((prev) => {
-          if (!(targetProvider in prev)) return prev;
+          if (!(chatProvider in prev)) return prev;
           const next = { ...prev };
-          delete next[targetProvider];
+          delete next[chatProvider];
           return next;
         });
       }
-      if (nextModel) {
-        await useConfigStore.getState().updateConfig(sid, 'model', nextModel);
-        setModel(nextModel);
-      }
-      if (targetProvider === 'custom' && editBaseUrl.trim()) {
-        await useConfigStore.getState().updateConfig(sid, 'custom_base_url', editBaseUrl.trim());
-      }
-
-      setEditingProvider(null);
+      await useConfigStore.getState().updateConfig(sid, 'model', fullModelId);
+      closeProviderForm();
     } catch (cause) {
-      setLocalError(cause instanceof Error ? cause.message : '更新失败。');
+      setLocalError(cause instanceof Error ? cause.message : '保存失败。');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleRemoveProvider = async (p: string) => {
-    setSaving(true); setLocalError(null);
+  const handleClearChatKey = async (targetProvider: string) => {
+    setSaving(true);
+    setLocalError(null);
     try {
-      const preset = providerPresets[p];
-      await useConfigStore.getState().updateConfig(sid, preset?.keyName ?? `${p}_api_key`, '');
-      const nextProviders = addedProviders.filter((item) => item !== p);
-      setAddedProviders(nextProviders);
-      try { localStorage.setItem('jjkingcode_added_providers', JSON.stringify(nextProviders)); } catch { /* names only */ }
+      const keyName = providerPresets[targetProvider]?.keyName ?? `${targetProvider}_api_key`;
+      await useConfigStore.getState().updateConfig(sid, keyName, '');
+      setChatKey('');
+      if (editingProvider === targetProvider) {
+        closeProviderForm();
+      }
       setCheckResults((prev) => {
-        if (!(p in prev)) return prev;
+        if (!(targetProvider in prev)) return prev;
         const next = { ...prev };
-        delete next[p];
+        delete next[targetProvider];
         return next;
       });
     } catch (cause) {
       setLocalError(cause instanceof Error ? cause.message : '清除失败，请重试。');
-    } finally { setSaving(false); }
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleCheckProvider = async (p: string) => {
@@ -331,14 +432,73 @@ function SettingsForm({ sid }: { sid: string }) {
     );
   }
 
-  const modelsFor = (provider: string) => modelDirectory.find((item) => item.provider === provider)?.models ?? [];
-  const addModelChoices = modelsFor(addProvider);
-  const modelIdFor = (provider: string, id: string) => id.startsWith(`${provider}/`) ? id : `${provider}/${id}`;
-  const imageModelCandidates = [...new Set([
-    ...modelDirectory.flatMap(({ provider, models }) => models.map((id) => modelIdFor(provider, id))),
-    ...Object.entries(gatewayCatalogues).filter(([key]) => key.startsWith(`${sid}:`))
-      .flatMap(([, catalogue]) => catalogue.models.map(({ id }) => modelIdFor(catalogue.provider, id))),
-  ])];
+  const handleVisionProviderChange = (nextProvider: string) => {
+    setVisionProvider(nextProvider);
+    setVisionKey('');
+    if (nextProvider === savedVisionProvider && savedVisionRaw) {
+      setVisionModel(nextProvider === 'custom' ? bareModelFor('custom', savedVisionRaw) : savedVisionRaw);
+      return;
+    }
+    setVisionModel(nextProvider === 'custom' ? '' : (visionModelsFor(nextProvider)[0] ?? ''));
+  };
+
+  const handleSaveVision = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!visionProvider) return;
+    setSaving(true);
+    setLocalError(null);
+    try {
+      const fullModelId = routedModel(visionProvider, visionModel);
+      if (!fullModelId) {
+        throw new Error('请选择或输入识图模型。');
+      }
+      if (visionProvider === 'custom') {
+        const trimmedUrl = visionBaseUrl.trim();
+        if (!trimmedUrl) {
+          throw new Error('请填写自定义模型接口地址。');
+        }
+        if (trimmedUrl !== (config?.custom_base_url ?? '').trim()) {
+          await useConfigStore.getState().updateConfig(sid, 'custom_base_url', trimmedUrl);
+        }
+      }
+      if (visionKey.trim()) {
+        const keyName = providerPresets[visionProvider]?.keyName ?? `${visionProvider}_api_key`;
+        await useConfigStore.getState().updateConfig(sid, keyName, visionKey.trim());
+        setVisionKey('');
+      }
+      await useConfigStore.getState().updateConfig(sid, 'image_vision_model', fullModelId);
+    } catch (cause) {
+      setLocalError(cause instanceof Error ? cause.message : '保存失败。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const chatModelOptions = isFreeformChatProvider(chatProvider) ? [] : chatModelsFor(chatProvider);
+  const chatNeedsKey = Boolean(chatProvider && !['ollama', 'lmstudio', 'custom'].includes(chatProvider));
+  const chatHasKey = Boolean(chatProvider && config?.api_keys_configured?.[chatProvider] === true);
+  const saveChatDisabled =
+    saving ||
+    !chatProvider ||
+    !chatModel.trim() ||
+    (chatProvider === 'custom' && !chatBaseUrl.trim()) ||
+    (chatNeedsKey && !chatHasKey && !chatKey.trim());
+
+  const visionModelOptions = visionProvider === 'custom' ? [] : visionModelsFor(visionProvider);
+  const visionNeedsKey = Boolean(visionProvider && !['ollama', 'lmstudio', 'custom'].includes(visionProvider));
+  const visionHasKey = Boolean(visionProvider && config?.api_keys_configured?.[visionProvider] === true);
+  const saveVisionDisabled =
+    saving ||
+    !visionProvider ||
+    !visionModel.trim() ||
+    (visionProvider === 'custom' && !visionBaseUrl.trim()) ||
+    (visionNeedsKey && !visionHasKey && !visionKey.trim());
+
+  const sectionCardClass =
+    'group rounded-xl border border-border/80 bg-background/55 px-4 py-3.5 transition-[background-color,border-color,box-shadow] duration-150 hover:border-border open:bg-card open:shadow-[0_1px_3px_rgba(25,24,21,0.05)] dark:open:shadow-none';
+  const sectionSummaryClass =
+    'flex cursor-pointer list-none items-center justify-between gap-3 text-sm font-semibold select-none [&::-webkit-details-marker]:hidden';
+  const sectionBodyClass = 'mt-3.5 space-y-3 border-t border-border/60 pt-3.5';
 
   return (
     <div className="flex flex-1 min-h-0 overflow-hidden divide-x divide-border">
@@ -375,11 +535,6 @@ function SettingsForm({ sid }: { sid: string }) {
             <h3 className="font-serif text-lg font-bold tracking-tight text-foreground">
               {navItems.find((item) => item.id === activeTab)?.label ?? '基础配置'}
             </h3>
-            <p className="text-xs text-muted-foreground mt-0.5">
-              {activeTab === 'basic'
-                ? '配置模型、密钥、识图、语音识别与地图底图设置。'
-                : '配置代理接口、可选功能与当前对话环境。'}
-            </p>
           </div>
           <Button
             type="button"
@@ -395,162 +550,146 @@ function SettingsForm({ sid }: { sid: string }) {
         {/* Basic Settings Tab */}
         {activeTab === 'basic' && (
         <div className="space-y-4">
-          {/* Active Model Indicator if set */}
-          {model && (
-            <div className="flex items-center justify-between rounded-lg bg-background/85 px-3.5 py-2.5 text-xs border border-border/75">
-              <span className="text-muted-foreground">当前使用模型</span>
-              <span className="font-mono font-semibold text-foreground text-xs">
-                {model}
-              </span>
-            </div>
-          )}
-
-          {/* Added Providers List */}
           <div className="space-y-2.5">
-            {addedProviders.map((p) => {
-              const preset = providerPresets[p];
-              const isEditingThis = editingProvider === p;
-              const configured = config.api_keys_configured[p] === true;
-              const isCurrentModelProvider =
-                model && (model.startsWith(`${p}/`) || modelsFor(p).includes(model));
+            {visibleChatRows.map((p) => {
+              const isCurrentRow = p === savedChatProvider;
+              const isRowConfigured = config.api_keys_configured?.[p] === true;
+              const isEditingThis = providerFormMode === 'edit' && editingProvider === p;
+              const checkResult = checkResults[p];
+              const isChecking = Boolean(checkingProvider[p]);
 
               if (isEditingThis) {
                 return (
-                  <div
+                  <form
                     key={p}
-                    className="rounded-2xl border-2 border-primary/40 bg-card p-4 shadow-2xs space-y-3.5 animate-in fade-in-50"
+                    onSubmit={(event) => void handleSaveChat(event)}
+                    className="rounded-xl border border-border bg-card p-4 shadow-[0_1px_3px_rgba(25,24,21,0.06)] dark:shadow-none space-y-3"
                   >
-                    <div className="flex items-center justify-between border-b pb-2">
-                      <span className="font-semibold text-xs text-foreground">
-                        编辑 {preset?.name ?? p}
+                    <div className="flex items-center justify-between border-b border-border/60 pb-2.5">
+                      <span className="text-sm font-semibold text-foreground">
+                        编辑 {providerDisplayName(p)}
                       </span>
                       <button
                         type="button"
-                        onClick={() => { setEditingProvider(null); setEditKey(''); }}
-                        className="text-muted-foreground hover:text-foreground text-xs"
+                        aria-label="关闭编辑"
+                        onClick={closeProviderForm}
+                        className="text-muted-foreground hover:text-foreground p-1 cursor-pointer"
                       >
-                        ✕
+                        <X className="size-4" />
                       </button>
                     </div>
-
-                    <div className="space-y-2">
-                      {configured && (
-                        <div className="flex items-center gap-2 rounded-lg bg-agri/10 px-2.5 py-1.5 text-xs text-agri">
-                          <span className="inline-block size-2 rounded-full bg-agri" />
-                          <span>已配置 API 密钥（留空保持不变）</span>
-                        </div>
+                    <label className="grid min-w-0 gap-1.5 text-xs font-medium text-foreground">
+                      模型
+                      {!isFreeformChatProvider(p) && chatModelOptions.length > 0 ? (
+                        <Select
+                          disabled={saving}
+                          value={chatModel}
+                          onValueChange={(value) => setChatModel(value)}
+                        >
+                          <SelectTrigger aria-label="对话模型选择" className="h-9 w-full min-w-0 font-mono text-xs">
+                            <SelectValue placeholder="选择模型" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {chatModelOptions.map((fullId) => (
+                              <SelectItem key={fullId} value={fullId} className="font-mono text-xs">
+                                {bareModelFor(p, fullId)}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      ) : (
+                        <Input
+                          aria-label="对话模型选择"
+                          value={chatModel}
+                          onChange={(event) => setChatModel(event.target.value)}
+                          placeholder="输入模型 ID"
+                          maxLength={512}
+                          className="h-9 text-xs font-mono"
+                        />
                       )}
-                      <label className="block text-xs font-medium text-foreground">
-                        新 API 密钥（留空不改）
+                    </label>
+                    {(p === 'requesty' || p === 'runcrate') && (
+                      <GatewayModels sid={sid} provider={p} onSelect={setChatModel} />
+                    )}
+                    {p === 'custom' && (
+                      <label className="grid gap-1.5 text-xs font-medium text-foreground">
+                        接口地址 (Base URL)
+                        <Input
+                          type="url"
+                          aria-label="对话接口地址"
+                          placeholder="https://api.openai-proxy.com/v1"
+                          value={chatBaseUrl}
+                          onChange={(event) => setChatBaseUrl(event.target.value)}
+                          className="h-9 text-xs font-mono"
+                        />
+                      </label>
+                    )}
+                    {!['ollama', 'lmstudio'].includes(p) && (
+                      <label className="grid gap-1.5 text-xs font-medium text-foreground">
+                        {chatHasKey
+                          ? 'API 密钥（已配置，留空复用）'
+                          : p === 'custom'
+                          ? 'API 密钥（可选）'
+                          : 'API 密钥 *'}
                         <Input
                           type="password"
                           autoComplete="new-password"
                           data-1p-ignore="true"
                           data-lpignore="true"
                           data-form-type="other"
-                          value={editKey}
-                          onChange={(e) => setEditKey(e.target.value)}
-                          placeholder={configured ? '已配置——输入新密钥可替换' : '输入新密钥'}
-                          className="h-8 text-xs font-mono mt-1"
+                          aria-label="对话 API 密钥"
+                          placeholder={chatHasKey ? '留空复用已保存密钥，或输入新密钥替换' : '输入 API Key'}
+                          value={chatKey}
+                          onChange={(event) => setChatKey(event.target.value)}
+                          className="h-9 text-xs font-mono"
                         />
                       </label>
-                      <label className="block text-xs font-medium text-foreground">
-                        默认模型（留空不改）
-                        <Input
-                          value={editModel}
-                          onChange={(e) => setEditModel(e.target.value)}
-                          placeholder="选择或输入模型 ID"
-                          className="h-8 text-xs font-mono mt-1"
-                        />
-                      </label>
-                      {modelsFor(p).length > 0 && (
-                        <div className="flex flex-wrap gap-1.5 pt-1">
-                          <span className="text-[11px] text-muted-foreground mr-1 self-center">
-                            可选模型：
-                          </span>
-                          {modelsFor(p).map((m) => (
-                            <button
-                              key={m}
-                              type="button"
-                              onClick={() => setEditModel(m)}
-                              className={`px-2 py-0.5 text-[11px] rounded transition-colors duration-150 cursor-pointer ${
-                                editModel === m
-                                  ? 'bg-primary text-primary-foreground font-medium'
-                                  : 'bg-muted/70 text-foreground hover:bg-muted'
-                              }`}
-                            >
-                              {m}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      {(p === 'requesty' || p === 'runcrate') &&
-                        <GatewayModels sid={sid} provider={p} onSelect={setEditModel} />}
-                      {p === 'custom' && (
-                        <label className="block text-xs font-medium text-foreground">
-                          API 基础地址 (Base URL)
-                          <Input
-                            type="url"
-                            value={editBaseUrl}
-                            onChange={(e) => setEditBaseUrl(e.target.value)}
-                            placeholder="例如 https://api.openai-proxy.com/v1"
-                            className="h-8 text-xs font-mono mt-1"
-                          />
-                        </label>
-                      )}
-                    </div>
-
-                    <div className="flex justify-end gap-2 pt-2 border-t">
+                    )}
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <Button type="submit" size="sm" className="h-8 text-xs" disabled={saveChatDisabled}>
+                        保存并设为当前
+                      </Button>
                       <Button
                         type="button"
-                        variant="outline"
                         size="sm"
-                        onClick={() => { setEditingProvider(null); setEditKey(''); }}
-                        className="h-7 text-xs"
+                        variant="outline"
+                        className="h-8 text-xs"
+                        disabled={saving}
+                        onClick={closeProviderForm}
                       >
                         取消
                       </Button>
-                      <Button
-                        type="button"
-                        size="sm"
-                        disabled={saving}
-                        onClick={handleSaveEdit}
-                        className="h-7 text-xs"
-                      >
-                        保存更改
-                      </Button>
                     </div>
-                  </div>
+                  </form>
                 );
               }
-
-              const checkResult = checkResults[p];
-              const isChecking = Boolean(checkingProvider[p]);
 
               return (
                 <div
                   key={p}
-                  className="flex items-center justify-between gap-2 rounded-xl border border-border/80 bg-background/55 px-4 py-3 transition-colors duration-150 hover:border-border"
+                  className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 transition-colors duration-150 ${
+                    isCurrentRow
+                      ? 'border-border bg-card shadow-[0_1px_2px_rgba(25,24,21,0.04)] dark:shadow-none'
+                      : 'border-border/80 bg-background/55 hover:border-border'
+                  }`}
                 >
                   <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                     <span className="font-semibold text-sm text-foreground">
-                      {p === 'custom' && customProviderLabel ? customProviderLabel : (preset?.name ?? p)}
+                      {providerDisplayName(p)}
                     </span>
-                    <span className={`inline-block size-2 rounded-full ${configured ? 'bg-agri' : 'bg-muted-foreground'}`} />
+                    <span className="inline-block size-2 rounded-full bg-agri" />
                     <span className="text-xs text-muted-foreground font-medium">
-                      {configured ? '已配置' : '未配置'}
+                      {isCurrentRow ? '当前' : '已配置'}
                     </span>
-                    {isCurrentModelProvider && (
-                      <span className="text-xs font-mono text-muted-foreground">
-                        {model}
+                    {isCurrentRow && savedChatRaw && (
+                      <span className="truncate font-mono text-xs text-muted-foreground">
+                        {savedChatRaw}
                       </span>
                     )}
                     {checkResult && (
                       <span
                         className={`text-xs font-medium tabular-nums ${
-                          checkResult.ok
-                            ? 'text-agri'
-                            : 'text-destructive'
+                          checkResult.ok ? 'text-agri' : 'text-destructive'
                         }`}
                       >
                         {checkResult.ok ? `连通 · ${checkResult.latency_ms}ms` : checkResult.message}
@@ -558,7 +697,19 @@ function SettingsForm({ sid }: { sid: string }) {
                     )}
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {configured && (
+                    {!isCurrentRow && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={saving}
+                        onClick={() => void handleQuickActivate(p)}
+                        className="h-7 px-2.5 text-xs rounded-lg shadow-none cursor-pointer"
+                      >
+                        启用
+                      </Button>
+                    )}
+                    {isRowConfigured && (
                       <Button
                         type="button"
                         variant="outline"
@@ -574,420 +725,357 @@ function SettingsForm({ sid }: { sid: string }) {
                       type="button"
                       variant="outline"
                       size="sm"
-                      onClick={() => handleStartEdit(p)}
+                      disabled={saving}
+                      onClick={() => openEditProvider(p)}
                       className="h-7 px-2.5 text-xs rounded-lg shadow-none text-muted-foreground hover:text-foreground cursor-pointer"
                     >
                       编辑
                     </Button>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => void handleRemoveProvider(p)}
-                      className="h-7 px-2.5 text-xs rounded-lg text-destructive hover:text-destructive hover:bg-destructive/10 cursor-pointer"
-                    >
-                      删除
-                    </Button>
+                    {isRowConfigured && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={saving}
+                        onClick={() => void handleClearChatKey(p)}
+                        className="h-7 px-2.5 text-xs rounded-lg text-destructive hover:text-destructive hover:bg-destructive/10 cursor-pointer"
+                      >
+                        删除
+                      </Button>
+                    )}
                   </div>
                 </div>
               );
             })}
+
+            {providerFormMode === 'add' ? (
+              <form
+                onSubmit={(event) => void handleSaveChat(event)}
+                className="rounded-xl border border-border bg-card p-4 shadow-[0_1px_3px_rgba(25,24,21,0.06)] dark:shadow-none space-y-3"
+              >
+                <div className="flex items-center justify-between border-b border-border/60 pb-2.5">
+                  <div className="flex items-center gap-1.5">
+                    <Plus className="size-4 text-seal" />
+                    <span className="text-sm font-semibold text-foreground">添加模型提供商</span>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="关闭添加"
+                    onClick={closeProviderForm}
+                    className="text-muted-foreground hover:text-foreground p-1 cursor-pointer"
+                  >
+                    <X className="size-4" />
+                  </button>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="grid min-w-0 gap-1.5 text-xs font-medium text-foreground">
+                    供应商
+                    <Select
+                      disabled={saving}
+                      value={chatProvider}
+                      onValueChange={handleChatProviderChange}
+                    >
+                      <SelectTrigger aria-label="对话供应商" className="h-9 w-full min-w-0 text-xs">
+                        <SelectValue placeholder="选择供应商" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {chatProviders.map((provider) => (
+                          <SelectItem key={provider} value={provider}>
+                            {providerDisplayName(provider)}
+                            {config.api_keys_configured?.[provider] ? ' · 已配密钥' : ''}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </label>
+                  <label className="grid min-w-0 gap-1.5 text-xs font-medium text-foreground">
+                    模型
+                    {!isFreeformChatProvider(chatProvider) && chatModelOptions.length > 0 ? (
+                      <Select
+                        disabled={saving}
+                        value={chatModel}
+                        onValueChange={(value) => setChatModel(value)}
+                      >
+                        <SelectTrigger aria-label="对话模型选择" className="h-9 w-full min-w-0 font-mono text-xs">
+                          <SelectValue placeholder="选择模型" />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {chatModelOptions.map((fullId) => (
+                            <SelectItem key={fullId} value={fullId} className="font-mono text-xs">
+                              {bareModelFor(chatProvider, fullId)}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    ) : (
+                      <Input
+                        aria-label="对话模型选择"
+                        value={chatModel}
+                        onChange={(event) => setChatModel(event.target.value)}
+                        placeholder="输入模型 ID"
+                        maxLength={512}
+                        className="h-9 text-xs font-mono"
+                      />
+                    )}
+                  </label>
+                </div>
+                {(chatProvider === 'requesty' || chatProvider === 'runcrate') && (
+                  <GatewayModels sid={sid} provider={chatProvider} onSelect={setChatModel} />
+                )}
+                {chatProvider === 'custom' && (
+                  <label className="grid gap-1.5 text-xs font-medium text-foreground">
+                    接口地址 (Base URL)
+                    <Input
+                      type="url"
+                      aria-label="对话接口地址"
+                      placeholder="https://api.openai-proxy.com/v1"
+                      value={chatBaseUrl}
+                      onChange={(event) => setChatBaseUrl(event.target.value)}
+                      className="h-9 text-xs font-mono"
+                    />
+                  </label>
+                )}
+                {chatProvider && !['ollama', 'lmstudio'].includes(chatProvider) && (
+                  <label className="grid gap-1.5 text-xs font-medium text-foreground">
+                    {chatHasKey
+                      ? 'API 密钥（已配置，留空复用）'
+                      : chatProvider === 'custom'
+                      ? 'API 密钥（可选）'
+                      : 'API 密钥 *'}
+                    <Input
+                      type="password"
+                      autoComplete="new-password"
+                      data-1p-ignore="true"
+                      data-lpignore="true"
+                      data-form-type="other"
+                      aria-label="对话 API 密钥"
+                      placeholder={chatHasKey ? '留空复用已保存密钥，或输入新密钥替换' : '输入 API Key'}
+                      value={chatKey}
+                      onChange={(event) => setChatKey(event.target.value)}
+                      className="h-9 text-xs font-mono"
+                    />
+                  </label>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <Button type="submit" size="sm" className="h-8 text-xs" disabled={saveChatDisabled}>
+                    保存并设为当前
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs"
+                    disabled={saving}
+                    onClick={closeProviderForm}
+                  >
+                    取消
+                  </Button>
+                </div>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={openAddProvider}
+                className="w-full rounded-xl border border-dashed border-border hover:border-foreground/40 hover:bg-background/80 py-2.5 px-4 flex items-center justify-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-[color,background-color,border-color] duration-150 cursor-pointer group"
+              >
+                <Plus className="size-3.5 text-muted-foreground group-hover:text-seal transition-colors duration-150" />
+                <span>添加模型提供商</span>
+              </button>
+            )}
           </div>
 
-          {/* Add Provider Card or Inline Form */}
-          {isAdding ? (
-            <div className="rounded-2xl border-2 border-primary/30 bg-card p-4 sm:p-5 shadow-xs space-y-3.5 animate-in fade-in-50">
-              <div className="flex items-center justify-between border-b pb-2.5">
-                <div className="flex items-center gap-2">
-                  <Plus className="size-4 text-primary" />
-                  <span className="font-semibold text-sm text-foreground">添加模型提供商</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => { setIsAdding(false); setAddKey(''); }}
-                  className="text-muted-foreground hover:text-foreground text-xs p-1"
-                >
-                  <X className="size-4" />
-                </button>
-              </div>
+          <div className="space-y-3 border-t border-border/60 pt-4">
 
-              <div className="space-y-3">
-                <label className="block text-xs font-medium text-foreground">
-                  服务提供商
+          <details className={sectionCardClass}>
+            <summary className={sectionSummaryClass}>
+              <span className="flex items-center gap-1.5">
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                <span>识图模型</span>
+              </span>
+              <span className="max-w-[55%] truncate text-xs font-normal text-muted-foreground">
+                {config.image_vision_model
+                  ? config.image_vision_model
+                  : config.vision_status?.native === true
+                  ? '主模型直读'
+                  : '未设置'}
+              </span>
+            </summary>
+            <form className={sectionBodyClass} onSubmit={(event) => void handleSaveVision(event)}>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="grid min-w-0 gap-1.5 text-xs font-medium text-foreground">
+                  供应商
                   <Select
-                    value={addProvider}
-                    onValueChange={(val) => {
-                      setAddProvider(val);
-                      setAddModel('');
-                    }}
+                    disabled={saving}
+                    value={visionProvider}
+                    onValueChange={handleVisionProviderChange}
                   >
-                    <SelectTrigger aria-label="服务提供商" className="h-9 text-xs mt-1">
-                      <SelectValue placeholder="选择服务商" />
+                    <SelectTrigger aria-label="识图供应商" className="h-9 w-full min-w-0 text-xs">
+                      <SelectValue placeholder="选择供应商" />
                     </SelectTrigger>
                     <SelectContent>
-                      {Object.entries(providerPresets).map(([key, item]) => (
-                        <SelectItem key={key} value={key}>
-                          {item.name}（{item.desc}）
+                      {visionProviders.map((provider) => (
+                        <SelectItem key={provider} value={provider}>
+                          {providerDisplayName(provider)}
+                          {config.api_keys_configured?.[provider] ? ' · 已配密钥' : ''}
                         </SelectItem>
                       ))}
                     </SelectContent>
                   </Select>
                 </label>
-
-                {addProvider === 'custom' && (
-                  <label className="block text-xs font-medium text-foreground">
-                    提供商显示标识
+                <label className="grid min-w-0 gap-1.5 text-xs font-medium text-foreground">
+                  模型
+                  {visionModelOptions.length > 0 && visionProvider !== 'custom' ? (
+                    <Select
+                      disabled={saving}
+                      value={visionModel}
+                      onValueChange={(value) => setVisionModel(value)}
+                    >
+                      <SelectTrigger aria-label="识图模型选择" className="h-9 w-full min-w-0 font-mono text-xs">
+                        <SelectValue placeholder="选择模型" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {visionModelOptions.map((fullId) => (
+                          <SelectItem key={fullId} value={fullId} className="font-mono text-xs">
+                            {bareModelFor(visionProvider, fullId)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
                     <Input
-                      value={addCustomName}
-                      onChange={(e) => setAddCustomName(e.target.value)}
-                      placeholder="例如 my-provider 或 local-vllm"
-                      className="h-8 text-xs font-mono mt-1"
+                      aria-label="识图模型选择"
+                      value={visionModel}
+                      onChange={(event) => setVisionModel(event.target.value)}
+                      placeholder="输入模型 ID"
+                      maxLength={512}
+                      className="h-9 text-xs font-mono"
                     />
-                  </label>
-                )}
-
-                <label className="block text-xs font-medium text-foreground">
-                  API 密钥
+                  )}
+                </label>
+              </div>
+              {visionProvider === 'custom' && (
+                <label className="grid gap-1.5 text-xs font-medium text-foreground">
+                  接口地址 (Base URL)
+                  <Input
+                    type="url"
+                    aria-label="识图接口地址"
+                    placeholder="https://api.example.com/v1"
+                    value={visionBaseUrl}
+                    onChange={(event) => setVisionBaseUrl(event.target.value)}
+                    className="h-9 text-xs font-mono"
+                  />
+                </label>
+              )}
+              {visionProvider && !['ollama', 'lmstudio'].includes(visionProvider) && (
+                <label className="grid gap-1.5 text-xs font-medium text-foreground">
+                  {visionHasKey
+                    ? 'API 密钥（已配置，留空复用）'
+                    : visionProvider === 'custom'
+                    ? 'API 密钥（可选）'
+                    : 'API 密钥 *'}
                   <Input
                     type="password"
                     autoComplete="new-password"
                     data-1p-ignore="true"
                     data-lpignore="true"
                     data-form-type="other"
-                    value={addKey}
-                    onChange={(e) => setAddKey(e.target.value)}
-                    placeholder="输入 API 密钥"
-                    className="h-8 text-xs font-mono mt-1"
+                    aria-label="识图 API 密钥"
+                    placeholder={visionHasKey ? '留空复用已保存密钥，或输入新密钥' : '输入 API Key'}
+                    value={visionKey}
+                    onChange={(event) => setVisionKey(event.target.value)}
+                    className="h-9 text-xs font-mono"
                   />
                 </label>
-
-                <label className="block text-xs font-medium text-foreground">
-                  默认生效模型（可选）
-                  <Input
-                    value={addModel}
-                    onChange={(e) => setAddModel(e.target.value)}
-                    placeholder="选择或输入模型 ID（留空不切换）"
-                    className="h-8 text-xs font-mono mt-1"
-                  />
-                </label>
-
-                {addModelChoices.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                    <span className="text-[11px] text-muted-foreground mr-1">可选模型：</span>
-                    {addModelChoices.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setAddModel(m)}
-                        className={`px-2 py-0.5 text-[11px] rounded transition-colors duration-150 cursor-pointer ${
-                          addModel === m
-                            ? 'bg-primary text-primary-foreground font-medium'
-                            : 'bg-muted/70 text-foreground hover:bg-muted'
-                        }`}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {addProvider === 'custom' && (
-                  <label className="block text-xs font-medium text-foreground">
-                    API 基础地址 (Base URL)
-                    <Input
-                      type="url"
-                      value={addBaseUrl}
-                      onChange={(e) => setAddBaseUrl(e.target.value)}
-                      placeholder="例如 https://api.openai-proxy.com/v1"
-                      className="h-8 text-xs font-mono mt-1"
-                    />
-                  </label>
+              )}
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <Button type="submit" size="sm" className="h-8 text-xs" disabled={saveVisionDisabled}>
+                  保存识图模型
+                </Button>
+                {config.image_vision_model && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    disabled={saving}
+                    onClick={() => {
+                      void update('image_vision_model', '');
+                    }}
+                  >
+                    清除
+                  </Button>
                 )}
               </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={() => { setIsAdding(false); setAddKey(''); }}
-                  className="h-8 text-xs"
-                >
-                  取消
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  disabled={!addProvider || !addKey.trim() || saving}
-                  onClick={handleConfirmAdd}
-                  className="h-8 text-xs"
-                >
-                  确认添加
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <div className="grid gap-2.5 sm:grid-cols-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setAddProvider('');
-                  setAddCustomName('');
-                  setAddKey('');
-                  setAddModel('');
-                  setAddBaseUrl('');
-                  setIsAdding(true);
-                }}
-                className="w-full rounded-xl border border-dashed border-border hover:border-foreground/40 hover:bg-background/80 py-3 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-[color,background-color,border-color] duration-150 cursor-pointer group"
-              >
-                <Plus className="size-4 text-muted-foreground group-hover:text-seal transition-colors duration-150" />
-                <span>添加模型提供商</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAddProvider('custom');
-                  setAddCustomName('');
-                  setAddKey('');
-                  setAddModel('');
-                  setAddBaseUrl('');
-                  setIsAdding(true);
-                }}
-                className="w-full rounded-xl border border-dashed border-border hover:border-foreground/40 hover:bg-background/80 py-3 px-4 flex items-center justify-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-[color,background-color,border-color] duration-150 cursor-pointer group"
-              >
-                <Plus className="size-4 text-muted-foreground group-hover:text-seal transition-colors duration-150" />
-                <span>添加自定义提供商</span>
-              </button>
-            </div>
-          )}
-          <div className="rounded-xl border border-border/80 bg-background/55 p-4 space-y-3">
-            <h4 className="font-semibold text-sm text-foreground">对话与输出偏好</h4>
-            <label className="flex items-center gap-2.5 py-1 text-xs cursor-pointer">
-              <Checkbox
-                checked={config.show_thinking !== false}
-                disabled={saving}
-                onCheckedChange={(value) => {
-                  void update('show_thinking', value === true);
-                }}
-              />
-              <span className="font-medium text-foreground">展示思考过程</span>
-            </label>
-            <form
-              className="flex items-end gap-2 border-t pt-3"
-              onSubmit={(event) => {
-                event.preventDefault();
-                const value = Number(maxTokens);
-                if (!Number.isSafeInteger(value) || value <= 0) {
-                  setLocalError('输出上限须为正整数。');
-                  return;
-                }
-                void update('max_tokens', value);
-              }}
-            >
-              <label className="grid flex-1 gap-1.5 text-xs font-medium text-foreground">
-                最大生成 Token 数
-                <Input
-                  type="number"
-                  min={1}
-                  value={maxTokens}
-                  aria-label="最大生成Token数"
-                  onChange={(event) => setMaxTokens(event.target.value)}
-                  className="h-9 text-xs"
-                />
-              </label>
-              <Button type="submit" size="sm" variant="outline" disabled={saving} className="h-9">
-                应用上限
-              </Button>
             </form>
-          </div>
+          </details>
 
-          <ModelLimitsSettings sid={sid} config={config} />
-
-          <details className="group space-y-3 rounded-xl border border-border/80 bg-background/55 p-4">
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
+          <details className={sectionCardClass}>
+            <summary className={sectionSummaryClass}>
               <span className="flex items-center gap-1.5">
                 <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
-                <span>识图模型</span>
+                <span>语音识别</span>
+              </span>
+              <span className="max-w-[55%] truncate text-xs font-normal text-muted-foreground">
+                {config.speech_backend === 'none'
+                  ? '已关闭'
+                  : config.speech_backend && config.speech_backend !== 'xasr_local'
+                  ? config.speech_backend
+                  : '本地语音'}
+              </span>
+            </summary>
+            <div className={sectionBodyClass}>
+              <SpeechSettings sid={sid} watch={JSON.stringify(config)} saving={saving} update={update} />
+            </div>
+          </details>
+
+          <details className={sectionCardClass}>
+            <summary className={sectionSummaryClass}>
+              <span className="flex items-center gap-1.5">
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                <span>地图底图密钥</span>
               </span>
               <span className="text-xs font-normal text-muted-foreground">
-                {config.vision_status?.native === true
-                  ? '当前：主模型直读'
-                  : config.vision_status?.available
-                  ? `当前：备用模型 (${config.vision_status.fallback_model})`
-                  : config.vision_status?.ocr_available
-                  ? '当前：仅本地 OCR'
-                  : '当前：能力未确认'}
+                {config.api_keys_configured?.amap || config.api_keys_configured?.tianditu ? '已配置' : '未配置'}
               </span>
             </summary>
-            <form className="flex items-end gap-2" onSubmit={(event) => {
-              event.preventDefault();
-              void update('image_vision_model', String(new FormData(event.currentTarget).get('model') ?? '').trim());
-            }}>
-              <label className="grid flex-1 gap-1 text-xs font-medium">
-                备用识图模型（留空清除）
-                <Input key={config.image_vision_model ?? ''} name="model" list={imageModelListId}
-                  defaultValue={config.image_vision_model ?? ''} placeholder="从模型目录选择，或输入供应商/完整模型 ID" maxLength={512} />
-              </label>
-              <datalist id={imageModelListId}>
-                {imageModelCandidates.map((id) => <option key={id} value={id} />)}
-              </datalist>
-              <Button type="submit" size="sm" variant="outline" disabled={saving}>保存识图模型</Button>
-            </form>
-            {(() => {
-              const candidateCustomModel = [config.model, config.image_vision_model].find(
-                (item): item is string =>
-                  typeof item === 'string' && (item.startsWith('custom/') || item.startsWith('lmstudio/')),
-              );
-              const customProvider: 'custom' | 'lmstudio' | null = candidateCustomModel?.startsWith('lmstudio/')
-                ? 'lmstudio'
-                : candidateCustomModel?.startsWith('custom/')
-                ? 'custom'
-                : null;
-              const customBareModel =
-                customProvider && candidateCustomModel
-                  ? candidateCustomModel.slice(customProvider.length + 1).trim()
-                  : '';
-              const customEndpoint =
-                customProvider === 'lmstudio'
-                  ? 'http://localhost:1234/v1'
-                  : (config.custom_base_url ?? '').trim().replace(/\/+$/, '');
-              const canBindCustom = Boolean(
-                customProvider && customBareModel && /^https?:\/\/[^/\s]+/i.test(customEndpoint),
-              );
-              const currentDecl = config.custom_vision_declaration ?? null;
-              const declMatches = Boolean(
-                canBindCustom &&
-                  currentDecl &&
-                  currentDecl.provider === customProvider &&
-                  currentDecl.endpoint.replace(/\/+$/, '') === customEndpoint &&
-                  currentDecl.model === customBareModel,
-              );
-              const declImage = declMatches && currentDecl?.image_input === true;
-              const declWithTools = declImage && currentDecl?.with_tools === true;
-
-              return (
-                <div className="space-y-2 rounded-lg border p-2.5 text-xs">
-                  <div className="text-xs text-muted-foreground break-all">
-                    {canBindCustom
-                      ? `当前绑定：${customProvider} · ${customEndpoint} · ${customBareModel}`
-                      : '使用自定义或本地模型并填好接口地址后，可在此设置是否支持看图和工具调用。'}
-                  </div>
-                  {currentDecl && !declMatches && (
-                    <div className="text-xs text-amber-600 dark:text-amber-400">
-                      已有设置绑定到 {currentDecl.provider}/{currentDecl.model}，对当前模型未生效。
-                    </div>
-                  )}
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <Checkbox
-                      aria-label="声明支持图片输入"
-                      checked={declImage}
-                      disabled={saving || !canBindCustom}
-                      onCheckedChange={(value) => {
-                        if (!customProvider || !customBareModel || !canBindCustom) return;
-                        const next = value === true
-                          ? {
-                              provider: customProvider,
-                              endpoint: customEndpoint,
-                              model: customBareModel,
-                              image_input: true,
-                              with_tools: declWithTools,
-                            }
-                          : null;
-                        void update('custom_vision_declaration', next);
-                      }}
-                    />
-                    <span>支持看图（不支持同时调工具）</span>
-                  </label>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <Checkbox
-                      aria-label="声明支持图片与工具调用"
-                      checked={declWithTools}
-                      disabled={saving || !canBindCustom || !declImage}
-                      onCheckedChange={(value) => {
-                        if (!customProvider || !customBareModel || !canBindCustom || !declImage) return;
-                        void update('custom_vision_declaration', {
-                          provider: customProvider,
-                          endpoint: customEndpoint,
-                          model: customBareModel,
-                          image_input: true,
-                          with_tools: value === true,
-                        });
-                      }}
-                    />
-                    <span>支持看图并调用工具</span>
-                  </label>
-                </div>
-              );
-            })()}
-            <p className="text-xs text-muted-foreground">当前模型不支持看图时，可指定备用识图模型。</p>
-          </details>
-
-          <details className="group space-y-3 rounded-xl border border-border/80 bg-background/55 p-4">
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
-              <span className="flex items-center gap-1.5">
-                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
-                <span>语音识别设置</span>
-              </span>
-            </summary>
-            <SpeechSettings sid={sid} watch={JSON.stringify(config)} saving={saving} update={update} />
-          </details>
-
-          <details className="group space-y-3 rounded-xl border border-border/80 bg-background/55 p-4">
-            <summary className="flex cursor-pointer list-none items-center justify-between gap-2 text-sm font-semibold [&::-webkit-details-marker]:hidden">
-              <span className="flex items-center gap-1.5">
-                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
-                <span>地图底图密钥（高德 / 天地图）</span>
-              </span>
-            </summary>
-            <div className="space-y-3 text-xs">
-              <div className="flex flex-wrap gap-2">
-                <span className="rounded bg-muted px-2 py-0.5">
-                  高德 Key：{config.api_keys_configured?.amap ? '已配置' : '未配置'}
-                </span>
-                <span className="rounded bg-muted px-2 py-0.5">
-                  高德安全密钥：{config.api_keys_configured?.amap_security ? '已配置' : '未配置'}
-                </span>
-                <span className="rounded bg-muted px-2 py-0.5">
-                  天地图 Key：{config.api_keys_configured?.tianditu ? '已配置' : '未配置'}
-                </span>
-              </div>
-              <div className="grid gap-2 sm:grid-cols-2">
-                <label className="grid gap-1">
-                  <span>高德 Web JS Key</span>
+            <div className={`${sectionBodyClass} text-xs`}>
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="grid min-w-0 gap-1.5 font-medium text-foreground">
+                  <span>高德 Web JS Key{config.api_keys_configured?.amap ? '（已配置）' : ''}</span>
                   <Input
                     type="password"
                     autoComplete="new-password"
                     placeholder="已配置时留空保持不变"
                     value={amapKeyInput}
                     onChange={(e) => { setAmapKeyInput(e.target.value); setMapKeyNotice(null); }}
-                    className="h-8 text-xs font-mono"
+                    className="h-9 text-xs font-mono"
                   />
                 </label>
-                <label className="grid gap-1">
-                  <span>高德安全密钥 (Security JsCode)</span>
+                <label className="grid min-w-0 gap-1.5 font-medium text-foreground">
+                  <span>高德安全密钥{config.api_keys_configured?.amap_security ? '（已配置）' : ''}</span>
                   <Input
                     type="password"
                     autoComplete="new-password"
                     placeholder="已配置时留空保持不变"
                     value={amapSecInput}
                     onChange={(e) => { setAmapSecInput(e.target.value); setMapKeyNotice(null); }}
-                    className="h-8 text-xs font-mono"
+                    className="h-9 text-xs font-mono"
                   />
                 </label>
               </div>
-              <label className="grid gap-1">
-                <span>天地图 Key (tk)</span>
+              <label className="grid gap-1.5 font-medium text-foreground">
+                <span>天地图 Key (tk){config.api_keys_configured?.tianditu ? '（已配置）' : ''}</span>
                 <Input
                   type="password"
                   autoComplete="new-password"
                   placeholder="已配置时留空保持不变"
                   value={tiandituKeyInput}
                   onChange={(e) => { setTiandituKeyInput(e.target.value); setMapKeyNotice(null); }}
-                  className="h-8 text-xs font-mono"
+                  className="h-9 text-xs font-mono"
                 />
               </label>
-              {mapKeyNotice && <p className="text-emerald-600">{mapKeyNotice}</p>}
-              <div className="flex flex-wrap gap-2">
+              {mapKeyNotice && <p className="text-agri font-medium">{mapKeyNotice}</p>}
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <Button
                   type="button"
                   size="sm"
@@ -1001,7 +1089,7 @@ function SettingsForm({ sid }: { sid: string }) {
                     setAmapKeyInput('');
                     setAmapSecInput('');
                     setTiandituKeyInput('');
-                    setMapKeyNotice('地图密钥已保存，重新打开地图生效。');
+                    setMapKeyNotice('地图密钥已保存。');
                   }}
                 >
                   保存地图密钥
@@ -1010,8 +1098,8 @@ function SettingsForm({ sid }: { sid: string }) {
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
-                    className="h-8 text-xs"
+                    variant="ghost"
+                    className="h-8 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
                     disabled={saving}
                     onClick={async () => {
                       await update('amap_key', '');
@@ -1026,8 +1114,8 @@ function SettingsForm({ sid }: { sid: string }) {
                   <Button
                     type="button"
                     size="sm"
-                    variant="outline"
-                    className="h-8 text-xs"
+                    variant="ghost"
+                    className="h-8 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
                     disabled={saving}
                     onClick={async () => {
                       await update('tianditu_key', '');
@@ -1040,13 +1128,68 @@ function SettingsForm({ sid }: { sid: string }) {
               </div>
             </div>
           </details>
+          </div>
         </div>
         )}
 
         {/* Advanced Tab */}
         {activeTab === 'advanced' && (
-        <div className="space-y-5">
-          <div className="rounded-xl border bg-card p-4 space-y-4 shadow-xs">
+        <div className="space-y-4">
+          <details open className={sectionCardClass}>
+            <summary className={sectionSummaryClass}>
+              <span className="flex items-center gap-1.5">
+                <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-90" />
+                <span>对话与限制</span>
+              </span>
+              <span className="text-xs font-normal text-muted-foreground">
+                Token {config.max_tokens ?? 4096} · 请求 {config.max_model_requests_per_run ?? 50}
+              </span>
+            </summary>
+            <div className={sectionBodyClass}>
+              <label className="flex items-center gap-2.5 py-1 text-xs cursor-pointer">
+                <Checkbox
+                  checked={config.show_thinking !== false}
+                  disabled={saving}
+                  onCheckedChange={(value) => {
+                    void update('show_thinking', value === true);
+                  }}
+                />
+                <span className="font-medium text-foreground">展示思考过程</span>
+              </label>
+              <form
+                className="flex items-end gap-2 border-t border-border/60 pt-3"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const value = Number(maxTokens);
+                  if (!Number.isSafeInteger(value) || value <= 0) {
+                    setLocalError('输出上限须为正整数。');
+                    return;
+                  }
+                  void update('max_tokens', value);
+                }}
+              >
+                <label className="grid flex-1 gap-1.5 text-xs font-medium text-foreground">
+                  最大生成 Token 数
+                  <Input
+                    type="number"
+                    min={1}
+                    value={maxTokens}
+                    aria-label="最大生成Token数"
+                    onChange={(event) => setMaxTokens(event.target.value)}
+                    className="h-9 text-xs"
+                  />
+                </label>
+                <Button type="submit" size="sm" variant="outline" disabled={saving} className="h-9">
+                  应用上限
+                </Button>
+              </form>
+              <div className="border-t border-border/60 pt-3">
+                <ModelLimitsSettings sid={sid} config={config} />
+              </div>
+            </div>
+          </details>
+
+          <div className="rounded-xl border border-border/80 bg-background/55 p-4 space-y-4">
             <h4 className="font-semibold text-sm text-foreground">反向代理与本地模型接口</h4>
             {(['custom_base_url', 'ollama_base_url'] as const).map((key) => {
               const currentUrl = String((config as unknown as Record<string, unknown>)?.[key] ?? '');
@@ -1081,7 +1224,7 @@ function SettingsForm({ sid }: { sid: string }) {
             })}
           </div>
 
-          <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
+          <div className="rounded-xl border border-border/80 bg-background/55 p-4 space-y-3">
             <h4 className="font-semibold text-sm text-foreground">可选功能配置（JSON）</h4>
             <Textarea
               value={features}
@@ -1105,7 +1248,7 @@ function SettingsForm({ sid }: { sid: string }) {
             </Button>
           </div>
 
-          <div className="rounded-xl border bg-card p-4 space-y-3 shadow-xs">
+          <div className="rounded-xl border border-border/80 bg-background/55 p-4 space-y-3">
             <h4 className="font-semibold text-sm text-foreground">对话与运行环境</h4>
             <div className="text-xs space-y-2">
               <div className="flex flex-wrap items-center gap-2 text-muted-foreground">

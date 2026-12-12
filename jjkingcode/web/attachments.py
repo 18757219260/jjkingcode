@@ -10,11 +10,14 @@ import uuid
 from jjkingcode.common.media import IMAGE_EXTENSIONS, MediaError, MediaManager
 from jjkingcode.tools import documents, file
 from jjkingcode.voice.asr_backends import BACKENDS, LIVE_SETTING, LOCAL_BACKEND_ID, RECORDING_SETTING, mode_view, selected
-from jjkingcode.voice.streaming_asr import MAX_TEXT_CHARS
+from jjkingcode.voice.streaming_asr import MAX_TRANSCRIPT_CHARS
 from jjkingcode.voice.stt import MAX_AUDIO_FILE_BYTES
 
 
-MAX_BYTES = MAX_AUDIO_FILE_BYTES
+MAX_AUDIO_BYTES = MAX_AUDIO_FILE_BYTES
+MAX_NON_AUDIO_BYTES = 32 * 1024 * 1024
+MAX_BYTES = MAX_AUDIO_BYTES
+AUDIO_EXTENSIONS: frozenset[str] = frozenset({".webm", ".ogg", ".wav", ".mp3", ".m4a", ".mp4"})
 ALLOWED_TYPES = {
     ".txt": {"text/plain"}, ".log": {"text/plain"}, ".csv": {"text/csv", "application/vnd.ms-excel"},
     ".json": {"application/json"}, ".pdf": {"application/pdf"},
@@ -45,6 +48,16 @@ class _Connection(sqlite3.Connection):
             self.close()
 
 
+def is_audio_attachment(filename: str, content_type: str = "") -> bool:
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    suffix = Path(filename or "").suffix.lower()
+    return mime.startswith(("audio/", "video/")) or suffix in AUDIO_EXTENSIONS
+
+
+def attachment_size_limit(filename: str, content_type: str = "") -> int:
+    return MAX_AUDIO_BYTES if is_audio_attachment(filename, content_type) else MAX_NON_AUDIO_BYTES
+
+
 def validate_attachment(filename: str, content_type: str, data: bytes) -> tuple[str, str]:
     if not isinstance(filename, str) or not filename or len(filename) > 240 or Path(filename).name != filename \
             or "\\" in filename or any(ord(char) < 32 or ord(char) == 127 for char in filename):
@@ -59,8 +72,9 @@ def validate_attachment(filename: str, content_type: str, data: bytes) -> tuple[
         raise MediaError("unsupported attachment type", code="unsupported_attachment_type", status=400)
     if not isinstance(data, bytes) or not data:
         raise MediaError("attachment is empty", code="attachment_empty", status=400)
-    if len(data) > MAX_BYTES:
-        raise MediaError("附件超过8MB", code="attachment_too_large", status=413)
+    limit = attachment_size_limit(filename, mime)
+    if len(data) > limit:
+        raise MediaError(f"附件超过{limit // (1024 * 1024)}MB", code="attachment_too_large", status=413)
     return suffix, mime
 
 
@@ -138,8 +152,8 @@ class AttachmentStore:
             raise MediaError("缺少用户/会话身份", code="invalid_identity", status=400)
         suffix, mime = validate_attachment(filename, content_type, data)
         text = self.media.extract_text(filename, data)
-        if text is not None and len(text) > MAX_TEXT_CHARS:
-            raise MediaError("附件文字超过32K字符，请拆分或作为资料文件上传", code="parse_input_too_large", status=413)
+        if text is not None and len(text) > MAX_TRANSCRIPT_CHARS:
+            raise MediaError("附件文字超过128K字符，请拆分或作为资料文件上传", code="parse_input_too_large", status=413)
         self._initialize()
         if _reserved_id is not None:
             if str(uuid.UUID(_reserved_id)) != _reserved_id:
@@ -227,15 +241,43 @@ class AttachmentStore:
             raise MediaError("请先在设置里选择支持录音转写的语音后端，或改用本地转写。", code="asr_not_configured", status=409)
         if backend_id is not None and backend.id != backend_id:
             raise MediaError("语音后端已变化，请重新确认。", code="speech_backend_changed", status=409)
-        if backend.cloud and cloud_consent is not True:
-            raise MediaError("请先确认向所选语音后端发送录音。", code="cloud_consent_required")
         readiness = backend.public(scoped, mode="recording")
+        if backend.cloud and cloud_consent is not True and not readiness.get("cloud_consent_granted"):
+            raise MediaError("请先确认向所选语音后端发送录音。", code="cloud_consent_required")
         if not readiness["configured"] and backend.cloud:
             raise MediaError("所选语音后端缺少连接配置。", code="cloud_not_configured", status=503)
         if not readiness["ready"] or backend.transcribe is None:
             raise MediaError(readiness.get("reason") or "所选语音后端未就绪。", code="asr_not_ready", status=503)
         return self._process(uid, row, "cloud_asr" if backend.cloud else "local_asr",
                              lambda data: backend.transcribe(row["filename"], data, scoped))
+
+    def store_auto_transcript(self, uid, aid, result: dict) -> dict:
+        """Persist automatic chat-turn transcription without blocking on manual pre-review."""
+        text = str((result or {}).get("text") or "").strip()
+        if not text:
+            return self.metadata(uid, aid)
+        if len(text) > MAX_TRANSCRIPT_CHARS:
+            text = text[:MAX_TRANSCRIPT_CHARS]
+        self._initialize()
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT status, metadata FROM attachments WHERE id=? AND user_id=?", (aid, str(uid))).fetchone()
+            if not row:
+                raise MediaError("附件不存在", code="attachment_not_found", status=404)
+            if row["status"] == "transcript_reviewed":
+                return self.metadata(uid, aid)
+            metadata = json.loads(row["metadata"]) if row["metadata"] else {}
+            metadata.update({k: v for k, v in result.items() if k not in {"text", "status"}})
+            metadata["original_text"] = text
+            metadata["review_required"] = False
+            metadata["auto_transcribed"] = True
+            db.execute(
+                """UPDATE attachments SET text=?, status='text_extracted', metadata=?, processing_token=NULL
+                   WHERE id=? AND user_id=?""",
+                (text, _encode(metadata), aid, str(uid)),
+            )
+            db.commit()
+        return self.metadata(uid, aid)
 
     def extract(self, uid, aid, config=None, *, cloud_consent=False, vision_target=None):
         row = self._row(uid, aid)
@@ -253,7 +295,7 @@ class AttachmentStore:
                 text = file.ocr_image_bytes(data, "chi_sim+eng")
                 if not text:
                     raise MediaError("本地 OCR 未识别到文字，或 OCR 依赖未就绪；你可以手工整理，原图已保留。", code="ocr_not_ready", status=409)
-                if len(text) > MAX_TEXT_CHARS:
+                if len(text) > MAX_TRANSCRIPT_CHARS:
                     raise MediaError("OCR 文本超过上限，请分开处理图片", code="recognition_too_large", status=413)
                 return {"text": text, "segments": [{"raw": text}], "processor": "ocr_local",
                         "status": "text_extracted", "complete": False}
@@ -273,8 +315,8 @@ class AttachmentStore:
                              lambda data: file.extract_document(row["filename"], data))
 
     def set_transcript(self, uid, aid, text):
-        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS:
-            raise MediaError("校对文本不能为空或超过32K字符", code="invalid_transcript", status=400)
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_TRANSCRIPT_CHARS:
+            raise MediaError("校对文本不能为空或超过128K字符", code="invalid_transcript", status=400)
         self._initialize()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -329,13 +371,17 @@ class AttachmentStore:
             reviewed = row["status"] == "transcript_reviewed"
             suffix = Path(row["filename"]).suffix.lower()
             is_image = (row["content_type"].startswith("image/") and "svg" not in row["content_type"].lower()) or suffix in IMAGE_EXTENSIONS
-            if metadata.get("review_required") and not reviewed:
+            is_audio = is_audio_attachment(row["filename"], row["content_type"])
+            if metadata.get("review_required") and not reviewed and not is_audio:
                 raise MediaError("请先校对并保存识别文字，再作为来源", code="attachment_not_reviewed")
-            if not is_image:
+            if not is_image and not is_audio:
                 if not row["text"] or row["status"] not in {"text_extracted", "transcript_reviewed"}:
                     raise MediaError("附件尚无可用文字，请先提取或手工整理", code="attachment_not_ready")
-            text = row["text"] or (f"[图片附件: {row['filename']}]" if is_image else "")
-            sources.append({"kind": "image" if is_image else ("transcript" if reviewed else "attachment"),
+            text = row["text"] or (
+                f"[图片附件: {row['filename']}]" if is_image
+                else (f"[音频附件: {row['filename']}]" if is_audio else "")
+            )
+            sources.append({"kind": "image" if is_image else ("audio" if is_audio and not row["text"] else ("transcript" if reviewed else "attachment")),
                             "raw": text,
                             "attachment_id": aid, "processor": metadata.get("processor"), "reviewed": reviewed})
             segments = [] if is_image and reviewed else metadata.get("segments", [])
@@ -347,6 +393,8 @@ class AttachmentStore:
             if is_image and row['text'] and origin in {'cloud_vision', 'ocr_local'}:
                 label = '备用模型描述' if origin == 'cloud_vision' else '本地 OCR（仅文字）'
                 texts.append(f'[{label}；不是原图]\n{text}')
+            elif is_audio and not row["text"]:
+                texts.append("")
             else:
                 texts.append(text)
         return sources, texts, versions

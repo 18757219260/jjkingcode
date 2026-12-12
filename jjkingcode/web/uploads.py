@@ -20,7 +20,7 @@ import uuid
 from jjkingcode.common.media import MediaError, MediaManager
 from . import db
 from .attachment_routes import get_attachments
-from .attachments import MAX_BYTES, validate_attachment
+from .attachments import MAX_BYTES, attachment_size_limit, validate_attachment
 from .file_paths import asset_name, asset_parts
 from .run_requests import digest
 from .upload_protocol import DataAssetInfo, UploadCreate, UploadedAttachment, UploadInfo, UploadReply
@@ -29,7 +29,7 @@ from .workspace import Workspace, _CREDENTIAL_NAMES
 CHUNK_BYTES = 750 * 1024
 UPLOAD_TTL = 30 * 60
 ACTIVE_UPLOADS = 4
-MEDIA_TEMP_BYTES = 32 * 1024 * 1024
+MEDIA_TEMP_BYTES = 256 * 1024 * 1024
 DATA_TEMP_BYTES = 256 * 1024 * 1024
 GLOBAL_TEMP_BYTES = 1024 * 1024 * 1024
 _ACTIVE = {"uploading", "finalizing"}
@@ -231,8 +231,9 @@ class UploadService:
     def create(self, uid: int, spec: UploadCreate):
         if spec.kind == "media":
             validate_attachment(spec.filename, spec.content_type, b"x")
-            if spec.size_bytes > MAX_BYTES:
-                raise MediaError("聊天附件超过8 MiB，请改为资料文件上传", code="attachment_too_large", status=413)
+            limit = attachment_size_limit(spec.filename, spec.content_type)
+            if spec.size_bytes > limit:
+                raise MediaError(f"聊天附件超过{limit // (1024 * 1024)} MiB，请改为资料文件上传", code="attachment_too_large", status=413)
             mime = spec.content_type.split(";", 1)[0].strip().lower()
         else:
             mime = validate_data_name(spec.filename, spec.content_type)
@@ -440,9 +441,10 @@ class UploadService:
                 temporary, sha256 = self._assemble(row, directory)
                 db.repo.update_upload_intent(uid, identifier, sha256=sha256)
                 if row["kind"] == "media":
-                    with _regular_file(directory, temporary, MAX_BYTES) as (source, _):
+                    media_limit = attachment_size_limit(row["filename"], row["content_type"])
+                    with _regular_file(directory, temporary, media_limit) as (source, _):
                         get_attachments().save(str(uid), row["session_id"], row["filename"], row["content_type"],
-                                               source.read(MAX_BYTES + 1), _reserved_id=row["asset_id"])
+                                               source.read(media_limit + 1), _reserved_id=row["asset_id"])
                 else:
                     self._publish_data(row, directory, temporary, sha256)
                     temporary = None

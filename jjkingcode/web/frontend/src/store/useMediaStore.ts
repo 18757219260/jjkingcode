@@ -49,8 +49,17 @@ const sent = new Map<string, { sid: string; identity: number; selection: Record<
 let recording: { recorder: MediaRecorder; stream: MediaStream; sid: string; identity: number;
   chunks: Blob[]; bytes: number; cancelled: boolean; release: () => void; timer: ReturnType<typeof setTimeout> } | null = null;
 
+const AUDIO_EXT_RE = /\.(webm|ogg|wav|mp3|m4a|mp4)$/i;
+const MAX_AUDIO_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_NON_AUDIO_UPLOAD_BYTES = 32 * 1024 * 1024;
+
+export function isAudioAttachment(info: Pick<AttachmentInfo, 'filename' | 'content_type'>): boolean {
+  return info.content_type.startsWith('audio/') || info.content_type.startsWith('video/') || AUDIO_EXT_RE.test(info.filename);
+}
+
 export function referenceReady(info: AttachmentInfo): boolean {
   if ((info.content_type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(info.filename)) && info.metadata.review_required !== true) return true;
+  if (isAudioAttachment(info)) return true;
   return typeof info.text === 'string' && !!info.text.trim() && ['text_extracted', 'extracted', 'transcript_reviewed'].includes(info.status)
     && (info.metadata.review_required !== true || info.status === 'transcript_reviewed');
 }
@@ -117,7 +126,7 @@ export const useMediaStore = create<State>((set, get) => ({
     const previous = media(sid).attachments.find((value) => value.id === attachment.id);
     if (previous && (previous.text !== attachment.text || previous.status !== attachment.status)) unselect(sid, attachment.id);
     remember(sid, attachment);
-    if (!previous && (attachment.content_type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(attachment.filename) || referenceReady(attachment))) {
+    if (!previous && (attachment.content_type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(attachment.filename) || isAudioAttachment(attachment) || referenceReady(attachment))) {
       select(sid, attachment.id);
     }
   },
@@ -145,8 +154,11 @@ export const useMediaStore = create<State>((set, get) => ({
   },
   async upload(file, sid) {
     const identity = useChatStore.getState().identityVersion;
-    if (!file.size || file.size > 8 * 1024 * 1024) throw new Error('附件不能为空且不能超过 8 MB。');
     const contentType = mimeFor(file);
+    const isAudio = isAudioAttachment({ filename: file.name, content_type: contentType });
+    const maxBytes = isAudio ? MAX_AUDIO_UPLOAD_BYTES : MAX_NON_AUDIO_UPLOAD_BYTES;
+    const limitMB = maxBytes / (1024 * 1024);
+    if (!file.size || file.size > maxBytes) throw new Error(`附件不能为空且不能超过 ${limitMB} MB。`);
     const controller = new AbortController(); controllers.add(controller);
     patch(sid, (value) => ({ ...value, uploading: value.uploading + 1, error: null }));
     try {
@@ -159,7 +171,7 @@ export const useMediaStore = create<State>((set, get) => ({
       });
       if (identity === useChatStore.getState().identityVersion) {
         remember(sid, result.attachment);
-        if (result.attachment.content_type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(result.attachment.filename) || referenceReady(result.attachment)) {
+        if (result.attachment.content_type.startsWith('image/') || /\.(png|jpe?g|webp|gif|svg)$/i.test(result.attachment.filename) || isAudioAttachment(result.attachment) || referenceReady(result.attachment)) {
           select(sid, result.attachment.id);
         }
       }
@@ -271,15 +283,15 @@ export const useMediaStore = create<State>((set, get) => ({
     try { recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
     catch (cause) { stream.getTracks().forEach((track) => track.stop()); release(); throw cause; }
     const active = { recorder, stream, sid, identity, chunks: [] as Blob[], bytes: 0, cancelled: false, release,
-      timer: setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); }, 15 * 60 * 1000) };
+      timer: setTimeout(() => { if (recorder.state !== 'inactive') recorder.stop(); }, 120 * 60 * 1000) };
     recording = active;
     patch(sid, (value) => ({ ...value, recording: true, error: null }));
     recorder.ondataavailable = (event) => {
       if (active.cancelled || identity !== useChatStore.getState().identityVersion) return;
       active.bytes += event.data.size;
-      if (active.bytes > 7 * 1024 * 1024) {
+      if (active.bytes > MAX_AUDIO_UPLOAD_BYTES) {
         active.cancelled = true;
-        patch(sid, (value) => ({ ...value, error: '录音超过 7 MB，未上传，请分段录制。' }));
+        patch(sid, (value) => ({ ...value, error: '录音超过 100 MB，未上传，请分段录制。' }));
         if (recorder.state !== 'inactive') recorder.stop();
       } else active.chunks.push(event.data);
     };

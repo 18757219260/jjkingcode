@@ -71,7 +71,7 @@ export const ChatMessage = memo(function ChatMessage({
       </article>
     );
   }
-  return <article className={`msg assistant group/msg min-w-0 space-y-2.5${continuation ? ' -mt-3' : ''}`} data-message-id={message.id}>
+  return <article className={`msg assistant group/msg min-w-0 space-y-2${continuation ? ' -mt-4' : ''}`} data-message-id={message.id}>
     {!continuation && message.role === 'system' && <div className="text-xs font-medium text-muted-foreground">系统</div>}
     {showThinking && message.thinking && <ThinkingBlock thinking={message.thinking} isStreaming={isStreaming} />}
     {message.tool_calls.map((tool) => <ToolCallCard key={tool.tool_call_id} tool={tool} />)}

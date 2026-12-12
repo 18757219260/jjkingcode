@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -229,6 +230,7 @@ def _render_env_block(config: dict | None = None) -> str:
         f"- Current date: {datetime.now().strftime('%Y-%m-%d %A')}\n"
         f"- Working directory: {working_dir}\n"
         f"- Platform: {_plat.system()}\n"
+        f"- Python: {sys.executable}\n"
     )
     return header + get_platform_hints() + get_git_info(working_dir) + get_claude_md(working_dir)
 

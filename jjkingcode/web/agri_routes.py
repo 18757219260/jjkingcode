@@ -84,6 +84,34 @@ def _draft(method, tail, values, body, uid, get_session_config):
                 evidence["playable"] = (info[aid].get("session_id") == sid and
                     info[aid].get("content_type", "").startswith(("audio/", "video/")))
         return _json_response({"draft": draft})
+    if method == "PATCH" and len(tail) == 3:
+        if not isinstance(body, dict):
+            return _error(400, "请求体必须是 JSON 对象")
+        from .platform_routes import _active_tools
+        if config.get("permission_mode") == "plan" or "AgriCommit" not in _active_tools(config):
+            return _error(403, "当前会话不允许修改农事草稿")
+        identifier = _valid_id(tail[2])
+        if not identifier:
+            return _error(404, "草稿不存在")
+        updated = agent_tools.patch_draft(str(uid), sid, identifier, body)
+        if updated and updated["status"] == "preview":
+            info = {}
+            media = get_attachments()
+            for evidence in updated["field_evidence"]:
+                aid = evidence["attachment_id"]
+                if aid not in info:
+                    try:
+                        info[aid] = media.metadata(str(uid), aid)["attachment"]
+                    except MediaError:
+                        info[aid] = {}
+                evidence["playable"] = (info[aid].get("session_id") == sid and
+                    info[aid].get("content_type", "").startswith(("audio/", "video/")))
+        return _json_response({"draft": updated})
+    if method == "DELETE" and len(tail) == 3:
+        identifier = _valid_id(tail[2])
+        if not identifier:
+            return _error(404, "草稿不存在")
+        return _json_response(agent_tools.discard_draft(str(uid), sid, identifier))
     if method == "POST" and len(tail) == 4 and tail[3] == "confirm":
         if not isinstance(body, dict) or set(body) != {"digest", "acknowledge_warnings", "allow_duplicate"} \
                 or not isinstance(body["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", body["digest"]) \
@@ -298,6 +326,54 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                 return _error(404, "作季不存在")
             store = SQLiteStore()
             return _json_response(store.delete_season(str(uid), season_id))
+        if method == "DELETE" and len(tail) == 2 and tail[0] == "plots":
+            plot_id = _valid_id(tail[1])
+            if not plot_id:
+                return _error(404, "地块不存在")
+            mode = values.get("mode", [None])[0]
+            if mode is None and isinstance(body, dict):
+                mode = body.get("mode")
+            mode_clean = str(mode or "detach").strip()
+            store = SQLiteStore()
+            return _json_response(store.delete_plot(str(uid), plot_id, mode=mode_clean))
+        if method == "POST" and tail == ["pending", "assign"]:
+            if not isinstance(body, dict):
+                return _error(400, "请求体必须是 JSON 对象")
+            unknown = set(body) - {
+                "record_ids", "plot_id", "create_plot_name", "area_mu",
+                "season_id", "season_label", "crop_type", "wheat_type", "event_ids",
+            }
+            if unknown:
+                return _error(400, f"包含未知字段：{', '.join(sorted(unknown))}")
+            store = SQLiteStore()
+            return _json_response(
+                store.assign_pending_records(
+                    str(uid),
+                    record_ids=body.get("record_ids") or [],
+                    plot_id=body.get("plot_id"),
+                    create_plot_name=body.get("create_plot_name"),
+                    area_mu=body.get("area_mu"),
+                    season_id=body.get("season_id"),
+                    season_label=body.get("season_label"),
+                    crop_type=body.get("crop_type"),
+                    wheat_type=body.get("wheat_type"),
+                    event_ids=body.get("event_ids"),
+                )
+            )
+        if method == "POST" and tail == ["pending", "delete"]:
+            if not isinstance(body, dict):
+                return _error(400, "请求体必须是 JSON 对象")
+            unknown = set(body) - {"record_ids", "event_ids"}
+            if unknown:
+                return _error(400, f"包含未知字段：{', '.join(sorted(unknown))}")
+            store = SQLiteStore()
+            return _json_response(
+                store.delete_pending_records(
+                    str(uid),
+                    record_ids=body.get("record_ids") or [],
+                    event_ids=body.get("event_ids"),
+                )
+            )
         if method == "POST" and tail == ["events"]:
             if not isinstance(body, dict):
                 return _error(400, "请求体必须是 JSON 对象")

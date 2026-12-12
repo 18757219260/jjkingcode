@@ -864,6 +864,7 @@ def _read_excel(params: dict, config: dict) -> str:
 def vision_readiness(config: dict | None = None) -> dict:
     import importlib.util
     from jjkingcode.core.image_capabilities import image_input_support, is_explicit_image_model
+    from jjkingcode.core.providers import detect_provider, get_api_key, provider_endpoint
 
     config = config or {}
     model = config.get("image_vision_model")
@@ -871,10 +872,19 @@ def vision_readiness(config: dict | None = None) -> dict:
     supported = image_input_support({**config, "model": model}) if configured else None
     pillow = importlib.util.find_spec("PIL") is not None
     ocr = pillow and importlib.util.find_spec("pytesseract") is not None
-    from jjkingcode.core.providers import detect_provider, provider_endpoint
 
-    target = f"{model} @ {provider_endpoint(detect_provider(model), config).rstrip('/')}" if supported is True else None
-    return {"configured": configured, "sdk": pillow, "available": supported is True and pillow,
+    cred_ready = False
+    if configured:
+        prov = detect_provider(model)
+        if prov in {"ollama", "lmstudio"}:
+            cred_ready = True
+        elif prov == "custom":
+            cred_ready = bool(str(config.get("custom_base_url") or "").strip())
+        else:
+            cred_ready = bool(get_api_key(prov, config))
+
+    target = f"{model} @ {provider_endpoint(detect_provider(model), config).rstrip('/')}" if (supported is True and cred_ready) else None
+    return {"configured": configured, "sdk": pillow, "available": supported is True and pillow and cred_ready,
             "fallback_model": model if configured else None, "target": target, "ocr_available": ocr,
             "native": image_input_support(config, with_tools=not config.get("no_tools")),
             "connection": "unverified"}
@@ -883,8 +893,9 @@ def vision_readiness(config: dict | None = None) -> dict:
 def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> bytes:
     from PIL import Image
     from jjkingcode.common.media import MediaError
-    if not data or len(data) > 8 * 1024 * 1024:
-        raise MediaError("图片为空或超过8MB", code="image_too_large", status=413)
+    max_image_bytes = 32 * 1024 * 1024
+    if not data or len(data) > max_image_bytes:
+        raise MediaError("图片为空或超过32MB", code="image_too_large", status=413)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -898,8 +909,8 @@ def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> 
                 output = io.BytesIO()
                 normalized.save(output, format="PNG")
         result = output.getvalue()
-        if len(result) > 8 * 1024 * 1024:
-            raise MediaError("转换后的图片超过8MB，请缩小图片", code="image_too_large", status=413)
+        if len(result) > max_image_bytes:
+            raise MediaError("转换后的图片超过32MB，请缩小图片", code="image_too_large", status=413)
         return result
     except MediaError:
         raise
@@ -965,7 +976,7 @@ def _read_image(params: dict, config: dict) -> str:
 
     try:
         with p.open("rb") as source:
-            png = normalize_image(source.read(8 * 1024 * 1024 + 1))
+            png = normalize_image(source.read(32 * 1024 * 1024 + 1))
     except MediaError as exc:
         return ToolOutcome(exc.message, "error", exc.code)
     except (ImportError, OSError):

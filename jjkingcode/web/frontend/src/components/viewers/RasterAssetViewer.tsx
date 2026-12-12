@@ -12,6 +12,8 @@ import { RasterInfoPanel } from '@/components/viewers/RasterInfoPanel';
 import { MapViewer } from '@/components/viewers/MapViewer';
 import { BasemapDropdown } from '@/components/workbench/BasemapDropdown';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ErrorNotice, display } from '@/components/Feedback';
 
 const integerRanges: Record<string, [number, number]> = {
@@ -192,44 +194,76 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
       </Button>
     </div>
     {renderPanelOpen && (
-      <div className="space-y-2 rounded-md border bg-muted/10 p-2.5 text-xs">
-        <div className="flex flex-wrap items-end gap-2">
-          <label className="space-y-1">渲染方式<select className="block rounded border bg-background px-2 py-1" value={mode} onChange={(event) => setMode(event.target.value as 'singleband' | 'rgb')}>
-            <option value="singleband">单波段</option><option value="rgb" disabled={(info?.bands.length ?? 0) < 3}>RGB</option>
-          </select></label>
+      <div className="space-y-2 rounded-xl border border-border/80 bg-card/85 p-3 text-xs">
+        <div className="flex flex-wrap items-end gap-2.5">
+          <div className="space-y-1">
+            <span className="block text-muted-foreground">渲染方式</span>
+            <Select value={mode} onValueChange={(value) => setMode(value as 'singleband' | 'rgb')}>
+              <SelectTrigger aria-label="渲染方式" size="sm" className="h-8 min-w-24 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="singleband">单波段</SelectItem>
+                <SelectItem value="rgb" disabled={(info?.bands.length ?? 0) < 3}>RGB</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
           {mode === 'singleband' ? <>
-            <label className="space-y-1">波段<select className="block max-w-52 rounded border bg-background px-2 py-1" value={band} onChange={(event) => changeBand(event.target.value)}>
-              {(info?.bands ?? []).map((item) => <option key={item.index} value={item.index}>波段 {item.index}{item.description ? ` (${item.description})` : ''} · {item.dtype} · {item.unit || '无单位'}</option>)}
-            </select></label>
-            <label className="space-y-1">显示最小值<input className="block w-24 rounded border bg-background px-2 py-1" type="number" step="any" value={range[0]} onChange={(event) => setRange(([_, high]) => [event.target.value, high])} /></label>
-            <label className="space-y-1">显示最大值<input className="block w-24 rounded border bg-background px-2 py-1" type="number" step="any" value={range[1]} onChange={(event) => setRange(([low]) => [low, event.target.value])} /></label>
-            <label className="space-y-1">色带<select className="block rounded border bg-background px-2 py-1" value={palette} onChange={(event) => setPalette(event.target.value)}>
-              {['viridis', 'RdYlGn', 'terrain', 'hot', 'gray'].map((item) => <option key={item}>{item}</option>)}
-            </select></label>
-          </> : <label className="space-y-1">RGB波段<input className="block w-32 rounded border bg-background px-2 py-1" value={rgbBands} onChange={(event) => setRgbBands(event.target.value)} aria-label="RGB波段，以逗号分隔" /></label>}
+            <div className="space-y-1">
+              <span className="block text-muted-foreground">波段</span>
+              <Select value={String(band)} onValueChange={changeBand}>
+                <SelectTrigger aria-label="波段" size="sm" className="h-8 max-w-52 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {(info?.bands ?? []).map((item) => (
+                    <SelectItem key={item.index} value={String(item.index)}>
+                      波段 {item.index}{item.description ? ` (${item.description})` : ''} · {item.dtype} · {item.unit || '无单位'}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <label className="space-y-1"><span className="block text-muted-foreground">显示最小值</span><Input className="h-8 w-24 text-xs" type="number" step="any" value={range[0]} onChange={(event) => setRange(([_, high]) => [event.target.value, high])} /></label>
+            <label className="space-y-1"><span className="block text-muted-foreground">显示最大值</span><Input className="h-8 w-24 text-xs" type="number" step="any" value={range[1]} onChange={(event) => setRange(([low]) => [low, event.target.value])} /></label>
+            <div className="space-y-1">
+              <span className="block text-muted-foreground">色带</span>
+              <Select value={palette} onValueChange={setPalette}>
+                <SelectTrigger aria-label="色带" size="sm" className="h-8 min-w-24 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {['viridis', 'RdYlGn', 'terrain', 'hot', 'gray'].map((item) => <SelectItem key={item} value={item}>{item}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          </> : <label className="space-y-1"><span className="block text-muted-foreground">RGB波段</span><Input className="h-8 w-32 text-xs" value={rgbBands} onChange={(event) => setRgbBands(event.target.value)} aria-label="RGB波段，以逗号分隔" /></label>}
         </div>
         {mode === 'singleband' && <p className="text-[11px] text-muted-foreground">默认按 P2–P98 自动拉伸，可手动调整范围；点击地图查询像元值。</p>}
       </div>
     )}
     {info?.temporal && (
-      <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/15 px-2.5 py-1.5 text-xs">
-        <label className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border/80 bg-card/85 px-3 py-2 text-xs">
+        <div className="flex items-center gap-1.5">
           <span className="text-muted-foreground">变量</span>
-          <select
-            aria-label="选择时空变量"
-            className="h-7 rounded border bg-background px-2 text-xs"
+          <Select
             value={selectedVariable ?? info.temporal.selected_variable}
-            onChange={(e) => {
-              setSelectedVariable(e.target.value);
+            onValueChange={(value) => {
+              setSelectedVariable(value);
               setTimeIndex(0);
               setPoint(null);
             }}
           >
-            {(info.temporal.variables ?? []).map((v) => (
-              <option key={v.name} value={v.name}>{v.label}</option>
-            ))}
-          </select>
-        </label>
+            <SelectTrigger aria-label="选择时空变量" size="sm" className="h-7 min-w-28 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {(info.temporal.variables ?? []).map((v) => (
+                <SelectItem key={v.name} value={v.name}>{v.label}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
         {(info.temporal.time_count ?? 1) > 1 && (
           <div className="flex min-w-48 flex-1 flex-wrap items-center gap-1.5">
             <Button

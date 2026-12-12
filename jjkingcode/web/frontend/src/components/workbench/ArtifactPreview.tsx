@@ -7,6 +7,7 @@ import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import { parsePreview, previewUrl } from '@/lib/previews';
 import { isTemporalRasterFilename, openAssetSpatialInMap } from '@/lib/openInMap';
 import { useChatStore } from '@/store/useChatStore';
+import { openImageLightbox } from '@/store/useImageLightboxStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { Button } from '@/components/ui/button';
 import { ErrorNotice, Loading, EmptyState, display } from '@/components/Feedback';
@@ -189,7 +190,7 @@ export function ArtifactPreview({
       ) : value.kind === 'text' && (asset!.filename.toLowerCase().endsWith('.md') || asset!.content_type.includes('markdown')
         ? <MarkdownContent content={value.text} /> : <pre className="max-h-[65dvh] overflow-auto whitespace-pre-wrap break-all rounded-lg border bg-muted/30 p-3 font-mono text-xs">{value.text}</pre>)}
       {value.kind === 'html' && <SafeHtmlFrame artifactId={target.id} contentUrl={previewUrl(version, 'content')} title={asset!.filename} />}
-      {value.kind === 'image' && <img src={previewUrl(version, 'content')} alt={asset!.filename} className="max-w-full rounded-lg border" onError={() => setImageError('图片无法读取，请检查权限或重新加载。')} />}
+      {value.kind === 'image' && <img src={previewUrl(version, 'content')} alt={asset!.filename} title="点击放大预览" className="max-w-full cursor-zoom-in rounded-lg border transition-opacity hover:opacity-95" onClick={() => openImageLightbox({ src: previewUrl(version, 'content'), alt: asset!.filename, downloadUrl: previewUrl(version, 'download') })} onError={() => setImageError('图片无法读取，请检查权限或重新加载。')} />}
       {value.kind === 'audio' && <div className="rounded-lg border bg-muted/20 p-3 space-y-2" aria-label="音频播放器">
         <audio controls preload="metadata" src={previewUrl(version, 'media')} className="w-full" />
       </div>}
@@ -264,7 +265,7 @@ export function ArtifactPreview({
         </section>;
       })()}
       {value.kind === 'workbook' && <section className="space-y-3" aria-label="XLSX工作表预览">
-        <label className="flex flex-wrap items-center gap-2 text-xs">工作表<select className="max-w-full rounded border bg-background p-2" aria-label="选择工作表" value={value.sheet}
+        <label className="flex flex-wrap items-center gap-2 text-xs font-medium">工作表<select className="ink-select h-8 max-w-full px-2.5 text-xs font-normal" aria-label="选择工作表" value={value.sheet}
           onChange={(event) => save({ sheet: event.target.value, tablePage: 0 })}>{value.sheets.map((name) => <option key={name}>{name}</option>)}</select></label>
         {target.source === 'artifact' && revision && value.asset.session_id
           ? <WorkbookReview key={`${target.id}:${value.sheet}`} id={target.id} sessionId={value.asset.session_id}

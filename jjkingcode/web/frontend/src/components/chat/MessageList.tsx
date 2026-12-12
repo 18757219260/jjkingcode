@@ -1,5 +1,5 @@
 import { Fragment, memo, useEffect, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { ChevronRight, X } from 'lucide-react';
 import type { InteractionView } from '@/generated/protocol';
 import { parsePersistedMessageId, type RollbackOptions, type RollbackPreview } from '@/lib/rollback';
 import { useActiveChat, type ChatMessage as ChatMessageType } from '@/store/useChatStore';
@@ -209,7 +209,11 @@ export function MessageList() {
         {!pending.echoed && <ChatMessage message={{ id: `pending:${key}`, role: 'user', content: pending.displayText, created_at: null, tool_calls: [] }} />}
         {pending.delivery !== 'sending' && <Alert><AlertDescription className="space-y-2"><p>{pending.delivery === 'unknown' ? '发送结果未确认，可能已在处理。' : '发送失败，草稿已保留。'}</p><div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={chat.busy} onClick={() => { void action(() => chat.retryPrompt(key)); }}>重试</Button><Button size="sm" variant="ghost" onClick={() => setDiscard(key)}>关闭提示</Button></div></AlertDescription></Alert>}
       </div>)}
-      {liveTools.map((tool) => <ToolCallCard key={tool.tool_call_id} tool={tool} />)}
+      {liveTools.length > 0 && (
+        <div className={`space-y-2${chat.messages.at(-1)?.role === 'assistant' ? ' -mt-4' : ''}`} data-live-tools>
+          {liveTools.map((tool) => <ToolCallCard key={tool.tool_call_id} tool={tool} />)}
+        </div>
+      )}
       {(chat.streamingContent || (showThinking && chat.busy && chat.streamingThinking)) && (
         <StreamingAnswer
           id={chat.streamingMessageId ?? 'live-answer'}
@@ -222,13 +226,13 @@ export function MessageList() {
       )}
       {chat.pendingPermission && <ApprovalCard key={chat.pendingPermission.request_id} permission={chat.pendingPermission} onRespond={chat.respondPermission} />}
       {unanchoredInteractions.map(renderInteraction)}
-      {chat.interactions.map((interaction) => <section key={interaction.id} className="space-y-2 rounded-lg border bg-card p-3 opacity-100" aria-disabled={interaction.submitted}>
-        {interaction.kind === 'menu' ? <><h3 className="text-sm font-semibold">{interaction.data.title}</h3><div className="grid gap-2">{interaction.data.items.map((item, index) => <Button key={`${item.cmd}:${index}`} variant="outline" className="h-auto min-h-10 justify-start whitespace-normal py-2 text-left" disabled={interaction.submitted || chat.busy || chat.submitting} onClick={() => { void action(async () => { await chat.sendPrompt(item.cmd); chat.dismissInteraction(interaction.id); }); }}><span>{item.label}<span className="block font-mono text-xs text-muted-foreground">{item.cmd}</span></span></Button>)}</div></> : <form className="space-y-2" onSubmit={(event) => { event.preventDefault(); void action(async () => {
+      {chat.interactions.map((interaction) => <section key={interaction.id} className="ink-card" data-tone={interaction.submitted ? 'muted' : undefined} aria-disabled={interaction.submitted}>
+        {interaction.kind === 'menu' ? <div className="space-y-3 p-4"><h3 className="font-serif text-[15px] font-bold tracking-tight">{interaction.data.title}</h3><div className="grid gap-2">{interaction.data.items.map((item, index) => <button type="button" key={`${item.cmd}:${index}`} className="group/menu flex min-h-11 w-full items-center gap-3 rounded-lg border border-border/85 bg-background/65 px-3 py-2 text-left text-sm transition-colors duration-150 outline-none hover:border-foreground/30 hover:bg-secondary/50 focus-visible:border-seal/70 focus-visible:ring-[3px] focus-visible:ring-seal/14 disabled:cursor-not-allowed disabled:opacity-55" disabled={interaction.submitted || chat.busy || chat.submitting} onClick={() => { void action(async () => { await chat.sendPrompt(item.cmd); chat.dismissInteraction(interaction.id); }); }}><span className="min-w-0 flex-1">{item.label}<span className="mt-0.5 block truncate font-mono text-xs text-muted-foreground">{item.cmd}</span></span><ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover/menu:translate-x-0.5 group-hover/menu:text-seal" aria-hidden="true" /></button>)}</div></div> : <form className="space-y-3 p-4" onSubmit={(event) => { event.preventDefault(); void action(async () => {
           const value = answers[interaction.id]?.trim();
           if (!value) return;
           await chat.sendPrompt(`${'command' in interaction.data ? interaction.data.command : ''} ${value}`.trim());
           chat.dismissInteraction(interaction.id);
-        }); }}><label className="grid gap-2 text-sm">{interaction.data.prompt}<Input value={answers[interaction.id] ?? ''} onChange={(event) => setAnswers((values) => ({ ...values, [interaction.id]: event.target.value }))} placeholder={interaction.data.placeholder} disabled={interaction.submitted} /></label><Button type="submit" disabled={interaction.submitted || chat.busy || !answers[interaction.id]?.trim()}>继续</Button></form>}
+        }); }}><label className="grid gap-2 text-sm font-medium">{interaction.data.prompt}<Input className="h-10 bg-background/70 font-normal" value={answers[interaction.id] ?? ''} onChange={(event) => setAnswers((values) => ({ ...values, [interaction.id]: event.target.value }))} placeholder={interaction.data.placeholder} disabled={interaction.submitted} /></label><div className="flex justify-end"><Button type="submit" className="ink-primary-btn min-w-24" disabled={interaction.submitted || chat.busy || !answers[interaction.id]?.trim()}>继续</Button></div></form>}
       </section>)}
       {visibleNotices.map((message, index) => {
         const realIndex = noticeOffset + index;
