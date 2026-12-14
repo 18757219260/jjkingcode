@@ -12,6 +12,7 @@ from jjkingcode.tools.documents import (
     MAX_PDF_PREVIEW_BYTES as PDF_PREVIEW_BYTES,
 )
 from . import artifact_preview, db
+from .artifact_preview import IMAGE_PREVIEW_BYTES
 from .artifact_protocol import PREVIEW_RESPONSE
 from .file_responses import AUDIO_MIME_BY_SUFFIX
 from .gis_constants import (
@@ -96,6 +97,12 @@ class PreviewService:
                     data = b""
                 else:
                     data = source.read(artifact_preview.PREVIEW_BYTES + 1)
+            elif kind == "image" or suffix in artifact_preview._IMAGE_PREVIEW_SUFFIXES:
+                if size_bytes > IMAGE_PREVIEW_BYTES:
+                    too_large = True
+                    data = b""
+                else:
+                    data = source.read(IMAGE_PREVIEW_BYTES + 1)
             elif suffix == ".pdf":
                 if size_bytes > PDF_PREVIEW_BYTES:
                     too_large = True
@@ -153,9 +160,19 @@ class PreviewService:
             audio = suffix in AUDIO_MIME_BY_SUFFIX
             vector = suffix in VECTOR_DOWNLOAD_SUFFIXES or suffix == ".geojson" or is_geoparquet
             prefix = suffix in (artifact_preview._TEXT_PREVIEW_SUFFIXES | {".csv", ".tsv"})
-            doc_cap = PDF_PREVIEW_BYTES if suffix == ".pdf" else DOCUMENT_BYTES
-            if raster or audio:
-                limit = 4
+            doc_cap = (
+                PDF_PREVIEW_BYTES
+                if suffix == ".pdf"
+                else IMAGE_PREVIEW_BYTES
+                if suffix in artifact_preview._IMAGE_PREVIEW_SUFFIXES
+                else DOCUMENT_BYTES
+            )
+            if suffix == ".asc":
+                data = source.read(artifact_preview.TEXT_BYTES + 1)
+                from jjkingcode.common.raster_formats import is_aaigrid_header
+                raster = is_aaigrid_header(data)
+            elif raster or audio:
+                limit = 1024 if raster else 4
                 data = source.read(limit)
             elif vector:
                 limit = MAX_VECTOR_BYTES + 1
@@ -168,6 +185,8 @@ class PreviewService:
                 data = source.read(limit) if record.size_bytes <= doc_cap else b""
         if audio:
             too_large = record.size_bytes > self.MAX_AUDIO_PREVIEW_BYTES
+        elif suffix == ".asc" and not raster:
+            too_large = record.size_bytes > artifact_preview.TEXT_BYTES
         elif raster or prefix:
             too_large = False
         elif vector:
@@ -211,7 +230,7 @@ class PreviewService:
                      "filename": record.filename, "content_type": content_type, "kind": kind,
                      "size_bytes": record.size_bytes, "sha256": record.sha256, "metadata": {}}
         else:
-            content_type, kind, metadata = artifact_preview.describe(record.filename, data)
+            content_type, kind, metadata = artifact_preview.describe(record.filename, data, size_bytes=record.size_bytes)
             asset = {"source": "data", "id": record.id, "run_id": None, "session_id": record.session_id,
                      "filename": record.filename, "content_type": content_type, "kind": kind,
                      "size_bytes": record.size_bytes, "sha256": record.sha256, "metadata": metadata}

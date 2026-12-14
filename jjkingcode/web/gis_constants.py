@@ -10,10 +10,11 @@ MAX_RASTER_TILE_CACHE_BYTES = 128 * 1024 * 1024
 MAX_RASTER_SOURCE_BYTES = 16 * 1024 * 1024 * 1024
 MAX_RASTER_PIXELS = 4_000_000_000
 MAX_RASTER_REQUEST_BYTES = 512 * 1024
+MAX_ASCII_DEM_BYTES = 256 * 1024 * 1024
 
 FAST_FILE_HASH_THRESHOLD = 64 * 1024 * 1024
 
-DIRECT_RASTER_SUFFIXES = frozenset({".tif", ".tiff", ".geotiff", ".dem", ".jp2", ".vrt"})
+DIRECT_RASTER_SUFFIXES = frozenset({".tif", ".tiff", ".geotiff", ".dem", ".hgt", ".asc", ".jp2", ".vrt"})
 TEMPORAL_RASTER_SUFFIXES = frozenset({".nc", ".h5", ".hdf"})
 RASTER_SUFFIXES = DIRECT_RASTER_SUFFIXES | TEMPORAL_RASTER_SUFFIXES
 SHP_SIDECAR_SUFFIXES = frozenset({".shx", ".dbf", ".prj", ".cpg"})

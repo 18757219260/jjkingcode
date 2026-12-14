@@ -25,8 +25,8 @@ from .validation import (RecordError, bind_event_fields, calculated_view, event_
 PREVIEW_SECONDS = 24 * 3600
 _DDL_VERSION = 5
 _GEOJSON_TYPES = {"Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon"}
-_MAX_GEOJSON_VERTICES = 20000
-_MAX_GEOJSON_BYTES = 512 * 1024
+_MAX_GEOJSON_VERTICES = 200_000
+_MAX_GEOJSON_BYTES = 8 * 1024 * 1024
 _EARTH_RADIUS_M = 6378137.0
 _init_lock = threading.Lock()
 _initialized_dbs: set[tuple[str, int, int, int]] = set()
@@ -85,15 +85,50 @@ def _digest(preview):
     return hashlib.sha256(encode({key: value for key, value in preview.items() if key not in {"digest", "markdown"}}).encode()).hexdigest()
 
 
+def _comparison_key(value):
+    if isinstance(value, dict):
+        return frozenset((key, _comparison_key(child)) for key, child in value.items())
+    if isinstance(value, list):
+        return tuple(map(_comparison_key, value))
+    return value
+
+
+def _area_mismatch_warning(plot_name: str, plot_area: float, reported_area: float) -> dict:
+    return {
+        "field": "basic_info.area_mu",
+        "message": (
+            f"本次记录面积（{reported_area:g} 亩）与已确认地块「{plot_name}」档案面积（{plot_area:g} 亩）不一致；"
+            f"本稿暂沿用档案面积 {plot_area:g} 亩，如需更改地块面积请在地块管理中单独更新。"
+        ),
+    }
+
+
 def _merge(old, new, conflicts=None, path=""):
     if isinstance(old, dict) and isinstance(new, dict):
-        result = copy.deepcopy(old)
+        result = dict(old)
+        for key, value in old.items():
+            if new.get(key) is None:
+                result[key] = copy.deepcopy(value)
         for key, value in new.items():
             if value is not None:
                 result[key] = _merge(old.get(key), value, conflicts, f"{path}.{key}".strip("."))
         return result
     if isinstance(old, list) and isinstance(new, list):
-        return copy.deepcopy(old + [item for item in new if item not in old])
+        if path == "notes":
+            old_keys = {_comparison_key(item) for item in old}
+            new_keys = {_comparison_key(item) for item in new}
+            if conflicts is not None and old and not old_keys.issubset(new_keys):
+                conflicts.append({
+                    "field": "notes",
+                    "message": f"notes：原备注 {len(old)} 条 → 本次 {len(new)} 条，请核对。",
+                })
+            return copy.deepcopy(new)
+        # Preserve repeats within the incoming batch; compare only against prior records.
+        if not old or not new:
+            return copy.deepcopy(old or new)
+        existing = {_comparison_key(item) for item in old}
+        additions = [item for item in new if _comparison_key(item) not in existing]
+        return copy.deepcopy(old + additions)
     if conflicts is not None and not path.startswith("metadata.") and meaningful(old) and meaningful(new) and old != new:
         conflicts.append({"field": path, "message": f"{path}：原值 {old!r} → 本次 {new!r}，请核对。"})
     return copy.deepcopy(new if new is not None else old)
@@ -232,7 +267,7 @@ def _validate_geojson_geometry(geometry) -> tuple[dict, dict]:
         if not (math.isfinite(lon_f) and math.isfinite(lat_f)) or abs(lon_f) > 180 or abs(lat_f) > 90:
             raise RecordError("GeoJSON 经纬度超出有效 WGS84 范围", code="invalid_payload")
         if len(vertices) >= _MAX_GEOJSON_VERTICES:
-            raise RecordError("空间边界顶点数超过 20000 上限", code="invalid_payload")
+            raise RecordError(f"空间边界顶点数超过 {_MAX_GEOJSON_VERTICES} 上限", code="invalid_payload")
         vertices.append((lon_f, lat_f))
         return [lon_f, lat_f]
 
@@ -265,7 +300,7 @@ def _validate_geojson_geometry(geometry) -> tuple[dict, dict]:
 
     clean_geom = {"type": gtype, "coordinates": clean_coords}
     if len(encode(clean_geom).encode("utf-8")) > _MAX_GEOJSON_BYTES:
-        raise RecordError("空间边界 JSON 体积过大（上限 512 KiB）", code="invalid_payload")
+        raise RecordError(f"空间边界 JSON 体积过大（上限 {_MAX_GEOJSON_BYTES // (1024 * 1024)} MiB）", code="invalid_payload")
 
     lons = [p[0] for p in vertices]
     lats = [p[1] for p in vertices]
@@ -316,6 +351,8 @@ class SQLiteStore:
         self.base_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
         self.base_dir.chmod(0o700)
         with self._connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS plots (
                     id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL,
@@ -555,12 +592,14 @@ class SQLiteStore:
         latest_by_season: dict[str, int] = {}
         if "records" in tables and seasons:
             for rrow in db.execute(
-                "SELECT season_id, data FROM records WHERE user_id=? ORDER BY created_at DESC, rowid DESC",
+                "SELECT season_id, data FROM ("
+                "  SELECT season_id, data, "
+                "         ROW_NUMBER() OVER (PARTITION BY season_id ORDER BY created_at DESC, rowid DESC) AS rn "
+                "  FROM records WHERE user_id=?"
+                ") WHERE rn = 1",
                 (str(user_id),),
             ).fetchall():
                 sid_val = rrow["season_id"]
-                if sid_val in latest_by_season:
-                    continue
                 try:
                     rec_obj = (json.loads(rrow["data"]) or {}).get("record") or {}
                     latest_by_season[sid_val] = len(events_from_record(rec_obj))
@@ -636,7 +675,7 @@ class SQLiteStore:
         raise RecordError("农事记录不存在或无权访问", code="record_not_found", status=404)
 
     @staticmethod
-    def _resolve_context(state, context, plot_id, season_id):
+    def _resolve_context(state, context, plot_id, season_id, *, warnings: list[dict] | None = None):
         season = next((row for row in state["seasons"] if row["id"] == season_id), None) if season_id else None
         if season_id and season is None:
             raise RecordError("作季不存在或无权访问", code="context_conflict", status=409)
@@ -652,8 +691,10 @@ class SQLiteStore:
             context["plot_name"] = plot["name"]
             old_area, area = plot["area_mu"], context.get("area_mu")
             if old_area is not None and area is not None and not math.isclose(old_area, area, rel_tol=1e-9):
-                raise RecordError("面积与已确认地块冲突", code="context_conflict", status=409)
-            if old_area is not None:
+                if warnings is not None:
+                    warnings.append(_area_mismatch_warning(plot["name"], old_area, area))
+                context["area_mu"] = old_area
+            elif old_area is not None:
                 context.setdefault("area_mu", old_area)
             if not season:
                 season = next((row for row in state["seasons"] if row["plot_id"] == plot["id"] and row["label"] == context.get("season_label")), None)
@@ -700,8 +741,12 @@ class SQLiteStore:
                     raise RecordError(f"{key} 必须是非空文本")
             if basic.get("plot_id") and plot_id and basic["plot_id"] != plot_id or season.get("season_id") and season_id and season["season_id"] != season_id:
                 raise RecordError("记录与选择的地块作季标识冲突", code="context_conflict", status=409)
+            context_warnings: list[dict] = []
             state = self._read_context_rows(db, tables, str(user_id))
-            pid, sid, version = self._resolve_context(state, context, plot_id or basic.get("plot_id"), season_id or season.get("season_id"))
+            pid, sid, version = self._resolve_context(
+                state, context, plot_id or basic.get("plot_id"), season_id or season.get("season_id"),
+                warnings=context_warnings,
+            )
             for key, group, field in pairs:
                 if context.get(key) is not None:
                     if group.get(field) is None:
@@ -715,7 +760,7 @@ class SQLiteStore:
             latest_row = self._read_latest_record(db, tables, str(user_id), pid, sid) if sid else None
             base_pending_id = base_preview.get("pending_record_id") if base_preview is not None else None
             base_pending = self._find_record(db, tables, str(user_id), base_pending_id, search_tables=("pending_records",)) if (base_pending_id and pending is None) else None
-        return pid, sid, version, pending, latest_row, base_pending
+        return pid, sid, version, pending, latest_row, base_pending, context_warnings
 
     @staticmethod
     def _validate_assignment_hint(hint, plots: list[dict]) -> dict | None:
@@ -784,7 +829,7 @@ class SQLiteStore:
             else:
                 context["area_mu"] = checked_area
         reported_profile = {"basic_info": copy.deepcopy(basic), "season_info": copy.deepcopy(season)}
-        pid, sid, version, pending, latest_row, base_pending = self._read_preview_snapshot(
+        pid, sid, version, pending, latest_row, base_pending, context_warnings = self._read_preview_snapshot(
             str(user_id), raw_record, incoming, meta, context, plot_id, season_id, record_id, base_preview
         )
         reference_year = season.get("crop_year") or season_year(context.get("season_label"))
@@ -794,7 +839,12 @@ class SQLiteStore:
         input_record = validate_record(without_events(raw_record), exclude_unset=True, field_meta=meta, default_year=reference_year, tolerant=True)
         reported_profile.update({key: value for key, value in input_record.items()
                                  if key not in {"basic_info", "season_info", "metadata"}})
-        if (not meaningful(input_record) and not input_events and not incoming.get("raw_inputs")
+        explicit_notes_clear = (
+            "notes" in input_record
+            and input_record.get("notes") == []
+            and bool(latest_row or pending or base_preview is not None)
+        )
+        if (not meaningful(input_record) and not explicit_notes_clear and not input_events and not incoming.get("raw_inputs")
                 and not any(info.get("raw") or info.get("issue") for info in meta.values())):
             raise RecordError("没有可保存的农事信息", code="empty_confirmation")
         previous = [latest_row] if latest_row else []
@@ -867,7 +917,7 @@ class SQLiteStore:
                 if not question_suppressed(meta, path) and not question_suppressed(meta, f"context.{key}"):
                     assignment_questions.append(question)
         questions = [*assignment_questions, *optional_questions(delta, meta)][:2]
-        warnings = [*conflicts, *validation_warnings(meta)]
+        warnings = [*context_warnings, *conflicts, *validation_warnings(meta)]
         for path, info in meta.items():
             if info.get("source") in {"context_year", "relative_date", "model_derived"} and info.get("value"):
                 warning = {"field": path, "message": f"原述“{info.get('raw', '')}”依据已确认参照转换为 {info['value']}，请核对。"}
@@ -1362,8 +1412,8 @@ class SQLiteStore:
         uid = str(user_id)
         if not isinstance(items, list) or not items:
             raise RecordError("请至少提供 1 个待绑定的空间边界", code="invalid_payload")
-        if len(items) > 20:
-            raise RecordError("单次最多批量绑定 20 块地块边界", code="invalid_payload")
+        if len(items) > 200:
+            raise RecordError("单次最多批量绑定 200 块地块边界", code="invalid_payload")
         validated_items = []
         for entry in items:
             if not isinstance(entry, dict) or "geometry" not in entry:
@@ -2157,7 +2207,7 @@ class SQLiteStore:
         if "crop_type" in patch or "wheat_type" in patch:
             req_crop = patch.get("crop_type") if "crop_type" in patch else context.get("crop_type")
             req_sub = patch.get("wheat_type") if "wheat_type" in patch else (
-                None if ("crop_type" in patch and patch.get("crop_type") in (None, "")) else context.get("wheat_type")
+                None if ("crop_type" in patch and patch.get("crop_type") != "wheat") else context.get("wheat_type")
             )
             base_crop, base_subtype, _ = self._normalize_crop(req_crop, req_sub)
             if base_crop is None:
@@ -2190,6 +2240,7 @@ class SQLiteStore:
         if mode_val is not None and mode_val not in {"existing_plot", "new_plot", "unassigned"}:
             raise RecordError("归属方式必须是 existing_plot / new_plot / unassigned", code="invalid_payload")
 
+        area_warnings: list[dict] = []
         with self._read_tx() as (db, tables):
             state = self._read_context_rows(db, tables, uid)
             if mode_val is None:
@@ -2244,8 +2295,9 @@ class SQLiteStore:
                 basic["plot_id"] = pid
                 basic["plot_name"] = plot["name"]
                 if plot["area_mu"] is not None:
-                    if "area_mu" in patch and context.get("area_mu") is not None and not math.isclose(context["area_mu"], plot["area_mu"], rel_tol=1e-9):
-                        raise RecordError("面积与已确认地块冲突", code="context_conflict", status=409)
+                    reported_area = context.get("area_mu")
+                    if reported_area is not None and not math.isclose(reported_area, plot["area_mu"], rel_tol=1e-9):
+                        area_warnings.append(_area_mismatch_warning(plot["name"], plot["area_mu"], reported_area))
                     context["area_mu"] = plot["area_mu"]
                     basic["area_mu"] = plot["area_mu"]
 
@@ -2308,6 +2360,15 @@ class SQLiteStore:
             pending_id = current_preview.get("pending_record_id")
             pending_row = self._find_record(db, tables, uid, pending_id, search_tables=("pending_records",)) if pending_id else None
 
+        prior_events: dict[str, dict] = {}
+        profile: dict = {}
+        for row in ([latest_row] if latest_row else []) + ([pending_row] if (pending_row and not pending_row.get("resolved_by")) else []):
+            row_meta = validate_field_meta(row["record"].get("metadata", {}).get("field_meta", {}))
+            row_events = events_from_record(row["record"], row_meta)
+            profile = _merge(profile, without_events(row["record"]))
+            prior_events.update((ev["event_id"], ev) for ev in row_events)
+
+        effective_prior_events = copy.deepcopy(prior_events)
         existing_draft_events = copy.deepcopy(current_preview.get("events") or [])
         existing_draft_map = {ev["event_id"]: ev for ev in existing_draft_events if ev.get("event_id")}
         from .validation import MODELS, SECTIONS
@@ -2328,12 +2389,27 @@ class SQLiteStore:
                 if eid in seen_ids:
                     eid = str(uuid.uuid4())
                 seen_ids.add(eid)
+                prior_ev = prior_events.get(eid)
                 prev_ev = existing_draft_map.get(eid)
-                if prev_ev and prev_ev.get("category") == category:
-                    candidate = copy.deepcopy(prev_ev)
-                    intent = candidate.pop("intent", None) or "update"
-                else:
+                if prior_ev is not None and prior_ev.get("category") != category:
+                    effective_prior_events.pop(eid, None)
+                    prefix = f'events[{json.dumps(eid, ensure_ascii=False)}]'
+                    meta = {k: v for k, v in meta.items() if k != prefix and not k.startswith(prefix + ".")}
                     candidate = {"event_id": eid, "category": category}
+                    intent = "add"
+                elif prior_ev is not None:
+                    base_ev = prev_ev if (prev_ev and prev_ev.get("category") == category) else prior_ev
+                    candidate = copy.deepcopy(base_ev)
+                    candidate.pop("intent", None)
+                    candidate.pop("target_event_id", None)
+                    intent = "correct"
+                else:
+                    if prev_ev and prev_ev.get("category") == category:
+                        candidate = copy.deepcopy(prev_ev)
+                        candidate.pop("intent", None)
+                        candidate.pop("target_event_id", None)
+                    else:
+                        candidate = {"event_id": eid, "category": category}
                     intent = "add"
                 changed_fields = self._apply_event_patch(candidate, item, category)
                 model_cls = MODELS[category]
@@ -2351,6 +2427,10 @@ class SQLiteStore:
                         meta[fpath] = {"state": "known", "value": copy.deepcopy(val), "source": "manual_web"}
                     else:
                         meta.pop(fpath, None)
+                if intent == "correct":
+                    for field_name in changed_fields:
+                        if field_name not in candidate:
+                            candidate[field_name] = None
                 candidate["intent"] = intent
                 draft_events.append(candidate)
 
@@ -2359,15 +2439,25 @@ class SQLiteStore:
                 prefix = f'events[{json.dumps(old_eid, ensure_ascii=False)}]'
                 meta = {k: v for k, v in meta.items() if k != prefix and not k.startswith(prefix + ".")}
         else:
-            draft_events = existing_draft_events
-
-        prior_events: dict[str, dict] = {}
-        profile: dict = {}
-        for row in ([latest_row] if latest_row else []) + ([pending_row] if (pending_row and not pending_row.get("resolved_by")) else []):
-            row_meta = validate_field_meta(row["record"].get("metadata", {}).get("field_meta", {}))
-            row_events = events_from_record(row["record"], row_meta)
-            profile = _merge(profile, without_events(row["record"]))
-            prior_events.update((ev["event_id"], ev) for ev in row_events)
+            draft_events = []
+            for raw_ev in existing_draft_events:
+                ev = copy.deepcopy(raw_ev)
+                ev.pop("target_event_id", None)
+                eid = ev.get("event_id")
+                cat = ev.get("category")
+                prior_ev = effective_prior_events.get(eid) if eid else None
+                if prior_ev is not None:
+                    if prior_ev.get("category") == cat:
+                        if ev.get("intent") not in ("correct", "supplement"):
+                            ev["intent"] = "correct"
+                    else:
+                        effective_prior_events.pop(eid, None)
+                        prefix = f'events[{json.dumps(eid, ensure_ascii=False)}]'
+                        meta = {k: v for k, v in meta.items() if k != prefix and not k.startswith(prefix + ".")}
+                        ev["intent"] = "add"
+                else:
+                    ev["intent"] = "add"
+                draft_events.append(ev)
 
         base_profile = without_events(old_record)
         base_profile["basic_info"] = basic
@@ -2376,8 +2466,8 @@ class SQLiteStore:
         merged_profile["basic_info"] = basic
         merged_profile["season_info"] = season_info
 
-        clean_draft_inputs = [{k: v for k, v in ev.items() if k != "intent"} for ev in draft_events]
-        all_events, delta, duplicates = merge_events(list(prior_events.values()), clean_draft_inputs)
+        clean_draft_inputs = copy.deepcopy(draft_events)
+        all_events, delta, duplicates = merge_events(list(effective_prior_events.values()), clean_draft_inputs)
         ref_year = season_info.get("crop_year") or season_year(context.get("season_label"))
         final = validate_record(record_with_events(merged_profile, all_events), field_meta=meta, default_year=ref_year, tolerant=True)
         final_events = events_from_record(final)
@@ -2397,6 +2487,15 @@ class SQLiteStore:
             sources=sources,
             version=version,
         )
+        preserved_warnings = [
+            w for w in (current_preview.get("warnings") or [])
+            if not (
+                isinstance(w, dict)
+                and w.get("field") == "basic_info.area_mu"
+                and "已确认地块" in str(w.get("message") or "")
+            )
+        ]
+        next_warnings = [*preserved_warnings, *[w for w in area_warnings if w not in preserved_warnings]]
         updated = {
             **current_preview,
             "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=PREVIEW_SECONDS)).isoformat(),
@@ -2409,6 +2508,7 @@ class SQLiteStore:
             "context": context,
             "field_meta": meta,
             "sources": sources,
+            "warnings": next_warnings,
             "missing_fields": missing,
             "unknown_fields": unknowns,
             "possible_duplicates": duplicates,

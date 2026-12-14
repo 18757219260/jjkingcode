@@ -1,41 +1,12 @@
-"""runner_supervisor.py — agent-runner subprocess supervision (RFC 0002 F-4).
+"""Supervise POSIX runner subprocesses over JSON-line IPC.
 
-Owns the lifecycle of one or more `python -m agent_runner --pipe` subprocesses
-on behalf of the daemon. Each AgentRunner that today lives in a Python thread
-becomes its own OS process so that:
-
-  * a leak / hang / OOM in one runner doesn't take down the daemon,
-  * `kill -9 <runner_pid>` is observable as an `agent_runner_crash` event,
-  * `agent.stop` RPC delivers a graceful stop within 5 s.
-
-Scope of this initial cut (F-4 skeleton, RFC 0002):
-
-  * POSIX only — `subprocess.Popen` with stdin/stdout pipes, `JsonLineChannel`
-    framing. Windows fallback is out of scope; callers must check `enabled()`.
-  * Iteration log written via stdout dump (the runner side emits one
-    `iteration_done` IPC message per iteration; supervisor persists to
-    ``~/.jjkingcode/agents/<name>/log.jsonl`` for parity with the in-thread
-    path). SQLite persistence to the `agent_iterations` table is deferred.
-  * Permission flow: when the runner sends ``permission_request``, the
-    supervisor's reader thread auto-approves (matches today's
-    ``auto_approve=True`` REPL default). Routing to a real PermissionStore
-    is deferred to a follow-up.
-
-Acceptance (RFC 0002 §F-4 "Acceptance"):
-
-  ✓ Runner crash (kill -9): supervisor detects exit via proc.poll(), emits
-    ``agent_runner_crash`` event with stderr tail.
-  ✓ Runner OOM: same code path as kill -9 (process exits with non-zero
-    code), supervisor stays up.
-  ✓ Runner subprocess stops within 5 s of stop(): graceful "stop" IPC →
-    SIGTERM at 2 s → SIGKILL at 5 s.
-  ⚠ Iteration-log parity: jsonl format matches today's
-    AgentRunner._persist_record. SQLite agent_iterations population is
-    follow-up (see schema.py line 74-85 comment "populated in F-4").
+Each runner has an independent lifecycle. Explicit stops cancel scheduled
+restarts before requesting graceful shutdown and escalating on timeout.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
@@ -130,6 +101,8 @@ class RestartPolicy:
             jitter = float(params.get("backoff_jitter_s", 0.5))
         except (TypeError, ValueError) as e:
             raise TypeError(f"backoff fields must be numeric: {e}")
+        if not all(map(math.isfinite, (base, cap, jitter))):
+            raise TypeError("backoff fields must be finite")
         if base < 0 or cap < 0 or jitter < 0:
             raise TypeError("backoff fields must be ≥ 0")
         if cap < base:
@@ -155,8 +128,10 @@ class RestartPolicy:
             return None
         if restart_count >= self.max_restarts:
             return None
-        delay = self.backoff_base_s * (2 ** max(0, restart_count))
-        delay = min(delay, self.backoff_cap_s)
+        try:
+            delay = min(math.ldexp(self.backoff_base_s, max(0, restart_count)), self.backoff_cap_s)
+        except OverflowError:
+            delay = self.backoff_cap_s
         if self.backoff_jitter_s > 0:
             # Symmetric jitter, clipped at 0 so we never schedule into the past.
             delay = max(0.0, delay + random.uniform(
@@ -175,14 +150,7 @@ _RESTART_SPAWNER: Optional[Callable[..., "RunnerHandle"]] = None
 
 
 def enabled() -> bool:
-    """Return True iff F-4 subprocess-per-runner is active.
-
-    Sources (any one truthy is enough):
-      * ``JJKINGCODE_ENABLE_F4`` env var
-      * config key ``agent_runner_subprocess`` (callers pass via start())
-
-    Defaults to False. Windows is unsupported regardless.
-    """
+    """Check the environment flag for POSIX subprocess runners."""
     if sys.platform.startswith("win"):
         return False
     flag = os.environ.get("JJKINGCODE_ENABLE_F4", "").strip().lower()
@@ -283,13 +251,25 @@ def _register(handle: RunnerHandle) -> None:
     with _handles_lock:
         # Stop any prior runner with the same name first.
         old = _handles.get(handle.name)
-        if old and old.is_alive():
-            # Caller is expected to have called stop() already; this is
-            # just a safety net.
-            try:
-                old.proc.terminate()
-            except ProcessLookupError:
-                pass
+        if old is not None:
+            timer = old._restart_timer
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+                old._restart_timer = None
+            old.status = "stopping"
+            if old.is_alive():
+                # Caller is expected to have called stop() already; this is
+                # just a safety net.
+                try:
+                    os.killpg(os.getpgid(old.pid), signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        old.proc.terminate()
+                    except (ProcessLookupError, OSError):
+                        pass
         _handles[handle.name] = handle
 
 
@@ -352,12 +332,12 @@ def start(
 
     Raises:
         ValueError if runner name is invalid.
-        RuntimeError on handshake failure or if F-4 is disabled.
+        RuntimeError on handshake failure or unsupported platform.
     """
     if not _is_valid_runner_name(name):
         raise ValueError(f"invalid runner name: {name!r}")
     if sys.platform.startswith("win"):
-        raise RuntimeError("F-4 supervisor is POSIX-only in this skeleton")
+        raise RuntimeError("The runner supervisor requires POSIX")
 
     run_id = f"run_{uuid.uuid4().hex[:12]}"
     log_dir = _LOG_DIR / name
@@ -409,8 +389,8 @@ def start(
     # block on a full stderr pipe. Tail kept for crash diagnostics.
     def _drain_stderr():
         try:
-            for line in iter(proc.stderr.readline, b""):
-                handle.stderr_tail.extend(line[-STDERR_TAIL_BYTES:])
+            while chunk := proc.stderr.read(STDERR_TAIL_BYTES):
+                handle.stderr_tail.extend(chunk)
         except Exception:
             pass
 
@@ -436,14 +416,14 @@ def start(
             },
         })
         reply = chan.recv(timeout=HANDSHAKE_TIMEOUT_S)
-    except (IpcReadTimeout, EOFError, ValueError, BrokenPipeError) as e:
+    except (IpcReadTimeout, EOFError, ValueError, TypeError, OSError) as e:
         _hard_kill(proc)
         raise RuntimeError(
             f"agent runner handshake failed: {type(e).__name__}: {e}; "
             f"stderr tail: {bytes(handle.stderr_tail)[-512:]!r}"
         ) from e
 
-    if reply.get("op") != "ready":
+    if not isinstance(reply, dict) or reply.get("op") != "ready":
         _hard_kill(proc)
         raise RuntimeError(f"agent runner replied {reply!r}, expected 'ready'")
 
@@ -721,7 +701,13 @@ def _reader_loop(handle: RunnerHandle) -> None:
         # any failure inside _maybe_schedule_restart is logged on the
         # handle but never re-raised, so the reader thread always exits
         # cleanly.
-        if handle.status == "crashed":
+        # Only crashes trigger respawn; a graceful stop (including stop()
+        # arriving concurrently while the reader thread is unwinding) must never
+        # schedule a restart.
+        with _handles_lock:
+            current = _handles.get(handle.name)
+            stop_requested = handle.status == "stopping" or current is not handle
+        if handle.status == "crashed" and not stop_requested:
             try:
                 _maybe_schedule_restart(handle)
             except Exception as e:
@@ -973,10 +959,7 @@ def resume(name: str, budget_overrides: Optional[dict] = None) -> bool:
 
 # ── SQLite persistence (agent_runs + agent_iterations) ───────────────────
 #
-# Every DB write is best-effort: a failed insert/update is logged via
-# returning False but never raises, so the supervisor can keep going even
-# if the daemon DB is missing or read-only. The schema lives in
-# daemon/schema.py (tables created by F-2's init_schema).
+# Run history is best-effort: the supervisor must still work with a read-only DB.
 
 
 def _db_insert_agent_run(handle: "RunnerHandle") -> bool:
@@ -1091,29 +1074,6 @@ def _db_finalize_run(handle: "RunnerHandle", *, status: str,
         return True
     except Exception:
         return False
-
-
-# ── Iteration-log persistence (jsonl parity) ──────────────────────────────
-
-
-def _persist_iteration_jsonl(log_path: Path, msg: dict) -> None:
-    """Mirror today's ``AgentRunner._persist_record`` so a runner under
-    F-4 produces the same on-disk log as a runner under threads. Format
-    locked by agent_runner.py:503-515."""
-    try:
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps({
-                "iteration":  int(msg.get("iteration", 0)),
-                "timestamp":  time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "status":     str(msg.get("status", "ok")),
-                "duration_s": float(msg.get("duration_s", 0.0) or 0.0),
-                "summary":    str(msg.get("summary", "")[:400]),
-            }) + "\n")
-    except Exception:
-        # Persistence failure must not crash the supervisor — the
-        # runner is still chugging.
-        pass
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────

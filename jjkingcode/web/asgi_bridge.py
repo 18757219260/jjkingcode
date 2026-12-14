@@ -65,7 +65,7 @@ class ChatSessionBridge:
             with self._event_queue.mutex:
                 first = self._event_queue.queue[0] if self._event_queue.queue else None
             if first is not None and isinstance(first.data.get("event_cursor"), int):
-                self.cursor = first.data["event_cursor"] - 1
+                self.cursor = min(validated.event_cursor, first.data["event_cursor"] - 1)
             else:
                 self.cursor = validated.event_cursor
             return self._envelope("ui_snapshot", validated.model_dump(mode="json"),

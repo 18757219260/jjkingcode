@@ -10,6 +10,13 @@ import math
 from pathlib import Path
 
 from jjkingcode.common.media import IMAGE_EXTENSIONS, MediaError
+from jjkingcode.common.raster_formats import (
+    classify_direct_raster_head,
+    has_jp2_magic,
+    has_tiff_magic,
+    is_aaigrid_header,
+    is_srtm_hgt_meta,
+)
 from .file_responses import AUDIO_MIME_BY_SUFFIX
 from .gis_constants import RASTER_SUFFIXES
 
@@ -21,6 +28,8 @@ _NETCDF_MAGICS = (b"CDF\x01", b"CDF\x02", b"CDF\x05", _HDF5_MAGIC)
 
 
 PREVIEW_BYTES = 2 * 1024 * 1024
+GEOJSON_PREVIEW_BYTES = 8 * 1024 * 1024
+IMAGE_PREVIEW_BYTES = 32 * 1024 * 1024
 TEXT_BYTES = 256 * 1024
 MAX_ROWS = 200
 MAX_COLUMNS = 32
@@ -114,7 +123,7 @@ def validate_chart(value: dict) -> dict:
     return {**value, "chart_type": chart_type}
 
 
-def validate_geojson(value: dict) -> dict:
+def validate_geojson(value: dict, *, max_features: int = 1000, max_vertices: int = 20000) -> dict:
     if not isinstance(value, dict):
         _invalid("GeoJSON 须为对象")
     crs = value.get("crs")
@@ -132,10 +141,10 @@ def validate_geojson(value: dict) -> dict:
         if not isinstance(point, list) or len(point) not in (2, 3) or any(not _number(n) for n in point):
             _invalid("GeoJSON 坐标须为有限数值 [经度, 纬度]（可含高程）")
         if not -180 <= point[0] <= 180 or not -90 <= point[1] <= 90:
-            _invalid("GeoJSON 经纬度越界；不会猜测或自动修正坐标系")
+            _invalid("GeoJSON 坐标超出经纬度范围，请先转换为 WGS84")
         vertices += 1
-        if vertices > 20000:
-            _invalid("GeoJSON 超过20000个预览顶点；请简化几何或下载原文件")
+        if vertices > max_vertices:
+            _invalid(f"GeoJSON 超过{max_vertices}个预览顶点；请简化几何或下载原文件")
         bounds[0], bounds[1] = min(bounds[0], point[0]), min(bounds[1], point[1])
         bounds[2], bounds[3] = max(bounds[2], point[0]), max(bounds[3], point[1])
 
@@ -155,7 +164,7 @@ def validate_geojson(value: dict) -> dict:
         kind, coords = item.get("type"), item.get("coordinates")
         if kind == "GeometryCollection":
             children = item.get("geometries")
-            if not isinstance(children, list) or len(children) > 1000:
+            if not isinstance(children, list) or len(children) > max_features:
                 _invalid("GeoJSON 几何集合超限或无效")
             for child in children:
                 if child is None:
@@ -166,7 +175,7 @@ def validate_geojson(value: dict) -> dict:
         elif kind == "LineString":
             line(coords)
         elif kind in {"MultiPoint", "MultiLineString", "Polygon", "MultiPolygon"}:
-            if not isinstance(coords, list) or len(coords) > 20000:
+            if not isinstance(coords, list) or len(coords) > max_vertices:
                 _invalid("GeoJSON 坐标集合无效或过大")
             for part in coords:
                 if kind == "MultiPoint":
@@ -187,14 +196,14 @@ def validate_geojson(value: dict) -> dict:
         if item.get("properties") is not None and not isinstance(item["properties"], dict):
             _invalid("GeoJSON properties 须为对象或 null")
         features += 1
-        if features > 1000:
-            _invalid("GeoJSON 超过1000个预览要素；请拆分或下载原文件")
+        if features > max_features:
+            _invalid(f"GeoJSON 超过{max_features}个预览要素；请拆分或下载原文件")
         geometry(item.get("geometry"))
 
     if value.get("type") == "FeatureCollection":
         items = value.get("features")
-        if not isinstance(items, list) or len(items) > 1000:
-            _invalid("GeoJSON features 无效或超过1000项")
+        if not isinstance(items, list) or len(items) > max_features:
+            _invalid(f"GeoJSON features 无效或超过{max_features}项")
         for item in items:
             feature(item)
     elif value.get("type") == "Feature":
@@ -259,7 +268,7 @@ def static_report(data: bytes) -> bytes:
     return (prefix + ''.join(parser.parts) + '</body></html>').encode("utf-8")
 
 
-def describe(filename: str, data: bytes) -> tuple[str, str, dict]:
+def describe(filename: str, data: bytes, *, size_bytes: int | None = None) -> tuple[str, str, dict]:
     suffix = Path(filename).suffix.lower()
     if suffix == ".viz":
         from .viz_service import parse_viz
@@ -296,16 +305,38 @@ def describe(filename: str, data: bytes) -> tuple[str, str, dict]:
             _invalid("PPTX扩展名与实际内容不符")
         return "application/vnd.openxmlformats-officedocument.presentationml.presentation", "document", {"preview": "page_text"}
     if suffix in RASTER_SUFFIXES:
-        if data.startswith(_TIFF_MAGICS):
-            return "image/tiff", "raster", {"spatial_metadata_verified": False}
+        if suffix in {".tif", ".tiff", ".geotiff"}:
+            if has_tiff_magic(data):
+                return "image/tiff", "raster", {"spatial_metadata_verified": False}
+            _invalid("TIFF扩展名与实际内容不符")
+        if suffix == ".jp2":
+            if has_jp2_magic(data):
+                return "image/jp2", "raster", {"spatial_metadata_verified": False}
+            _invalid("JP2扩展名与实际内容不符")
         if suffix == ".dem":
-            return "application/octet-stream", "download", {"reason": "非 GeoTIFF 编码的 .dem 暂不支持地图直览；可下载或交由 Agent 读取分析。"}
-        _invalid("TIFF扩展名与实际内容不符")
+            fmt = classify_direct_raster_head(filename, data, size_bytes=size_bytes)
+            if fmt == "GTiff":
+                return "image/tiff", "raster", {"spatial_metadata_verified": False}
+            if fmt in {"USGSDEM", "AAIGrid"}:
+                return "application/octet-stream", "raster", {"spatial_metadata_verified": False, "driver": fmt}
+            return "application/octet-stream", "download", {"reason": "未识别为 GeoTIFF、原生 USGSDEM 或 ASCII Grid 高程格式；可下载或交由 Agent 读取分析。"}
+        if suffix == ".hgt":
+            if is_srtm_hgt_meta(filename, size_bytes):
+                return "application/octet-stream", "raster", {"spatial_metadata_verified": False, "driver": "SRTMHGT"}
+            return "application/octet-stream", "download", {"reason": "SRTM .hgt 需符合标准瓦片命名（如 N32E120.hgt）及标准字节大小；可下载查看。"}
+        if suffix == ".asc":
+            if is_aaigrid_header(data):
+                return "text/plain", "raster", {"spatial_metadata_verified": False, "driver": "AAIGrid"}
+            # Non-grid .asc falls through to ordinary text/download preview.
+        elif has_tiff_magic(data):
+            return "image/tiff", "raster", {"spatial_metadata_verified": False}
+        else:
+            _invalid("TIFF扩展名与实际内容不符")
     if suffix in AUDIO_MIME_BY_SUFFIX:
         return AUDIO_MIME_BY_SUFFIX[suffix], "audio", {}
     if suffix in _IMAGE_PREVIEW_SUFFIXES:
-        if len(data) > 8 * 1024 * 1024:
-            return "application/octet-stream", "download", {"reason": "图片超过安全预览限制"}
+        if len(data) > IMAGE_PREVIEW_BYTES:
+            return "application/octet-stream", "download", {"reason": "图片超过安全预览限制（上限 32 MiB）"}
         from jjkingcode.tools.file import normalize_image
         normalize_image(data, allowed_formats={"PNG", "JPEG", "WEBP", "GIF", "BMP"})
         return _IMAGE_MIME_BY_SUFFIX[suffix], "image", {}
@@ -316,7 +347,8 @@ def describe(filename: str, data: bytes) -> tuple[str, str, dict]:
     if suffix in {".html", ".htm"}:
         return "text/html", "html" if len(data) <= PREVIEW_BYTES else "download", {"scripts_disabled": True}
     if suffix in {".json", ".geojson"}:
-        if len(data) > PREVIEW_BYTES:
+        json_cap = GEOJSON_PREVIEW_BYTES if suffix == ".geojson" else PREVIEW_BYTES
+        if len(data) > json_cap:
             return "application/json", "download", {"reason": "JSON 超过预览限制；可下载完整原文件"}
         value = _json(data)
         if suffix == ".geojson" or isinstance(value, dict) and value.get("type") in {
@@ -328,7 +360,7 @@ def describe(filename: str, data: bytes) -> tuple[str, str, dict]:
             chart = validate_chart(value)
             return "application/json", "chart", {"chart_type": chart["chart_type"], "series_count": len(chart["series"])}
         return "application/json", "json", {}
-    return "application/octet-stream", "download", {"reason": "此格式仅提供下载，不执行或嵌入内容"}
+    return "application/octet-stream", "download", {"reason": "该格式暂不支持在线预览，请下载查看。"}
 
 
 def preview(kind: str, filename: str, data: bytes) -> dict:

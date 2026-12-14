@@ -6,8 +6,6 @@ import threading
 
 from jjkingcode.tools.registry import ToolOutcome
 
-_INPUT_WAIT_TIMEOUT = 300
-
 
 def _is_in_web_turn(config: dict) -> bool:
     from jjkingcode.core import runtime
@@ -55,21 +53,6 @@ def _ask_user_question(question: str, options: list[dict] | None = None,
         "options directly in your reply, then wait for the user's next message. "
         "Do not infer an answer or treat this tool result as consent.]"
     )
-
-
-def ask_input_interactive(prompt: str, config: dict, menu_text: str | None = None,
-                          options: list[tuple[str, str]] | None = None) -> str:
-    """Wait only for an already-announced, session-bound Web input request."""
-    from jjkingcode.core import runtime
-    ctx = runtime.get_ctx(config)
-    event, request_id = ctx.web_input_event, ctx.web_input_id
-    if not ctx.in_web_turn or event is None or not request_id:
-        return "n"
-    if not event.wait(timeout=_INPUT_WAIT_TIMEOUT):
-        return "n"
-    if ctx.web_input_event is not event or ctx.web_input_id != request_id:
-        return "n"
-    return ctx.web_input_value.strip() or "n"
 
 
 def _sleeptimer(seconds: int, config: dict) -> str:

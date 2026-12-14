@@ -5,7 +5,16 @@ import { apiRequest } from './api';
 import { RASTER_EXT_RE, TEMPORAL_RASTER_EXT_RE, VECTOR_PREVIEW_EXT_RE } from './mapConstants';
 import { computeBoundsCenterAndZoom, computeGeoJsonCenterAndZoom } from './mapCoordinates';
 import { parsePreview, parseVectorTileInfo } from './previews';
-import { buildRasterLayerUrl, defaultBandRange } from './vectorStyling';
+import {
+  buildRasterLayerUrl,
+  defaultBandRange,
+  inferDefaultRgbBands,
+  inferDefaultRgbFixedRange,
+  inferDefaultRgbStretch,
+  inferDefaultSinglebandPalette,
+  type RasterPalette,
+  type RgbStretchMode,
+} from './vectorStyling';
 import { useChatStore } from '@/store/useChatStore';
 import { useMapStore, wouldExceedInlineBudget } from '@/store/useMapStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
@@ -62,13 +71,18 @@ function buildRasterTileSpec(
   pointUrl: string;
   zonalUrl: string;
   infoUrlBase: string;
+  overviewStatusUrl: string | null;
   mode: 'singleband' | 'rgb';
   bounds: [number, number, number, number] | null;
   band: number;
   vmin: number;
   vmax: number;
-  palette: 'viridis';
+  palette: RasterPalette;
   rgbBands: [number, number, number];
+  rgbStretch: RgbStretchMode;
+  rgbClip: string;
+  rgbVmin: number;
+  rgbVmax: number;
   variable: string | null;
   timeIndex: number;
 } {
@@ -83,28 +97,61 @@ function buildRasterTileSpec(
   const pointUrl = `${baseUrl}/raster-point?${pointQs}`;
   const zonalUrl = `${baseUrl}/raster-zonal?${qs}`;
   const infoUrlBase = `${baseUrl}/raster-info?${qs}`;
+  let overviewStatusUrl: string | null = null;
+  if (info.crs && (info.pixel_count ?? 0) > 4_000_000 && !info.temporal) {
+    if (baseUrl.startsWith('/api/projects/')) {
+      const pathParam = qs.get('path');
+      if (pathParam) {
+        overviewStatusUrl = `${baseUrl}/raster-overview-status?${new URLSearchParams({ path: pathParam })}`;
+      }
+    } else {
+      const shaParam = qs.get('sha256') || info.sha256;
+      if (shaParam) {
+        overviewStatusUrl = `${baseUrl}/raster-overview-status?${new URLSearchParams({ sha256: shaParam })}`;
+      }
+    }
+  }
   const bounds = info.bounds_wgs84 && info.bounds_wgs84.length === 4
     ? (info.bounds_wgs84 as [number, number, number, number])
     : null;
   const firstBand = info.bands.find((b) => (b.valid_pixels ?? 1) > 0) ?? info.bands[0];
   const [vmin, vmax] = defaultBandRange(firstBand);
   const bandIndex = firstBand?.index ?? 1;
-  const rgbBands: [number, number, number] = [1, 2, 3];
-  const isRgb = (info.bands?.length ?? 0) >= 3 && info.bands.slice(0, 3).every((b) => (b.valid_pixels ?? 1) > 0);
+  const explicitRgb = inferDefaultRgbBands(info.bands);
+  const rgbBands: [number, number, number] = explicitRgb ?? [1, 2, 3];
+  const rgbStretch = inferDefaultRgbStretch(info.bands, rgbBands);
+  const rgbClip = '2,98';
+  const [rgbVmin, rgbVmax] = inferDefaultRgbFixedRange(info.bands, rgbBands);
+  const palette = inferDefaultSinglebandPalette(info);
+  const isRgb = Boolean(explicitRgb);
   if (isRgb) {
     return {
       mode: 'rgb',
-      tileUrl: buildRasterLayerUrl(tileUrlBase, { mode: 'rgb', rgbBands, variable, timeIndex }),
+      tileUrl: buildRasterLayerUrl(tileUrlBase, {
+        mode: 'rgb',
+        rgbBands,
+        rgbStretch,
+        rgbClip,
+        rgbVmin,
+        rgbVmax,
+        variable,
+        timeIndex,
+      }),
       tileUrlBase,
       pointUrl,
       zonalUrl,
       infoUrlBase,
+      overviewStatusUrl,
       bounds,
       band: bandIndex,
       vmin,
       vmax,
-      palette: 'viridis',
+      palette,
       rgbBands,
+      rgbStretch,
+      rgbClip,
+      rgbVmin,
+      rgbVmax,
       variable,
       timeIndex,
     };
@@ -116,7 +163,7 @@ function buildRasterTileSpec(
       band: bandIndex,
       vmin,
       vmax,
-      palette: 'viridis',
+      palette,
       variable,
       timeIndex,
     }),
@@ -124,12 +171,17 @@ function buildRasterTileSpec(
     pointUrl,
     zonalUrl,
     infoUrlBase,
+    overviewStatusUrl,
     bounds,
     band: bandIndex,
     vmin,
     vmax,
-    palette: 'viridis',
+    palette,
     rgbBands,
+    rgbStretch,
+    rgbClip,
+    rgbVmin,
+    rgbVmax,
     variable,
     timeIndex,
   };
@@ -158,6 +210,7 @@ function addRasterToMap(
     pointUrl: spec.pointUrl,
     zonalUrl: spec.zonalUrl,
     infoUrlBase: spec.infoUrlBase,
+    overviewStatusUrl: spec.overviewStatusUrl,
     bounds: spec.bounds,
     opacity: 1,
     visible: true,
@@ -170,6 +223,10 @@ function addRasterToMap(
     vmax: spec.vmax,
     palette: spec.palette,
     rgbBands: spec.rgbBands,
+    rgbStretch: spec.rgbStretch,
+    rgbClip: spec.rgbClip,
+    rgbVmin: spec.rgbVmin,
+    rgbVmax: spec.rgbVmax,
     temporal: info.temporal ?? null,
     variable: spec.variable,
     timeIndex: spec.timeIndex,

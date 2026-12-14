@@ -13,13 +13,15 @@ class BrowserEntry(PublicModel):
     path: str
     kind: Literal["directory", "file"]
     size_bytes: int | None = None
-    source: Literal["folder", "input", "run", "artifact", "history", "upload", "attachment"]
+    source: Literal["folder", "input", "run", "artifact", "history", "upload", "attachment", "project"]
     content_type: str = ""
     reference: FileReference | None = None
     run_id: Identifier | None = None
     artifact_id: Identifier | None = None
     attachment_id: Identifier | None = None
     session_id: Identifier | None = None
+    project_id: Identifier | None = None
+    project_path: str | None = None
     editable: bool = False
 
 

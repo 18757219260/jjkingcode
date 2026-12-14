@@ -3,23 +3,16 @@ import {
   ArrowLeft, BookOpen, Brain, Download, FileText, Folder,
   Loader2, MapPin, Maximize2, PanelLeftClose, PanelLeftOpen, RefreshCw, Save, Send,
 } from 'lucide-react';
-import type { GeoJsonObject } from 'geojson';
 import type { ProjectFileDocument, ProjectFileEntry, ProjectFileListing } from '@/types/project';
 import { ApiError, apiRequest } from '@/lib/api';
 import { isGdbDirectoryName, isSpatialFilename, openProjectSpatialInMap } from '@/lib/openInMap';
 import { useChatStore } from '@/store/useChatStore';
 import { useProjectStore } from '@/store/useProjectStore';
-import { openImageLightbox } from '@/store/useImageLightboxStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Textarea } from '@/components/ui/textarea';
 import { EmptyState, ErrorNotice, Loading } from '@/components/Feedback';
-import { TableViewer } from '@/components/viewers/TableViewer';
-import { RasterAssetViewer } from '@/components/viewers/RasterAssetViewer';
-import { VectorAssetViewer } from '@/components/viewers/VectorAssetViewer';
-import { VectorTileAssetViewer } from '@/components/viewers/VectorTileAssetViewer';
+import { ProjectFilePreviewBody, isProjectDocSpatial } from './ProjectFilePreview';
 import { formatBytes } from '@/lib/format';
 
 export function ProjectFileBrowser() {
@@ -53,8 +46,6 @@ export function ProjectFileBrowser() {
   const [csvEditMode, setCsvEditMode] = useState(false);
   const [pdfMode, setPdfMode] = useState<'page' | 'text'>('page');
   const [temporalPreviewMode, setTemporalPreviewMode] = useState<'meta' | 'map'>('meta');
-  const [pdfPageDraft, setPdfPageDraft] = useState('1');
-  const [pdfPageError, setPdfPageError] = useState<string | null>(null);
   const [listCollapsed, setListCollapsed] = useState(false);
   const [previewFullscreen, setPreviewFullscreen] = useState(false);
   const [openingMap, setOpeningMap] = useState(false);
@@ -63,7 +54,6 @@ export function ProjectFileBrowser() {
   const openTicketRef = useRef(0);
 
   const dirty = !!doc?.editable && (creatingTemplate || draftText !== (doc.text ?? ''));
-  const isTextEditor = !loadingFile && (doc?.kind === 'text' || (doc?.kind === 'table' && doc.editable && csvEditMode));
 
   useEffect(() => () => {
     openAbortRef.current?.abort();
@@ -138,12 +128,8 @@ export function ProjectFileBrowser() {
       setDoc(res);
       setDraftText(res.text ?? '');
       setBaseSha(res.sha256);
-      setPdfPageError(null);
-      if (res.kind === 'document') {
-        if (options?.page === undefined) {
-          setPdfMode(res.renderable ? 'page' : 'text');
-        }
-        if (typeof res.page === 'number') setPdfPageDraft(String(res.page));
+      if (res.kind === 'document' && options?.page === undefined) {
+        setPdfMode(res.renderable ? 'page' : 'text');
       }
     } catch (cause) {
       if (controller.signal.aborted || openTicketRef.current !== ticket || useProjectStore.getState().activeProjectId !== targetProjectId) {
@@ -296,7 +282,7 @@ export function ProjectFileBrowser() {
     if (!selectedPath) return null;
     return (
       <>
-        {((doc?.kind === 'geojson' && doc.data) || (doc?.kind === 'vector_tiles' && doc.vector_tile) || (doc?.kind === 'raster' && doc.sha256) || (doc?.kind === 'text' && doc.raster_capable && doc.sha256)) && (
+        {isProjectDocSpatial(doc) && (
           <Button size="sm" className="h-7 gap-1 px-2 text-xs" disabled={openingMap} onClick={() => void handleOpenInMap()}>
             <MapPin className="size-3.5" />
             {openingMap ? '打开中…' : '在地图中打开'}
@@ -330,285 +316,26 @@ export function ProjectFileBrowser() {
   const renderPreviewBody = (isFullscreen: boolean) => {
     if (!selectedPath) return null;
     return (
-      <div className={`flex min-h-0 flex-1 flex-col gap-2 ${isTextEditor ? 'overflow-hidden' : 'overflow-y-auto'}`}>
-        <ErrorNotice message={fileError} />
-        {loadingFile && <Loading text="正在加载预览…" />}
-
-        {!loadingFile && (doc?.kind === 'text' || (doc?.kind === 'table' && doc.editable && csvEditMode)) && (
-          <div className="flex min-h-0 flex-1 flex-col gap-2">
-            {doc.kind === 'text' && doc.raster_capable && doc.sha256 && (
-              <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={temporalPreviewMode === 'meta' ? 'secondary' : 'outline'}
-                  className="h-7 px-2 text-xs"
-                  onClick={() => setTemporalPreviewMode('meta')}
-                >
-                  元数据
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={temporalPreviewMode === 'map' ? 'secondary' : 'outline'}
-                  className="h-7 px-2 text-xs"
-                  onClick={() => setTemporalPreviewMode('map')}
-                >
-                  地图预览
-                </Button>
-              </div>
-            )}
-            {doc.kind === 'text' && doc.raster_capable && doc.sha256 && temporalPreviewMode === 'map' ? (
-              <RasterAssetViewer
-                target={{
-                  source: 'project',
-                  id: activeProjectId,
-                  projectPath: selectedPath,
-                  sha256: doc.sha256,
-                }}
-                mapClassName={
-                  isFullscreen
-                    ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
-                    : 'h-[380px] min-h-[280px] w-full rounded-lg border bg-muted'
-                }
-              />
-            ) : (
-              <>
-                {doc.kind === 'table' && doc.columns && doc.rows && (
-                  <div className="flex shrink-0 justify-end">
-                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setCsvEditMode(false)}>
-                      返回表格视图
-                    </Button>
-                  </div>
-                )}
-                <Textarea
-                  value={draftText}
-                  onChange={(e) => {
-                    setDraftText(e.target.value);
-                    setSaveNotice(null);
-                  }}
-                  readOnly={!doc.editable}
-                  spellCheck={false}
-                  aria-label="项目文本编辑器"
-                  className="min-h-64 flex-1 resize-none overflow-y-auto font-mono text-xs leading-relaxed"
-                />
-              </>
-            )}
-          </div>
-        )}
-
-        {!loadingFile && doc?.kind === 'image' && (
-          <div className="overflow-auto rounded-md border bg-muted/20 p-2">
-            <img
-              src={`/api/projects/${encodeURIComponent(activeProjectId)}/content?path=${encodeURIComponent(selectedPath)}`}
-              alt={doc.name}
-              title="点击放大预览"
-              className={`mx-auto max-w-full cursor-zoom-in rounded object-contain transition-opacity hover:opacity-95 ${isFullscreen ? 'max-h-[80dvh]' : 'max-h-[60dvh]'}`}
-              onClick={() => openImageLightbox({
-                src: `/api/projects/${encodeURIComponent(activeProjectId)}/content?path=${encodeURIComponent(selectedPath)}`,
-                alt: doc.name,
-                downloadUrl: `/api/projects/${encodeURIComponent(activeProjectId)}/download?path=${encodeURIComponent(selectedPath)}`,
-              })}
-            />
-          </div>
-        )}
-
-        {!loadingFile && doc?.kind === 'audio' && (
-          <div className="rounded-md border bg-muted/20 p-3" aria-label="音频播放器">
-            <audio
-              controls
-              preload="metadata"
-              src={`/api/projects/${encodeURIComponent(activeProjectId)}/media?path=${encodeURIComponent(selectedPath)}`}
-              className="w-full"
-            />
-          </div>
-        )}
-
-        {!loadingFile && doc?.kind === 'raster' && doc.sha256 && (
-          <RasterAssetViewer
-            target={{
-              source: 'project',
-              id: activeProjectId,
-              projectPath: selectedPath,
-              sha256: doc.sha256,
-            }}
-            mapClassName={
-              isFullscreen
-                ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
-                : 'h-[380px] min-h-[280px] w-full rounded-lg border bg-muted'
-            }
-          />
-        )}
-
-        {!loadingFile && doc?.kind === 'vector_tiles' && doc.vector_tile && (
-          <VectorTileAssetViewer
-            info={doc.vector_tile}
-            mapClassName={
-              isFullscreen
-                ? 'h-[calc(94dvh-230px)] min-h-[420px] w-full rounded-lg border bg-muted'
-                : 'h-[380px] min-h-[280px] w-full rounded-lg border bg-muted'
-            }
-            onSelectLayer={(layerName) => { void openFile(doc.path, undefined, { layer: layerName }); }}
-          />
-        )}
-
-        {!loadingFile && doc?.kind === 'geojson' && doc.data && (
-          <div className="space-y-2">
-            {doc.vector_meta && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <p className="text-muted-foreground">
-                  {doc.vector_meta?.format ? `格式：${doc.vector_meta.format.toUpperCase()}` : '矢量图层'}
-                  {doc.vector_meta?.source_crs ? ` · 源坐标系：${doc.vector_meta.source_crs}` : ''}
-                  {typeof doc.vector_meta?.feature_count === 'number' ? ` · ${doc.vector_meta.feature_count} 个要素` : ''}
-                </p>
-                {doc.vector_meta?.layers && doc.vector_meta.layers.length > 1 && (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-muted-foreground">图层</span>
-                    <Select
-                      value={doc.vector_meta.selected_layer ?? doc.vector_meta.layers[0]}
-                      onValueChange={(layer) => { void openFile(doc.path, undefined, { layer }); }}
-                    >
-                      <SelectTrigger aria-label="选择图层" size="sm" className="h-7 min-w-28 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {doc.vector_meta.layers.map((layerName) => (
-                          <SelectItem key={layerName} value={layerName}>{layerName}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
-              </div>
-            )}
-            <VectorAssetViewer
-              data={doc.data as unknown as GeoJsonObject}
-            />
-          </div>
-        )}
-
-        {!loadingFile && (doc?.kind === 'table' || doc?.kind === 'workbook') && !(doc.kind === 'table' && doc.editable && csvEditMode) && doc.columns && doc.rows && (
-          <div className="space-y-2">
-            {(doc.editable || (doc.sheets && doc.sheets.length > 1)) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                {doc.sheets && doc.sheets.length > 0 ? (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-muted-foreground">工作表</span>
-                    <Select
-                      value={doc.sheet ?? doc.sheets[0]}
-                      onValueChange={(sheet) => { void openFile(doc.path, undefined, { sheet }); }}
-                    >
-                      <SelectTrigger aria-label="选择工作表" size="sm" className="h-7 min-w-28 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {doc.sheets.map((name) => (
-                          <SelectItem key={name} value={name}>{name}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                ) : <span />}
-                {doc.kind === 'table' && doc.editable && (
-                  <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setCsvEditMode(true)}>
-                    编辑 CSV 原文
-                  </Button>
-                )}
-              </div>
-            )}
-            <TableViewer columns={doc.columns} rows={doc.rows} />
-          </div>
-        )}
-
-        {!loadingFile && doc?.kind === 'document' && (() => {
-          const canRenderPage = Boolean(doc.renderable) && (doc.page_count ?? 0) > 0 && doc.name.toLowerCase().endsWith('.pdf');
-          const effectiveMode: 'page' | 'text' = canRenderPage ? pdfMode : 'text';
-          const pageCount = doc.page_count ?? 0;
-          const currentPage = doc.page ?? 1;
-          const jumpToPage = (rawVal: string) => {
-            const parsed = Number.parseInt(rawVal, 10);
-            if (!Number.isFinite(parsed) || parsed < 1 || parsed > pageCount) {
-              setPdfPageDraft(String(currentPage));
-              return;
-            }
-            if (parsed !== currentPage) void openFile(doc.path, undefined, { page: parsed });
-          };
-          return (
-            <div className="flex min-h-0 flex-1 flex-col gap-2 text-xs">
-              {typeof doc.page === 'number' && typeof doc.page_count === 'number' && (
-                <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded border bg-muted/20 px-2.5 py-1.5">
-                  <div className="flex items-center gap-1.5">
-                    <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={currentPage <= 1} onClick={() => { void openFile(doc.path, undefined, { page: currentPage - 1 }); }}>
-                      上一页
-                    </Button>
-                    <span className="text-muted-foreground">第</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={Math.max(1, pageCount)}
-                      aria-label="跳转页码"
-                      value={pdfPageDraft}
-                      onChange={(e) => setPdfPageDraft(e.target.value)}
-                      onBlur={() => jumpToPage(pdfPageDraft)}
-                      onKeyDown={(e) => { if (e.key === 'Enter') jumpToPage(pdfPageDraft); }}
-                      className="h-6 w-12 rounded border bg-background px-1 text-center text-xs"
-                    />
-                    <span className="font-medium text-muted-foreground">/ {pageCount} 页</span>
-                    <Button size="sm" variant="outline" className="h-6 px-2 text-xs" disabled={currentPage >= pageCount} onClick={() => { void openFile(doc.path, undefined, { page: currentPage + 1 }); }}>
-                      下一页
-                    </Button>
-                  </div>
-                  {canRenderPage && (
-                    <div className="inline-flex items-center rounded-md border bg-muted/40 p-0.5">
-                      <Button
-                        size="sm"
-                        variant={effectiveMode === 'page' ? 'secondary' : 'ghost'}
-                        className="h-6 px-2 text-xs"
-                        onClick={() => setPdfMode('page')}
-                      >页面视图</Button>
-                      <Button
-                        size="sm"
-                        variant={effectiveMode === 'text' ? 'secondary' : 'ghost'}
-                        className="h-6 px-2 text-xs"
-                        onClick={() => setPdfMode('text')}
-                      >文本视图</Button>
-                    </div>
-                  )}
-                </div>
-              )}
-              <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
-                {effectiveMode === 'page' && canRenderPage ? (
-                  pdfPageError ? (
-                    <ErrorNotice message={pdfPageError} />
-                  ) : (
-                    <div className="overflow-auto rounded border bg-muted/20 p-2">
-                      <img
-                        src={`/api/projects/${encodeURIComponent(activeProjectId)}/pdf-page?path=${encodeURIComponent(doc.path)}&page=${currentPage}&dpi=150`}
-                        alt={`${doc.name} 第 ${currentPage} 页`}
-                        className={`mx-auto max-w-full rounded border bg-white object-contain shadow-xs ${isFullscreen ? 'max-h-[82dvh]' : ''}`}
-                        onError={() => setPdfPageError('PDF 页面渲染失败，可切换文本视图或下载查看。')}
-                      />
-                    </div>
-                  )
-                ) : doc.pages ? doc.pages.map((p) => (
-                  <div key={p.page} className="rounded border p-2">
-                    <div className="mb-1 font-medium text-muted-foreground">第 {p.page} 页</div>
-                    <pre className="whitespace-pre-wrap font-sans leading-relaxed">{p.text}</pre>
-                  </div>
-                )) : (
-                  <div className="rounded border p-2">
-                    <pre className="whitespace-pre-wrap font-sans leading-relaxed">{doc.text || (doc.status === 'empty_document' ? '（此页无文本内容）' : '（本页无可提取文本）')}</pre>
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })()}
-
-        {!loadingFile && doc?.kind === 'download' && (
-          <p className="text-xs text-muted-foreground">{doc.reason || '该文件类型请下载查看。'}</p>
-        )}
-      </div>
+      <ProjectFilePreviewBody
+        projectId={activeProjectId}
+        selectedPath={selectedPath}
+        doc={doc}
+        loading={loadingFile}
+        error={fileError}
+        isFullscreen={isFullscreen}
+        onReloadOptions={(opts) => { void openFile(selectedPath, undefined, opts); }}
+        editableDraftText={draftText}
+        onEditableDraftChange={(next) => {
+          setDraftText(next);
+          setSaveNotice(null);
+        }}
+        csvEditMode={csvEditMode}
+        onCsvEditModeChange={setCsvEditMode}
+        pdfMode={pdfMode}
+        onPdfModeChange={setPdfMode}
+        temporalPreviewMode={temporalPreviewMode}
+        onTemporalPreviewModeChange={setTemporalPreviewMode}
+      />
     );
   };
 

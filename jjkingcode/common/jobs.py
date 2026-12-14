@@ -1,30 +1,11 @@
-"""
-jobs.py — Persistent job registry for remote control (phone → computer).
-
-Every query received via Telegram/Slack/console creates a Job.
-Jobs are tracked through their lifecycle: queued → running → done/failed.
-Each Job records which tools were used (steps), result preview, and timing.
-
-Usage (by bridges):
-    from jjkingcode.common import jobs
-    job = jobs.create("帮我总结实验", source="telegram")
-    jobs.start(job.id)
-    jobs.add_step(job.id, "Bash", "pytest tests/")
-    jobs.finish_step(job.id, "Bash", "5 passed")
-    jobs.complete(job.id, result_preview="All tests passed. Summary: ...")
-    jobs.fail(job.id, "pytest: command not found")
-
-Usage (from phone via !jobs / !job <id> / !retry <id>):
-    jobs.list_recent(10)      → [Job, ...]
-    jobs.get(job_id)          → Job | None
-    jobs.format_dashboard()   → str (mobile-friendly)
-    jobs.format_detail(job_id) → str
-"""
+"""SQLite job registry with bounded step history and a rolling result preview."""
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -75,7 +56,7 @@ class Job:
 
     @classmethod
     def from_dict(cls, d: dict) -> "Job":
-        return cls(**{k: d.get(k, "") for k in cls.__slots__})
+        return cls(**{k: d[k] for k in cls.__slots__ if k in d})
 
     # ── Formatting ──────────────────────────────────────────────────────────
 
@@ -147,63 +128,79 @@ class Job:
 
 # ── Storage ──────────────────────────────────────────────────────────────────
 #
-# F-2 swapped the JSON-file backend for the SQLite ``jobs`` table.  The
-# legacy ``~/.jjkingcode/jobs.json`` is migrated on first access and
-# kept readable for one release as a fallback.  Public API
-# (``create``, ``start``, ``get``, ``list_recent`` …) is unchanged.
+# JSON is an import source only. SQLite remains authoritative after migration.
 
 _MIGRATION_KEY = "jobs_migrated_from_json"
-_migration_done_in_process = False  # process-wide guard, avoids re-checking
+_migration = threading.local()
 
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def _ensure_migrated() -> None:
-    """Idempotent one-shot import of the legacy JSON file.
-
-    Tracked by a row in ``schema_meta`` so it survives across processes.
-    A process-wide bool short-circuits subsequent calls.
-
-    Note: this migration is **one-way**.  Once the schema_meta marker is
-    set, the JSON file is never read again — subsequent edits to
-    ``~/.jjkingcode/jobs.json`` are ignored.  The file is left on disk
-    so that users still on the prior release (or anyone holding a
-    backup-style script that scrapes it) can read it, but it is no
-    longer the source of truth.  To redo the migration, delete the
-    ``jobs_migrated_from_json`` row from ``schema_meta`` AND the rows in
-    the ``jobs`` table you want re-imported.
-    """
-    global _migration_done_in_process
-    if _migration_done_in_process:
-        return
+def _jobs_conn():
     from jjkingcode.daemon.schema import get_conn
     conn = get_conn()
-    row = conn.execute(
-        "SELECT value FROM schema_meta WHERE key=?", (_MIGRATION_KEY,)
-    ).fetchone()
-    if row is None and _JOBS_PATH.exists():
-        try:
-            legacy = json.loads(_JOBS_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            legacy = []
-        for d in legacy if isinstance(legacy, list) else []:
-            try:
-                _persist(Job.from_dict(d), conn=conn)
-            except Exception:
+    if getattr(_migration, 'conn', None) is not conn:
+        _ensure_migrated(conn)
+        _migration.conn = conn
+    return conn
+
+
+def _legacy_job(entry) -> Job | None:
+    if not isinstance(entry, dict) or not entry.get('id'):
+        return None
+    try:
+        job = Job.from_dict(entry)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(job.steps, list) or not all(
+        isinstance(step, dict) and isinstance(step.get('name'), str)
+        and isinstance(step.get('preview', ''), str) for step in job.steps
+    ):
+        return None
+    if type(job.step_count) is not int or not 0 <= job.step_count < 2**63:
+        return None
+    if not isinstance(job.duration_s, (int, float)) or not 0 <= job.duration_s < 2**63:
+        return None
+    for key in Job.__slots__:
+        if key not in ('steps', 'step_count', 'duration_s') and not isinstance(getattr(job, key), str):
+            return None
+    return job
+
+
+def _ensure_migrated(conn) -> None:
+    """Import legacy jobs once per database without replacing newer SQLite records."""
+    check = "SELECT 1 FROM schema_meta WHERE key=?"
+    if conn.execute(check, (_MIGRATION_KEY,)).fetchone():
+        return
+    try:
+        legacy = json.loads(_JOBS_PATH.read_text(encoding='utf-8'))
+        if not isinstance(legacy, list):
+            raise ValueError('Expected a list of jobs')
+    except FileNotFoundError:
+        legacy = []
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning('Cannot read job history; migration deferred')
+        return
+    with conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if conn.execute(check, (_MIGRATION_KEY,)).fetchone():
+            return
+        skipped = 0
+        for entry in legacy:
+            job = _legacy_job(entry)
+            if job is None:
+                skipped += 1
                 continue
-    if row is None:
-        from datetime import timezone
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if not conn.execute('SELECT 1 FROM jobs WHERE id=?', (job.id,)).fetchone():
+                _persist(job, conn)
+        if skipped:
+            logging.getLogger(__name__).warning('Skipped %d invalid legacy job records', skipped)
         conn.execute(
-            "INSERT INTO schema_meta (key, value, updated_at) "
-            "VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
-            "value=excluded.value, updated_at=excluded.updated_at",
-            (_MIGRATION_KEY, "1", now),
+            "INSERT INTO schema_meta (key, value, updated_at) VALUES (?, '1', strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+            (_MIGRATION_KEY,),
         )
-        conn.commit()
-    _migration_done_in_process = True
 
 
 def _row_to_job(row) -> Job:
@@ -255,7 +252,7 @@ def _persist(job: Job, conn=None) -> None:
 
 
 def _prune_to_max(conn=None) -> None:
-    """Keep only the most-recent ``_MAX_JOBS`` rows."""
+    """Keep at most ``_MAX_JOBS`` rows by pruning oldest finished/inactive jobs."""
     from jjkingcode.daemon.schema import get_conn
     c = conn if conn is not None else get_conn()
     excess = c.execute(
@@ -264,7 +261,8 @@ def _prune_to_max(conn=None) -> None:
     if excess > 0:
         c.execute(
             "DELETE FROM jobs WHERE id IN ("
-            "  SELECT id FROM jobs ORDER BY created_at LIMIT ?"
+            "  SELECT id FROM jobs WHERE status NOT IN ('queued', 'running') "
+            "  ORDER BY created_at, rowid LIMIT ?"
             ")",
             (excess,),
         )
@@ -272,20 +270,13 @@ def _prune_to_max(conn=None) -> None:
             c.commit()
 
 
-def _get_all() -> list[Job]:
-    _ensure_migrated()
-    from jjkingcode.daemon.schema import get_conn
-    rows = get_conn().execute(
-        "SELECT * FROM jobs ORDER BY created_at"
-    ).fetchall()
-    return [_row_to_job(r) for r in rows]
-
-
-def _update(job: Job) -> None:
-    _ensure_migrated()
-    with _lock:
-        _persist(job)
-        _prune_to_max()
+@contextmanager
+def _job_transaction():
+    conn = _jobs_conn()
+    with _lock, conn:
+        # Acquire the SQLite writer lock before reading the current state.
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
 
 
 # ── Public API ───────────────────────────────────────────────────────────────
@@ -300,136 +291,119 @@ def create(prompt: str, source: str = "console", retry_of: str = "") -> Job:
         source=source,
         retry_of=retry_of,
     )
-    _update(job)
+    with _job_transaction() as conn:
+        while conn.execute("SELECT 1 FROM jobs WHERE id=?", (job.id,)).fetchone():
+            job.id = uuid.uuid4().hex[:6]
+        _persist(job, conn)
+        _prune_to_max(conn)
     return job
 
 
 def start(job_id: str) -> None:
     """Mark job as running."""
-    with _lock:
-        job = get(job_id)
-        if job:
-            job.status = "running"
-            job.started_at = _now()
-            _update(job)
+    with _job_transaction() as conn:
+        conn.execute("UPDATE jobs SET status='running', started_at=? WHERE id=? AND status='queued'",
+                     (_now(), job_id))
 
 
 def add_step(job_id: str, tool_name: str, preview: str = "") -> None:
     """Record a tool invocation (ToolStart event)."""
-    with _lock:
-        job = get(job_id)
-        if not job:
+    with _job_transaction() as conn:
+        job = _get_job(conn, job_id)
+        if not job or job.status not in ("queued", "running"):
             return
-        # Mark previous step as done if still running
-        if job.steps and job.steps[-1].get("status") == "running":
-            job.steps[-1]["status"] = "done"
-        # Add new step
-        if len(job.steps) < _MAX_STEPS:
-            job.steps.append({
-                "name": tool_name,
-                "preview": preview[:80],
-                "status": "running",
-            })
+        previous = job.steps[-1] if job.steps else None
+        if previous and previous.get('status') == 'running':
+            previous['status'] = 'done'
+            job.step_count += 1
+        elif job.current_step:
+            # Older rows can have an active step outside the retained history.
+            job.step_count += 1
+        job.steps.append({'name': tool_name, 'preview': preview[:80], 'status': 'running'})
+        del job.steps[:-_MAX_STEPS]
         job.current_step = f"{tool_name}: {preview[:40]}" if preview else tool_name
-        job.step_count = sum(1 for s in job.steps if s.get("status") == "done")
-        _update(job)
+        _persist(job, conn)
 
 
 def finish_step(job_id: str, tool_name: str, result_preview: str = "") -> None:
     """Record tool completion (ToolEnd event)."""
-    with _lock:
-        job = get(job_id)
-        if not job:
+    with _job_transaction() as conn:
+        job = _get_job(conn, job_id)
+        if not job or job.status not in ("queued", "running"):
             return
-        for s in reversed(job.steps):
-            if s["name"] == tool_name and s.get("status") == "running":
-                s["status"] = "done"
-                if result_preview:
-                    s["result"] = result_preview[:80]
-                break
-        job.step_count = sum(1 for s in job.steps if s.get("status") == "done")
+        step = next((s for s in reversed(job.steps) if s.get('status') == 'running'), None)
+        if step is not None:
+            if step['name'] != tool_name:
+                return
+            step['status'] = 'done'
+            if result_preview:
+                step['result'] = result_preview[:80]
+        elif not job.current_step or job.current_step.partition(': ')[0] != tool_name:
+            return
+        job.step_count += 1
         job.current_step = ""
-        _update(job)
+        _persist(job, conn)
 
 
 def stream_result(job_id: str, chunk: str) -> None:
     """Append a chunk to the rolling result preview."""
-    with _lock:
-        job = get(job_id)
-        if not job:
-            return
-        job.result = (job.result + chunk)[-_RESULT_PREVIEW:]
-        _update(job)
+    if not chunk:
+        return
+    conn = _jobs_conn()
+    with _lock, conn:
+        conn.execute(
+            "UPDATE jobs SET result = substr(coalesce(result, '') || ?, ?) "
+            "WHERE id = ? AND status IN ('queued', 'running')",
+            (chunk[-_RESULT_PREVIEW:], -_RESULT_PREVIEW, job_id),
+        )
 
 
-def complete(job_id: str, result_preview: str = "") -> None:
-    """Mark job as successfully done."""
-    with _lock:
-        job = get(job_id)
-        if not job:
+def _finish(job_id: str, status: str, *, result: str = "", error: str = "") -> None:
+    with _job_transaction() as conn:
+        job = _get_job(conn, job_id)
+        if not job or job.status not in ("queued", "running"):
             return
-        job.status = "done"
+        job.status = status
         job.done_at = _now()
-        if result_preview:
-            job.result = result_preview[-_RESULT_PREVIEW:]
-        if job.started_at:
-            try:
-                job.duration_s = (
-                    datetime.fromisoformat(job.done_at) -
-                    datetime.fromisoformat(job.started_at)
-                ).total_seconds()
-            except Exception:
-                pass
-        # Mark any still-running steps as done
-        for s in job.steps:
-            if s.get("status") == "running":
-                s["status"] = "done"
-        job.step_count = sum(1 for s in job.steps if s.get("status") == "done")
-        job.current_step = ""
-        _update(job)
-
-
-def fail(job_id: str, error: str) -> None:
-    """Mark job as failed."""
-    with _lock:
-        job = get(job_id)
-        if not job:
-            return
-        job.status = "failed"
-        job.done_at = _now()
+        if result:
+            job.result = result[-_RESULT_PREVIEW:]
         job.error = error[:300]
         if job.started_at:
             try:
-                job.duration_s = (
-                    datetime.fromisoformat(job.done_at) -
-                    datetime.fromisoformat(job.started_at)
-                ).total_seconds()
-            except Exception:
+                elapsed = datetime.fromisoformat(job.done_at) - datetime.fromisoformat(job.started_at)
+                job.duration_s = max(0.0, elapsed.total_seconds())
+            except (ValueError, TypeError):
                 pass
-        for s in job.steps:
-            if s.get("status") == "running":
-                s["status"] = "failed"
+        running = [step for step in job.steps if step.get("status") == "running"]
+        for step in running:
+            step["status"] = status
+        if status == "done":
+            job.step_count += len(running) or int(bool(job.current_step))
         job.current_step = ""
-        _update(job)
+        _persist(job, conn)
+        _prune_to_max(conn)
+
+
+def complete(job_id: str, result_preview: str = "") -> None:
+    _finish(job_id, "done", result=result_preview)
+
+
+def fail(job_id: str, error: str) -> None:
+    _finish(job_id, "failed", error=error)
 
 
 def cancel(job_id: str) -> None:
-    """Mark job as cancelled."""
-    with _lock:
-        job = get(job_id)
-        if not job:
-            return
-        job.status = "cancelled"
-        job.done_at = _now()
-        _update(job)
+    _finish(job_id, "cancelled")
 
 
 # ── Query ────────────────────────────────────────────────────────────────────
 
 def get(job_id: str) -> Optional[Job]:
-    _ensure_migrated()
-    from jjkingcode.daemon.schema import get_conn
-    row = get_conn().execute(
+    return _get_job(_jobs_conn(), job_id)
+
+
+def _get_job(conn, job_id: str) -> Optional[Job]:
+    row = conn.execute(
         "SELECT * FROM jobs WHERE id=?", (job_id,)
     ).fetchone()
     return _row_to_job(row) if row is not None else None
@@ -437,18 +411,14 @@ def get(job_id: str) -> Optional[Job]:
 
 def list_recent(n: int = 10) -> list[Job]:
     """Return last N jobs, newest first."""
-    _ensure_migrated()
-    from jjkingcode.daemon.schema import get_conn
-    rows = get_conn().execute(
-        "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (n,)
+    rows = _jobs_conn().execute(
+        "SELECT * FROM jobs ORDER BY created_at DESC, rowid DESC LIMIT ?", (n,)
     ).fetchall()
     return [_row_to_job(r) for r in rows]
 
 
 def list_running() -> list[Job]:
-    _ensure_migrated()
-    from jjkingcode.daemon.schema import get_conn
-    rows = get_conn().execute(
+    rows = _jobs_conn().execute(
         "SELECT * FROM jobs WHERE status='running' ORDER BY started_at"
     ).fetchall()
     return [_row_to_job(r) for r in rows]

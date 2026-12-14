@@ -13,9 +13,11 @@ import io
 import os
 import stat
 import warnings
+from itertools import islice
 from pathlib import Path
 
 from jjkingcode.common.media import IMAGE_EXTENSIONS
+from jjkingcode.voice.stt import PURE_AUDIO_EXTENSIONS as _AUDIO_EXTS
 from jjkingcode.core import runtime
 import jjkingcode.tools.file_state as file_state
 from jjkingcode.tools.documents import extract_document  # noqa: F401
@@ -38,7 +40,7 @@ _SUMMARIZE_RESERVED_TOKENS = 8500   # system + template + output cap + safety
 _SUMMARIZE_MIN_CHUNK_TOKENS = 2000
 
 # First layer: formats handled directly by dedicated internal readers
-_RASTER_EXTS = frozenset({".tif", ".tiff", ".geotiff", ".dem"})
+_RASTER_EXTS = frozenset({".tif", ".tiff", ".geotiff", ".dem", ".hgt"})
 _VECTOR_EXTS = frozenset({".shp", ".gpkg", ".geojson", ".gdb", ".kml", ".gpx"})
 _SPREADSHEET_EXTS = frozenset({".xlsx", ".xls", ".csv", ".tsv"})
 _IMAGE_EXTS = IMAGE_EXTENSIONS
@@ -55,13 +57,11 @@ _PURE_BINARY_EXTS = {
     ".tar", ".gz", ".tgz", ".7z", ".bz2", ".rar", ".xz",
     # Legacy office binaries
     ".doc", ".ppt",
-    # Audio / video & icons
-    ".ico", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".mp4", ".mov", ".avi", ".mkv",
+    # Video containers & icons (pure audio is handled directly by _route_audio)
+    ".ico", ".mp4", ".mov", ".avi", ".mkv",
     # Bytecode, compiled binaries & serialization risks
     ".pyc", ".pyo", ".class", ".wasm", ".pkl", ".so", ".dll", ".dylib", ".exe", ".bin",
 }
-
-_BINARY_OR_GIS_EXTS = _PURE_BINARY_EXTS
 
 _TEXT_CHARS = bytearray({7, 8, 9, 10, 12, 13, 27} | set(range(0x20, 0x100)) - {0x7f})
 
@@ -107,6 +107,12 @@ def _actionable_binary_error(p: Path, /, **_) -> ToolOutcome:
     elif ext in (".shx", ".dbf"):
         shp_candidate = p.with_suffix(".shp")
         hint = f"Pass the main `{shp_candidate.name}` file to `Read(file_path='{shp_candidate}')` instead of `{p.name}`."
+    elif ext in (".mp4", ".mov", ".avi", ".mkv"):
+        hint = (
+            f"Video container detected. To transcribe its audio track, extract audio with `Bash` "
+            f"(`ffmpeg -y -i \"{p}\" -vn -ac 1 -ar 16000 -c:a aac \"/tmp/{p.stem}.m4a\"`) "
+            f"and then call `Read` on the extracted audio file."
+        )
     else:
         hint = "Use `Bash` (e.g., `file`, `stat`, or a dedicated CLI/Python script) if you need to inspect metadata."
 
@@ -149,34 +155,23 @@ def _read_logical_line(handle, capture_bytes: int | None, scan_remaining: int):
             if capture_remaining <= 0:
                 return b"".join(chunks), False, False, scanned, True, False
             request_bytes = min(request_bytes, capture_remaining)
-        piece = handle.read(request_bytes)
+        piece = handle.readline(request_bytes)
         if not piece:
-            return b"".join(chunks), bool(chunks), True, scanned, False, False
+            return b"".join(chunks), scanned > 0, True, scanned, False, False
 
+        # Binary readline handles LF and CRLF but not a standalone CR.
         cr_index = piece.find(b"\r")
-        lf_index = piece.find(b"\n")
-        if cr_index >= 0 and lf_index >= 0:
-            newline_index = cr_index if cr_index < lf_index else lf_index
-        elif cr_index >= 0:
-            newline_index = cr_index
-        else:
-            newline_index = lf_index
-        take = len(piece) if newline_index < 0 else newline_index + 1
-        is_cr = newline_index >= 0 and piece[newline_index:newline_index + 1] == b"\r"
-        if is_cr and take < len(piece) and piece[take:take + 1] == b"\n":
-            take += 1
-
-        tail = piece[take:]
-        if tail:
-            handle.seek(-len(tail), 1)
-        selected = piece[:take]
+        probe_cr = cr_index == len(piece) - 1
+        if cr_index >= 0 and not probe_cr and piece[cr_index + 1] != 10:
+            handle.seek(cr_index + 1 - len(piece), 1)
+            piece = piece[:cr_index + 1]
         if capture_bytes is not None:
-            chunks.append(selected)
-            captured += len(selected)
-        scanned += len(selected)
+            chunks.append(piece)
+            captured += len(piece)
+        scanned += len(piece)
 
-        if newline_index >= 0:
-            if is_cr and take == len(piece) and piece[take - 1:take] == b"\r":
+        if cr_index >= 0 or piece.endswith(b"\n"):
+            if probe_cr:
                 can_probe = (
                     scanned < scan_remaining
                     and (capture_bytes is None or captured < capture_bytes)
@@ -268,6 +263,8 @@ def _read_text_slice(
                 if source_bytes >= byte_limit:
                     source_budget_hit = handle.tell() < file_size
                     break
+                if scanned_bytes >= file_size:
+                    break
                 if scanned_bytes >= scan_limit:
                     scan_budget_hit = True
                     break
@@ -333,7 +330,7 @@ def _read_text_slice(
                     source_budget_hit = handle.tell() < file_size
                     break
                 if scan_hit:
-                    scan_budget_hit = True
+                    scan_budget_hit = scanned_bytes < file_size
                     break
                 if not ended:
                     if not eof:
@@ -480,7 +477,7 @@ def _format_table(
     return "\n".join(lines)
 
 
-def _compute_table_stats(rows: list[list], title: str, total_rows: int | None = None) -> str:
+def _compute_table_stats(rows: list[list], title: str, total_rows: int | None = None, *, has_more: bool = False) -> str:
     """Compute column-level summary statistics for tabular data."""
     if not rows:
         return f"{title}: (empty table)"
@@ -495,9 +492,12 @@ def _compute_table_stats(rows: list[list], title: str, total_rows: int | None = 
         if actual_total <= n_data_rows
         else f"statistics calculated over first {n_data_rows:,} of {actual_total:,} rows"
     )
+    if has_more:
+        calc_hint = f"statistics calculated over first {n_data_rows:,} rows only"
+    count_label = f"{actual_total:,}" + ("+" if has_more else "")
     lines = [
         f"Spreadsheet Summary: {title}",
-        f"Total rows: {actual_total:,} | Columns: {len(headers)} ({calc_hint})\n",
+        f"Total rows: {count_label} | Columns: {len(headers)} ({calc_hint})\n",
         "Column Statistics:",
     ]
 
@@ -535,8 +535,9 @@ def _compute_table_stats(rows: list[list], title: str, total_rows: int | None = 
                 f"mean: {vmean:.4g}, non-null: {len(non_empty):,}, missing: {missing_count:,}"
             )
         else:
-            unique_count = len(set(non_empty))
-            sample_top = list(dict.fromkeys(non_empty))[:3]
+            unique = dict.fromkeys(non_empty)
+            unique_count = len(unique)
+            sample_top = islice(unique, 3)
             sample_str = ", ".join(f"'{s}'" for s in sample_top)
             lines.append(
                 f"- `{col_name}` (text/cat): {unique_count:,} unique, "
@@ -544,6 +545,42 @@ def _compute_table_stats(rows: list[list], title: str, total_rows: int | None = 
             )
 
     return "\n".join(lines)
+
+
+def _table_scan_limit(mode: str, max_rows: int) -> int:
+    return 1 + (20_000 if mode in ("summary", "stats", "both", "auto") else max_rows)
+
+
+def _render_spreadsheet(
+    rows: list[list], title: str, has_more: bool, mode: str,
+    max_rows: int, max_col_width: int, max_output_chars: int,
+) -> str:
+    total = len(rows) - 1
+    preview = mode == "auto" and (total > 300 or has_more)
+    summary = ""
+    if preview or mode in ("summary", "stats", "both"):
+        summary = _compute_table_stats(rows, title, has_more=has_more)
+
+    def capped(text: str) -> str:
+        if len(text) <= max_output_chars:
+            return text
+        return _with_stop_marker([text], "\n[... Output truncated to protect context window ...]", max_output_chars)
+
+    if mode in ("summary", "stats") or len(summary) >= max_output_chars:
+        return capped(summary)
+    count = f"{total}+" if has_more else str(total)
+    shown = min(total, 25 if preview else max_rows)
+    if preview:
+        title += " Preview"
+        hint = f"first {shown} of {count} rows; use mode='data' with max_rows for more rows"
+    elif has_more or total > shown:
+        hint = f"showing {shown} of {count} rows"
+    else:
+        hint = f"showing {shown} rows"
+    prefix = summary + "\n\n" if summary else ""
+    table = _format_table(rows[:shown + 1], title, total_hint=hint, max_col_width=max_col_width,
+                          max_output_chars=max_output_chars - len(prefix))
+    return capped(prefix + table)
 
 
 def _read_csv_file(
@@ -557,7 +594,7 @@ def _read_csv_file(
     """Read a CSV/TSV file with O(scan_limit) bounded scanning."""
     rows = []
     has_more = False
-    scan_limit = 20001 if mode in ("summary", "stats", "both", "auto") else max_rows + 1
+    scan_limit = _table_scan_limit(mode, max_rows)
     with open(path, encoding="utf-8", errors="replace", newline="") as f:
         reader = csv.reader(f, delimiter=delimiter)
         for i, row in enumerate(reader):
@@ -568,45 +605,7 @@ def _read_csv_file(
 
     if not rows:
         return f"Empty file: {path.name}"
-    total_count = max(0, len(rows) - 1)
-
-    if mode in ("summary", "stats"):
-        return _compute_table_stats(rows, path.name, total_rows=total_count)
-
-    data_rows = rows[:max_rows + 1]
-    shown = max(0, len(data_rows) - 1)
-    if has_more:
-        total_hint = f"showing {shown} of {max(total_count, shown)}+ rows"
-    elif total_count > shown:
-        total_hint = f"showing {shown} of {total_count} rows"
-    else:
-        total_hint = f"showing {shown} rows"
-    table_str = _format_table(data_rows, path.name, total_hint=total_hint, max_col_width=max_col_width, max_output_chars=max_output_chars)
-
-    if mode == "both":
-        summary_str = _compute_table_stats(rows, path.name, total_rows=total_count)
-        return f"{summary_str}\n\n{table_str}"
-
-    if mode == "auto":
-        if total_count <= 300 and not has_more:
-            return table_str
-        summary_str = _compute_table_stats(rows, path.name, total_rows=total_count)
-        head_preview = rows[:min(26, len(rows))]
-        preview_hint = (
-            f"first 25 of {total_count}+ rows; specify max_rows={total_count} or mode='data' for full dump"
-            if has_more
-            else f"first 25 of {total_count} rows; specify max_rows={total_count} or mode='data' for full dump"
-        )
-        preview_table = _format_table(
-            head_preview,
-            f"{path.name} Preview",
-            total_hint=preview_hint,
-            max_col_width=max_col_width,
-            max_output_chars=max_output_chars,
-        )
-        return f"{summary_str}\n\n{preview_table}"
-
-    return table_str
+    return _render_spreadsheet(rows, path.name, has_more, mode, max_rows, max_col_width, max_output_chars)
 
 
 def _read_xlsx_file(
@@ -623,81 +622,44 @@ def _read_xlsx_file(
     except ImportError:
         return (
             "Excel reading requires openpyxl. Install with:\n"
-            "  pip install openpyxl\n"
-            "Or: pip install jjkingcode[files]"
+            "  pip install openpyxl"
         )
 
     wb = openpyxl.load_workbook(str(path), read_only=True, data_only=True)
-    sheet_names = wb.sheetnames
+    try:
+        sheet_names = wb.sheetnames
 
-    if sheet and sheet in sheet_names:
-        ws = wb[sheet]
-    elif sheet and sheet.isdigit():
-        idx = int(sheet) - 1
-        if 0 <= idx < len(sheet_names):
-            ws = wb[sheet_names[idx]]
+        if sheet and sheet in sheet_names:
+            ws = wb[sheet]
+        elif sheet and sheet.isdigit():
+            idx = int(sheet) - 1
+            if 0 <= idx < len(sheet_names):
+                ws = wb[sheet_names[idx]]
+            else:
+                return f"Sheet index {sheet} out of range. Available: {', '.join(sheet_names)}"
+        elif sheet:
+            return f"Sheet '{sheet}' not found. Available: {', '.join(sheet_names)}"
         else:
-            wb.close()
-            return f"Sheet index {sheet} out of range. Available: {', '.join(sheet_names)}"
-    else:
-        ws = wb.active
+            ws = wb.active
 
-    rows = []
-    has_more = False
-    scan_limit = 20001 if mode in ("summary", "stats", "both", "auto") else max_rows + 1
-    for i, row in enumerate(ws.iter_rows(values_only=True)):
-        if i >= scan_limit:
-            has_more = True
-            break
-        rows.append([str(c) if c is not None else "" for c in row])
-
-    wb.close()
+        rows = []
+        has_more = False
+        scan_limit = _table_scan_limit(mode, max_rows)
+        for i, row in enumerate(ws.iter_rows(values_only=True)):
+            if i >= scan_limit:
+                has_more = True
+                break
+            rows.append([str(c) if c is not None else "" for c in row])
+    finally:
+        wb.close()
 
     if not rows:
         return f"Empty sheet: {ws.title}"
-    total_count = max(0, len(rows) - 1)
-
     header = f"Excel: {path.name}, sheet: {ws.title}"
     if len(sheet_names) > 1:
         header += f" (sheets: {', '.join(sheet_names)})"
 
-    if mode in ("summary", "stats"):
-        return _compute_table_stats(rows, header, total_rows=total_count)
-
-    data_rows = rows[:max_rows + 1]
-    shown = max(0, len(data_rows) - 1)
-    if has_more:
-        total_hint = f"showing {shown} of {max(total_count, shown)}+ rows"
-    elif total_count > shown:
-        total_hint = f"showing {shown} of {total_count} rows"
-    else:
-        total_hint = f"showing {shown} rows"
-    table_str = _format_table(data_rows, header, total_hint=total_hint, max_col_width=max_col_width, max_output_chars=max_output_chars)
-
-    if mode == "both":
-        summary_str = _compute_table_stats(rows, header, total_rows=total_count)
-        return f"{summary_str}\n\n{table_str}"
-
-    if mode == "auto":
-        if total_count <= 300 and not has_more:
-            return table_str
-        summary_str = _compute_table_stats(rows, header, total_rows=total_count)
-        head_preview = rows[:min(26, len(rows))]
-        preview_hint = (
-            f"first 25 of {total_count}+ rows; specify max_rows={total_count} or mode='data' for full dump"
-            if has_more
-            else f"first 25 of {total_count} rows; specify max_rows={total_count} or mode='data' for full dump"
-        )
-        preview_table = _format_table(
-            head_preview,
-            f"{header} Preview",
-            total_hint=preview_hint,
-            max_col_width=max_col_width,
-            max_output_chars=max_output_chars,
-        )
-        return f"{summary_str}\n\n{preview_table}"
-
-    return table_str
+    return _render_spreadsheet(rows, header, has_more, mode, max_rows, max_col_width, max_output_chars)
 
 
 def _read_xls_file(
@@ -727,7 +689,7 @@ def _read_xls_file(
         else:
             ws = wb.sheet_by_index(0)
 
-        scan_limit = 20001 if mode in ("summary", "stats", "both", "auto") else max_rows + 1
+        scan_limit = _table_scan_limit(mode, max_rows)
         has_more = ws.nrows > scan_limit
         rows = []
         for r_idx in range(min(ws.nrows, scan_limit)):
@@ -755,49 +717,11 @@ def _read_xls_file(
 
     if not rows:
         return f"Empty sheet: {ws_name}"
-    total_count = max(0, len(rows) - 1)
-
     header = f"Excel (.xls): {path.name}, sheet: {ws_name}"
     if len(sheet_names) > 1:
         header += f" (sheets: {', '.join(sheet_names)})"
 
-    if mode in ("summary", "stats"):
-        return _compute_table_stats(rows, header, total_rows=total_count)
-
-    data_rows = rows[:max_rows + 1]
-    shown = max(0, len(data_rows) - 1)
-    if has_more:
-        total_hint = f"showing {shown} of {max(total_count, shown)}+ rows"
-    elif total_count > shown:
-        total_hint = f"showing {shown} of {total_count} rows"
-    else:
-        total_hint = f"showing {shown} rows"
-    table_str = _format_table(data_rows, header, total_hint=total_hint, max_col_width=max_col_width, max_output_chars=max_output_chars)
-
-    if mode == "both":
-        summary_str = _compute_table_stats(rows, header, total_rows=total_count)
-        return f"{summary_str}\n\n{table_str}"
-
-    if mode == "auto":
-        if total_count <= 300 and not has_more:
-            return table_str
-        summary_str = _compute_table_stats(rows, header, total_rows=total_count)
-        head_preview = rows[:min(26, len(rows))]
-        preview_hint = (
-            f"first 25 of {total_count}+ rows; specify max_rows={total_count} or mode='data' for full dump"
-            if has_more
-            else f"first 25 of {total_count} rows; specify max_rows={total_count} or mode='data' for full dump"
-        )
-        preview_table = _format_table(
-            head_preview,
-            f"{header} Preview",
-            total_hint=preview_hint,
-            max_col_width=max_col_width,
-            max_output_chars=max_output_chars,
-        )
-        return f"{summary_str}\n\n{preview_table}"
-
-    return table_str
+    return _render_spreadsheet(rows, header, has_more, mode, max_rows, max_col_width, max_output_chars)
 
 
 def _read_excel(params: dict, config: dict) -> str:
@@ -810,15 +734,13 @@ def _read_excel(params: dict, config: dict) -> str:
         return f"Error: file not found: {file_path}"
 
     ext = p.suffix.lower()
-    sheet = params.get("sheet")
+    sheet = str(params["sheet"]) if params.get("sheet") is not None else None
     raw_max_rows = params.get("max_rows") if params.get("max_rows") is not None else params.get("limit")
-    max_rows = max(1, min(int(raw_max_rows), 10000)) if raw_max_rows is not None else 100
-
     mode = params.get("mode", "auto")
-    max_col_width = int(params.get("max_col_width", 200))
-    max_output_chars = int((config or {}).get("tool_read_max_output_chars", _DEFAULT_READ_MAX_OUTPUT_CHARS))
-
     try:
+        max_rows = max(1, min(int(raw_max_rows), 10000)) if raw_max_rows is not None else 100
+        max_col_width = max(1, int(params.get("max_col_width", 200)))
+        max_output_chars = max(1, int((config or {}).get("tool_read_max_output_chars", _DEFAULT_READ_MAX_OUTPUT_CHARS)))
         if ext in (".csv", ".tsv"):
             delimiter = "\t" if ext == ".tsv" else ","
             return _read_csv_file(
@@ -968,7 +890,7 @@ def _read_image(params: dict, config: dict) -> str:
     p = Path(file_path)
     if not p.exists():
         return f"Error: file not found: {file_path}"
-    if p.suffix.lower() in _RASTER_EXTS:
+    if p.suffix.lower() in _RASTER_EXTS or (p.suffix.lower() == ".asc" and _is_aaigrid_file(p)):
         return inspect_geotiff(p, config=config, raster=params.get("raster"))
 
     from jjkingcode.common.media import MediaError
@@ -1048,10 +970,6 @@ def _parse_page_range_capped(
     return sorted(pages), False
 
 
-def _parse_page_range(spec: str, total: int, max_pages: int | None = None) -> list[int]:
-    return _parse_page_range_capped(spec, total, max_pages)[0]
-
-
 def _read_pdf(params: dict, config: dict) -> str:
     """Read text content from a PDF file."""
     try:
@@ -1059,8 +977,7 @@ def _read_pdf(params: dict, config: dict) -> str:
     except ImportError:
         return (
             "PDF reading requires pymupdf. Install with:\n"
-            "  pip install pymupdf\n"
-            "Or: pip install jjkingcode[files]"
+            "  pip install pymupdf"
         )
 
     file_path = params["file_path"]
@@ -1325,7 +1242,7 @@ def _maybe_redirect_to_summarize(text: str, file_path: str, config: dict) -> str
             f"analysis script via `Bash` (using pandas/json) to process the dataset.]"
         )
 
-    if ext in _BINARY_OR_GIS_EXTS:
+    if ext in _PURE_BINARY_EXTS:
         return (
             f"Error: '{ext}' is a binary or geospatial file. Do not use Read or SummarizeLargeFile; "
             f"use dedicated GIS/crop model tools or Read(file_path=..., mode='summary') instead."
@@ -1776,7 +1693,7 @@ def _route_zip(p: Path, /, *, limit=None, max_output_chars: int = _DEFAULT_READ_
         suf = Path(item.filename).suffix.lower()
         if suf in {".shp", ".shx", ".dbf", ".prj", ".cpg", ".geojson", ".kml", ".gpx", ".gpkg"}:
             categories["GIS Vector"] = categories.get("GIS Vector", 0) + 1
-        elif suf in {".tif", ".tiff", ".geotiff", ".dem"}:
+        elif suf in {".tif", ".tiff", ".geotiff", ".dem", ".hgt", ".asc"}:
             categories["Raster"] = categories.get("Raster", 0) + 1
         elif suf in {".csv", ".tsv", ".xlsx", ".xls", ".parquet"}:
             categories["Tabular"] = categories.get("Tabular", 0) + 1
@@ -1842,8 +1759,333 @@ def _route_parquet(
     )
 
 
+_AUDIO_CACHE_MAX_ENTRIES = 200
+_AUDIO_NATIVE_B64_LIMIT = 24 * 1024 * 1024
+
+
+def _audio_cache_dir() -> Path:
+    custom = os.environ.get("JJKINGCODE_AUDIO_CACHE_DIR", "").strip()
+    if custom:
+        return Path(custom)
+    return Path.home() / ".jjkingcode" / "cache" / "audio_transcripts"
+
+
+def _build_audio_cache_key(file_sha256: str, backend, cfg: dict, pub: dict, plan: dict) -> str:
+    """Build a secret-free content-addressed cache key driven dynamically by backend metadata."""
+    import json
+    from jjkingcode.voice.keyterms import resolve_speech_keyterms
+
+    _, target_fp = backend.target_info(cfg)
+    active_model = str(pub.get("active_model") or plan.get("local_engine") or "")
+    if backend.hotword_mode != "none" and backend.hotword_limit > 0:
+        keyterms = resolve_speech_keyterms(cfg, cloud=backend.cloud, limit=backend.hotword_limit)
+    else:
+        keyterms = []
+    payload = json.dumps(
+        {
+            "v": 1,
+            "file_sha256": file_sha256,
+            "backend_id": backend.id,
+            "target_fp": target_fp,
+            "active_model": active_model,
+            "keyterms": keyterms,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _load_audio_cache(cache_key: str) -> dict | None:
+    import json
+
+    cache_file = _audio_cache_dir() / f"{cache_key}.json"
+    try:
+        if not cache_file.is_file():
+            return None
+        obj = json.loads(cache_file.read_text(encoding="utf-8"))
+        if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+            return obj
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _save_audio_cache(cache_key: str, payload: dict) -> None:
+    import json
+    import tempfile
+
+    cache_dir = _audio_cache_dir()
+    safe_record = {
+        "text": str(payload.get("text") or ""),
+        "segments": payload.get("segments") if isinstance(payload.get("segments"), list) else [],
+        "model": str(payload.get("model") or ""),
+        "processor": str(payload.get("processor") or ""),
+        "backend_id": str(payload.get("backend_id") or ""),
+        "backend_label": str(payload.get("backend_label") or ""),
+    }
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(cache_dir, 0o700)
+        except OSError:
+            pass
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp_asr_", suffix=".json", dir=str(cache_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(safe_record, fh, ensure_ascii=False)
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_name, cache_dir / f"{cache_key}.json")
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        # Best-effort LRU-ish pruning by mtime beyond _AUDIO_CACHE_MAX_ENTRIES
+        entries = list(cache_dir.glob("*.json"))
+        if len(entries) > _AUDIO_CACHE_MAX_ENTRIES:
+            entries.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+            for stale in entries[_AUDIO_CACHE_MAX_ENTRIES:]:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _format_audio_timestamp(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    total_mins = int(sec // 60)
+    rem_sec = sec - total_mins * 60
+    if total_mins >= 60:
+        hours = total_mins // 60
+        mins = total_mins % 60
+        return f"{hours}:{mins:02d}:{rem_sec:04.1f}"
+    return f"{total_mins:02d}:{rem_sec:04.1f}"
+
+
+def _format_transcript_lines(asr_res: dict) -> list[str]:
+    segments = asr_res.get("segments")
+    if isinstance(segments, list) and segments:
+        lines: list[str] = []
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            raw_text = seg.get("raw") if isinstance(seg.get("raw"), str) else seg.get("text")
+            if not isinstance(raw_text, str):
+                continue
+            text_clean = raw_text.strip()
+            if not text_clean:
+                continue
+            start_s = seg.get("start_seconds")
+            end_s = seg.get("end_seconds")
+            if start_s is None and isinstance(seg.get("timestamp_ms"), (int, float)):
+                start_s = float(seg["timestamp_ms"]) / 1000.0
+            if end_s is None and isinstance(seg.get("end_ms"), (int, float)):
+                end_s = float(seg["end_ms"]) / 1000.0
+            if isinstance(start_s, (int, float)) and isinstance(end_s, (int, float)):
+                prefix = f"[{_format_audio_timestamp(start_s)}–{_format_audio_timestamp(end_s)}] "
+            elif isinstance(start_s, (int, float)):
+                prefix = f"[{_format_audio_timestamp(start_s)}] "
+            else:
+                prefix = ""
+            lines.append(f"{prefix}{text_clean}")
+        if lines:
+            return lines
+    full_text = str(asr_res.get("text") or "").strip()
+    if not full_text:
+        return []
+    return [line for line in full_text.splitlines() if line.strip()] or [full_text]
+
+
+def _route_audio(
+    p: Path,
+    /,
+    *,
+    config: dict | None = None,
+    offset=None,
+    limit=None,
+    max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT_CHARS,
+    **_,
+) -> str | ToolOutcome:
+    """Read & transcribe workspace audio via the configured 6-tier speech routing stack."""
+    from jjkingcode.common.media import MediaError
+    from jjkingcode.voice.asr_backends import BACKENDS, active_backend
+    from jjkingcode.voice.audio_routing import resolve_file_audio_plan
+    from jjkingcode.voice.stt import MAX_AUDIO_FILE_BYTES, _audio_file_to_compact_audio
+
+    try:
+        info = p.stat()
+        if not stat.S_ISREG(info.st_mode):
+            return ToolOutcome("Error: Read requires a regular file.", "error", "unsupported_file_type")
+        file_size = info.st_size
+    except OSError as exc:
+        return ToolOutcome(f"Error inspecting audio file {p.name}: {exc}", "error", "filesystem_error")
+
+    if file_size <= 0 or file_size > MAX_AUDIO_FILE_BYTES:
+        return ToolOutcome(
+            f"Error: audio file `{p.name}` size ({file_size:,} bytes) must be between 1 byte and {MAX_AUDIO_FILE_BYTES:,} bytes.",
+            "error",
+            "invalid_audio",
+        )
+
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        return ToolOutcome(f"Error reading audio file {p.name}: {exc}", "error", "filesystem_error")
+
+    cfg = config if isinstance(config, dict) else {}
+
+    # Explicit cloud fail-fast: never silently degrade an explicitly chosen cloud file ASR to local X-ASR/SenseVoice.
+    selected_rec = active_backend(cfg, mode="recording")
+    if selected_rec is not None and selected_rec.cloud:
+        rec_pub = selected_rec.public(cfg, mode="recording")
+        if not rec_pub.get("ready"):
+            if not rec_pub.get("configured"):
+                detail = f"尚未配置 {selected_rec.label} 的语音凭证"
+            elif not rec_pub.get("sdk_available"):
+                detail = f"{selected_rec.label} 所需运行依赖未就绪"
+            else:
+                detail = str(rec_pub.get("reason") or f"{selected_rec.label} 当前不可用")
+            return ToolOutcome(
+                f"已选择云端语音引擎「{selected_rec.label}」，但{detail}。未自动回退到本地语音，请在设置中补全凭证后重试。",
+                "error",
+                "cloud_asr_not_ready",
+            )
+
+    with_tools = not bool(cfg.get("no_tools"))
+    plan = resolve_file_audio_plan(cfg, with_tools=with_tools)
+    if plan["mode"] == "unavailable":
+        return ToolOutcome(plan["reason"], "error", "audio_routing_unavailable")
+
+    asr_res: dict | None = None
+    asr_warning: str | None = None
+    cache_hit = False
+    engine_display = ""
+    backend_id = plan.get("asr_backend")
+
+    if backend_id:
+        backend = BACKENDS[backend_id]
+        pub = backend.public(cfg, mode="recording")
+        file_sha256 = hashlib.sha256(data).hexdigest()
+        cache_key = _build_audio_cache_key(file_sha256, backend, cfg, pub, plan)
+        cached = _load_audio_cache(cache_key)
+        if cached is not None:
+            asr_res = cached
+            cache_hit = True
+        else:
+            try:
+                asr_res = backend.transcribe(p.name, data, dict(cfg))
+                _save_audio_cache(
+                    cache_key,
+                    {
+                        **asr_res,
+                        "backend_id": backend.id,
+                        "backend_label": backend.label,
+                    },
+                )
+            except MediaError as exc:
+                if backend.cloud:
+                    return ToolOutcome(
+                        f"云端语音转写失败（{backend.label}）：{exc.message}。未自动回退到本地语音，请核对配置或稍后重试。",
+                        "error",
+                        exc.code,
+                    )
+                if not plan["attach_audio"]:
+                    return ToolOutcome(f"本地语音转写失败：{exc.message}", "error", exc.code)
+                asr_warning = exc.message
+
+        model_tag = str(
+            (asr_res or {}).get("model")
+            or pub.get("active_model")
+            or plan.get("local_engine")
+            or ""
+        ).strip()
+        engine_display = f"{backend.label} ({model_tag})" if model_tag else backend.label
+
+    meta: dict = {
+        "_skip_tool_cache": True,
+        "audio_mode": plan["mode"],
+        "asr_backend": backend_id,
+        "cache_hit": cache_hit,
+    }
+
+    attached_raw = False
+    attach_warning: str | None = None
+    if plan["attach_audio"]:
+        try:
+            compact_bytes, fmt = _audio_file_to_compact_audio(data, p.suffix.lower())
+            b64 = base64.b64encode(compact_bytes).decode("ascii")
+            if len(b64) <= _AUDIO_NATIVE_B64_LIMIT:
+                meta["_native_audio"] = {"data": b64, "format": fmt}
+                attached_raw = True
+            else:
+                attach_warning = "压缩后音频仍超过单轮原生音频体积上限"
+        except MediaError as exc:
+            if asr_res is None:
+                return ToolOutcome(exc.message, "error", exc.code)
+            attach_warning = exc.message
+
+    cache_tag = "n/a" if not backend_id else ("hit" if cache_hit else "miss")
+    header_lines = [
+        f"Audio Transcript: {p.name} ({file_size:,} bytes)",
+        f"Routing: mode={plan['mode']} | engine={engine_display or 'native-multimodal'} | cache={cache_tag} | native_audio={'attached' if attached_raw else 'none'}",
+    ]
+    if attached_raw and asr_res is not None:
+        header_lines.append("Note: Raw audio is attached to the next model turn for cross-checking domain terms, numbers, and names.")
+    elif attached_raw:
+        header_lines.append("Note: Raw audio is attached directly to the multimodal model (no separate ASR backend configured).")
+    if asr_warning:
+        header_lines.append(f"ASR Warning: {asr_warning}")
+    if attach_warning:
+        header_lines.append(f"Native Audio Warning: {attach_warning}")
+
+    body_lines = _format_transcript_lines(asr_res) if asr_res is not None else []
+    total_lines = len(body_lines)
+    slice_info = ""
+
+    if body_lines and (offset is not None or limit is not None):
+        start_idx = max(0, int(offset)) if offset is not None else 0
+        if start_idx >= total_lines:
+            body_lines = []
+            slice_info = f"Showing lines {total_lines + 1}-{total_lines} of {total_lines} (offset past end)"
+        else:
+            if limit is not None:
+                end_idx = min(total_lines, start_idx + max(1, int(limit)))
+            else:
+                end_idx = total_lines
+            body_lines = body_lines[start_idx:end_idx]
+            slice_info = f"Showing lines {start_idx + 1}-{end_idx} of {total_lines}"
+
+    if slice_info:
+        header_lines.append(slice_info)
+
+    body_text = "\n".join(body_lines) if body_lines else ("(direct audio attached; no transcript text)" if attached_raw else "(empty transcript)")
+    out = "\n".join(header_lines) + "\n\n" + body_text
+
+    cap = max(1, int(max_output_chars or _DEFAULT_READ_MAX_OUTPUT_CHARS))
+    truncated = len(out) > cap
+    if truncated:
+        notice = (
+            f"\n\n[... transcript truncated to {cap:,} chars; "
+            f"call Read(file_path='{p}', offset=..., limit=...) to inspect remaining lines ...]"
+        )
+        if len(notice) < cap:
+            out = out[: cap - len(notice)] + notice
+        else:
+            out = out[:cap]
+
+    return ToolOutcome(out, "success", truncated=truncated, meta=meta)
+
+
 _READ_ROUTERS = {
     **dict.fromkeys(_PURE_BINARY_EXTS, _actionable_binary_error),
+    **dict.fromkeys(_AUDIO_EXTS, _route_audio),
     **dict.fromkeys(_RASTER_EXTS, _route_raster),
     **dict.fromkeys(_VECTOR_EXTS, _route_vector),
     **dict.fromkeys(_SPREADSHEET_EXTS, _route_spreadsheet),
@@ -1954,10 +2196,24 @@ def _route_structured_summary(
         return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
 
 
+def _is_aaigrid_file(p: Path) -> bool:
+    from jjkingcode.common.raster_formats import is_aaigrid_header
+
+    try:
+        with p.open("rb") as fh:
+            return is_aaigrid_header(fh.read(1024))
+    except OSError:
+        return False
+
+
 def _read_router(p: Path, params: dict):
     ext = p.suffix.lower()
     raw = params.get('mode') == 'raw' or params.get('offset') is not None
     if params.get('force') or (raw and ext in _TEXT_OVERRIDE_EXTS):
+        return _read_text_slice
+    if ext == ".asc":
+        if not raw and _is_aaigrid_file(p):
+            return _route_raster
         return _read_text_slice
     if params.get('mode') == 'summary' and not raw and ext in _STRUCTURED_SUMMARY_EXTS:
         return _route_structured_summary
@@ -1987,7 +2243,8 @@ def _read(file_path: str, **kwargs) -> str | ToolOutcome:
     ext = p.suffix.lower()
     force = kwargs.get("force", False)
     raw = kwargs.get("mode") == "raw" or kwargs.get("offset") is not None
-    if kwargs.get("raster") is not None and (ext not in _RASTER_EXTS or force):
+    is_raster_target = ext in _RASTER_EXTS or (ext == ".asc" and _is_aaigrid_file(p))
+    if kwargs.get("raster") is not None and (not is_raster_target or force):
         return ToolOutcome("Error: raster options require a raster file and force=False", "error", "invalid_raster_options")
     if kwargs.get("vector") is not None and (ext not in _VECTOR_EXTS or force or raw):
         return ToolOutcome("Error: vector options require a supported vector file without force/raw/offset", "error", "invalid_vector_options")
@@ -2029,19 +2286,107 @@ def _edit(file_path: str, old_string: str, new_string: str, replace_all: bool = 
         return ToolOutcome(f"Error: {type(e).__name__} editing {p.name}", "error", "filesystem_error")
 
 
-def _glob(pattern: str, path: str = None, cwd: str = None) -> str:
+def _compile_glob_regex(pattern: str):
+    """Compile a relative POSIX glob pattern (supporting **) into a regex."""
+    import re
+    norm = pattern.replace("\\", "/").lstrip("./")
+    if not norm:
+        return None
+    i, n = 0, len(norm)
+    parts = ["^"]
+    while i < n:
+        c = norm[i]
+        if c == "*":
+            if i + 1 < n and norm[i + 1] == "*":
+                if i + 2 < n and norm[i + 2] == "/":
+                    parts.append("(?:.*/)?")
+                    i += 3
+                    continue
+                parts.append(".*")
+                i += 2
+                continue
+            parts.append("[^/]*")
+            i += 1
+        elif c == "?":
+            parts.append("[^/]")
+            i += 1
+        elif c == "[":
+            j = i + 1
+            if j < n and norm[j] == "!":
+                j += 1
+            if j < n and norm[j] == "]":
+                j += 1
+            while j < n and norm[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append(re.escape(c))
+                i += 1
+            else:
+                stuff = norm[i + 1:j]
+                if stuff.startswith("!"):
+                    stuff = "^" + stuff[1:]
+                elif stuff.startswith("^"):
+                    stuff = "\\" + stuff
+                parts.append(f"[{stuff}]")
+                i = j + 1
+        else:
+            parts.append(re.escape(c))
+            i += 1
+    parts.append("$")
+    return re.compile("".join(parts))
+
+
+def _glob(pattern: str, path: str = None, cwd: str = None, config: dict | None = None) -> str:
+    from jjkingcode.tools.security import _check_path_allowed
+
     base = Path(path) if path else (Path(cwd) if cwd else Path.cwd())
     try:
+        if config is not None:
+            denied = _check_path_allowed(str(base), config, read_only=True)
+            if denied:
+                return ToolOutcome(denied, "error", "permission_denied")
+
         skip_dirs = {d for d in _GLOB_SKIP_DIRS if d not in pattern and d not in base.parts}
-        matches = []
-        for m in base.glob(pattern):
-            try:
-                rel_parts = m.relative_to(base).parts
-            except ValueError:
-                rel_parts = m.parts
-            if skip_dirs and any(part in skip_dirs for part in rel_parts):
-                continue
-            matches.append(m)
+        norm_pat = pattern.replace("\\", "/")
+        use_pruned_walk = (
+            bool(skip_dirs)
+            and base.is_dir()
+            and not norm_pat.startswith("/")
+            and ".." not in Path(norm_pat).parts
+            and "**" in norm_pat
+        )
+
+        matches: list[Path] = []
+        if use_pruned_walk:
+            rx = _compile_glob_regex(norm_pat)
+            if rx is not None:
+                base_str = str(base)
+                for dirpath, dirnames, filenames in os.walk(base_str, topdown=True, followlinks=False):
+                    dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
+                    rel_dir = os.path.relpath(dirpath, base_str)
+                    rel_prefix = "" if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/"
+                    for fname in sorted(filenames):
+                        rel_file = rel_prefix + fname
+                        if rx.match(rel_file):
+                            candidate = Path(dirpath) / fname
+                            if config is not None and _check_path_allowed(str(candidate), config, read_only=True):
+                                continue
+                            matches.append(candidate)
+            else:
+                use_pruned_walk = False
+
+        if not use_pruned_walk:
+            for m in base.glob(pattern):
+                try:
+                    rel_parts = m.relative_to(base).parts
+                except ValueError:
+                    rel_parts = m.parts
+                if skip_dirs and any(part in skip_dirs for part in rel_parts):
+                    continue
+                if config is not None and _check_path_allowed(str(m), config, read_only=True):
+                    continue
+                matches.append(m)
+
         matches.sort()
         if not matches:
             return "No files matched"

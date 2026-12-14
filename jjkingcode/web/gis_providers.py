@@ -56,9 +56,8 @@ def tile_target(job):
     if spec.renderer != "leaflet" or layer not in spec.layers or any(type(value) is not int for value in (z, x, y)) \
             or not 0 <= z <= spec.max_zoom or not 0 <= x < 2 ** z or not 0 <= y < 2 ** z:
         raise MediaError("底图图层或瓦片坐标无效", code="gis_tile_invalid", status=400)
-    contact = validate_contact(job.get("contact", ""))
+    validate_contact(job.get("contact", ""))
     if provider == "osm":
-        contact = contact or "https://jjkingcode.local"
         return "tile.openstreetmap.org", f"/{z}/{x}/{y}.png"
     if provider == "esri-imagery":
         return "services.arcgisonline.com", f"/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"

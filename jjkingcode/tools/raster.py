@@ -35,7 +35,9 @@ RASTER_OPTIONS_SCHEMA = {
         "range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
                   "description": "Fixed shared [low, high] AFTER calibration/transform. Required for index; reuse across dates."},
         "percentiles": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
-                        "description": "Shared robust display bounds, default [2,98]; not cloud removal. Mutually exclusive with range."},
+                        "description": "Robust display bounds, default [2,98]; not cloud removal. Mutually exclusive with range."},
+        "stretch": {"type": "string", "enum": ["shared", "per_channel"],
+                    "description": "RGB percentile mode: 'shared' (default, preserves inter-band ratio) or 'per_channel' (independent per channel for false-color or imbalanced scenes). Mutually exclusive with range."},
         "gamma": {"type": "number", "exclusiveMinimum": 0,
                   "description": "Display output = normalized ** (1/gamma), default 1. Not for categorical data."},
         "calibration": {"type": "string", "enum": ["metadata", "none"],
@@ -87,14 +89,16 @@ def _options(options):
     unknown = set(options) - set(RASTER_OPTIONS_SCHEMA["properties"])
     if unknown:
         raise ValueError(f"unknown raster option(s): {', '.join(sorted(unknown))}")
-    out = {"view": "auto", "gamma": 1.0, "calibration": "metadata", "transform": "linear", **options}
-    for key in ("view", "calibration", "transform"):
+    out = {"view": "auto", "gamma": 1.0, "calibration": "metadata", "transform": "linear", "stretch": "shared", **options}
+    for key in ("view", "calibration", "transform", "stretch"):
         if out[key] not in RASTER_OPTIONS_SCHEMA["properties"][key]["enum"]:
             raise ValueError(f"invalid raster.{key}: {out[key]!r}")
     if not _number(out["gamma"]) or out["gamma"] <= 0:
         raise ValueError("raster.gamma must be a finite positive number")
     if "range" in out and "percentiles" in out:
         raise ValueError("choose raster.range OR raster.percentiles")
+    if "range" in out and out["stretch"] == "per_channel":
+        raise ValueError("choose raster.range OR raster.stretch='per_channel'")
     for key in ("range", "percentiles"):
         if key not in out:
             continue
@@ -202,6 +206,8 @@ def _select(src, info, opts, warnings):
         raise ValueError("RGB bands must be distinct")
     if view == "rgb" and opts["transform"] != "linear":
         raise ValueError("dB transforms require a single band")
+    if view != "rgb" and opts["stretch"] == "per_channel":
+        raise ValueError("per_channel stretch requires RGB view")
     if source.startswith("fallback") and view != "categorical":
         warnings.append("Unknown band semantics: single-band grayscale only; no RGB, NDVI or agricultural interpretation inferred.")
     return selected, view, source
@@ -463,31 +469,57 @@ def _render(src, info, opts, shape, warnings, *, read=None):
         if not valid.any():
             raise ValueError("no valid pixels remain after masks/calibration/transform")
         native = (view == "rgb" and
+                  opts["stretch"] != "per_channel" and
                   all(src.dtypes[i-1] == "uint8" for i in selected) and
                   all(c["scale"] == 1 and c["offset"] == 0 for c in calibration) and
                   not any(k in opts for k in ("range", "percentiles")) and opts["gamma"] == 1)
         if native:
             low, high, stretch = 0.0, 255.0, "native uint8 RGB (no stretch)"
-        elif "range" in opts:
-            low, high = opts["range"]
-            stretch = "fixed shared range"
-        else:
+            rgb = continuous_rgb(data, (low, high), opts["gamma"])
+            if opts["transform"] == "linear" and high > low and max(selected + ([mask["band"]] if mask else [])) <= 64:
+                recipe["map_rendering"] = {"mode": "fixed", "bands": selected, "range": [float(low), float(high)],
+                                           "gamma": opts["gamma"], "calibration": calibration_mode}
+                if mask:
+                    recipe["map_rendering"]["mask"] = mask
+            recipe.update(calibration=calibration, transform=opts["transform"], range=[float(low), float(high)],
+                          stretch=stretch, gamma=opts["gamma"], units=[info[i]["unit"] for i in selected])
+        elif "range" not in opts and view == "rgb" and opts["stretch"] == "per_channel":
             percentiles = opts.get("percentiles", [2, 98])
-            low, high = (float(v) for v in np.percentile(data[:, valid], percentiles))
-            stretch = f"shared P{percentiles[0]}-P{percentiles[1]} on jointly valid sampled pixels"
+            channel_ranges = []
+            rgb_channels = []
+            for ch in range(3):
+                c_lo, c_hi = (float(v) for v in np.percentile(data[ch, valid], percentiles))
+                channel_ranges.append([c_lo, c_hi])
+                rgb_channels.append(continuous_rgb(data[ch : ch + 1], (c_lo, c_hi), opts["gamma"])[:, :, 0])
+            rgb = np.stack(rgb_channels, axis=2)
+            stretch = f"per-channel P{percentiles[0]}-P{percentiles[1]} on jointly valid sampled pixels"
             warnings.append("Automatic bounds are scene-dependent, not cloud removal; use a fixed range for cross-date comparisons.")
-        if high == low:
-            warnings.append("Degenerate percentile range: valid pixels shown at neutral mid-gray; use an explicit range to inspect variation.")
-        rgb = continuous_rgb(data, (low, high), opts["gamma"])
-        if opts["transform"] == "linear" and high > low and max(selected + ([mask["band"]] if mask else [])) <= 64:
-            recipe["map_rendering"] = {"mode": "fixed", "bands": selected, "range": [float(low), float(high)],
-                                       "gamma": opts["gamma"], "calibration": calibration_mode}
-            if mask:
-                recipe["map_rendering"]["mask"] = mask
-        recipe.update(calibration=calibration, transform=opts["transform"], range=[float(low), float(high)],
-                      stretch=stretch, gamma=opts["gamma"], units=[info[i]["unit"] for i in selected])
-        if view == "rgb" and not native:
-            warnings.append("RGB composite, not certified true color: shared bounds avoid independent channel equalization; black-point subtraction, clipping and gamma can still change color ratios.")
+            warnings.append("Per-channel RGB stretch equalizes bands independently, altering natural inter-band color ratios.")
+            if any(hi == lo for lo, hi in channel_ranges):
+                warnings.append("Degenerate percentile range: valid pixels shown at neutral mid-gray; use an explicit range to inspect variation.")
+            recipe.update(calibration=calibration, transform=opts["transform"], channel_ranges=channel_ranges,
+                          stretch=stretch, gamma=opts["gamma"], units=[info[i]["unit"] for i in selected])
+        else:
+            if "range" in opts:
+                low, high = opts["range"]
+                stretch = "fixed shared range"
+            else:
+                percentiles = opts.get("percentiles", [2, 98])
+                low, high = (float(v) for v in np.percentile(data[:, valid], percentiles))
+                stretch = f"shared P{percentiles[0]}-P{percentiles[1]} on jointly valid sampled pixels"
+                warnings.append("Automatic bounds are scene-dependent, not cloud removal; use a fixed range for cross-date comparisons.")
+            if high == low:
+                warnings.append("Degenerate percentile range: valid pixels shown at neutral mid-gray; use an explicit range to inspect variation.")
+            rgb = continuous_rgb(data, (low, high), opts["gamma"])
+            if opts["transform"] == "linear" and high > low and max(selected + ([mask["band"]] if mask else [])) <= 64:
+                recipe["map_rendering"] = {"mode": "fixed", "bands": selected, "range": [float(low), float(high)],
+                                           "gamma": opts["gamma"], "calibration": calibration_mode}
+                if mask:
+                    recipe["map_rendering"]["mask"] = mask
+            recipe.update(calibration=calibration, transform=opts["transform"], range=[float(low), float(high)],
+                          stretch=stretch, gamma=opts["gamma"], units=[info[i]["unit"] for i in selected])
+            if view == "rgb" and not native:
+                warnings.append("RGB composite, not certified true color: shared bounds avoid independent channel equalization; black-point subtraction, clipping and gamma can still change color ratios.")
         if calibration_mode == "metadata":
             warnings.append("Only stored scale/offset applied; identity defaults do not establish reflectance/radiometric calibration.")
     if not valid.any():

@@ -236,7 +236,7 @@ class GisService:
                 elif grant and not grant.license_confirmed:
                     status, message = "license_required", "请自行核实当前使用资格、额度和有效期；公开URL不代表无条件免费"
                 else:
-                    status, message = "disabled", "未启用；配置/查看状态不发起上游请求"
+                    status, message = "disabled", "未启用"
                 result.append(GisProviderInfo(provider=provider, title=spec.title, renderer=spec.renderer,
                     implemented=True, attribution=spec.attribution, terms_url=spec.terms_url,
                     max_zoom=spec.max_zoom, layers=list(spec.layers), requires_key=spec.requires_key,
@@ -324,7 +324,7 @@ class GisService:
                     self.grants[(uid, sid, provider)] = replace(current, error=exc.message, rate_limited=exc.status == 429)
             raise
         except Exception as exc:
-            raise MediaError("高德SDK代理未完成；未自动重试或换源", code="gis_amap_error", status=502) from exc
+            raise MediaError("高德地图请求失败，请稍后重试", code="gis_amap_error", status=502) from exc
         finally:
             if acquired:
                 self.slots.release()
@@ -369,6 +369,6 @@ class GisService:
                         self.grants[(uid, sid, provider)] = replace(current, error=exc.message, rate_limited=True)
             raise
         except Exception as exc:
-            raise MediaError("地图读取或缓存失败，未自动换源或重试", code="gis_service_error", status=503) from exc
+            raise MediaError("地图瓦片加载失败，请稍后重试", code="gis_service_error", status=503) from exc
         finally:
             self.slots.release()

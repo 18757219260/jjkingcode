@@ -203,7 +203,7 @@ class WorkbookPreview(PreviewBase):
 
 class RasterPreview(PreviewBase):
     kind: Literal["raster"]
-    reason: str = "TIFF签名已识别；空间元数据、瓦片与像元查询由可选栅格服务核验，未定义CRS时不会猜测位置。"
+    reason: str = ""
 
 
 class VectorTilesPreview(PreviewBase):

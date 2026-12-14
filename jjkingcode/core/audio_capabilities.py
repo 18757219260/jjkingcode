@@ -23,15 +23,15 @@ AUDIO_INPUT: dict[str, list[tuple[tuple[str, ...], bool, bool, str]]] = {
     "gemini": [
         (("imagen-", "veo-", "embedding-", "text-embedding"), False, False, "非对话多模态模型不支持音频输入"),
         (("gemini-1.0",), False, False, "Gemini 1.0 不支持原生音频输入"),
-        (("gemini-2.", "gemini-3"), True, False, "Gemini 原生支持多模态音频输入"),
+        (("gemini-2.", "gemini-3", "gemini-4"), True, False, "Gemini 原生支持多模态音频输入"),
         (("gemini-1.5",), True, False, "Gemini 1.5 原生支持多模态音频输入"),
     ],
     "qwen": [
-        (("qwen-omni", "qwen2.5-omni", "qwen3-omni"), True, True, "Qwen-Omni 原生支持多模态音频输入"),
+        (("qwen-omni", "qwen2.5-omni", "qwen3-omni", "qwen3.8-omni"), True, True, "Qwen-Omni 原生支持多模态音频输入"),
         (("qwen", "qwq", "qvq"), False, False, "当前千问文本/视觉模型不接收原生音频输入"),
     ],
     "openai": [
-        (("gpt-4o-audio", "gpt-4o-mini-audio", "gpt-audio"), True, False, "OpenAI Audio 模型支持原生音频输入"),
+        (("gpt-6.3-astra", "gpt-4o-audio", "gpt-4o-mini-audio", "gpt-audio"), True, False, "OpenAI 多模态/Audio 模型支持原生音频输入"),
         (("gpt-", "o1", "o3", "o4", "chatgpt-"), False, False, "当前 OpenAI 模型未声明原生音频输入"),
     ],
     "openrouter": [
@@ -39,20 +39,23 @@ AUDIO_INPUT: dict[str, list[tuple[tuple[str, ...], bool, bool, str]]] = {
             (
                 "google/gemini-2.",
                 "google/gemini-3",
+                "google/gemini-4",
                 "google/gemini-1.5",
+                "openai/gpt-6.3-astra",
                 "openai/gpt-4o-audio",
                 "openai/gpt-4o-mini-audio",
                 "openai/gpt-audio",
                 "qwen/qwen-omni",
                 "qwen/qwen2.5-omni",
                 "qwen/qwen3-omni",
+                "qwen/qwen3.8-omni",
             ),
             True,
             False,
             "OpenRouter 所选模型支持原生音频输入",
         ),
         (
-            ("anthropic/", "deepseek/", "meta-llama/", "mistralai/", "x-ai/", "z-ai/", "moonshotai/"),
+            ("anthropic/", "deepseek/", "meta-llama/", "mistralai/", "x-ai/", "z-ai/", "moonshotai/", "minimax/"),
             False,
             False,
             "所选 OpenRouter 模型不支持原生音频输入",

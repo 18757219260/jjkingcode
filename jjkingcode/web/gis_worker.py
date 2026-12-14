@@ -25,12 +25,13 @@ def _run(request):
         return import_vectors(request)
     if request.get("mode") == "topology":
         from shapely.geometry import shape
+        from jjkingcode.web.map_protocol import MAX_MAP_FEATURES, MAX_MAP_VERTICES
         features = request["features"]
-        validate_geojson(features)
+        validate_geojson(features, max_features=MAX_MAP_FEATURES, max_vertices=MAX_MAP_VERTICES)
         for feature in features.get("features", []):
             geometry = feature.get("geometry")
             if geometry is not None and not shape(geometry).is_valid:
-                raise MediaError("地图几何拓扑无效，请核对原件；不会自动修复", code="invalid_gis_geometry")
+                raise MediaError("地图几何存在自相交等拓扑错误，请检查原文件", code="invalid_gis_geometry")
         return {"valid": True}
     raise MediaError("GIS解析模式无效", code="invalid_gis_input")
 

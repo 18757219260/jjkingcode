@@ -109,6 +109,33 @@
           "title": "Path",
           "type": "string"
         },
+        "project_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Id"
+        },
+        "project_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project Path"
+        },
         "reference": {
           "anyOf": [
             {
@@ -170,7 +197,8 @@
             "artifact",
             "history",
             "upload",
-            "attachment"
+            "attachment",
+            "project"
           ],
           "title": "Source",
           "type": "string"
@@ -188,6 +216,8 @@
         "artifact_id",
         "attachment_id",
         "session_id",
+        "project_id",
+        "project_path",
         "editable"
       ],
       "title": "BrowserEntry",

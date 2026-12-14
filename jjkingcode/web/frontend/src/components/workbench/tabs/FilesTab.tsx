@@ -11,7 +11,7 @@ import { openImageLightbox } from '@/store/useImageLightboxStore';
 import { useReferenceStore, referenceKey } from '@/store/useReferenceStore';
 import { fileBrowserUrl, fileRequest } from '@/lib/fileBrowser';
 import { previewUrl } from '@/lib/previews';
-import { isSpatialFilename, openAssetSpatialInMap } from '@/lib/openInMap';
+import { isSpatialFilename, openAssetSpatialInMap, openProjectSpatialInMap } from '@/lib/openInMap';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import type { ArtifactItem } from '@/types/workbench';
 import { Button } from '@/components/ui/button';
@@ -21,8 +21,10 @@ import { EmptyState, ErrorNotice, Loading, display } from '@/components/Feedback
 import { ArtifactPreview } from '../ArtifactPreview';
 import { PreviewTabs } from '../PreviewTabs';
 import { ProjectFileBrowser } from '../ProjectFileBrowser';
+import { ProjectFilePreviewBody, isProjectDocSpatial, useProjectFileDocument } from '../ProjectFilePreview';
 import { SegmentedTabs } from '../SegmentedTabs';
 import { SessionFileBrowserBody } from '../SessionFileBrowser';
+import { SplitFilename, splitFilenameParts } from '../SplitFilename';
 import { formatBytes, isPreviewableImageFilename } from '@/lib/format';
 
 function artifactPreviewTarget(artifact: ArtifactItem) {
@@ -43,13 +45,14 @@ type SelectedOutput =
 
 function OutputsSection() {
   const { activeSessionId: sid, resourceVersion } = useActiveChat();
-  const { scope, setMobileView, openProjectFile } = useWorkbenchStore();
+  const { scope, setScope, setMobileView, openProjectFile } = useWorkbenchStore();
   const projectId = useProjectStore((s) => s.activeProjectId);
   const sessionRefs = useReferenceStore((s) => (sid ? s.sessions[sid] : undefined));
   const [scopeInput, setScopeInput] = useState('');
   const [scopeKey, setScopeKey] = useState('');
   const [offset, setOffset] = useState(0);
   const [openingArtifactId, setOpeningArtifactId] = useState<string | null>(null);
+  const [openingRunPath, setOpeningRunPath] = useState<string | null>(null);
   const [mapOpenError, setMapOpenError] = useState<string | null>(null);
   const [selected, setSelected] = useState<SelectedOutput>(null);
   const [listCollapsed, setListCollapsed] = useState(false);
@@ -84,6 +87,13 @@ function OutputsSection() {
     ? runFiles.find((item) => item.path === selected.path) ?? null
     : null;
 
+  const projectRunDocState = useProjectFileDocument(
+    projectId,
+    selectedRunFile?.name ?? null,
+    Boolean(projectId && selectedRunFile),
+  );
+  const needsFallbackRunDoc = Boolean(sid && selectedRunFile && (!projectId || projectRunDocState.notFound));
+
   useEffect(() => {
     if (!selected) return;
     if (selected.kind === 'artifact' && index.data && !artifacts.some((item) => item.id === selected.id)) {
@@ -100,7 +110,7 @@ function OutputsSection() {
     setRunFileDoc(null);
     setRunFileError(null);
     setRunFileImageError(null);
-    if (!sid || !selectedRunFile) {
+    if (!needsFallbackRunDoc || !sid || !selectedRunFile) {
       setRunFileLoading(false);
       return;
     }
@@ -126,7 +136,7 @@ function OutputsSection() {
         }
       });
     return () => controller.abort();
-  }, [sid, selectedRunFile?.path]);
+  }, [needsFallbackRunDoc, sid, selectedRunFile?.path]);
 
   const openArtifactInMap = async (artifact: ArtifactItem) => {
     setMapOpenError(null);
@@ -145,6 +155,22 @@ function OutputsSection() {
       setMapOpenError(err instanceof Error ? err.message : '无法在地图中打开。');
     } finally {
       setOpeningArtifactId(null);
+    }
+  };
+
+  const openRunFileInMap = async (entry: BrowserEntry) => {
+    if (!projectId) return;
+    const { basename } = splitFilenameParts(entry.name);
+    setMapOpenError(null);
+    setOpeningRunPath(entry.path);
+    try {
+      const existingDoc = selectedRunFile?.path === entry.path ? projectRunDocState.doc : null;
+      await openProjectSpatialInMap(projectId, entry.name, basename, existingDoc);
+      setPreviewFullscreen(false);
+    } catch (err) {
+      setMapOpenError(err instanceof Error ? err.message : '无法在地图中打开。');
+    } finally {
+      setOpeningRunPath(null);
     }
   };
 
@@ -218,8 +244,23 @@ function OutputsSection() {
 
   const renderRunFileActions = (entry: BrowserEntry) => {
     if (!sid) return null;
+    const canOpenInMap = Boolean(
+      projectId && (isProjectDocSpatial(projectRunDocState.doc) || isSpatialFilename(entry.name)),
+    );
+    const isOpening = openingRunPath === entry.path;
     return (
       <>
+        {canOpenInMap && (
+          <Button
+            size="sm"
+            className="h-7 gap-1 px-2 text-xs"
+            disabled={isOpening}
+            onClick={() => void openRunFileInMap(entry)}
+          >
+            <MapPin className="size-3.5" />
+            {isOpening ? '打开中…' : '在地图中打开'}
+          </Button>
+        )}
         {projectId && (
           <Button
             size="sm"
@@ -255,6 +296,19 @@ function OutputsSection() {
 
   const renderRunFilePreviewBody = (entry: BrowserEntry, isFullscreen: boolean) => {
     if (!sid) return null;
+    if (projectId && !projectRunDocState.notFound) {
+      return (
+        <ProjectFilePreviewBody
+          projectId={projectId}
+          selectedPath={entry.name}
+          doc={projectRunDocState.doc}
+          loading={projectRunDocState.loading}
+          error={projectRunDocState.error}
+          isFullscreen={isFullscreen}
+          onReloadOptions={(opts) => { void projectRunDocState.load(opts); }}
+        />
+      );
+    }
     return (
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
         <ErrorNotice message={runFileError} />
@@ -287,7 +341,7 @@ function OutputsSection() {
                 {runFileDoc.text}
               </pre>
             )}
-            {runFileDoc.truncated && (
+            {runFileDoc.text !== null && runFileDoc.truncated && (
               <p role="status" className="text-xs text-muted-foreground">{runFileDoc.reason}</p>
             )}
           </>
@@ -302,6 +356,16 @@ function OutputsSection() {
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden" aria-label="输出文件浏览">
       <div className="flex shrink-0 flex-wrap items-center gap-1.5 text-xs">
+        <SegmentedTabs
+          size="sm"
+          ariaLabel="输出范围"
+          value={scope}
+          onChange={setScope}
+          options={[
+            { id: 'session', label: '当前对话' },
+            { id: 'all', label: '全部输出' },
+          ]}
+        />
         <Button
           size="sm"
           variant={listCollapsed ? 'secondary' : 'outline'}
@@ -359,7 +423,7 @@ function OutputsSection() {
       )}
 
       {!artifactPath ? (
-        <EmptyState>请选择对话，或切换为“全部记录”查看输出文件。</EmptyState>
+        <EmptyState>请选择对话，或切换为“全部输出”查看输出文件。</EmptyState>
       ) : (
         <div className={`grid min-h-0 flex-1 gap-2.5 ${listCollapsed ? 'grid-cols-1' : 'md:grid-cols-[minmax(150px,196px)_minmax(0,1fr)]'}`}>
           {!listCollapsed && (
@@ -391,7 +455,7 @@ function OutputsSection() {
                         onClick={() => setSelected({ kind: 'artifact', id: artifact.id })}
                       >
                         <FileOutput className="size-3.5 shrink-0 text-seal" />
-                        <span className="min-w-0 flex-1 truncate">{titleText}</span>
+                        <SplitFilename name={titleText} className="flex-1" />
                         <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">{formatBytes(artifact.size_bytes)}</span>
                       </button>
                       {isSpatial && (
@@ -419,12 +483,15 @@ function OutputsSection() {
                     )}
                     {runFiles.map((entry) => {
                       const active = selectedRunFile?.path === entry.path;
+                      const { basename } = splitFilenameParts(entry.name);
+                      const isRowSpatial = Boolean(projectId && isSpatialFilename(entry.name));
+                      const isRowOpening = openingRunPath === entry.path;
                       return (
                         <div
                           key={entry.path}
                           data-run-file-path={entry.path}
                           className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors ${
-                            active ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60 text-foreground/85'
+                            active ? 'bg-card font-medium text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.05)] ring-1 ring-border/70 dark:shadow-none' : 'hover:bg-muted/60 text-foreground/85'
                           }`}
                         >
                           <button
@@ -434,9 +501,23 @@ function OutputsSection() {
                             onClick={() => setSelected({ kind: 'run_file', path: entry.path })}
                           >
                             <FileClock className="size-3.5 shrink-0 text-muted-foreground" />
-                            <span className="min-w-0 flex-1 truncate">{entry.name}</span>
-                            <span className="shrink-0 text-[11px] text-muted-foreground">{formatBytes(entry.size_bytes)}</span>
+                            <SplitFilename name={basename} className="flex-1" />
+                            <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground">{formatBytes(entry.size_bytes)}</span>
                           </button>
+                          {isRowSpatial && (
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              className="h-6 w-6 shrink-0 text-muted-foreground hover:text-seal"
+                              aria-label={`在地图中打开 ${basename}`}
+                              title="直接在地图中打开"
+                              disabled={isRowOpening}
+                              onClick={() => void openRunFileInMap(entry)}
+                            >
+                              {isRowOpening ? <Loader2 className="size-3.5 animate-spin" /> : <MapPin className="size-3.5" />}
+                            </Button>
+                          )}
                         </div>
                       );
                     })}
@@ -510,10 +591,10 @@ function OutputsSection() {
                 <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-1.5">
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm font-medium" title={selectedRunFile.name}>
-                      {selectedRunFile.name}
+                      {splitFilenameParts(selectedRunFile.name).basename}
                     </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      工作区生成 / 修改 · {formatBytes(selectedRunFile.size_bytes)}
+                    <p className="truncate text-[11px] text-muted-foreground" title={selectedRunFile.name}>
+                      {selectedRunFile.name} · 工作区生成 / 修改 · {formatBytes(selectedRunFile.size_bytes)}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
@@ -555,7 +636,7 @@ function OutputsSection() {
                   <DialogTitle className="break-all text-sm font-semibold">
                     {selectedArtifact
                       ? display(selectedArtifact.metadata?.title ?? selectedArtifact.filename)
-                      : selectedRunFile!.name}
+                      : splitFilenameParts(selectedRunFile!.name).basename}
                   </DialogTitle>
                   <DialogDescription className="sr-only">全屏查看输出文件</DialogDescription>
                 </div>

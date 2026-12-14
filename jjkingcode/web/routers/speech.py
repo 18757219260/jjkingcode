@@ -12,6 +12,7 @@ import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
+from jjkingcode.voice import xasr
 from jjkingcode.voice.asr_backends import (
     BACKENDS,
     LOCAL_BACKEND_ID,
@@ -66,10 +67,23 @@ class SpeechCredentialReq(PublicModel):
 class SpeechRuntime:
     def __init__(self):
         self.leases = SpeechLeases()
+        self.local_model = xasr.LiveModel()
         self.workers = {}
         self.factory = None  # Optional test/embedding override; production uses the selected adapter.
 
+    def local_worker(self):
+        return xasr.LiveSession(self.local_model)
+
+    def prewarm(self, config):
+        backend = active_backend(config, mode='live')
+        if self.factory is None and backend and backend.live_factory is xasr.XasrWorker:
+            try:
+                self.local_model.prewarm()
+            except Exception:
+                logger.warning('Local ASR warmup unavailable; will retry on demand')
+
     def close(self):
+        self.local_model.close()
         for worker, (uid, speech_id) in tuple(self.workers.items()):
             try:
                 worker.close()
@@ -233,6 +247,7 @@ def delete_speech_credentials(
     chat = owned_chat(session_id, uid, request)
     db.repo.delete_credential(uid, f"speech:{backend_id}")
     _hydrate_speech_credentials(chat, uid)
+    api.clear_speech_default_for_backend(uid, backend_id, dict(chat.config))
     current = active_backend(dict(chat.config), mode="live")
     cfg_updates: dict = {}
     if current and current.id == backend_id and not backend.public(dict(chat.config))["configured"]:
@@ -330,6 +345,8 @@ async def websocket_speech(websocket: WebSocket):
                 raise SpeechFailure("not_configured")
 
         factory = runtime.factory or backend.live_factory
+        if runtime.factory is None and factory is xasr.XasrWorker:
+            factory = runtime.local_worker
         if factory is None:
             raise SpeechFailure("not_supported")
         keyterms = (resolve_speech_keyterms(config, cloud=True, limit=backend.hotword_limit,

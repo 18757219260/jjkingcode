@@ -1,8 +1,7 @@
 """Structured chat API for JjKingCode web UI.
 
-Bridges the synchronous agent.run() generator to WebSocket event streaming,
-following the same pattern as the Telegram/Slack/WeChat bridges:
-wire RuntimeContext callbacks → run agent on background thread → push events.
+Streams events from the synchronous agent generator to WebSocket clients.
+Only nested and out-of-band events use runtime callbacks to avoid duplicates.
 """
 from __future__ import annotations
 
@@ -14,6 +13,7 @@ import secrets
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from functools import wraps
 from typing import Optional
@@ -21,10 +21,10 @@ from typing import Optional
 from jjkingcode.common.media import MediaError
 from jjkingcode.web.config_policy import (
     API_KEY_CONFIG_MAP as _API_KEY_CONFIG_MAP,
-    BUDGET_CONFIG_KEYS as _BUDGET_CONFIG_KEYS,
     CONFIG_KEY_TO_PROVIDER as _CONFIG_KEY_TO_PROVIDER,
     SAFE_CONFIG_KEYS as _SAFE_CONFIG_KEYS,
     SECRET_KEYS as _SECRET_KEYS,
+    SPEECH_CONFIG_KEYS as _SPEECH_CONFIG_KEYS,
     WRITABLE_CONFIG_KEYS as _WRITABLE_CONFIG_KEYS,
     safe_session_config,
 )
@@ -44,12 +44,36 @@ class ChatEvent:
         return json.dumps({"type": self.type, "data": self.data, "ts": self.ts})
 
 
+class _TextTail:
+    """Bound the live snapshot without rebuilding it on each streamed token."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.parts: deque[str] = deque()
+        self.size = 0
+        self.truncated = False
+
+    def clear(self):
+        self.parts.clear()
+        self.size = 0
+        self.truncated = False
+
+    def append(self, text: str):
+        if not text:
+            return
+        if self.size + len(text) > self.limit:
+            self.truncated = True
+        part = text[-self.limit:]
+        self.parts.append(part)
+        self.size += len(part)
+        while self.size - len(self.parts[0]) >= self.limit:
+            self.size -= len(self.parts.popleft())
+
+    def value(self) -> str:
+        return ''.join(self.parts)[-self.limit:]
+
+
 # ── Web commands ──────────────────────────────────────────────────────────
-
-def _get_web_commands(config: dict | None = None) -> dict:
-    from jjkingcode.web.commands import commands
-    return commands(config)
-
 
 def _web_handle_slash(line: str, state, config, *, session=None):
     from jjkingcode.web.commands import execute
@@ -123,6 +147,133 @@ def refresh_user_speech_credentials(user_id: int) -> dict[str, dict[str, str]]:
         with sess._turn_lock:
             sess.config["_speech_credentials"] = copy.deepcopy(speech_creds)
     return speech_creds
+
+
+def _speech_pref_key(user_id: int) -> str:
+    return f"speech_defaults:{user_id}"
+
+
+def _load_speech_defaults(user_id: int) -> dict:
+    try:
+        from jjkingcode.web import db as _db
+        get_pref = getattr(_db.repo, "get_preference", None)
+        raw = get_pref(_speech_pref_key(user_id)) if callable(get_pref) else None
+    except Exception:
+        return {}
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {k: v for k, v in parsed.items() if k in _SPEECH_CONFIG_KEYS}
+
+
+def _save_speech_defaults(user_id: int, updates: dict, candidate: dict) -> None:
+    touched = updates.keys() & _SPEECH_CONFIG_KEYS
+    if not touched:
+        return
+    try:
+        from jjkingcode.web import db as _db
+        set_pref = getattr(_db.repo, "set_preference", None)
+        if not callable(set_pref):
+            return
+        saved = _load_speech_defaults(user_id)
+        for k in touched:
+            if k in candidate:
+                saved[k] = copy.deepcopy(candidate[k])
+            else:
+                saved.pop(k, None)
+        if "speech_backend" in updates:
+            saved.pop("speech_live_backend", None)
+            saved.pop("speech_recording_backend", None)
+        set_pref(_speech_pref_key(user_id), json.dumps(saved, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def clear_speech_default_for_backend(
+    user_id: int, backend_id: str, config: dict | None = None
+) -> None:
+    """Clear persisted cloud speech default & consent if *backend_id* is no longer configured."""
+    try:
+        from jjkingcode.voice.asr_backends import BACKENDS, LOCAL_BACKEND_ID
+        from jjkingcode.web import db as _db
+
+        set_pref = getattr(_db.repo, "set_preference", None)
+        if not callable(set_pref):
+            return
+        saved = _load_speech_defaults(user_id)
+        if not saved:
+            return
+        backend_keys = ("speech_backend", "speech_live_backend", "speech_recording_backend")
+        matches_backend = any(saved.get(k) == backend_id for k in backend_keys)
+        matches_consent = str(saved.get("speech_cloud_consent_target") or "").startswith(f"{backend_id}|")
+        if not matches_backend and not matches_consent:
+            return
+        if config is not None and backend_id in BACKENDS:
+            if BACKENDS[backend_id].public(config).get("configured"):
+                return
+        if matches_backend:
+            for k in backend_keys:
+                if saved.get(k) == backend_id:
+                    saved[k] = LOCAL_BACKEND_ID
+        if matches_consent:
+            saved["speech_cloud_consent_target"] = ""
+        set_pref(_speech_pref_key(user_id), json.dumps(saved, ensure_ascii=False))
+    except Exception:
+        pass
+
+
+def _hydrate_speech_defaults(config: dict, user_id: int, *, blocked_keys: set[str]) -> None:
+    """Apply persisted user speech preferences onto a newly created session."""
+    saved = _load_speech_defaults(user_id)
+    if not saved:
+        return
+    try:
+        from jjkingcode.voice.asr_backends import BACKENDS, LOCAL_BACKEND_ID
+        from jjkingcode.voice.keyterms import KEYTERM_PACKS, sanitize_keyterms
+    except Exception:
+        return
+
+    if "speech_reuse_llm_keys" not in blocked_keys and isinstance(saved.get("speech_reuse_llm_keys"), list):
+        config["speech_reuse_llm_keys"] = list(dict.fromkeys(
+            bid for bid in saved["speech_reuse_llm_keys"]
+            if isinstance(bid, str) and bid in BACKENDS and BACKENDS[bid].reuse_llm_provider is not None
+        ))
+    if "speech_keyterm_packs" not in blocked_keys and isinstance(saved.get("speech_keyterm_packs"), list):
+        config["speech_keyterm_packs"] = list(dict.fromkeys(
+            p for p in saved["speech_keyterm_packs"]
+            if isinstance(p, str) and p in KEYTERM_PACKS
+        ))
+    if "speech_custom_keyterms" not in blocked_keys and isinstance(saved.get("speech_custom_keyterms"), list):
+        config["speech_custom_keyterms"] = sanitize_keyterms(saved["speech_custom_keyterms"], max_terms=200)
+    if (
+        "speech_send_custom_keyterms_to_cloud" not in blocked_keys
+        and isinstance(saved.get("speech_send_custom_keyterms_to_cloud"), bool)
+    ):
+        config["speech_send_custom_keyterms_to_cloud"] = saved["speech_send_custom_keyterms_to_cloud"]
+
+    if "speech_backend" not in blocked_keys and "speech_backend" in saved:
+        saved_backend = saved["speech_backend"]
+        if saved_backend in ("none", LOCAL_BACKEND_ID):
+            config["speech_backend"] = saved_backend
+        elif isinstance(saved_backend, str) and saved_backend in BACKENDS:
+            backend = BACKENDS[saved_backend]
+            if not backend.cloud or backend.public(config).get("configured"):
+                config["speech_backend"] = saved_backend
+                if "speech_cloud_consent_target" not in blocked_keys:
+                    saved_consent = saved.get("speech_cloud_consent_target")
+                    _, current_fp = backend.target_info(config)
+                    if (
+                        isinstance(saved_consent, str)
+                        and saved_consent
+                        and current_fp
+                        and saved_consent == current_fp
+                    ):
+                        config["speech_cloud_consent_target"] = saved_consent
 
 
 class ChatSession:
@@ -213,6 +364,11 @@ class ChatSession:
                         self.config["model"] = saved_default.strip()
                 except Exception:
                     pass
+            _hydrate_speech_defaults(
+                self.config,
+                self.user_id,
+                blocked_keys=set(base_config.keys()) | set(project_overrides.keys()),
+            )
 
         initialize_web_tools()
         from jjkingcode.web.workspace import Workspace
@@ -243,9 +399,8 @@ class ChatSession:
         self._closing = False
         self._current_text_chunks: list[str] = []
         self._transport_lock = threading.RLock()
-        self._view_output = ""
-        self._view_thinking = ""
-        self._view_truncated = False
+        self._view_output = _TextTail(128 * 1024)
+        self._view_thinking = _TextTail(64 * 1024)
         self._view_user_index: int | None = None
         self._view_message_id: str | None = None
         self._view_answer_saved = False
@@ -258,8 +413,7 @@ class ChatSession:
 
         # Buffer recent events so late-joining subscribers don't miss them.
         # Capped at 500 events; covers the gap between agent start and WS connect.
-        self._event_buffer: list[ChatEvent] = []
-        self._EVENT_BUFFER_MAX = 500
+        self._event_buffer: deque[ChatEvent] = deque(maxlen=500)
         self._event_stream = uuid.uuid4().hex
         self._event_cursor = 0
         self._run_first_cursor = 1
@@ -272,8 +426,7 @@ class ChatSession:
         self._turn_lock = threading.RLock()
 
         # Message history for UI replay on reconnect (hydrated from DB)
-        self.messages: list[dict] = (_db.repo.get_messages(self.session_id)
-                                     if existing else [])
+        self.messages: list[dict] = []
         self._msg_lock = threading.Lock()
 
         # Persist (create-or-update) metadata
@@ -295,15 +448,12 @@ class ChatSession:
     def _hydrate_runtime_from_db(self) -> None:
         from jjkingcode.web import db as _db
         checkpoint = _db.repo.get_latest_compaction_checkpoint(self.session_id)
-        if checkpoint is not None:
-            tail = _db.repo.get_model_messages(
-                self.session_id,
-                self.user_id,
-                after_message_id=checkpoint["anchor_message_id"],
-            )
-            self._init_runtime(model_messages=tail, base_messages=checkpoint["messages"])
-        else:
-            self._init_runtime(model_messages=_db.repo.get_model_messages(self.session_id, self.user_id))
+        public, tail = _db.repo.restore_message_views(
+            self.session_id, after_message_id=checkpoint["anchor_message_id"] if checkpoint else None,
+        )
+        with self._msg_lock:
+            self.messages = public
+        self._init_runtime(model_messages=tail, base_messages=checkpoint["messages"] if checkpoint else None)
 
     def _persist_compaction_checkpoint(self, *, anchor_message_id: int | None,
                                        kind: str, focus: str = "") -> None:
@@ -432,34 +582,19 @@ class ChatSession:
 
     @_serialized_view
     def _broadcast(self, event: ChatEvent):
-        if event.type == "thinking_chunk":
+        if event.type in ("thinking_chunk", "text_chunk"):
             if self._view_answer_saved:
                 self._view_answer_saved = False
                 self._view_answer_index = None
-                self._view_output = ""
-                self._view_thinking = ""
-                self._view_truncated = False
-                self._view_message_id = f"{self.session_id}:answer:{len(self.messages)}"
-            text = event.data.get("text", "")
-            if isinstance(text, str) and text:
-                self._view_thinking += text
-                if len(self._view_thinking) > 64 * 1024:
-                    self._view_thinking = self._view_thinking[-64 * 1024:]
-        elif event.type == "text_chunk":
-            if self._view_answer_saved:
-                self._view_answer_saved = False
-                self._view_answer_index = None
-                self._view_output = ""
-                self._view_thinking = ""
-                self._view_truncated = False
+                self._view_output.clear()
+                self._view_thinking.clear()
                 self._view_message_id = f"{self.session_id}:answer:{len(self.messages)}"
             text = event.data.get("text", "")
             if isinstance(text, str):
-                self._view_output += text
-                if len(self._view_output) > 128 * 1024:
-                    self._view_output = self._view_output[-128 * 1024:]
-                    self._view_truncated = True
-            event.data = {**event.data, "message_id": self._view_message_id or f"{self.session_id}:assistant"}
+                tail = self._view_output if event.type == "text_chunk" else self._view_thinking
+                tail.append(text)
+            if event.type == "text_chunk":
+                event.data = {**event.data, "message_id": self._view_message_id or f"{self.session_id}:assistant"}
         run = getattr(self, "_active_run", None)
         if run is not None:
             event.data = {**event.data, "run_id": run["id"], "session_id": self.session_id}
@@ -476,16 +611,21 @@ class ChatSession:
                           "event_stream": getattr(self, "_event_stream", ""), "session_id": self.session_id}
             # Buffer for late-joining subscribers
             self._event_buffer.append(event)
-            if len(self._event_buffer) > self._EVENT_BUFFER_MAX:
-                self._event_buffer = self._event_buffer[-self._EVENT_BUFFER_MAX:]
-            # Push to live subscribers
-            for q in self._subscribers:
+            self._notify_subscribers_locked(event)
+
+    def _notify_subscribers_locked(self, event: ChatEvent) -> None:
+        # All producers hold _sub_lock. Retaining the newest cursor makes a gap
+        # observable even when the dropped event would have ended the stream.
+        for q in self._subscribers:
+            try:
+                q.put_nowait(event)
+            except queue.Full:
                 try:
-                    q.put_nowait(event)
-                except queue.Full:
+                    q.get_nowait()
+                except queue.Empty:
                     pass
-                else:
-                    self._trigger_wakeup(self._subscriber_wakeups.get(id(q)))
+                q.put_nowait(event)
+            self._trigger_wakeup(self._subscriber_wakeups.get(id(q)))
 
     @_serialized_view
     def _set_run_status(self, status: str, message: str = ""):
@@ -1026,6 +1166,8 @@ class ChatSession:
                                 task_prompt += f"\n[附件 {aid}：原始音频已随本轮直接送入多模态模型，请结合原声回答。]"
                         if input_audios:
                             self._run_config['_input_audios'] = input_audios
+                if not self._execution_spec and not str(self._run_config.get("model") or "").strip():
+                    raise ValueError("尚未配置对话模型，请先在设置中添加并启用模型提供商。")
                 turn_done = self._run_command(task_prompt) if self._execution_spec else self._run_agent(task_prompt)
             except Exception as exc:
                 from jjkingcode.web.workspace import public_text
@@ -1222,14 +1364,14 @@ class ChatSession:
             pending = getattr(self, "_pending_permission", None)
             busy = not self.is_idle()
             rid = run["id"] if run else None if busy else self._last_run_id
-            retained = [item.data["event_cursor"] for item in self._event_buffer
-                        if item.data.get("run_id") == rid and "event_cursor" in item.data]
-            replay_after = retained[0] - 1 if retained else self._event_cursor
+            first = next((item.data["event_cursor"] for item in self._event_buffer
+                          if item.data.get("run_id") == rid and "event_cursor" in item.data), None)
+            replay_after = first - 1 if first is not None else self._event_cursor
             result = {"run_id": rid, "busy": busy,
                       "pending_permission": dict(pending) if pending and not self._cancel_event.is_set() else None,
                       "event_stream": self._event_stream, "event_cursor": self._event_cursor,
                       "replay_after": replay_after,
-                      "replay_truncated": bool(run and retained and retained[0] > self._run_first_cursor)}
+                      "replay_truncated": bool(run and first is not None and first > self._run_first_cursor)}
         metadata = None if getattr(_transport_local, "inside_view", False) else (
             db.repo.get_run_info(self.user_id, rid) if rid else None
         )
@@ -1248,12 +1390,13 @@ class ChatSession:
             current_id = active['id'] if active else None
             if not self._busy.is_set() or ((match_run_id or run_id is not None) and current_id != run_id):
                 return False
+            if self._cancel_event.is_set():
+                return True
             self._cancel_event.set()
             from jjkingcode.core import runtime
             ctx = runtime.get_session_ctx(self.session_id)
             pending = ctx.web_input_event
             if pending is not None:
-                ctx.web_input_value = "n"
                 pending.set()
             self._set_run_status("stopping")
             self._broadcast(ChatEvent("status", {"state": "stopping"}))
@@ -1359,7 +1502,7 @@ class ChatSession:
                     turn=event.turn, step=event.step, call_id=approval["call_id"],
                     tool_name=event.tool_name or "operation", arguments={"payload_omitted": True},
                     reason=description, risk_level="requires_confirmation", expires_in_seconds=timeout)
-                ctx.web_input_event, ctx.web_input_id, ctx.web_input_value = evt, request_id, ""
+                ctx.web_input_event, ctx.web_input_id = evt, request_id
                 self._pending_approval = approval
                 self._pending_permission = PendingPermission(
                     description=description, request_id=request_id, run_id=run["id"],
@@ -1389,7 +1532,7 @@ class ChatSession:
         finally:
             with self._turn_lock:
                 if ctx.web_input_event is evt:
-                    ctx.web_input_event, ctx.web_input_id, ctx.web_input_value = None, "", ""
+                    ctx.web_input_event, ctx.web_input_id = None, ""
                 if self._pending_approval is approval:
                     self._pending_approval = None
                     self._pending_permission = None
@@ -1440,6 +1583,8 @@ class ChatSession:
         saved_any_assistant = False
         tool_calls: list[dict] = []
         self._turn_tool_calls = tool_calls
+        pending_ends = {}
+        self._agent_state.pending_tool_ends = pending_ends
         state_start = len(self._agent_state.messages)
         compaction_seq_before = int(getattr(self._agent_state, "_compaction_seq", 0))
         input_tokens = 0
@@ -1447,7 +1592,6 @@ class ChatSession:
         cache_read_tokens = 0
         cache_write_tokens = 0
         has_turn_done = False
-        cancelled = False
         error = None
         event_stream = None
 
@@ -1461,11 +1605,10 @@ class ChatSession:
             step_thinking_chunks.clear()
             if not step_text.strip():
                 with self._transport_lock:
-                    if not self._view_output.strip():
-                        self._view_output = ""
-                        self._view_truncated = False
-                    if not self._view_thinking.strip():
-                        self._view_thinking = ""
+                    if not self._view_output.value().strip():
+                        self._view_output.clear()
+                    if not self._view_thinking.value().strip():
+                        self._view_thinking.clear()
                 return
             flushed_text_parts.append(step_text)
             self._append_msg({"role": "assistant", "content": step_text,
@@ -1556,19 +1699,15 @@ class ChatSession:
                 # A blocking provider/tool call is allowed to finish. Discard
                 # its next event and close the generator once control returns.
                 if self._cancel_event.is_set():
-                    cancelled = True
                     break
 
-                if isinstance(event, TextChunk):
+                if isinstance(event, (TextChunk, ThinkingChunk)):
                     if flushed_tool_count < len(tool_calls):
                         _flush_step_tools()
-                    step_text_chunks.append(event.text)
-                    self._broadcast(ChatEvent("text_chunk", {"text": event.text}))
-
-                elif isinstance(event, ThinkingChunk):
-                    if flushed_tool_count < len(tool_calls):
-                        _flush_step_tools()
-                    if config.get("show_thinking", True) is not False and config.get("thinking") is not False and event.text:
+                    if isinstance(event, TextChunk):
+                        step_text_chunks.append(event.text)
+                        self._broadcast(ChatEvent("text_chunk", {"text": event.text}))
+                    elif config.get("show_thinking", True) is not False and config.get("thinking") is not False and event.text:
                         step_thinking_chunks.append(event.text)
                         self._broadcast(ChatEvent("thinking_chunk", {"text": event.text}))
 
@@ -1621,10 +1760,15 @@ class ChatSession:
             ctx.on_artifact = None
             ctx.on_user_input = None
             ctx.web_input_event = None
-            ctx.web_input_value = ""
             ctx.web_input_id = ""
             ctx.in_web_turn = False
+            self._agent_state.pending_tool_ends = None
 
+        # A stopped generator can have completed tools whose ToolEnd was never consumed.
+        for call in tool_calls:
+            end = pending_ends.get(call.get('tool_call_id'))
+            if call.get('status') == 'running' and end is not None:
+                self._emit_tool_event(end)
         trailing_text = "".join(step_text_chunks)
         cancelled = self._cancel_event.is_set()
         if not trailing_text and not flushed_text_parts and error is None and not cancelled and selected is None:
@@ -1710,7 +1854,6 @@ class ChatSession:
         self._current_text_chunks = []
 
         if cancelled:
-            self._current_text_chunks = []
             if getattr(self, "_termination_unconfirmed", False):
                 self._broadcast(ChatEvent("error", {"message": "子进程停止未确认，请检查本机执行环境。"}))
             else:
@@ -1745,10 +1888,10 @@ class ChatSession:
             "messages": messages,
             "state_mem": state_mem,
             "tool_calls": copy.deepcopy(self._turn_tool_calls),
-            "current_output": "" if self._view_answer_saved else self._view_output,
-            "current_thinking": "" if self._view_answer_saved else self._view_thinking,
+            "current_output": "" if self._view_answer_saved else self._view_output.value(),
+            "current_thinking": "" if self._view_answer_saved else self._view_thinking.value(),
             "current_message_id": self._view_message_id,
-            "truncated": self._view_truncated and not self._view_answer_saved,
+            "truncated": self._view_output.truncated and not self._view_answer_saved,
         }
 
     def _enrich_snapshot(self, core: dict, *, other_active: list[dict] | None = None) -> dict:
@@ -1813,7 +1956,11 @@ class ChatSession:
                     elif self._event_buffer and self._event_buffer[0].data.get("event_cursor", self._event_cursor + 1) <= after_cursor + 1:
                         target_cursor = after_cursor
             subscription = self.subscribe(after_cursor=target_cursor, event_stream=cur_stream, wakeup=wakeup)
-        return subscription, self._enrich_snapshot(core)
+        try:
+            return subscription, self._enrich_snapshot(core)
+        except BaseException:
+            self.unsubscribe(subscription)
+            raise
 
     # ── Permission approval ────────────────────────────────────────────
 
@@ -1855,7 +2002,6 @@ class ChatSession:
                     continuation_token=approval["token"]):
                 return None
             approval["outcome"] = outcome
-            ctx.web_input_value = "y" if granted else "n"
             evt.set()
             return {"id": approval["id"], "status": "decided", "outcome": outcome,
                     "session_id": self.session_id, "run_id": active["id"],
@@ -1920,9 +2066,8 @@ class ChatSession:
                 run = getattr(self, "_active_run", None)
                 key = run["id"] if run else "command-" + uuid.uuid4().hex
                 self._view_message_id = f"{key}:assistant"
-                self._view_output = ""
-                self._view_thinking = ""
-                self._view_truncated = False
+                self._view_output.clear()
+                self._view_thinking.clear()
                 self._view_answer_saved = False
                 self._view_answer_index = None
                 public_id = f"msg:{persisted_id}" if isinstance(persisted_id, int) else f"history:{index}"
@@ -1930,9 +2075,8 @@ class ChatSession:
                 public_id = (f"{self.session_id}:answer:{index}" if self._view_answer_saved
                              else (self._view_message_id or f"history:{index}"))
                 self._view_message_id = public_id
-                self._view_output = ""
-                self._view_thinking = ""
-                self._view_truncated = False
+                self._view_output.clear()
+                self._view_thinking.clear()
                 self._view_answer_saved = True
                 self._view_answer_index = len(self.messages)
             else:
@@ -1957,9 +2101,8 @@ class ChatSession:
         """Clear in-memory and persisted message history for this session."""
         with self._msg_lock:
             self.messages.clear()
-        self._view_output = ""
-        self._view_thinking = ""
-        self._view_truncated = False
+        self._view_output.clear()
+        self._view_thinking.clear()
         self._view_message_id = None
         self._view_user_index = None
         self._view_answer_saved = False
@@ -1990,12 +2133,8 @@ class ChatSession:
     @_serialized_view
     def _reload_after_rollback(self) -> None:
         from jjkingcode.web import db as _db
-        msgs = _db.repo.get_messages(self.session_id)
-        with self._msg_lock:
-            self.messages = msgs
-        self._view_output = ""
-        self._view_thinking = ""
-        self._view_truncated = False
+        self._view_output.clear()
+        self._view_thinking.clear()
         self._view_message_id = None
         self._view_user_index = None
         self._view_answer_saved = False
@@ -2029,13 +2168,7 @@ class ChatSession:
             self._event_buffer.clear()
             self._event_buffer.append(evt)
             self._run_first_cursor = next_cursor + 1
-            for q in self._subscribers:
-                try:
-                    q.put_nowait(evt)
-                except queue.Full:
-                    pass
-                else:
-                    self._trigger_wakeup(self._subscriber_wakeups.get(id(q)))
+            self._notify_subscribers_locked(evt)
 
     def preview_rollback(self, message_id: int) -> dict:
         from jjkingcode.web.rollback import preview_rollback
@@ -2124,6 +2257,7 @@ class ChatSession:
     def update_config(self, updates: dict) -> dict:
         if not isinstance(updates, dict):
             raise ValueError("Config update must be an object.")
+        updates = dict(updates)
         if 'image_vision_model' in updates:
             from jjkingcode.core.image_capabilities import image_input_support, is_explicit_image_model
             from jjkingcode.core.providers import detect_provider, get_api_key
@@ -2150,15 +2284,16 @@ class ChatSession:
         if 'model' in updates:
             from jjkingcode.core.providers import PROVIDERS, detect_provider, bare_model
             value = updates['model']
-            if (not isinstance(value, str) or not value.strip() or len(value) > 512
-                    or any(ord(c) < 32 for c in value)
-                    or detect_provider(value) not in PROVIDERS or not bare_model(value)):
+            if not isinstance(value, str) or len(value) > 512 or any(ord(c) < 32 for c in value):
                 raise ValueError('请输入有效的完整模型 ID；网关模型须带正确供应商前缀。')
+            if value != "":
+                if not value.strip() or detect_provider(value) not in PROVIDERS or not bare_model(value):
+                    raise ValueError('请输入有效的完整模型 ID；网关模型须带正确供应商前缀。')
         from jjkingcode.voice.asr_backends import SPEECH_SETTING, validate_updates as validate_speech_updates
         validate_speech_updates(updates)
         if "dashscope_api_key" in updates and not isinstance(updates["dashscope_api_key"], str):
             raise ValueError("DashScope API Key must be text.")
-        for bkey in ("custom_image_input", "speech_send_custom_keyterms_to_cloud"):
+        for bkey in ("custom_image_input", "speech_send_custom_keyterms_to_cloud", "thinking", "show_thinking"):
             if bkey in updates and not isinstance(updates[bkey], bool):
                 raise ValueError(f"{bkey} must be a boolean")
         if "speech_keyterm_packs" in updates:
@@ -2166,13 +2301,13 @@ class ChatSession:
             raw_packs = updates["speech_keyterm_packs"]
             if not isinstance(raw_packs, list) or any(not isinstance(p, str) or p not in KEYTERM_PACKS for p in raw_packs):
                 raise ValueError("speech_keyterm_packs must be a list of valid pack IDs")
-            updates = {**updates, "speech_keyterm_packs": list(dict.fromkeys(raw_packs))}
+            updates["speech_keyterm_packs"] = list(dict.fromkeys(raw_packs))
         if "speech_custom_keyterms" in updates:
             from jjkingcode.voice.keyterms import sanitize_keyterms
             raw_terms = updates["speech_custom_keyterms"]
             if not isinstance(raw_terms, (list, str)):
                 raise ValueError("speech_custom_keyterms must be a list of terms")
-            updates = {**updates, "speech_custom_keyterms": sanitize_keyterms(raw_terms, max_terms=200)}
+            updates["speech_custom_keyterms"] = sanitize_keyterms(raw_terms, max_terms=200)
         if "speech_reuse_llm_keys" in updates:
             from jjkingcode.voice.asr_backends import BACKENDS
             raw_reuse = updates["speech_reuse_llm_keys"]
@@ -2181,7 +2316,7 @@ class ChatSession:
                 for bid in raw_reuse
             ):
                 raise ValueError("speech_reuse_llm_keys must list speech engines supporting LLM key reuse")
-            updates = {**updates, "speech_reuse_llm_keys": list(dict.fromkeys(raw_reuse))}
+            updates["speech_reuse_llm_keys"] = list(dict.fromkeys(raw_reuse))
         if "speech_cloud_consent_target" in updates:
             target_val = updates["speech_cloud_consent_target"]
             if (
@@ -2193,7 +2328,7 @@ class ChatSession:
         if "custom_vision_declaration" in updates:
             from jjkingcode.core.image_capabilities import normalize_custom_vision_declaration
             norm_decl = normalize_custom_vision_declaration(updates["custom_vision_declaration"])
-            updates = {**updates, "custom_vision_declaration": norm_decl}
+            updates["custom_vision_declaration"] = norm_decl
         if "custom_audio_declaration" in updates:
             from jjkingcode.core.audio_capabilities import normalize_custom_audio_declaration
             raw_audio_decl = updates["custom_audio_declaration"]
@@ -2201,15 +2336,10 @@ class ChatSession:
                 norm_audio_decl = normalize_custom_audio_declaration(raw_audio_decl)
                 if norm_audio_decl is None:
                     raise ValueError("custom_audio_declaration must be unknown, supported, or unsupported")
-                updates = {**updates, "custom_audio_declaration": norm_audio_decl}
-        normalized_features = None
+                updates["custom_audio_declaration"] = norm_audio_decl
         if "permission_mode" in updates:
             from jjkingcode.tools.permissions import normalize_permission_mode
             normalize_permission_mode(updates["permission_mode"])
-        if "thinking" in updates and not isinstance(updates["thinking"], bool):
-            raise ValueError("thinking must be a boolean")
-        if "show_thinking" in updates and not isinstance(updates["show_thinking"], bool):
-            raise ValueError("show_thinking must be a boolean")
         if "reasoning_effort" in updates:
             from jjkingcode.core.thinking_capabilities import VALID_EFFORT_INPUTS
             eff_raw = updates["reasoning_effort"]
@@ -2223,9 +2353,8 @@ class ChatSession:
                     raise ValueError(f"{key} is outside the allowed integer range")
         if "optional_features" in updates:
             from jjkingcode.common.features import normalize_optional_features
-            normalized_features = normalize_optional_features(updates["optional_features"])
+            updates["optional_features"] = normalize_optional_features(updates["optional_features"])
         from jjkingcode.core.quota import validate_runtime_limits
-        validate_runtime_limits({**self.config, **{k: v for k, v in updates.items() if k in _BUDGET_CONFIG_KEYS}})
         for key in _SECRET_KEYS & updates.keys():
             value = updates[key]
             if not isinstance(value, str) or len(value) > 8192 or any(c in value for c in ('\n', '\r', '\x00')):
@@ -2237,17 +2366,16 @@ class ChatSession:
             for k, v in updates.items():
                 if k not in _WRITABLE_CONFIG_KEYS:
                     continue
-                if k == 'optional_features':
-                    v = normalized_features
                 candidate[k] = v
                 if k in _SECRET_KEYS:
                     secret_updates[_CONFIG_KEY_TO_PROVIDER[k]] = v
+            validate_runtime_limits(candidate)
             if "reasoning_effort" in updates:
                 eff = updates["reasoning_effort"]
                 if eff == "off":
                     candidate["reasoning_effort"] = "off"
                     candidate["thinking"] = False
-                elif isinstance(eff, str) and eff in ("on", "minimal", "low", "medium", "high", "xhigh", "max"):
+                elif eff:
                     candidate["reasoning_effort"] = eff
                     candidate["thinking"] = True
                     if "thinking_budget" not in updates and eff in _effort_budgets:
@@ -2264,6 +2392,31 @@ class ChatSession:
                 candidate.pop("speech_recording_backend", None)
             from jjkingcode.common.features import sync_session_features
             sync_session_features(candidate)
+            cleared_providers = {prov for prov, val in secret_updates.items() if not val}
+            model_auto_changed = False
+            if cleared_providers and "model" not in updates:
+                cur_model = str(candidate.get("model") or "").strip()
+                if cur_model:
+                    from jjkingcode.core.providers import PROVIDERS, detect_provider, get_api_key
+                    cur_prov = detect_provider(cur_model)
+                    if cur_prov in cleared_providers and not get_api_key(cur_prov, candidate):
+                        existing_user_creds: dict[str, str] = {}
+                        try:
+                            from jjkingcode.web import db as _db
+                            existing_user_creds = _db.repo.get_credentials(self.user_id)
+                        except Exception:
+                            existing_user_creds = {}
+                        fallback_model = ""
+                        for p, cfg_k in _API_KEY_CONFIG_MAP.items():
+                            if p in cleared_providers or p not in PROVIDERS:
+                                continue
+                            p_models = PROVIDERS[p].get("models") or []
+                            if p_models and (candidate.get(cfg_k) or existing_user_creds.get(p)):
+                                mid = p_models[0]
+                                fallback_model = mid if mid.startswith(f"{p}/") else f"{p}/{mid}"
+                                break
+                        candidate["model"] = fallback_model
+                        model_auto_changed = True
             try:
                 from jjkingcode.web import db as _db
                 _db.repo.save_settings(self.user_id, self.session_id,
@@ -2271,16 +2424,21 @@ class ChatSession:
             except Exception:
                 raise ValueError('设置未能保存；本次变更未应用，请重试。') from None
             self.config = candidate
-        if "model" in updates:
+        if "model" in updates or model_auto_changed:
             try:
                 from jjkingcode.web import db as _db
                 set_pref = getattr(_db.repo, "set_preference", None)
-                if callable(set_pref):
-                    set_pref("default_model", candidate["model"])
+                del_pref = getattr(_db.repo, "delete_preference", None)
+                next_model = str(candidate.get("model") or "").strip()
+                if next_model and callable(set_pref):
+                    set_pref("default_model", next_model)
+                elif not next_model and callable(del_pref):
+                    del_pref("default_model")
             except Exception:
                 pass
+        if updates.keys() & _SPEECH_CONFIG_KEYS:
+            _save_speech_defaults(self.user_id, updates, candidate)
         if secret_updates:
-            cleared_providers = {prov for prov, val in secret_updates.items() if not val}
             if cleared_providers:
                 try:
                     from jjkingcode.web import db as _db
@@ -2290,6 +2448,19 @@ class ChatSession:
                     saved_default = get_pref("default_model") if callable(get_pref) else None
                     if saved_default and detect_provider(saved_default) in cleared_providers and callable(del_pref):
                         del_pref("default_model")
+                except Exception:
+                    pass
+                try:
+                    from jjkingcode.voice.asr_backends import BACKENDS
+                    saved_speech = _load_speech_defaults(self.user_id)
+                    saved_bid = saved_speech.get("speech_backend")
+                    if (
+                        isinstance(saved_bid, str)
+                        and saved_bid in BACKENDS
+                        and BACKENDS[saved_bid].cloud
+                        and not BACKENDS[saved_bid].public(candidate).get("configured")
+                    ):
+                        clear_speech_default_for_backend(self.user_id, saved_bid, candidate)
                 except Exception:
                     pass
             from jjkingcode.core.gateway_models import invalidate_owner
@@ -2302,6 +2473,21 @@ class ChatSession:
                 with sibling._turn_lock:
                     for provider, value in secret_updates.items():
                         sibling.config[_API_KEY_CONFIG_MAP[provider]] = value
+                    if cleared_providers:
+                        from jjkingcode.core.providers import detect_provider
+                        sib_model = str(sibling.config.get("model") or "").strip()
+                        if sib_model and detect_provider(sib_model) in cleared_providers:
+                            sibling.config["model"] = candidate.get("model", "")
+                            try:
+                                from jjkingcode.web import db as _db
+                                _db.repo.save_settings(
+                                    sibling.user_id,
+                                    sibling.session_id,
+                                    safe_session_config(sibling.config),
+                                    {},
+                                )
+                            except Exception:
+                                pass
         return self.get_safe_config()
 
     def is_idle(self) -> bool:
@@ -2317,7 +2503,6 @@ class ChatSession:
         ctx = runtime.get_session_ctx(self.session_id)
         pending = ctx.web_input_event
         if pending is not None:
-            ctx.web_input_value = "n"
             pending.set()
         runtime.release_session_ctx(self.session_id)
 

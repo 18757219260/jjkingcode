@@ -11,7 +11,7 @@ import type {
   VectorFieldInfo,
   VectorImportResult,
 } from '@/generated/protocol';
-import type { RasterPalette } from '@/lib/vectorStyling';
+import type { RasterPalette, RgbStretchMode } from '@/lib/vectorStyling';
 import type { MapPreviewState } from './preview';
 
 export interface MapFocusRequest { revision: number; center: [number, number]; zoom: number }
@@ -77,6 +77,7 @@ export interface MapRasterLayer {
   pointUrl?: string;
   zonalUrl?: string;
   infoUrlBase?: string;
+  overviewStatusUrl?: string | null;
   bounds?: [number, number, number, number] | null; // [minLng, minLat, maxLng, maxLat] WGS84
   opacity: number;
   visible: boolean;
@@ -89,6 +90,10 @@ export interface MapRasterLayer {
   vmax?: number;
   palette?: RasterPalette;
   rgbBands?: [number, number, number];
+  rgbStretch?: RgbStretchMode;
+  rgbClip?: string;
+  rgbVmin?: number;
+  rgbVmax?: number;
   temporal?: RasterTemporalMeta | null;
   variable?: string | null;
   timeIndex?: number;
@@ -107,12 +112,13 @@ export interface MapSelection { packet: MapPacketInfo; revision: number; geomTyp
 export interface MapLocation {
   source: 'device' | 'nominatim'; description: string; address?: string; accuracyM: number | null; latitude: number; longitude: number;
 }
-export interface MapDraft {
+export interface MapCanvasState {
   location?: MapLocation | null;
   label: string;
   view: MapPreviewState;
   focus: MapFocusRequest | null;
   basemap: GisProviderInfo | null;
+  preferredBasemap?: string | null;
   layers: MapLayer[];
   rasterLayers: MapRasterLayer[];
   vectorTileLayers?: MapVectorTileLayer[];
@@ -121,10 +127,15 @@ export interface MapDraft {
   drawingVisible?: boolean;
   selected: string[];
   selection: MapSnapshot['origin']['selection'];
-  reference: MapSelection | null;
-  references?: MapSelection[];
   pendingPlotBind?: { plotId: string; plotName: string } | null;
-  pending: MapPacketRequest | null;
-  creating: boolean;
   error: string | null;
 }
+
+export interface MapSessionQuote {
+  reference: MapSelection | null;
+  references?: MapSelection[];
+  pending: MapPacketRequest | null;
+  creating: boolean;
+}
+
+export type MapDraft = MapCanvasState & MapSessionQuote;

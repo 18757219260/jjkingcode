@@ -1,32 +1,4 @@
-"""events.py — SQLite-backed event log + SSE pub/sub for the daemon.
-
-F-2 swap of F-1's in-memory ring for the ``daemon_events`` SQLite table.
-The wire surface (``EventBus.publish`` / ``replay_since`` / ``subscribe`` /
-``unsubscribe`` / ``subscriber_count`` / ``format_sse`` / ``heartbeat_frame``
-/ ``get_bus`` / ``reset_bus_for_tests``) is unchanged so the spike's tests
-(``tests/test_daemon_spike.py``) keep passing without edits.
-
-Behaviour deltas vs F-1:
-
-* ``publish`` writes a row to ``daemon_events`` (id is the SQLite
-  ``AUTOINCREMENT`` rowid → strictly monotonic across daemon restarts and
-  across pruning).  Subscribers still get the in-process fanout for live
-  tail.
-* ``replay_since`` reads from SQLite, so a client that disconnects and
-  reconnects after the daemon restarts still sees what it missed (subject
-  to retention).
-* Retention enforces both an age cap (default 24 h) and a row cap (default
-  100 K) — chauncygu's #74 review §7 default.  Pruning runs opportunistically
-  every N publishes so steady-state load stays inside one INSERT + one
-  COMMIT per event.
-* Gap detection: ``replay_since(N)`` yields a synthetic ``gap`` event when
-  ``N + 1`` is older than ``MIN(id)`` in the table (i.e. retention has
-  evicted what the client wanted), so SSE clients can resync.
-
-Concurrency: each thread that hits the bus gets its own SQLite connection
-through :func:`daemon.schema.get_conn` (mirrors ``session_store``'s
-pattern); WAL + 5 s busy timeout is set there.
-"""
+"""SQLite event log with bounded replay and live queues for daemon SSE clients."""
 from __future__ import annotations
 
 import json
@@ -36,11 +8,9 @@ import time
 from datetime import datetime, timezone
 from typing import Iterable, Optional
 
-# Re-exported for spike compatibility — server.py and tests import these.
 RING_CAP = 1000
 HEARTBEAT_INTERVAL_S = 15.0
 
-# Default retention policy (chauncygu #74 review §7).
 DEFAULT_RETENTION_HOURS = 24
 DEFAULT_RETENTION_ROWS = 100_000
 
@@ -48,7 +18,7 @@ DEFAULT_RETENTION_ROWS = 100_000
 # avoids running an O(N) DELETE on every publish.
 PRUNE_EVERY_N_PUBLISHES = 100
 
-# Per-subscriber queue depth.  Same as the spike default.
+REPLAY_PAGE_SIZE = 256
 SUBSCRIBER_QUEUE_DEPTH = 4096
 
 
@@ -82,20 +52,12 @@ def _iso_to_epoch(ts: str) -> float:
 # ── EventBus ──────────────────────────────────────────────────────────────
 
 class EventBus:
-    """Append-and-fanout bus backed by ``daemon_events``.
-
-    *ring_cap* is accepted for backward compat with the spike constructor but
-    no longer drives capacity — retention is governed by
-    ``retention_hours`` / ``retention_rows`` instead.
-    """
+    """Retention uses hours and rows. The ring_cap argument is for compatibility."""
 
     def __init__(self, ring_cap: int = RING_CAP, *,
                  retention_hours: float = DEFAULT_RETENTION_HOURS,
                  retention_rows: int = DEFAULT_RETENTION_ROWS,
                  prune_every_n: int = PRUNE_EVERY_N_PUBLISHES) -> None:
-        # ring_cap is preserved on the instance for any caller that
-        # introspects it (none in the tree today, but the spike publicised
-        # the kw).
         self._ring_cap = ring_cap
         self._retention_hours = retention_hours
         self._retention_rows = retention_rows
@@ -117,34 +79,30 @@ class EventBus:
         payload_json = json.dumps(payload, separators=(",", ":"))
 
         conn = get_conn()
-        cur = conn.execute(
-            "INSERT INTO daemon_events (ts, kind, payload_json) VALUES (?, ?, ?)",
-            (_epoch_to_iso(ts_epoch), ev_type, payload_json),
-        )
-        ev_id = int(cur.lastrowid)
-        conn.commit()
-
-        evt: dict = {
-            "id":   ev_id,
-            "ts":   ts_epoch,
-            "type": ev_type,
-            "data": data,
-        }
-        if originator is not None:
-            evt["originator"] = originator
+        with conn:
+            cur = conn.execute(
+                "INSERT INTO daemon_events (ts, kind, payload_json) VALUES (?, ?, ?)",
+                (_epoch_to_iso(ts_epoch), ev_type, payload_json),
+            )
+            ev_id = int(cur.lastrowid)
 
         with self._lock:
-            subs = list(self._subscribers)
+            if self._subscribers:
+                evt = {"id": ev_id, "ts": ts_epoch, "type": ev_type, **json.loads(payload_json)}
+                for q in self._subscribers:
+                    try:
+                        q.put_nowait(evt)
+                    except queue.Full:
+                        # SSE repairs a cursor jump from the durable log, even for the last event.
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            pass
+                        q.put_nowait(evt)
             self._publishes_since_prune += 1
             should_prune = self._publishes_since_prune >= self._prune_every_n
             if should_prune:
                 self._publishes_since_prune = 0
-
-        for q in subs:
-            try:
-                q.put_nowait(evt)
-            except queue.Full:
-                pass
 
         if should_prune:
             try:
@@ -167,46 +125,41 @@ class EventBus:
         from .schema import get_conn
         conn = get_conn()
 
-        oldest_row = conn.execute(
-            "SELECT MIN(id) FROM daemon_events"
-        ).fetchone()
-        oldest = oldest_row[0] if oldest_row and oldest_row[0] is not None else None
+        # Freeze the head so concurrent publishers cannot keep a replay alive forever.
+        head = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='daemon_events'").fetchone()
+        upper = int(head[0]) if head else 0
+        cursor = max(0, since)
+        while cursor < upper:
+            rows = conn.execute(
+                "SELECT id, ts, kind, payload_json FROM daemon_events "
+                "WHERE id > ? AND id <= ? ORDER BY id LIMIT ?",
+                (cursor, upper, REPLAY_PAGE_SIZE),
+            ).fetchall()
+            if not rows:
+                if cursor:
+                    yield self._gap(cursor + 1, upper)
+                return
+            for row in rows:
+                ev_id = int(row["id"])
+                if cursor and ev_id > cursor + 1:
+                    yield self._gap(cursor + 1, ev_id - 1)
+                cursor = ev_id
+                try:
+                    payload = json.loads(row["payload_json"])
+                except (TypeError, ValueError):
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                evt = {"id": ev_id, "ts": _iso_to_epoch(row["ts"]),
+                       "type": str(row["kind"]), "data": payload.get("data", {})}
+                if "originator" in payload:
+                    evt["originator"] = payload["originator"]
+                yield evt
 
-        if since > 0 and oldest is not None and since + 1 < oldest:
-            yield {
-                "id":   oldest - 1,
-                "ts":   time.time(),
-                "type": "gap",
-                "data": {
-                    "missed_from": since + 1,
-                    "missed_to":   oldest - 1,
-                    "reason":      "retention_prune",
-                },
-            }
-
-        rows = conn.execute(
-            "SELECT id, ts, kind, payload_json FROM daemon_events "
-            "WHERE id > ? ORDER BY id",
-            (since,),
-        ).fetchall()
-
-        for row in rows:
-            ev_id, ts_iso, kind, payload_json = (
-                row["id"], row["ts"], row["kind"], row["payload_json"]
-            )
-            try:
-                payload = json.loads(payload_json) if payload_json else {}
-            except (TypeError, ValueError):
-                payload = {}
-            evt: dict = {
-                "id":   int(ev_id),
-                "ts":   _iso_to_epoch(ts_iso),
-                "type": str(kind),
-                "data": payload.get("data", {}),
-            }
-            if "originator" in payload:
-                evt["originator"] = payload["originator"]
-            yield evt
+    @staticmethod
+    def _gap(first: int, last: int) -> dict:
+        return {"id": last, "ts": time.time(), "type": "gap",
+                "data": {"missed_from": first, "missed_to": last, "reason": "retention_prune"}}
 
     # ── subscribe / unsubscribe ────────────────────────────────────────────
 
@@ -230,24 +183,25 @@ class EventBus:
         from .schema import get_conn
         conn = get_conn()
 
-        # Time-based prune.
-        cutoff = time.time() - self._retention_hours * 3600
-        conn.execute(
-            "DELETE FROM daemon_events WHERE ts < ?",
-            (_epoch_to_iso(cutoff),),
-        )
-        # Row-count cap — keep the newest N.
-        excess = conn.execute(
-            "SELECT COUNT(*) FROM daemon_events"
-        ).fetchone()[0] - self._retention_rows
-        if excess > 0:
+        with conn:
+            # Time-based prune.
+            cutoff = time.time() - self._retention_hours * 3600
             conn.execute(
-                "DELETE FROM daemon_events WHERE id IN ("
-                "  SELECT id FROM daemon_events ORDER BY id LIMIT ?"
-                ")",
-                (int(excess),),
+                "DELETE FROM daemon_events WHERE ts < ?",
+                (_epoch_to_iso(cutoff),),
             )
-        conn.commit()
+            # Row-count cap — keep the newest N.
+            excess = conn.execute(
+                "SELECT COUNT(*) FROM daemon_events"
+            ).fetchone()[0] - self._retention_rows
+            if excess > 0:
+                conn.execute(
+                    "DELETE FROM daemon_events WHERE id IN ("
+                    "  SELECT id FROM daemon_events ORDER BY id LIMIT ?"
+                    ")",
+                    (int(excess),),
+                )
+
 
 
 # ── Module-level singleton ────────────────────────────────────────────────

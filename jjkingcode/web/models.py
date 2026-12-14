@@ -316,6 +316,9 @@ class MapPacket(Base):
 class DataAsset(Base):
     """An immutable upload/input asset; independent of farming attachments."""
     __tablename__ = "web_data_assets"
+    __table_args__ = (
+        Index("ix_web_data_assets_session_scope", "session_id", "scope"),
+    )
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True)
     session_id: Mapped[str] = mapped_column(String(160), index=True)

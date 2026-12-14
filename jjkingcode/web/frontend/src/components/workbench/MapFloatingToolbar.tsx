@@ -28,6 +28,7 @@ interface MapFloatingToolbarProps {
   onFinishDraw: () => void;
   onCancelDraw: () => void;
   activeBasemap: GisProviderInfo | null;
+  preferredBasemap?: string;
   onSelectBasemap: (provider: GisProviderInfo | null) => void;
   onImportVector: (files: File[]) => void;
   onUndo?: () => void;
@@ -60,6 +61,7 @@ export function MapFloatingToolbar({
   onFinishDraw,
   onCancelDraw,
   activeBasemap,
+  preferredBasemap,
   onSelectBasemap,
   onImportVector,
   onUndo,
@@ -101,9 +103,10 @@ export function MapFloatingToolbar({
           <BasemapControls
             sid={sid}
             selected={activeBasemap}
+            preferred={preferredBasemap}
             onSelect={(provider) => {
               onSelectBasemap(provider);
-              onClosePopover();
+              if (activePopover === 'basemap') onClosePopover();
             }}
           />
         </div>

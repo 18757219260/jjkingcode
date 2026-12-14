@@ -183,9 +183,8 @@ class GisCache:
                     output.write(payload)
                     output.flush()
                     os.fsync(output.fileno())
-                # Entries are single immutable files; publication cannot leave a half pair.
-                os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-                os.unlink(temporary, dir_fd=fd)
+                # Entries are single immutable files; atomic replace avoids collisions on concurrent writes.
+                os.replace(temporary, name, src_dir_fd=fd, dst_dir_fd=fd)
                 os.fsync(fd)
                 if self._index is not None:
                     prev = self._index.get(name)

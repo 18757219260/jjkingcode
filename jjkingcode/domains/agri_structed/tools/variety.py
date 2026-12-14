@@ -1,42 +1,65 @@
 
 import argparse
+import copy
 import json
 import os
 import re
+import threading
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "varieties.json")
+_CACHE_LOCK = threading.Lock()
+_CACHE_KEY: tuple[str, int, int] | None = None
+_CACHE_ENTRIES: list[tuple[tuple[str, ...], dict]] = []
 
 
 def clean(s):
     return re.sub(r'[\s·•号]', '', s or '').lower()
 
 
-def lookup(name):
-    q = clean(name)
-    if not q or not os.path.exists(DATA):
-        return {"found": False, "query": name}
-
-    with open(DATA, encoding="utf-8") as f:
+def _load_index() -> list[tuple[tuple[str, ...], dict]]:
+    global _CACHE_KEY, _CACHE_ENTRIES
+    data_path = DATA
+    if not data_path or not os.path.exists(data_path):
+        return []
+    st = os.stat(data_path)
+    key = (data_path, st.st_mtime_ns, st.st_size)
+    with _CACHE_LOCK:
+        if _CACHE_KEY == key:
+            return _CACHE_ENTRIES
+    with open(data_path, encoding="utf-8") as f:
         varieties = json.load(f).get("varieties", [])
-
-    fuzzy_hits = []
+    entries: list[tuple[tuple[str, ...], dict]] = []
     for v in varieties:
-        names = [clean(v["name"])] + [clean(a) for a in v.get("aliases", [])]
-
-        # 返回最大最小
+        names = tuple(n for n in ([clean(v["name"])] + [clean(a) for a in v.get("aliases", [])]) if n)
         item = {k: val for k, val in v.items() if k != "aliases"}
         if "yield_range" in item:
             item["yield_jin_per_mu_min"] = item["yield_range"][0]
             item["yield_jin_per_mu_max"] = item["yield_range"][1]
+        entries.append((names, item))
+    with _CACHE_LOCK:
+        _CACHE_KEY = key
+        _CACHE_ENTRIES = entries
+        return _CACHE_ENTRIES
 
+
+def lookup(name):
+    q = clean(name)
+    if not q:
+        return {"found": False, "query": name}
+    entries = _load_index()
+    if not entries:
+        return {"found": False, "query": name}
+
+    fuzzy_hits = []
+    for names, item in entries:
         if q in names:
-            return {"found": True, **item}
+            return {"found": True, **copy.deepcopy(item)}
 
-        if any(q in n or n in q for n in names if n):
+        if any(q in n or n in q for n in names):
             fuzzy_hits.append(item)
 
     if len(fuzzy_hits) == 1:
-        return {"found": True, **fuzzy_hits[0]}
+        return {"found": True, **copy.deepcopy(fuzzy_hits[0])}
 
     if len(fuzzy_hits) > 1:
         return {

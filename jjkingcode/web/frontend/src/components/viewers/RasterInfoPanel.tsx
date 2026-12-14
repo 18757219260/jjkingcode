@@ -44,7 +44,7 @@ export function RasterInfoPanel({ source, onInfo, onError }: { source: Source; o
   useEffect(() => { if (info && matches) onInfoRef.current?.(info); }, [info, matches]);
   useEffect(() => { if (query.error || (info && !matches)) onErrorRef.current?.(query.error ?? '栅格元数据不匹配'); }, [query.error, info, matches]);
   return <section className="space-y-3 rounded-lg border p-3" aria-label="GeoTIFF空间元数据">
-    <h3 className="text-sm font-semibold">GeoTIFF元数据</h3>
+    <h3 className="text-sm font-semibold">栅格元数据</h3>
     <ErrorNotice message={query.error ?? (info && !matches ? '栅格信息与当前文件不匹配，请重试。' : undefined)} onRetry={query.refresh} />
     {!info && query.loading && <Loading text="加载中…" />}
     {info && matches && <>

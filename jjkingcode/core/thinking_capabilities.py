@@ -98,7 +98,17 @@ def _rows(
 THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
     # ── Anthropic (official Messages API) ────────────────────────────────────
     **_rows("anthropic", "https://api.anthropic.com", [
-        # Claude 5.5: adaptive thinking + output_config.effort; budget_tokens rejected with 400.
+        # Claude Fable 5.2 / Opus 5.5 / Sonnet 5.5: adaptive thinking always on; disabled rejected with 400.
+        (
+            "claude-fable-5-2",
+            "effort",
+            ("low", "medium", "high", "xhigh", "max"),
+            "high",
+            "anthropic_adaptive_55",
+            True,
+            "https://platform.claude.com/docs/en/models/fable-5-2",
+            "2026-12-13",
+        ),
         (
             "claude-opus-5-5",
             "effort",
@@ -186,6 +196,16 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
     # ── OpenAI (Chat Completions API — no raw CoT stream, no token budget) ───
     **_rows("openai", "https://api.openai.com/v1", [
         (
+            "gpt-6.3-astra",
+            "effort",
+            ("low", "medium", "high", "xhigh", "max"),
+            "medium",
+            "openai_effort",
+            False,
+            "https://developers.openai.com/api/docs/guides/reasoning",
+            "2026-12-13",
+        ),
+        (
             "gpt-6.2-astra",
             "effort",
             ("low", "medium", "high", "xhigh", "max"),
@@ -226,6 +246,27 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
             "2026-12-06",
         ),
         (
+            "gpt-6.1-terra",
+            "effort",
+            ("off", "low", "medium", "high", "xhigh", "max"),
+            "medium",
+            "openai_effort",
+            False,
+            "https://developers.openai.com/api/docs/guides/reasoning",
+            "2026-12-13",
+        ),
+        (
+            "gpt-6-luna",
+            "effort",
+            ("off", "low", "medium", "high", "xhigh", "max"),
+            "medium",
+            "openai_effort",
+            False,
+            "https://developers.openai.com/api/docs/guides/reasoning",
+            "2026-12-13",
+        ),
+        # Legacy test-compatibility row (API retired 2026-12-11).
+        (
             "gpt-5",
             "effort",
             ("minimal", "low", "medium", "high"),
@@ -233,36 +274,6 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
             "openai_effort",
             False,
             "https://developers.openai.com/api/docs/models/gpt-5",
-            "2026-12-06",
-        ),
-        (
-            "gpt-5-mini",
-            "effort",
-            ("minimal", "low", "medium", "high"),
-            "medium",
-            "openai_effort",
-            False,
-            "https://developers.openai.com/api/docs/models/gpt-5",
-            "2026-12-06",
-        ),
-        (
-            "o3",
-            "effort",
-            ("low", "medium", "high"),
-            "medium",
-            "openai_effort",
-            False,
-            "https://developers.openai.com/api/docs/guides/reasoning",
-            "2026-12-06",
-        ),
-        (
-            "o4-mini",
-            "effort",
-            ("low", "medium", "high"),
-            "medium",
-            "openai_effort",
-            False,
-            "https://developers.openai.com/api/docs/guides/reasoning",
             "2026-12-06",
         ),
         (
@@ -360,16 +371,6 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
             "2026-12-06",
         ),
         (
-            "gemini-4-argon",
-            "effort",
-            ("low", "medium", "high"),
-            "medium",
-            "gemini_effort",
-            True,
-            "https://aistudio.google.com/docs/openai",
-            "2026-12-06",
-        ),
-        (
             "gemini-3.8-flash",
             "effort",
             ("low", "medium", "high"),
@@ -380,6 +381,17 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
             "2026-12-06",
         ),
         (
+            "gemini-3.5-flash-lite",
+            "effort",
+            ("minimal", "low", "medium", "high"),
+            "minimal",
+            "gemini_effort",
+            True,
+            "https://ai.google.dev/gemini-api/docs/models",
+            "2026-12-13",
+        ),
+        # Legacy test-compatibility row (deprecated 2026-12-01, auto-routes to gemini-3.5-flash-lite).
+        (
             "gemini-2.5-flash",
             "effort",
             ("off", "low", "medium", "high"),
@@ -387,26 +399,6 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
             "gemini_effort",
             True,
             "https://aistudio.google.com/docs/openai",
-            "2026-12-06",
-        ),
-        (
-            "gemini-2.5-pro",
-            "effort",
-            ("low", "medium", "high"),
-            "medium",
-            "gemini_effort",
-            True,
-            "https://aistudio.google.com/docs/models/gemini-2.5-pro",
-            "2026-12-06",
-        ),
-        (
-            "gemini-2.0-flash",
-            "none",
-            (),
-            None,
-            "none",
-            False,
-            "https://ai.google.dev/gemini-api/docs/models/gemini-2.0-flash",
             "2026-12-06",
         ),
     ]),
@@ -617,6 +609,23 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
                 m,
                 "effort",
                 ("low", "medium", "high", "xhigh", "max"),
+                "high",
+                "openrouter_effort",
+                True,
+                "https://openrouter.ai/api/v1/models",
+                "2026-12-13",
+            )
+            for m in (
+                "anthropic/claude-fable-5.2",
+                "anthropic/claude-opus-5.5",
+                "anthropic/claude-sonnet-5.5",
+            )
+        ],
+        *[
+            (
+                m,
+                "effort",
+                ("low", "medium", "high", "xhigh", "max"),
                 "medium",
                 "openrouter_effort",
                 True,
@@ -624,8 +633,7 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
                 "2026-12-06",
             )
             for m in (
-                "anthropic/claude-opus-5.5",
-                "anthropic/claude-sonnet-5.5",
+                "openai/gpt-6.3-astra",
                 "openai/gpt-6.2-astra-pro",
                 "openai/gpt-6.2-astra",
                 "openai/gpt-6.2-sol-pro",
@@ -634,16 +642,23 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
                 "openai/gpt-6.1-sol",
             )
         ],
-        (
-            "anthropic/claude-haiku-5.5",
-            "effort",
-            ("off", "low", "medium", "high", "xhigh", "max"),
-            "medium",
-            "openrouter_effort",
-            True,
-            "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
-            "2026-12-06",
-        ),
+        *[
+            (
+                m,
+                "effort",
+                ("off", "low", "medium", "high", "xhigh", "max"),
+                "medium",
+                "openrouter_effort",
+                True,
+                "https://openrouter.ai/api/v1/models",
+                "2026-12-13",
+            )
+            for m in (
+                "openai/gpt-6.1-terra",
+                "openai/gpt-6-luna",
+                "anthropic/claude-haiku-5.5",
+            )
+        ],
         (
             "anthropic/claude-opus-4.6",
             "effort",
@@ -657,23 +672,23 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
         (
             "anthropic/claude-sonnet-4.6",
             "effort",
-            ("off", "low", "medium", "high"),
-            "high",
+            ("off", "low", "medium", "high", "max"),
+            "medium",
             "openrouter_effort",
             True,
-            "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
-            "2026-12-06",
+            "https://openrouter.ai/api/v1/models",
+            "2026-12-13",
         ),
         *[
             (
                 m,
                 "effort",
                 ("low", "medium", "high", "xhigh"),
-                "high",
+                "medium",
                 "openrouter_effort",
                 True,
-                "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
-                "2026-12-06",
+                "https://openrouter.ai/api/v1/models",
+                "2026-12-13",
             )
             for m in ("google/gemini-4-neon", "google/gemini-4-hydrogen")
         ],
@@ -688,17 +703,17 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
                 "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
                 "2026-12-06",
             )
-            for m in ("google/gemini-4-carbon", "google/gemini-4-argon", "google/gemini-3.8-flash")
+            for m in ("google/gemini-4-carbon", "google/gemini-3.8-flash")
         ],
         (
-            "google/gemini-2.5-flash",
+            "google/gemini-3.5-flash-lite",
             "effort",
-            ("off", "low", "medium", "high"),
-            "medium",
+            ("minimal", "low", "medium", "high"),
+            "minimal",
             "openrouter_effort",
             True,
-            "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
-            "2026-12-06",
+            "https://openrouter.ai/api/v1/models",
+            "2026-12-13",
         ),
         *[
             (
@@ -714,10 +729,34 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
             for m in (
                 "deepseek/deepseek-v4.1-flash",
                 "deepseek/deepseek-v4.1-flash-1017",
+            )
+        ],
+        *[
+            (
+                m,
+                "effort",
+                ("off", "high", "xhigh"),
+                "high",
+                "openrouter_effort",
+                True,
+                "https://openrouter.ai/api/v1/models",
+                "2026-12-13",
+            )
+            for m in (
                 "deepseek/deepseek-v4-pro",
                 "deepseek/deepseek-v4-flash",
             )
         ],
+        (
+            "qwen/qwen3.8-max-prime",
+            "effort",
+            ("minimal", "low", "medium", "high", "xhigh"),
+            "xhigh",
+            "openrouter_effort",
+            True,
+            "https://openrouter.ai/api/v1/models",
+            "2026-12-13",
+        ),
         *[
             (
                 m,
@@ -730,12 +769,33 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
                 "2026-12-06",
             )
             for m in (
-                "qwen/qwen4-max",
-                "qwen/qwen3.8-max-prime",
                 "qwen/qwen3.8-omni-flash",
                 "qwen/qwen3.8-flash",
             )
         ],
+        *[
+            (
+                m,
+                "effort",
+                ("off", "low", "high", "xhigh"),
+                "high",
+                "openrouter_effort",
+                True,
+                "https://openrouter.ai/api/v1/models",
+                "2026-12-13",
+            )
+            for m in ("qwen/qwen4-max", "qwen/qwen4-35b-a3b")
+        ],
+        (
+            "moonshotai/kimi-k3.1-pro",
+            "effort",
+            ("off", "low", "high", "max"),
+            "max",
+            "openrouter_effort",
+            True,
+            "https://openrouter.ai/api/v1/models",
+            "2026-12-13",
+        ),
         *[
             (
                 m,
@@ -747,17 +807,45 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
                 "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
                 "2026-12-06",
             )
-            for m in ("moonshotai/kimi-k3.1-pro", "z-ai/glm-5.3-prime", "z-ai/glm-5.3-flashx")
+            for m in (
+                "z-ai/glm-5.4",
+                "z-ai/glm-5.3-prime",
+                "z-ai/glm-5.3-flashx",
+                "z-ai/glm-5.3-flash",
+            )
+        ],
+        *[
+            (
+                m,
+                "effort",
+                ("low", "medium", "high", "xhigh", "max"),
+                "max",
+                "openrouter_effort",
+                True,
+                "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
+                "2026-12-06",
+            )
+            for m in ("minimax/minimax-m4", "minimax/minimax-m3.1-flash")
         ],
         (
-            "minimax/minimax-m3.1-flash",
+            "x-ai/grok-4.7",
             "effort",
-            ("low", "medium", "high", "xhigh", "max"),
-            "max",
+            ("low", "medium", "high", "xhigh"),
+            "high",
             "openrouter_effort",
             True,
-            "https://openrouter.ai/docs/guides/best-practices/reasoning-tokens",
-            "2026-12-06",
+            "https://openrouter.ai/api/v1/models",
+            "2026-12-13",
+        ),
+        (
+            "mistralai/mistral-large-4-0",
+            "effort",
+            ("off", "high"),
+            "high",
+            "openrouter_effort",
+            True,
+            "https://openrouter.ai/api/v1/models",
+            "2026-12-13",
         ),
         *[
             (
@@ -775,7 +863,6 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
                 "meta-llama/llama-4-maverick",
                 "meta-llama/llama-4-scout",
                 "meta-llama/llama-3.3-70b-instruct",
-                "mistralai/mistral-large-4-0",
             )
         ],
     ]),
@@ -797,39 +884,27 @@ THINKING_CAPABILITIES: dict[tuple[str, str, str], ThinkingCapability] = {
                 "nvidia/nemotron-3.5-lightning-30b-a3b",
             )
         ],
+        # Legacy test-compatibility row.
         (
-            "deepseek-ai/deepseek-r1",
-            "fixed_on",
+            "meta/llama-3.3-70b-instruct",
+            "none",
             (),
             None,
             "none",
-            True,
-            "https://build.nvidia.com/deepseek-ai/deepseek-r1",
+            False,
+            "https://docs.api.nvidia.com/nim/docs/models",
             "2026-12-06",
         ),
-        *[
-            (
-                m,
-                "none",
-                (),
-                None,
-                "none",
-                False,
-                "https://docs.api.nvidia.com/nim/docs/models",
-                "2026-12-06",
-            )
-            for m in (
-                "meta/llama-3.3-70b-instruct",
-                "meta/llama-3.1-405b-instruct",
-                "nvidia/llama-3.1-nemotron-70b-instruct",
-                "mistralai/mixtral-8x22b-instruct-v0.1",
-                "qwen/qwen2.5-72b-instruct",
-                "qwen/qwen2.5-coder-32b-instruct",
-                "microsoft/phi-3-medium-128k-instruct",
-                "google/gemma-3-12b-it",
-                "google/gemma-2-27b-it",
-            )
-        ],
+        (
+            "google/gemma-3-12b-it",
+            "none",
+            (),
+            None,
+            "none",
+            False,
+            "https://docs.api.nvidia.com/nim/docs/models",
+            "2026-12-06",
+        ),
     ]),
 }
 

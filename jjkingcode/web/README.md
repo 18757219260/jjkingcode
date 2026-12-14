@@ -6,12 +6,7 @@
 
 ## 安装、构建与启动
 
-Python 可选依赖组（定义于根目录 `pyproject.toml`）：
-- `agent-web`：Web 服务基础依赖（FastAPI、Uvicorn、SQLAlchemy、cryptography 等）。
-- `agent-web-media`：DashScope SDK、PDF/XLSX 解析与 Pillow 图像处理。
-- `agent-web-local-speech`：本地实时与录音语音识别依赖（`sherpa-onnx`）。
-- `agent-web-gis` / `agent-web-raster`：矢量格式转换（`pyshp`/`pyproj`/`shapely`）与栅格切片/像元查询（`rasterio`）。
-- 音视频解码（MP3/WebM/Ogg/M4A/MP4）：需在服务端安装 FFmpeg；无 FFmpeg 时支持 16 kHz 单声道 16-bit PCM WAV。
+Python 3.10 及以上。根目录 `pyproject.toml` 的基础依赖已包含 Web 服务、文档解析、本地语音和 GIS 库。音视频解码（MP3/WebM/Ogg/M4A/MP4）需在服务端安装 FFmpeg；无 FFmpeg 时支持 16 kHz 单声道 16-bit PCM WAV。
 
 在仓库根目录执行构建、打包与启动（开发构建需 Python 与 Node，生产运行仅需单进程 Python）：
 
@@ -33,7 +28,7 @@ npm --prefix jjkingcode/web/frontend run build
 
 首页与 `/chat` 启动时会校验 `web/dist/build-info.json` 中的 `protocol_sha256`，产物缺失或协议过期时返回 `503`。
 
-农事结构化 `agri-structed` 随 JjKingCode 内置，由 `jjkingcode/domains/agri_structed/` 提供。可从技能中心选择，或在对话中输入 `/agri-structed`；无需安装插件或创建软链接。升级时原农事数据库保留在原位置。旧版 `~/.jjkingcode/skills/agri_structed` 软链接不再需要；如果已经断开，可自行清理。Claude Code 使用其独立的 Skill 目录，不受 JjKingCode 内置注册影响。
+农事结构化 `agri-structed` 随 JjKingCode 内置，由 `jjkingcode/domains/agri_structed/` 提供。可从技能中心选择，或在对话中输入 `/agri-structed`；无需安装插件或创建软链接。Claude Code 使用其独立的 Skill 目录，不受 JjKingCode 内置注册影响。
 
 ---
 
@@ -70,7 +65,7 @@ npm --prefix jjkingcode/web/frontend run build
 
 ### 4. 图表、`.viz` 冻结包与地图服务
 - **图表与 `.viz`**：支持 `line` / `bar` / `scatter` 单纵轴图表（`x` 最多 `5000` 项），以及打包父声明和最多 `20` 个本地矢量/栅格依赖文件的不可变 `.viz` 快照包。
-- **本地地图与栅格**：内置 Leaflet 1.9.4 支持 WGS84 GeoJSON 查看（上限 `1000` 要素 / `20000` 顶点）、SHP/KML/GPX/ZIP 受限子进程导入、临时绘图与选区引用（快照上限 `64 KiB` / `50` 要素 / `4000` 顶点）；启用 `agent-web-raster` 时支持 GeoTIFF 单波段/RGB XYZ 切片与点击像元物理值查询。
+- **本地地图与栅格**：内置 Leaflet 1.9.4 支持 WGS84 GeoJSON 查看（上限 `1000` 要素 / `20000` 顶点）、SHP/KML/GPX/ZIP 受限子进程导入、临时绘图与选区引用（快照上限 `64 KiB` / `50` 要素 / `4000` 顶点）；支持 GeoTIFF 单波段/RGB XYZ 切片与点击像元物理值查询。
 - **在线底图与搜索**：支持天地图、高德（官方 JSAPI v2 适配 + 后端安全密钥代理，显示副本做 GCJ02 近似转换并保留 WGS84 原值）、OSM 与 Esri；仅在用户逐项确认联网与授权后由受限 SSRF 防护 worker 出站请求。地名搜索（Nominatim）与浏览器单次定位均需明确触发与确认。
 
 ### 5. 语音识别与媒体处理
@@ -98,7 +93,7 @@ npm --prefix jjkingcode/web/frontend run build
 2. 在任务的「工作文件」打开脚本，勾选输入文件作为依赖，在「运行脚本」中填写可审阅 XLSX 声明路径。任务会冻结来源和脚本，经既有执行权限运行，在退出成功后自动发布声明的工作簿。
 3. 打开成果，点击有下划线的单元格查看来源文件、工作表、精确坐标和冻结值。确认纠错后，在新的独立任务目录以同一脚本重算，原工作簿、原输入、原成果保持不变；新工件展示已声明结果的差异和原成果入口。以脚本为重跑单位，不执行其他任务，也不依赖模型猜测计算关系。
 
-首版只改冻结副本中的字面单元格（数字、文本、布尔或空白）。含公式的来源工作簿不在线改写，以免破坏公式缓存；可先准备纯数值副本。运行一次最多声明128个结果单元格、8份来源工作簿，每份不超过8 MiB。
+只改冻结副本中的字面单元格（数字、文本、布尔或空白）。含公式的来源工作簿不在线改写，以免破坏公式缓存；可先准备纯数值副本。运行一次最多声明128个结果单元格、8份来源工作簿，每份不超过8 MiB。
 
 ---
 

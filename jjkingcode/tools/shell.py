@@ -329,15 +329,16 @@ def _grep(
             cmd += ["-C", str(context)]
     if glob:
         cmd += (["--glob", glob] if use_rg else ["--include", glob])
-    if use_rg:
-        cmd += ["--glob", "!.env", "--glob", "!.env.*"]
-    else:
-        cmd += [
-            "--exclude=.env", "--exclude=.env.*",
-            "--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=.venv",
-        ]
-    cmd += ["-e", pattern]
-    cmd.append(path or cwd or str(Path.cwd()))
+    from jjkingcode.tools.security import secret_search_excludes
+    root = Path(path or cwd or Path.cwd()).resolve()
+    if not use_rg:
+        cmd += ["--exclude-dir=.git", "--exclude-dir=node_modules", "--exclude-dir=.venv"]
+    for name in secret_search_excludes(root):
+        if use_rg:
+            cmd += ["--glob", f"!{name}"]
+        else:
+            cmd += [f"--exclude={name}", f"--exclude-dir={name}"]
+    cmd += ["-e", pattern, "--", str(root)]
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
         out = r.stdout.strip()

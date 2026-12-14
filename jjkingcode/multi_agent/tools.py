@@ -64,7 +64,9 @@ def _agent_tool(params: dict, config: dict) -> str:
     _EXCLUDE_SUBAGENT_KEYS = {"_depth", "_system_prompt", "_cancel_check"}
     eff_config = {k: v for k, v in config.items() if k not in _EXCLUDE_SUBAGENT_KEYS}
     if model_override:
-        eff_config["model"] = model_override
+        from jjkingcode.core.providers import resolve_subagent_model
+        eff_config["model"] = resolve_subagent_model(model_override, eff_config)
+        eff_config.pop("_provider_name", None)
 
     # Resolve agent definition
     agent_def = None
@@ -221,7 +223,11 @@ register_tool(ToolDef(
                 },
                 "model": {
                     "type": "string",
-                    "description": "Model override for this specific agent (optional)",
+                    "description": (
+                        "Optional model override. Omit to inherit the active model; "
+                        "pass 'fast' (or 'haiku') to use the lightweight model of the currently selected provider; "
+                        "or pass a configured 'provider/model' ID. Unconfigured providers automatically fall back to the active provider."
+                    ),
                 },
                 "wait": {
                     "type": "boolean",

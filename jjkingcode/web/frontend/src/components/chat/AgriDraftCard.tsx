@@ -328,14 +328,7 @@ function DraftReview({
 
   const updateEventRow = (idx: number, patch: Partial<EditableEventRow>) => {
     setEventRows((prev) =>
-      prev.map((row, i) => {
-        if (i !== idx) return row;
-        const next = { ...row, ...patch };
-        if (patch.category && patch.category !== row.category) {
-          next.event_id = makeLocalEventId();
-        }
-        return next;
-      }),
+      prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)),
     );
     markDirty();
   };
@@ -913,7 +906,7 @@ function DraftReview({
               原文依据（{draft.field_evidence.length}）与完整结构预览
             </summary>
             <div className="mt-2 space-y-2 border-t pt-2">
-              <MarkdownContent content={draft.markdown} />
+              <MarkdownContent content={draft.markdown} compact />
               <section className="space-y-1.5 border-t pt-2" aria-label="原文依据">
                 <h3 className="font-semibold">原文依据</h3>
                 {draft.field_evidence.length === 0 && <p className="text-muted-foreground">暂无可对照的原文片段。</p>}

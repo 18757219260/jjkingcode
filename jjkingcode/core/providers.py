@@ -1,19 +1,7 @@
 """
 Multi-provider support for JjKingCode.
 
-Supported providers:
-  anthropic  — Claude (claude-opus-4-6, claude-sonnet-4-6, ...)
-  openai     — GPT (gpt-5, o3, gpt-4.1, ...)
-  gemini     — Google Gemini (gemini-2.5-flash, gemini-3.8-flash, ...)
-  kimi       — Moonshot AI (kimi-k3.1-pro, kimi-k2.5, ...)
-  qwen       — Alibaba DashScope (qwen3.8-max, qwen3.8-flash, ...)
-  zhipu      — Zhipu GLM (glm-5.3, glm-5.3-flash, ...)
-  deepseek   — DeepSeek (deepseek-v4-flash, deepseek-v4-pro, ...)
-  openrouter — OpenRouter (openrouter/deepseek/deepseek-v4-flash, ...)
-  minimax    — MiniMax (MiniMax-M4, MiniMax-M3.1-Flash, ...)
-  ollama     — Local Ollama (qwen4:35b-a3b, gemma4:e4b, ...)
-  lmstudio   — Local LM Studio (any loaded model)
-  custom     — Any OpenAI-compatible endpoint
+PROVIDERS defines the built-in catalogue and transport for each provider.
 
 Model string formats:
   "claude-opus-4-6"          auto-detected → anthropic
@@ -65,8 +53,7 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 1050000,
         "max_completion_tokens": 128000,
         "models": [
-            "gpt-6.2-astra", "gpt-6.2-sol",
-            "gpt-5", "gpt-5-mini", "o3", "o4-mini",
+            "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna",
             "gpt-4.1", "gpt-4o",
         ],
     },
@@ -76,8 +63,8 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://generativelanguage.googleapis.com/v1beta/openai/",
         "context_limit": 2000000,
         "models": [
-            "gemini-4-carbon", "gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen",
-            "gemini-3.8-flash", "gemini-2.5-flash",
+            "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen",
+            "gemini-3.8-flash", "gemini-3.5-flash-lite",
         ],
     },
     "kimi": {
@@ -87,7 +74,6 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 1048576,
         "models": [
             "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3",
-            "kimi-k2.7-code", "kimi-k2.6",
         ],
     },
     "qwen": {
@@ -144,19 +130,21 @@ PROVIDERS: dict[str, dict] = {
             "anthropic/claude-haiku-5.5",
             "anthropic/claude-sonnet-4.6",
             "anthropic/claude-opus-4.6",
+            "openai/gpt-6.3-astra",
             "openai/gpt-6.2-astra-pro",
             "openai/gpt-6.2-astra",
             "openai/gpt-6.2-sol-pro",
             "openai/gpt-6.2-sol",
+            "openai/gpt-6.1-terra",
             "openai/gpt-6-astra",
             "openai/gpt-6.1-sol",
+            "openai/gpt-6-luna",
             "openai/gpt-4o",
             "google/gemini-4-carbon",
             "google/gemini-4-neon",
-            "google/gemini-4-argon",
             "google/gemini-4-hydrogen",
-            "google/gemini-2.5-flash",
             "google/gemini-3.8-flash",
+            "google/gemini-3.5-flash-lite",
             "qwen/qwen4-max",
             "qwen/qwen4-35b-a3b",
             "qwen/qwen3.8-max-prime",
@@ -165,9 +153,11 @@ PROVIDERS: dict[str, dict] = {
             "moonshotai/kimi-k3.1-pro",
             "minimax/minimax-m4",
             "minimax/minimax-m3.1-flash",
+            "minimax/minimax-m3",
             "z-ai/glm-5.4",
             "z-ai/glm-5.3-prime",
             "z-ai/glm-5.3-flashx",
+            "z-ai/glm-5.3-flash",
             "x-ai/grok-4.7",
             "meta-llama/llama-4-maverick",
             "meta-llama/llama-4-scout",
@@ -204,6 +194,7 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 128000,
         "models": [
             "qwen4:35b-a3b",
+            "qwen3.8:27b",
             "gemma4:e4b",
         ],
     },
@@ -281,19 +272,10 @@ PROVIDERS: dict[str, dict] = {
             "mistralai/mistral-large-4-1t-a52b",
             "nvidia/nemotron-3.5-super-vl-120b-a12b",
             "nvidia/nemotron-3.5-lightning-30b-a3b",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
             "nvidia/nemotron-3-ultra-550b-a55b",
             "stepfun-ai/step-5-preview",
-            "deepseek-ai/deepseek-r1",
-            "deepseek-ai/deepseek-v3.1",
-            "meta/llama-3.3-70b-instruct",
-            "meta/llama-3.1-405b-instruct",
-            "nvidia/llama-3.1-nemotron-70b-instruct",
-            "mistralai/mixtral-8x22b-instruct-v0.1",
-            "qwen/qwen2.5-72b-instruct",
-            "qwen/qwen2.5-coder-32b-instruct",
-            "microsoft/phi-3-medium-128k-instruct",
             "google/gemma-3-12b-it",
-            "google/gemma-2-27b-it",
         ],
     },
 }
@@ -304,64 +286,51 @@ COSTS = {
     "claude-opus-5-5":          (4.0,  20.0),
     "claude-sonnet-5-5":        (2.0,  10.0),
     "claude-haiku-5-5":         (0.1,   0.5),
-    "claude-5-1-opus-20260805": (15.0, 75.0),
-    "claude-5-1-sonnet-20260630": (3.0, 15.0),
-    "claude-3-7-sonnet-20250219": (3.0,  15.0),
-    "claude-3-7-sonnet-latest":   (3.0,  15.0),
-    "claude-opus-4-6":          (15.0, 75.0),
+    "claude-opus-4-6":          (5.0,  25.0),
     "claude-sonnet-4-6":        (3.0,  15.0),
-    "claude-haiku-4-5-20251001": (0.8,  4.0),
-    "claude-3-5-sonnet-20241022": (3.0,  15.0),
-    "claude-3-5-haiku-20241022":  (0.8,  4.0),
+    "claude-haiku-4-5-20251001": (1.0,  5.0),
+    "gpt-6.3-astra":            (8.0,  40.0),
     "gpt-6.2-astra-pro":        (8.0,  40.0),
     "gpt-6.2-astra":            (8.0,  40.0),
     "gpt-6.2-sol-pro":          (2.0,  10.0),
     "gpt-6.2-sol":              (2.0,  10.0),
+    "gpt-6.1-terra-pro":        (1.0,   5.0),
+    "gpt-6.1-terra":            (1.0,   5.0),
     "gpt-6-astra":              (3.0,  15.0),
     "gpt-6.1-sol":              (5.0,  25.0),
+    "gpt-6-luna-pro":           (0.1,   0.5),
+    "gpt-6-luna":               (0.1,   0.5),
     "gpt-4o":                   (2.5,  10.0),
     "gpt-4o-mini":              (0.15,  0.6),
-    "o3":                       (10.0, 40.0),
     "o3-mini":                  (1.1,   4.4),
-    "gemini-4-carbon":          (1.25, 10.0),
+    "gemini-4-carbon":          (4.0,  20.0),
     "gemini-4-neon":            (3.0,  15.0),
-    "gemini-4-argon":           (2.0,  10.0),
     "gemini-4-hydrogen":        (1.5,   7.5),
-    "gemini-3.8-flash":         (0.075, 0.3),
-    "gemini-2.5-pro":           (1.25, 10.0),
-    "gemini-2.0-flash":         (0.075, 0.3),
-    "gemini-1.5-pro":           (1.25,  5.0),
-    "gemini-2.5-pro-preview-03-25": (1.25, 10.0),
-    "kimi-k3.1-pro":            (2.0,   6.0),
-    "kimi-k3":                  (1.5,   4.5),
-    "moonshot-v1-8k":           (1.0,   3.0),
-    "moonshot-v1-32k":          (2.4,   7.0),
-    "moonshot-v1-128k":         (8.0,  24.0),
+    "gemini-3.8-flash":         (0.75,  3.75),
+    "gemini-3.5-flash-lite":    (0.3,   2.5),
+    "kimi-k3.1-pro":            (2.0,  10.0),
+    "kimi-k3.1-pro-highspeed":  (4.0,  20.0),
+    "kimi-k3":                  (3.0,  15.0),
+    "qwen4-max":                (1.425, 4.275),
     "qwen3.8-max-prime":        (4.0,  12.0),
     "qwen3.8-omni-flash":       (0.15,  0.47),
     "qwen4-35b-a3b":            (0.06,  0.36),
-    "qwen4-max-preview":        (2.4,   9.6),
     "qwen-max":                 (2.4,   9.6),
     "qwen-plus":                (0.4,   1.2),
     "qwen-flash":               (0.05,  0.2),
-    "qwen2.5-72b-instruct":     (0.5,   1.5),
-    "qwen2.5-coder-32b-instruct": (0.3, 1.0),
-    "deepseek-flash":           (0.27,  1.1),
-    "deepseek-chat":            (0.27,  1.1),
-    "deepseek-reasoner":        (0.55,  2.19),
-    # DeepSeek v4 — pricing placeholder (matches v3 tiers; verify before billing UX)
-    "deepseek-v4-flash":        (0.27,  1.1),
-    "deepseek-v4-pro":          (0.55,  2.19),
+    "deepseek-flash":           (0.3,   1.2),
+    "deepseek-v4-flash":        (0.3,   1.2),
+    "deepseek-v4-pro":          (1.32,  3.96),
     "glm-5.4":                  (1.4,   4.4),
     "glm-5.3-prime":            (1.68,  5.28),
     "glm-5.3":                  (1.0,   1.0),
+    "glm-5.3-flash":            (0.11,  0.39),
+    "glm-5.3-flashx":           (0.37,  1.25),
     "llama-4-maverick":         (0.35,  1.0),
     "llama-4-scout":            (0.1,   0.3),
     "MiniMax-M4":               (0.8,   3.1),
-    "MiniMax-Text-01":          (0.7,   2.1),
-    "MiniMax-M3.1-Flash":       (0.1,   0.1),
-    "abab6.5s-chat":            (0.1,   0.1),
-    "abab6.5-chat":             (0.5,   0.5),
+    "MiniMax-M3.1-Flash":       (0.15,  0.6),
+    "MiniMax-M3":               (0.3,   1.2),
     # NVIDIA NIM — free tier (no per-token billing on build.nvidia.com).
     # Listed for completeness so cost displays show $0 instead of "unknown".
     # If NVIDIA later monetises a tier, update only the affected rows.
@@ -371,19 +340,10 @@ COSTS = {
     "mistralai/mistral-large-4-1t-a52b":         (0.0, 0.0),
     "nvidia/nemotron-3.5-super-vl-120b-a12b":    (0.0, 0.0),
     "nvidia/nemotron-3.5-lightning-30b-a3b":     (0.0, 0.0),
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": (0.0, 0.0),
     "nvidia/nemotron-3-ultra-550b-a55b":         (0.0, 0.0),
     "stepfun-ai/step-5-preview":                 (0.0, 0.0),
-    "deepseek-ai/deepseek-r1":                   (0.0, 0.0),
-    "deepseek-ai/deepseek-v3.1":                 (0.0, 0.0),
-    "meta/llama-3.3-70b-instruct":               (0.0, 0.0),
-    "meta/llama-3.1-405b-instruct":              (0.0, 0.0),
-    "nvidia/llama-3.1-nemotron-70b-instruct":    (0.0, 0.0),
-    "mistralai/mixtral-8x22b-instruct-v0.1":     (0.0, 0.0),
-    "qwen/qwen2.5-72b-instruct":                 (0.0, 0.0),
-    "qwen/qwen2.5-coder-32b-instruct":           (0.0, 0.0),
-    "microsoft/phi-3-medium-128k-instruct":      (0.0, 0.0),
     "google/gemma-3-12b-it":                     (0.0, 0.0),
-    "google/gemma-2-27b-it":                     (0.0, 0.0),
 }
 
 # Auto-detection: prefix → provider name
@@ -392,6 +352,7 @@ _PREFIXES = [
     ("gpt-",          "openai"),
     ("o1",            "openai"),
     ("o3",            "openai"),
+    ("o4",            "openai"),
     ("gemini-",       "gemini"),
     ("moonshot-",     "kimi"),
     ("kimi-",         "kimi"),
@@ -431,6 +392,118 @@ def bare_model(model: str) -> str:
     if m_lower in PROVIDERS and PROVIDERS[m_lower].get("models"):
         return PROVIDERS[m_lower]["models"][0]
     return model
+
+
+_INHERIT_MODEL_ALIASES = frozenset({"inherit", "default", "same", "current", "auto", "parent"})
+_FAST_MODEL_ALIASES = frozenset({"haiku", "fast", "flash", "mini", "lite", "light", "small", "cheap", "nano", "speed", "highspeed"})
+_STANDARD_MODEL_ALIASES = frozenset({"sonnet", "opus", "pro", "max", "flagship", "smart", "reasoning", "strong", "heavy"})
+_FAST_TOKEN_RE = re.compile(
+    r"(?:^|[-_./:])(haiku|flashx?|mini|lite|luna|highspeed|nano|scout)(?:$|[-_./:])",
+    re.IGNORECASE,
+)
+_MULTIMODAL_ONLY_RE = re.compile(r"(?:^|[-_./])(vl|omni|4\.6v|5v)(?:$|[-_./])", re.IGNORECASE)
+_DYNAMIC_CATALOG_PROVIDERS = frozenset({"ollama", "lmstudio", "custom", "requesty", "runcrate", "litellm", "nim"})
+
+
+def _explicit_provider_for_model(model: str) -> str | None:
+    """Detect provider only from explicit prefixes or known model-name rules; never defaults to openai."""
+    if "/" in model:
+        head = model.split("/", 1)[0]
+        return head if head in PROVIDERS else None
+    m_lower = model.lower()
+    if m_lower in PROVIDERS:
+        return m_lower
+    for prefix, pname in _PREFIXES:
+        if m_lower.startswith(prefix):
+            return pname
+    return None
+
+
+def is_provider_ready(provider_name: str, config: dict, *, parent_provider: str = "") -> bool:
+    """Return True if *provider_name* can be invoked under *config* without missing credentials."""
+    if provider_name not in PROVIDERS:
+        return False
+    if parent_provider and provider_name == parent_provider:
+        return True
+    if provider_name == "custom":
+        return bool(provider_endpoint("custom", config))
+    if provider_name in ("ollama", "lmstudio"):
+        return False
+    if provider_name == "litellm":
+        return bool(get_api_key("litellm", config))
+    return bool(get_api_key(provider_name, config))
+
+
+def _pick_fast_candidate(models: list[str]) -> str | None:
+    """Prefer text/general fast-tier models over multimodal-only fast variants."""
+    fast_matches = [m for m in models if _FAST_TOKEN_RE.search(m)]
+    if not fast_matches:
+        return None
+    non_mm = [m for m in fast_matches if not _MULTIMODAL_ONLY_RE.search(m)]
+    return non_mm[0] if non_mm else fast_matches[0]
+
+
+def resolve_fast_model(parent_model: str, config: dict) -> str:
+    """Resolve the lightweight model within the currently selected provider."""
+    parent = (parent_model or config.get("model") or "").strip()
+    if not parent:
+        return ""
+    provider = (config.get("_provider_name") or "").strip().lower() or detect_provider(parent)
+    if provider not in PROVIDERS or provider in _DYNAMIC_CATALOG_PROVIDERS:
+        return parent
+
+    current_bare = bare_model(parent)
+    if provider == "openrouter":
+        upstream_id, _ = parse_openrouter_routing(current_bare)
+        if _FAST_TOKEN_RE.search(upstream_id):
+            return parent
+        if "/" in upstream_id:
+            vendor_prefix = upstream_id.split("/", 1)[0] + "/"
+            vendor_models = [m for m in PROVIDERS["openrouter"].get("models", []) if m.startswith(vendor_prefix)]
+            picked = _pick_fast_candidate(vendor_models)
+            if picked:
+                return f"openrouter/{picked}"
+        return parent
+
+    if _FAST_TOKEN_RE.search(current_bare):
+        return parent
+    picked = _pick_fast_candidate(PROVIDERS[provider].get("models", []))
+    return f"{provider}/{picked}" if picked else parent
+
+
+def resolve_subagent_model(requested_model: str | None, config: dict) -> str:
+    """Resolve a sub-agent model override safely against the active provider & credentials."""
+    parent = (config.get("model") or "").strip()
+    parent_provider = (config.get("_provider_name") or "").strip().lower() or (detect_provider(parent) if parent else "")
+    req = (requested_model or "").strip()
+    if not req:
+        return parent
+
+    req_lower = req.lower()
+    if req_lower in _INHERIT_MODEL_ALIASES or req_lower in _STANDARD_MODEL_ALIASES:
+        return parent
+    if req_lower in _FAST_MODEL_ALIASES:
+        return resolve_fast_model(parent, config)
+
+    if "/" not in req and parent_provider in PROVIDERS:
+        for canonical in PROVIDERS[parent_provider].get("models", []):
+            if canonical.lower() == req_lower:
+                return f"{parent_provider}/{canonical}"
+
+    explicit_prov = _explicit_provider_for_model(req)
+    if explicit_prov is not None:
+        resolved_bare = bare_model(req)
+        if not resolved_bare or (req_lower == explicit_prov and not PROVIDERS[explicit_prov].get("models")):
+            return parent
+        if is_provider_ready(explicit_prov, config, parent_provider=parent_provider):
+            return req if "/" in req else f"{explicit_prov}/{resolved_bare}"
+        if _FAST_TOKEN_RE.search(req):
+            return resolve_fast_model(parent, config)
+        return parent
+
+    if _FAST_TOKEN_RE.search(req):
+        return resolve_fast_model(parent, config)
+    return parent
 
 
 def lookup_model_key(model: str) -> str:
@@ -523,67 +596,54 @@ _MODEL_OUTPUT_LIMITS: dict[str, int] = {
     "claude-opus-5-5":            128000,
     "claude-sonnet-5-5":          128000,
     "claude-haiku-5-5":           128000,
-    "claude-5-1-opus-20260805":   64000,
-    "claude-5-1-sonnet-20260630": 64000,
-    "claude-5-haiku-20260310":    32768,
-    "claude-3-7-sonnet-20250219": 128000,
-    "claude-3-7-sonnet-latest":   128000,
-    "claude-opus-4-6":            16000,
-    "claude-sonnet-4-6":          16000,
-    "claude-haiku-4-5-20251001":  8192,
-    "claude-opus-4-5":            16000,
-    "claude-sonnet-4-5":          16000,
-    "claude-3-5-sonnet-20241022": 8192,
-    "claude-3-5-haiku-20241022":  8192,
+    "claude-opus-4-6":            128000,
+    "claude-sonnet-4-6":          128000,
+    "claude-haiku-4-5-20251001":  64000,
     # OpenAI
+    "gpt-6.3-astra":     128000,
     "gpt-6.2-astra-pro": 128000,
     "gpt-6.2-astra":     128000,
     "gpt-6.2-sol-pro":   128000,
     "gpt-6.2-sol":       128000,
     "gpt-6-astra":   128000,
     "gpt-6.1-sol":  128000,
-    "gpt-6.1-terra": 65536,
-    "gpt-6-luna":   32768,
+    "gpt-6.1-terra": 128000,
+    "gpt-6-luna":   128000,
     "gpt-4o":       16384,
     "gpt-4o-mini":  16384,
     "gpt-4.1":      32768,
     "gpt-4.1-mini": 32768,
-    "gpt-5":        32768,
-    "o1":           32768,
-    "o3":           100000,
     "o3-mini":      100000,
-    "o4-mini":      100000,
     # Gemini
     "gemini-4-carbon":              65536,
     "gemini-4-neon":                65536,
-    "gemini-4-argon":               65536,
     "gemini-4-hydrogen":            65536,
     "gemini-3.8-flash":             65536,
-    "gemini-2.5-flash":             65536,
-    "gemini-2.5-pro":               65536,
-    "gemini-2.5-pro-preview-03-25": 65536,
-    "gemini-2.0-flash":             8192,
-    "gemini-1.5-pro":               8192,
+    "gemini-3.5-flash-lite":        65536,
     # DeepSeek
-    "deepseek-flash":      131072,
-    "deepseek-chat":       8192,
-    "deepseek-reasoner":   32768,
-    "deepseek-v4-flash":   131072,
-    "deepseek-v4-pro":     131072,
+    "deepseek-flash":      384000,
+    "deepseek-v4-flash":   384000,
+    "deepseek-v4-pro":     384000,
     # Qwen & Zhipu & Kimi & MiniMax
     "qwen4-max":           131072,
     "qwen4-35b-a3b":       131072,
     "qwen3.8-max-prime":   131072,
+    "qwen3.8-max":         131072,
     "qwen3.8-omni-flash":  131072,
-    "qwen4-max-preview":   131072,
+    "qwen3.5-plus":         65536,
+    "qwen3.5-flash":        65536,
+    "qwen3-vl-plus":        32768,
     "glm-5.4":             131072,
     "glm-5.3-prime":       131072,
     "glm-5.3":             131072,
+    "glm-5.3-flash":       131072,
+    "glm-5.3-flashx":      131072,
+    "glm-5v-turbo":        131072,
+    "glm-4.6v":            32768,
     "llama-4-maverick":    32768,
     "llama-4-scout":       16384,
     "kimi-k3.1-pro":       131072,
     "MiniMax-M4":          262144,
-    "MiniMax-Text-01":     245760,
 }
 
 # Per-model TOTAL context window (input+output), separate from output limit above.
@@ -611,9 +671,13 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "qwen-flash":                  1048576,
     "qwen3.8":                     262144,
     "qwen3.8-flash-next":          262144,
+    "qwen3.8-max":                 1000000,
     "qwen3.8-max-prime":           1000000,
     "qwen3.8-omni-flash":          1000000,
     "qwen3.8-flash":               1048576,
+    "qwen3.5-plus":                1000000,
+    "qwen3.5-flash":               1000000,
+    "qwen3-vl-plus":               262144,
     "qwen-turbo":                  1048576,
     "qwen-long":                   10000000,
     "qwen3-7b":                    32768,
@@ -657,34 +721,42 @@ _MODEL_CONTEXT_LIMITS: dict[str, int] = {
     "glm-5.4":                     1048576,
     "glm-5.3-prime":               1000000,
     "glm-5.3":                     1048576,
+    "glm-5.3-flash":               1048576,
+    "glm-5.3-flashx":              1048576,
+    "glm-5v-turbo":                200000,
+    "glm-4.6v":                    131072,
     "glm-5":                       1048576,
     # Kimi
     "kimi-k3.1-pro":               1048576,
+    "kimi-k3.1-pro-highspeed":     1048576,
     "kimi-k3":                     1048576,
     # MiniMax
     "MiniMax-M4":                  1000000,
-    "MiniMax-Text-01":             4194304,
     "MiniMax-M3.1-Flash":          1000000,
+    "MiniMax-M3":                  1000000,
     # Anthropic & OpenAI
     "claude-fable-5-2":            1000000,
     "claude-opus-5-5":             1000000,
     "claude-sonnet-5-5":           1000000,
     "claude-haiku-5-5":            1000000,
-    "claude-5-1-opus-20260805":    1000000,
-    "claude-5-1-sonnet-20260630":  1000000,
-    "claude-3-7-sonnet-20250219":  200000,
-    "claude-3-7-sonnet-latest":    200000,
+    "claude-opus-4-6":             1000000,
+    "claude-sonnet-4-6":           1000000,
+    "claude-haiku-4-5-20251001":   200000,
+    "gpt-6.3-astra":               1050000,
     "gpt-6.2-astra-pro":           1050000,
     "gpt-6.2-astra":               1050000,
     "gpt-6.2-sol-pro":             1050000,
     "gpt-6.2-sol":                 1050000,
+    "gpt-6.1-terra":               1050000,
     "gpt-6-astra":                 1048576,
     "gpt-6.1-sol":                 2097152,
-    # Gemini 4
+    "gpt-6-luna":                  1050000,
+    # Gemini
     "gemini-4-carbon":             1048576,
     "gemini-4-neon":               1048576,
-    "gemini-4-argon":              1048576,
     "gemini-4-hydrogen":           1048576,
+    "gemini-3.8-flash":            1048576,
+    "gemini-3.5-flash-lite":       1048576,
 }
 
 # Cache: base_url → {model_id → max_model_len}
@@ -1028,6 +1100,25 @@ _NATIVE_TOOL_OPENERS = (
     "<tool_call>",     # Hermes/Qwen (parsed by vLLM, but covered as fallback)
     "[TOOL_CALLS]",    # Mistral
 )
+_MAX_NATIVE_OPENER_LEN = max(len(o) for o in _NATIVE_TOOL_OPENERS)
+
+
+def _scan_native_opener(marker_tail: str, new: str) -> tuple[str | None, str | None, str]:
+    """Scan `marker_tail + new` for a native tool opener in O(len(new)) time.
+
+    Returns (emit_text, buffered_start, next_tail). When buffered_start is not
+    None, the caller should transition into native_tool_buffering.
+    """
+    overlap_len = len(marker_tail)
+    probe = marker_tail + new
+    marker_idx = _find_native_tool_marker(probe)
+    if marker_idx is not None:
+        split = max(0, marker_idx - overlap_len)
+        emit = new[:split] if split > 0 else None
+        buf_start = marker_tail[marker_idx:] + new if marker_idx < overlap_len else new[split:]
+        return emit, buf_start, ""
+    next_tail = probe[-(_MAX_NATIVE_OPENER_LEN - 1):] if _MAX_NATIVE_OPENER_LEN > 1 else ""
+    return new, None, next_tail
 
 _GEMMA_QUOTE_TOKEN_FIXES = (
     ("<|\"|>", '"'),
@@ -1740,8 +1831,8 @@ def stream_anthropic(
     try:
         for attempt_idx, call_kwargs in enumerate(attempts):
             tool_calls = []
-            text       = ""
-            yielded    = False
+            text_parts = []
+            yielded = False
 
             try:
                 config['_request_budget'].start(call_kwargs, cache=use_cache and attempt_idx == 0)
@@ -1753,7 +1844,7 @@ def stream_anthropic(
                             delta = event.delta
                             dtype = getattr(delta, "type", None)
                             if dtype == "text_delta":
-                                text += delta.text
+                                text_parts.append(delta.text)
                                 yielded = True
                                 yield TextChunk(delta.text)
                             elif dtype == "thinking_delta":
@@ -1789,7 +1880,7 @@ def stream_anthropic(
                     cache_r, cache_w = _anthropic_cache_tokens(final.usage)
                     config['_request_budget'].usage_received = True
                     yield AssistantTurn(
-                        text, tool_calls,
+                        "".join(text_parts), tool_calls,
                         final.usage.input_tokens,
                         final.usage.output_tokens,
                         cache_read_tokens=cache_r,
@@ -1875,6 +1966,49 @@ def _extract_openai_reasoning_delta(delta) -> str:
     return ""
 
 
+def _append_tool_deltas(buffer: dict, calls) -> None:
+    for call in calls:
+        index = getattr(call, "index", None) or 0
+        if index not in buffer:
+            buffer[index] = {"id": "", "name_parts": [], "args_parts": []}
+        slot = buffer[index]
+        if getattr(call, "id", None):
+            slot["id"] = call.id
+        fn = getattr(call, "function", None)
+        if getattr(fn, "name", None):
+            slot["name_parts"].append(fn.name)
+        if getattr(fn, "arguments", None):
+            slot["args_parts"].append(fn.arguments)
+        if getattr(call, "extra_content", None):
+            slot["extra_content"] = call.extra_content
+
+
+def _finish_tool_deltas(buffer: dict, *, text: str = "", native: str = "") -> list[dict]:
+    calls = []
+    recovery_text = None
+    for index, slot in sorted(buffer.items()):
+        name = "".join(slot["name_parts"])
+        if not name:
+            continue
+        raw = "".join(slot["args_parts"])
+        try:
+            params = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            params = None
+        if not isinstance(params, dict):
+            params = {"_raw": raw}
+        # Some compatible parsers leave the arguments in a native text envelope.
+        if (not params or params.keys() == {"_raw"}) and (text or native):
+            if recovery_text is None:
+                recovery_text = text + native
+            params = _recover_args_from_text(recovery_text, name) or params
+        call = {"id": slot["id"] or f"call_{index}", "name": name, "input": params}
+        if slot.get("extra_content"):
+            call["extra_content"] = slot["extra_content"]
+        calls.append(call)
+    return calls
+
+
 @accounted_adapter('openai')
 def stream_openai_compat(
     api_key: str,
@@ -1957,9 +2091,9 @@ def stream_openai_compat(
         else:
             kwargs["max_tokens"] = val
 
-    text            = ""
-    reasoning_text  = ""
-    tool_buf: dict = {}   # index → {id, name, args_str}
+    text_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    tool_buf: dict = {}   # index → {id, name_parts, args_parts, extra_content}
     in_tok = out_tok = 0
     cache_read_tok = cache_write_tok = 0
 
@@ -1967,20 +2101,23 @@ def stream_openai_compat(
     # `_extract_native_tool_calls`. Gemma 4 + vLLM hermes parser is the
     # primary trigger but this catches Mistral [TOOL_CALLS] etc. too.
     native_tool_buffering = False
-    native_tool_buffer    = ""
+    native_tool_parts: list[str] = []
+    marker_tail = ""
 
-    # Diagnostic: when CC_DEBUG_TOOL_CALLS=1, dump every streamed
-    # delta to /tmp/cc_tool_call_debug.log so the user can see what
-    # the upstream model server is really sending. Crucial for
-    # diagnosing vLLM parser ↔ model-format mismatches.
+    # Diagnostic: when CC_DEBUG_TOOL_CALLS=1, dump every streamed delta
+    # so the user can see what the upstream model server is really sending.
     _debug_tc = os.environ.get("CC_DEBUG_TOOL_CALLS") == "1"
-    _debug_path = "/tmp/cc_tool_call_debug.log"
+    _debug_file = None
     if _debug_tc:
+        import tempfile
+        _debug_path = os.environ.get("CC_DEBUG_TOOL_CALLS_PATH") or os.path.join(
+            tempfile.gettempdir(), "jjkingcode_tool_call_debug.log"
+        )
         try:
-            with open(_debug_path, "a", encoding="utf-8") as _df:
-                _df.write(f"\n=== STREAM START model={kwargs.get('model','?')} ts={time.time():.0f} ===\n")
+            _debug_file = open(_debug_path, "a", encoding="utf-8")
+            _debug_file.write(f"\n=== STREAM START model={kwargs.get('model','?')} ts={time.time():.0f} ===\n")
         except Exception:
-            pass
+            _debug_file = None
 
     stream = None
     client = _lease_openai_client(api_key, base_url)
@@ -2012,31 +2149,24 @@ def stream_openai_compat(
             # - extra_content.google.thought (Gemini OpenAI-compat fallback)
             reasoning_delta = _extract_openai_reasoning_delta(delta)
             if reasoning_delta:
-                reasoning_text += reasoning_delta
+                reasoning_parts.append(reasoning_delta)
                 yield ThinkingChunk(reasoning_delta)
 
             if delta.content:
                 new = delta.content
                 if not native_tool_buffering:
-                    # Detect native tool-call markers split across chunks by
-                    # checking the joined accumulated text.
-                    joined = text + new
-                    marker_idx = _find_native_tool_marker(joined)
-                    if marker_idx is not None and marker_idx >= len(text):
-                        split = marker_idx - len(text)
-                        if split > 0:
-                            text += new[:split]
-                            yield TextChunk(new[:split])
+                    emit, buf_start, marker_tail = _scan_native_opener(marker_tail, new)
+                    if emit:
+                        text_parts.append(emit)
+                        yield TextChunk(emit)
+                    if buf_start is not None:
                         native_tool_buffering = True
-                        native_tool_buffer = new[split:]
-                    else:
-                        text += new
-                        yield TextChunk(new)
+                        native_tool_parts.append(buf_start)
                 else:
-                    native_tool_buffer += new
+                    native_tool_parts.append(new)
 
             # Diagnostic: dump raw delta when in debug mode.
-            if _debug_tc:
+            if _debug_file is not None:
                 try:
                     _dump = {
                         "content": getattr(delta, "content", None),
@@ -2054,28 +2184,13 @@ def stream_openai_compat(
                         "reasoning": getattr(delta, "reasoning_content", None),
                     }
                     if any(_dump.values()):
-                        with open(_debug_path, "a", encoding="utf-8") as _df:
-                            _df.write(json.dumps(_dump, ensure_ascii=False,
-                                                  default=str) + "\n")
+                        _debug_file.write(json.dumps(_dump, ensure_ascii=False,
+                                                     default=str) + "\n")
                 except Exception:
                     pass
 
             if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    idx = tc.index
-                    if idx not in tool_buf:
-                        tool_buf[idx] = {"id": "", "name": "", "args": "", "extra_content": None}
-                    if tc.id:
-                        tool_buf[idx]["id"] = tc.id
-                    if tc.function:
-                        if tc.function.name:
-                            tool_buf[idx]["name"] += tc.function.name
-                        if tc.function.arguments:
-                            tool_buf[idx]["args"] += tc.function.arguments
-                    # Capture extra_content (e.g. Gemini thought_signature)
-                    extra = getattr(tc, "extra_content", None)
-                    if extra:
-                        tool_buf[idx]["extra_content"] = extra
+                _append_tool_deltas(tool_buf, delta.tool_calls)
 
             # Some providers include usage in the last chunk
             if hasattr(chunk, "usage") and chunk.usage:
@@ -2084,35 +2199,11 @@ def stream_openai_compat(
                 out_tok = chunk.usage.completion_tokens or out_tok
                 cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
 
-        tool_calls = []
-        for idx in sorted(tool_buf):
-            v = tool_buf[idx]
-            try:
-                inp = json.loads(v["args"]) if v["args"] else {}
-            except json.JSONDecodeError:
-                inp = {"_raw": v["args"]}
-            # Recovery: Gemma 4 + vLLM hermes parser sometimes emits a
-            # tool_call with the right name but empty arguments because
-            # the parser ate the `<|tool_call|>` opener but couldn't
-            # locate the JSON body. The args might still be sitting in
-            # the streamed text as `<|channel|>commentary tool=NAME
-            # <|message|>{...}` or `call:NAME{json}` fragments. Try to
-            # recover before we hand an empty dict to a tool that
-            # requires args.
-            if (not inp or inp == {} or (isinstance(inp, dict)
-                                           and "_raw" in inp
-                                           and len(inp) == 1)) \
-                    and v["name"] \
-                    and (text or native_tool_buffer):
-                recovered = _recover_args_from_text(
-                    text + native_tool_buffer, v["name"],
-                )
-                if recovered:
-                    inp = recovered
-            tc_entry = {"id": v["id"] or f"call_{idx}", "name": v["name"], "input": inp}
-            if v.get("extra_content"):
-                tc_entry["extra_content"] = v["extra_content"]
-            tool_calls.append(tc_entry)
+        text = "".join(text_parts)
+        reasoning_text = "".join(reasoning_parts)
+        native_tool_buffer = "".join(native_tool_parts)
+
+        tool_calls = _finish_tool_deltas(tool_buf, text=text, native=native_tool_buffer)
 
         # Native tool-call extraction (Gemma 4 etc.) — only kicks in when the
         # vLLM parser failed to extract the call and we buffered the markers
@@ -2135,6 +2226,11 @@ def stream_openai_compat(
             reasoning_content=reasoning_text,
         )
     finally:
+        if _debug_file is not None:
+            try:
+                _debug_file.close()
+            except Exception:
+                pass
         _close_quietly(stream)
         _release_openai_client(api_key, base_url)
 
@@ -2192,16 +2288,11 @@ def stream_ollama(
 
     input_tokens = 0
     output_tokens = 0
-    text = ""
+    text_parts: list[str] = []
     tool_buf: dict = {}
-    # Native tool-call interceptor. Many local models (Qwen, Gemma, Mistral)
-    # emit tool calls as plain text in `content` — e.g. `<tool_call>{...}</tool_call>`
-    # or `[TOOL_CALLS][...]` — instead of Ollama's structured `message.tool_calls`
-    # field. Without this we stream that markup as chat and never execute the
-    # tool: the classic "the local model just keeps talking" symptom. Buffer from
-    # the first marker so the user never sees raw markup, then parse at end-of-stream.
     native_tool_buffering = False
-    native_tool_buffer    = ""
+    native_tool_parts: list[str] = []
+    marker_tail = ""
 
     try:
         resp_cm = urllib.request.urlopen(req)
@@ -2262,22 +2353,15 @@ def stream_ollama(
             if msg.get("content"):
                 new = msg["content"]
                 if not native_tool_buffering:
-                    # Detect a native tool-call marker, even if split across
-                    # streamed chunks, by scanning the joined accumulated text.
-                    joined = text + new
-                    marker_idx = _find_native_tool_marker(joined)
-                    if marker_idx is not None and marker_idx >= len(text):
-                        split = marker_idx - len(text)
-                        if split > 0:
-                            text += new[:split]
-                            yield TextChunk(new[:split])
+                    emit, buf_start, marker_tail = _scan_native_opener(marker_tail, new)
+                    if emit:
+                        text_parts.append(emit)
+                        yield TextChunk(emit)
+                    if buf_start is not None:
                         native_tool_buffering = True
-                        native_tool_buffer = new[split:]
-                    else:
-                        text += new
-                        yield TextChunk(new)
+                        native_tool_parts.append(buf_start)
                 else:
-                    native_tool_buffer += new
+                    native_tool_parts.append(new)
 
             # Handle native ollama tools format which mirrors OpenAI
             for tc in msg.get("tool_calls", []):
@@ -2290,6 +2374,8 @@ def stream_ollama(
                     "input": fn.get("arguments", {})
                 }
 
+    text = "".join(text_parts)
+    native_tool_buffer = "".join(native_tool_parts)
     tool_calls = []
     for idx in sorted(tool_buf):
         v = tool_buf[idx]
@@ -2372,8 +2458,8 @@ def stream_litellm(
         val = dynamic_cap_max_tokens(messages, system, kwargs.get("tools"), _ctx_window, val)
         kwargs["max_tokens"] = val
 
-    text = ""
-    reasoning_text = ""
+    text_parts = []
+    reasoning_parts = []
     tool_buf: dict = {}
     in_tok = out_tok = cache_read_tok = 0
     finished = False
@@ -2396,52 +2482,23 @@ def stream_litellm(
             delta = chunk.choices[0].delta
             reasoning_delta = _extract_openai_reasoning_delta(delta)
             if reasoning_delta:
-                reasoning_text += reasoning_delta
+                reasoning_parts.append(reasoning_delta)
                 yield ThinkingChunk(reasoning_delta)
             if getattr(delta, 'content', None):
-                text += delta.content
+                text_parts.append(delta.content)
                 yield TextChunk(delta.content)
             if getattr(delta, 'tool_calls', None):
-                for tc in delta.tool_calls:
-                    idx = getattr(tc, 'index', 0)
-                    slot = tool_buf.setdefault(idx, {'id': '', 'name': '', 'args': ''})
-                    if getattr(tc, 'id', None):
-                        slot['id'] = tc.id
-                    fn = getattr(tc, 'function', None)
-                    if fn:
-                        if getattr(fn, 'name', None):
-                            slot['name'] += fn.name
-                        if getattr(fn, 'arguments', None):
-                            slot['args'] += fn.arguments
+                _append_tool_deltas(tool_buf, delta.tool_calls)
     finally:
         _close_quietly(stream)
     if not finished:
         from jjkingcode.core.inference import PartialResponseError
         raise PartialResponseError('模型连接在结束标志之前关闭')
 
-    tool_calls = []
-    for idx in sorted(tool_buf):
-        v = tool_buf[idx]
-        if not v["name"]:
-            # Streaming sometimes opens a tool_call slot then never emits
-            # a function.name (provider hiccup, parser eats the opener);
-            # we'd otherwise hand the agent a nameless call.
-            continue
-        try:
-            inp = json.loads(v["args"]) if v["args"] else {}
-        except json.JSONDecodeError:
-            inp = {"_raw": v["args"]}
-        if not isinstance(inp, dict):
-            # JSON-valid but not an object (e.g. "null", "[1,2]");
-            # the downstream tool dispatcher expects a dict.
-            inp = {"_raw": v["args"]}
-        tool_calls.append(
-            {"id": v["id"] or f"call_{idx}", "name": v["name"], "input": inp}
-        )
-
     yield AssistantTurn(
-        text, tool_calls, max(0, in_tok - cache_read_tok), out_tok, cache_read_tok,
-        reasoning_content=reasoning_text,
+        "".join(text_parts), _finish_tool_deltas(tool_buf),
+        max(0, in_tok - cache_read_tok), out_tok, cache_read_tok,
+        reasoning_content="".join(reasoning_parts),
     )
 
 

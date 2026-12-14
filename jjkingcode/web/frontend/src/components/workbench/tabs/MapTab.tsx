@@ -16,7 +16,7 @@ import {
   type RasterPalette,
 } from '@/lib/vectorStyling';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
-import { useMapStore, EMPTY_MAP_DRAFT } from '@/store/useMapStore';
+import { useMapStore } from '@/store/useMapStore';
 import { useUploadStore, uploadIsActive } from '@/store/useUploadStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
@@ -35,7 +35,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import type { MapLocation, RemovedMapFeature } from '@/types/map';
+import type { MapDraft, MapLocation, RemovedMapFeature } from '@/types/map';
 import type { GisProviderInfo, RasterZonalResult, VectorFieldInfo } from '@/generated/protocol';
 import { MapViewer, type MapViewerActionHandle } from '@/components/viewers/MapViewer';
 
@@ -49,10 +49,23 @@ function MapSession({ sid }: { sid: string }) {
   const navigation = useChatStore((state) => state.navigationVersion);
   const chatResourceVersion = useChatStore((state) => (sid ? state.sessions[sid]?.resourceVersion ?? 0 : 0));
   const agriDataVersion = useWorkbenchStore((state) => state.agriDataVersion);
-  const ready = useMapStore((state) => !!state.sessions[sid]);
-  const draft = useMapStore((state) => state.sessions[sid] ?? EMPTY_MAP_DRAFT);
+  const canvas = useMapStore((state) => state.canvas);
+  const sessionDraft = useMapStore((state) => state.sessions[sid]);
+  const ready = Boolean(sid);
+  const draft = useMemo<MapDraft>(
+    () =>
+      sessionDraft ?? {
+        ...canvas,
+        reference: null,
+        references: [],
+        pending: null,
+        creating: false,
+      },
+    [sessionDraft, canvas],
+  );
+  const mapConfigVersion = useMapStore((state) => state.configVersion);
   const storeError = useMapStore((state) => state.error);
-  const capabilities = useOwnedQuery(`/api/map-capabilities/${encodeURIComponent(sid)}`, { parse: parseMapCapabilities });
+  const capabilities = useOwnedQuery(`/api/map-capabilities/${encodeURIComponent(sid)}`, { parse: parseMapCapabilities, watch: mapConfigVersion });
   const agriGeometries = useOwnedQuery<FeatureCollection>('/api/agri/plots/geometries', {
     watch: `${identity}:${navigation}:${chatResourceVersion}:${agriDataVersion}`,
   });
@@ -107,6 +120,10 @@ function MapSession({ sid }: { sid: string }) {
   const initialFocusApplied = useRef(false);
   const mapActionRef = useRef<MapViewerActionHandle | null>(null);
   const tilePointAbort = useRef<AbortController | null>(null);
+  const [rasterReloadTokens, setRasterReloadTokens] = useState<Record<string, string>>({});
+  const [buildingOverviewIds, setBuildingOverviewIds] = useState<string[]>([]);
+  const overviewPollersRef = useRef<Map<string, { key: string; cancel: () => void }>>(new Map());
+  const completedOverviewKeysRef = useRef<Set<string>>(new Set());
 
   const isDrawing = (draft.view.mode ?? 'pan') !== 'pan';
 
@@ -436,7 +453,6 @@ function MapSession({ sid }: { sid: string }) {
 
   useEffect(() => {
     alive.current = true;
-    initialFocusApplied.current = false;
     useMapStore.getState().ensure(sid);
     return () => {
       alive.current = false;
@@ -603,16 +619,139 @@ function MapSession({ sid }: { sid: string }) {
     [draft.rasterLayers],
   );
 
+  useEffect(() => {
+    const pollers = overviewPollersRef.current;
+    const completed = completedOverviewKeysRef.current;
+    return () => {
+      for (const entry of pollers.values()) entry.cancel();
+      pollers.clear();
+      completed.clear();
+      setBuildingOverviewIds([]);
+      setRasterReloadTokens({});
+    };
+  }, [sid]);
+
+  useEffect(() => {
+    const pollers = overviewPollersRef.current;
+    const completed = completedOverviewKeysRef.current;
+    const allRasters = draft.rasterLayers ?? [];
+    const allIds = new Set(allRasters.map((r) => r.id));
+
+    for (const key of Array.from(completed)) {
+      const sep = key.indexOf('::');
+      const layerId = sep >= 0 ? key.slice(0, sep) : key;
+      if (!allIds.has(layerId)) completed.delete(key);
+    }
+
+    setRasterReloadTokens((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [id, token] of Object.entries(prev)) {
+        if (allIds.has(id)) next[id] = token;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+
+    const desired = new Map<string, { id: string; url: string; key: string }>();
+    for (const r of allRasters) {
+      if (r.visible && r.overviewStatusUrl) {
+        desired.set(r.id, { id: r.id, url: r.overviewStatusUrl, key: `${r.id}::${r.overviewStatusUrl}` });
+      }
+    }
+
+    for (const [id, active] of Array.from(pollers.entries())) {
+      const target = desired.get(id);
+      if (!target || target.key !== active.key) {
+        active.cancel();
+        pollers.delete(id);
+        setBuildingOverviewIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : prev));
+      }
+    }
+
+    for (const target of desired.values()) {
+      if (completed.has(target.key) || pollers.has(target.id)) continue;
+
+      let cancelled = false;
+      let timerId: number | undefined;
+      let sawBuilding = false;
+      let idleAttempts = 0;
+      let buildAttempts = 0;
+      const controller = new AbortController();
+
+      const cancel = () => {
+        cancelled = true;
+        if (timerId !== undefined) window.clearTimeout(timerId);
+        controller.abort();
+      };
+      pollers.set(target.id, { key: target.key, cancel });
+
+      const finish = (markCompleted: boolean) => {
+        if (pollers.get(target.id)?.cancel === cancel) pollers.delete(target.id);
+        if (markCompleted) completed.add(target.key);
+        setBuildingOverviewIds((prev) => (prev.includes(target.id) ? prev.filter((item) => item !== target.id) : prev));
+      };
+
+      const poll = async () => {
+        if (cancelled || !alive.current) return;
+        try {
+          const res = await apiRequest<{ building?: boolean; ready?: boolean }>(target.url, {
+            signal: controller.signal,
+          });
+          if (cancelled || !alive.current) return;
+          const building = Boolean(res?.building);
+          const readyFlag = Boolean(res?.ready);
+          if (building) {
+            sawBuilding = true;
+            setBuildingOverviewIds((prev) => (prev.includes(target.id) ? prev : [...prev, target.id]));
+            buildAttempts += 1;
+            if (buildAttempts < 24) {
+              timerId = window.setTimeout(() => { void poll(); }, 1500);
+            } else {
+              finish(true);
+            }
+            return;
+          }
+          if (readyFlag) {
+            if (sawBuilding) {
+              const token = crypto.getRandomValues(new Uint32Array(4)).join('-');
+              setRasterReloadTokens((prev) => ({ ...prev, [target.id]: token }));
+            }
+            finish(true);
+            return;
+          }
+          setBuildingOverviewIds((prev) => (prev.includes(target.id) ? prev.filter((item) => item !== target.id) : prev));
+          idleAttempts += 1;
+          if (idleAttempts < 2) {
+            timerId = window.setTimeout(() => { void poll(); }, 1500);
+          } else {
+            finish(true);
+          }
+        } catch {
+          if (!cancelled && alive.current) finish(true);
+        }
+      };
+
+      void poll();
+    }
+  }, [sid, draft.rasterLayers]);
+
   const activeRasters = useMemo(() => {
     const rasters = (draft.rasterLayers ?? [])
       .filter((r) => r.visible)
-      .map((r) => ({
-        id: r.id,
-        url: r.url,
-        opacity: r.opacity ?? 1,
-        zIndex: r.zIndex ?? 300,
-        bounds: r.bounds ?? null,
-      }));
+      .map((r) => {
+        const reloadToken = rasterReloadTokens[r.id];
+        const url = reloadToken
+          ? `${r.url}${r.url.includes('?') ? '&' : '?'}reload=${encodeURIComponent(reloadToken)}`
+          : r.url;
+        return {
+          id: r.id,
+          url,
+          opacity: r.opacity ?? 1,
+          zIndex: r.zIndex ?? 300,
+          bounds: r.bounds ?? null,
+        };
+      });
     const vectorTiles = visibleVectorTileLayers.map((v) => ({
       id: v.id,
       url: buildVectorTileUrl(v.tileUrl, {
@@ -628,7 +767,7 @@ function MapSession({ sid }: { sid: string }) {
       bounds: v.bounds ?? null,
     }));
     return [...rasters, ...vectorTiles];
-  }, [draft.rasterLayers, visibleVectorTileLayers]);
+  }, [draft.rasterLayers, visibleVectorTileLayers, rasterReloadTokens]);
 
   const rasterColorbars = useMemo(() => {
     return (draft.rasterLayers ?? [])
@@ -1098,7 +1237,7 @@ function MapSession({ sid }: { sid: string }) {
 
   useEffect(() => {
     setViewerError(null);
-  }, [draft.basemap?.provider, draft.basemap?.revision]);
+  }, [draft.basemap?.provider, draft.basemap?.revision, mapConfigVersion]);
 
   const mapErrorMessage = viewerError ?? storeError ?? draft.error ?? bindError ?? capabilities.error;
   const dismissMapError = () => {
@@ -1177,6 +1316,16 @@ function MapSession({ sid }: { sid: string }) {
                 </div>
               )}
 
+              {buildingOverviewIds.length > 0 && (
+                <div
+                  role="status"
+                  className="pointer-events-auto flex items-center gap-1.5 rounded-lg border border-border bg-card/95 px-2.5 py-1.5 text-xs text-foreground shadow-md backdrop-blur"
+                >
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-seal" />
+                  <span>正在构建高清概览…</span>
+                </div>
+              )}
+
               {draft.pendingPlotBind && (
                 <div
                   role="status"
@@ -1218,6 +1367,7 @@ function MapSession({ sid }: { sid: string }) {
               }}
               onCancelDraw={handleCancelDraw}
               activeBasemap={draft.basemap}
+              preferredBasemap={draft.preferredBasemap ?? undefined}
               onSelectBasemap={setBasemap}
               onImportVector={handleVectorUpload}
               onUndo={handleUndo}
@@ -2182,5 +2332,5 @@ export function MapTab() {
     if (!sid) void ensureSession().catch((cause) => { if (alive) setError(cause instanceof Error ? cause.message : '无法打开地图，请重试。'); });
     return () => { alive = false; };
   }, [sid, ensureSession, identity]);
-  return sid ? <MapSession key={`${identity}:${sid}`} sid={sid} /> : <div className="p-4"><ErrorNotice message={error} /><Loading text="加载中…" /></div>;
+  return sid ? <MapSession key={String(identity)} sid={sid} /> : <div className="p-4"><ErrorNotice message={error} /><Loading text="加载中…" /></div>;
 }

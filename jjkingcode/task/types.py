@@ -1,6 +1,7 @@
 """Task system types: Task dataclass, TaskStatus enum."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -79,7 +80,7 @@ class Task:
             owner=self.owner,
             blocks=list(self.blocks),
             blocked_by=list(self.blocked_by),
-            metadata=dict(self.metadata),
+            metadata=deepcopy(self.metadata),
             created_at=self.created_at,
             updated_at=self.updated_at,
         )

@@ -40,7 +40,17 @@ def _web_browse(params: dict, config: dict) -> str:
     except ImportError:
         return _INSTALL_HINT
     selector = params.get("selector")
-    wait_seconds = min(params.get("wait", 3), 30)
+    raw_wait = params.get("wait", 3)
+    if isinstance(raw_wait, bool):
+        return "Error: 'wait' must be a finite number between 0 and 30."
+    try:
+        import math
+        wait_seconds = float(raw_wait)
+    except (TypeError, ValueError):
+        return "Error: 'wait' must be a finite number between 0 and 30."
+    if not math.isfinite(wait_seconds):
+        return "Error: 'wait' must be a finite number between 0 and 30."
+    wait_seconds = max(0.0, min(wait_seconds, 30.0))
 
     try:
         with sync_playwright() as p:
@@ -67,12 +77,11 @@ def _web_browse(params: dict, config: dict) -> str:
                     from jjkingcode.tools.registry import ToolOutcome, _pending_images_lock
                     screenshot = page.screenshot(full_page=False)
                     b64 = base64.b64encode(screenshot).decode()
-                    # Save screenshot to disk with path scoping guard
+                    # Save screenshot to disk with path scoping guard before creating directories
                     save_path = params.get("path") or params.get("file_path")
                     if not save_path:
                         worktree = (config or {}).get("_worktree_cwd")
                         save_dir = (Path(worktree) if worktree else CONFIG_DIR) / "screenshots"
-                        save_dir.mkdir(parents=True, exist_ok=True)
                         save_path = str(save_dir / f"screenshot_{int(time.time())}.png")
                     denied = _check_path_allowed(save_path, config, read_only=False)
                     if denied:
@@ -167,7 +176,7 @@ register_tool(ToolDef(
         },
     },
     func=_web_browse,
-    read_only=True,
+    read_only=False,
     concurrent_safe=True,
-    cacheable=True,
+    cacheable=False,
 ))

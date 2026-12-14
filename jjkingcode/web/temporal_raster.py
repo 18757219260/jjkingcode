@@ -69,11 +69,18 @@ def _resolve_crs_from_attrs(attrs: dict, x_arr, y_arr) -> str:
                 if text.isdigit():
                     return f"EPSG:{text}"
                 return text
+    if attrs.get("grid_mapping_name"):
+        try:
+            from pyproj import CRS
+            return CRS.from_cf(attrs).to_wkt()
+        except Exception:
+            pass
     if x_arr is not None and y_arr is not None:
         xmin, xmax = float(x_arr.min()), float(x_arr.max())
         ymin, ymax = float(y_arr.min()), float(y_arr.max())
         if -90.0 <= ymin <= ymax <= 90.0 and -180.0 <= xmin <= xmax <= 360.0:
             return "EPSG:4326"
+        raise ValueError("时空栅格缺少坐标系（CRS）且坐标超出经纬度范围，无法定位")
     return "EPSG:4326"
 
 
@@ -94,6 +101,7 @@ def _discover_netcdf(path: Path, *, want_slice: tuple[str | None, int] | None = 
     with netCDF4.Dataset(str(path), mode="r") as ds:
         global_attrs = {k: ds.getncattr(k) for k in ds.ncattrs()}
         candidates: list[dict] = []
+        coord_cache: dict[tuple[str, str], np.ndarray | None] = {}
 
         def _lookup_var(grp, dim_name: str):
             cur = grp
@@ -104,6 +112,19 @@ def _discover_netcdf(path: Path, *, want_slice: tuple[str | None, int] | None = 
             if dim_name in ds.variables:
                 return ds.variables[dim_name]
             return None
+
+        def _get_coord_array(grp, prefix: str, dim_name: str):
+            key = (prefix, dim_name)
+            if key in coord_cache:
+                return coord_cache[key]
+            cvar = _lookup_var(grp, dim_name)
+            arr = None
+            if cvar is not None and cvar.ndim == 1:
+                vals = np.asarray(cvar[:], dtype=np.float64)
+                if 2 <= vals.size <= 32768 and _is_monotonic_1d(vals, np):
+                    arr = vals
+            coord_cache[key] = arr
+            return arr
 
         def _walk(grp, prefix: str, depth: int):
             if depth > 6:
@@ -120,17 +141,9 @@ def _discover_netcdf(path: Path, *, want_slice: tuple[str | None, int] | None = 
                 dims = list(var.dimensions)
                 # Ignore 1D coordinate helpers; look at last 2 dims as Y, X (or match names)
                 y_dim, x_dim = dims[-2], dims[-1]
-                y_var = _lookup_var(grp, y_dim)
-                x_var = _lookup_var(grp, x_dim)
-                if y_var is None or x_var is None:
-                    continue
-                if y_var.ndim != 1 or x_var.ndim != 1:
-                    continue
-                if not _is_monotonic_1d(y_var[:], np) or not _is_monotonic_1d(x_var[:], np):
-                    continue
-                y_arr = np.asarray(y_var[:], dtype=np.float64)
-                x_arr = np.asarray(x_var[:], dtype=np.float64)
-                if y_arr.size < 2 or x_arr.size < 2 or y_arr.size > 32768 or x_arr.size > 32768:
+                y_arr = _get_coord_array(grp, prefix, y_dim)
+                x_arr = _get_coord_array(grp, prefix, x_dim)
+                if y_arr is None or x_arr is None:
                     continue
 
                 t_count = 1
@@ -397,8 +410,13 @@ def materialize_slice_geotiff(
     if crs_str.upper() in {"EPSG:4326", "WGS84"} and float(x_coords.max()) > 180.0 and float(x_coords.min()) >= -1e-6:
         wrapped = ((x_coords + 180.0) % 360.0) - 180.0
         order = np.argsort(wrapped)
-        x_coords = wrapped[order]
-        arr = arr[:, order]
+        sorted_x = wrapped[order]
+        diffs = np.diff(sorted_x)
+        if diffs.size == 0 or float(diffs.max()) <= float(np.median(diffs)) * 2.5 + 1e-9:
+            x_coords = sorted_x
+            arr = arr[:, order]
+        elif float(x_coords.min()) >= 180.0:
+            x_coords = x_coords - 360.0
 
     h, w = arr.shape
     dx = abs(float(x_coords[-1] - x_coords[0])) / max(1, w - 1)
@@ -408,8 +426,9 @@ def materialize_slice_geotiff(
     south = float(y_coords.min()) - dy * 0.5
     north = float(y_coords.max()) + dy * 0.5
     if crs_str.upper() in {"EPSG:4326", "WGS84"}:
-        west = max(-180.0, west)
-        east = min(180.0, east)
+        if float(x_coords.max()) <= 180.0 and float(x_coords.min()) >= -180.0:
+            west = max(-180.0, west)
+            east = min(180.0, east)
         south = max(-90.0, south)
         north = min(90.0, north)
 

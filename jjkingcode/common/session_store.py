@@ -9,6 +9,7 @@ Replaces JSON file storage for session history. Provides:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import datetime
@@ -18,10 +19,9 @@ from typing import Optional
 
 _DB_PATH: Optional[Path] = None
 _local = threading.local()
-# Serializes save_session across threads within a single process so two
-# concurrent writers for the same session_id don't both win the
-# INSERT OR REPLACE race and silently drop one set of changes.
-_save_lock = threading.Lock()
+# Keep same-session saves ordered without blocking unrelated JSON serialization.
+_save_locks = tuple(threading.Lock() for _ in range(32))
+
 
 
 def _get_db_path() -> Path:
@@ -46,13 +46,18 @@ def _get_conn() -> sqlite3.Connection:
         conn = None
         _local.conn = None
     if conn is None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(db_key, timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA busy_timeout=5000")
-        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.row_factory = sqlite3.Row
+            _init_tables(conn)
+        except BaseException:
+            conn.close()
+            raise
         _local.conn = conn
         _local.db_path = db_key
-        _init_tables(conn)
     return conn
 
 
@@ -74,8 +79,35 @@ def _init_tables(conn: sqlite3.Connection):
             id, title, content,
             tokenize='unicode61'
         );
+
+        CREATE INDEX IF NOT EXISTS idx_sessions_saved_at ON sessions(saved_at DESC, id DESC);
     """)
     conn.commit()
+
+
+def _searchable_text(messages: list, limit: int = 50_000) -> str:
+    def fragments():
+        for message in messages:
+            content = message.get("content", "")
+            if isinstance(content, str):
+                yield content
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        yield block.get("text", "")
+
+    parts = []
+    remaining = limit
+    for text in fragments():
+        if not isinstance(text, str):
+            continue
+        if parts:
+            remaining -= 1
+        parts.append(text[:remaining])
+        remaining -= len(parts[-1])
+        if remaining <= 0:
+            break
+    return " ".join(parts)
 
 
 def save_session(session_id: str, messages: list, *,
@@ -84,44 +116,57 @@ def save_session(session_id: str, messages: list, *,
                  input_tokens: int = 0,
                  output_tokens: int = 0) -> None:
     """Save or update a session in the database."""
-    with _save_lock:
+    _store_session(session_id, messages, title, model, turn_count, input_tokens, output_tokens)
+
+
+def _fts_rows(conn, session_id):
+    # MATCH narrows candidates via the inverted index. Exact equality disambiguates
+    # case and punctuation; legacy IDs without an ASCII token use a plain lookup.
+    if re.fullmatch(r"[a-zA-Z0-9_.:-]+", session_id) and re.search(r"[a-zA-Z0-9]", session_id):
+        return conn.execute(
+            "SELECT rowid, title, content FROM sessions_fts WHERE id MATCH ? AND id = ?",
+            (f'"{session_id}"', session_id),
+        ).fetchall()
+    return conn.execute("SELECT rowid, title, content FROM sessions_fts WHERE id = ?", (session_id,)).fetchall()
+
+
+def _encode_messages(messages: list) -> str | bytes:
+    # Only plain text rows have identical semantics under both encoders.
+    if len(messages) >= 128 and all(
+        type(row) is dict and all(type(k) is str and type(v) is str for k, v in row.items())
+        for row in messages
+    ):
+        from pydantic_core import to_json
+        return to_json(messages)
+    return json.dumps(messages, default=str, ensure_ascii=False)
+
+
+def _store_session(session_id, messages, title, model, turn_count, input_tokens, output_tokens,
+                   *, only_new=False) -> bool:
+    with _save_locks[hash(session_id) % len(_save_locks)]:
         conn = _get_conn()
-        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        messages_json = json.dumps(messages, default=str, ensure_ascii=False)
-
-        try:
+        messages_json = _encode_messages(messages)
+        searchable = _searchable_text(messages)
+        with conn:
             conn.execute("BEGIN IMMEDIATE")
+            if only_new and conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone():
+                return False
+            now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             conn.execute("""
-                INSERT OR REPLACE INTO sessions
+                INSERT INTO sessions
                     (id, title, model, saved_at, turn_count, input_tokens, output_tokens, messages)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, CAST(? AS TEXT))
+                ON CONFLICT(id) DO UPDATE SET title=excluded.title, model=excluded.model,
+                    saved_at=excluded.saved_at, turn_count=excluded.turn_count,
+                    input_tokens=excluded.input_tokens, output_tokens=excluded.output_tokens,
+                    messages=excluded.messages
             """, (session_id, title, model, now, turn_count, input_tokens, output_tokens, messages_json))
-
-            # Build searchable content from messages
-            text_parts = []
-            for m in messages:
-                content = m.get("content", "")
-                if isinstance(content, str):
-                    text_parts.append(content)
-                elif isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, dict) and block.get("type") == "text":
-                            text_parts.append(block.get("text", ""))
-            searchable = " ".join(text_parts)[:50000]  # cap at 50k chars
-
-            # Update FTS index
-            conn.execute("DELETE FROM sessions_fts WHERE id = ?", (session_id,))
-            conn.execute(
-                "INSERT INTO sessions_fts (id, title, content) VALUES (?, ?, ?)",
-                (session_id, title, searchable),
-            )
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
+            rows = _fts_rows(conn, session_id)
+            if len(rows) != 1 or rows[0]["title"] != title or rows[0]["content"] != searchable:
+                conn.executemany("DELETE FROM sessions_fts WHERE rowid = ?", [(r[0],) for r in rows])
+                conn.execute("INSERT INTO sessions_fts (id, title, content) VALUES (?, ?, ?)",
+                             (session_id, title, searchable))
+        return True
 
 
 def load_session(session_id: str) -> Optional[dict]:
@@ -149,7 +194,7 @@ def list_sessions(limit: int = 50, offset: int = 0) -> list[dict]:
     conn = _get_conn()
     rows = conn.execute(
         "SELECT id, title, model, saved_at, turn_count, input_tokens, output_tokens "
-        "FROM sessions ORDER BY saved_at DESC LIMIT ? OFFSET ?",
+        "FROM sessions ORDER BY saved_at DESC, id DESC LIMIT ? OFFSET ?",
         (limit, offset),
     ).fetchall()
     return [dict(r) for r in rows]
@@ -160,10 +205,12 @@ def search_sessions(query: str, limit: int = 20) -> list[dict]:
 
     Returns list of dicts with session_id, title, saved_at, and snippet.
     """
-    conn = _get_conn()
     # FTS5 query — tokenize words for broad matching
     words = query.split()
     fts_query = " ".join('"' + w.replace('"', '""') + '"' for w in words if w)
+    if not fts_query:
+        return []
+    conn = _get_conn()
     try:
         rows = conn.execute("""
             SELECT f.id, f.title,
@@ -199,10 +246,13 @@ def search_sessions(query: str, limit: int = 20) -> list[dict]:
 
 def delete_session(session_id: str) -> bool:
     """Delete a session from the database."""
-    conn = _get_conn()
-    conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
-    conn.execute("DELETE FROM sessions_fts WHERE id = ?", (session_id,))
-    conn.commit()
+    with _save_locks[hash(session_id) % len(_save_locks)]:
+        conn = _get_conn()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            rows = _fts_rows(conn, session_id)
+            conn.executemany("DELETE FROM sessions_fts WHERE rowid = ?", [(r[0],) for r in rows])
     return True
 
 
@@ -221,24 +271,21 @@ def import_json_sessions(json_history_path: Path) -> int:
         return 0
     try:
         data = json.loads(json_history_path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, Exception):
+    except (OSError, ValueError):
         return 0
 
-    sessions = data.get("sessions", [])
+    if not isinstance(data, dict) or not isinstance(data.get("sessions"), list):
+        return 0
+    sessions = data["sessions"]
     imported = 0
     for s in sessions:
+        if not isinstance(s, dict):
+            continue
         sid = s.get("session_id", "")
-        if not sid:
+        if not isinstance(sid, str) or not sid:
             continue
-        # Skip if already in SQLite
-        conn = _get_conn()
-        exists = conn.execute(
-            "SELECT 1 FROM sessions WHERE id = ?", (sid,)
-        ).fetchone()
-        if exists:
-            continue
-
-        save_session(
+        imported += _store_session(
+            only_new=True,
             session_id=sid,
             messages=s.get("messages", []),
             title=s.get("title", ""),
@@ -247,5 +294,4 @@ def import_json_sessions(json_history_path: Path) -> int:
             input_tokens=s.get("total_input_tokens", 0),
             output_tokens=s.get("total_output_tokens", 0),
         )
-        imported += 1
     return imported

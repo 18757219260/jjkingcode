@@ -429,7 +429,9 @@ class SubAgentManager:
 
         if agent_def:
             if agent_def.model:
-                eff_config["model"] = agent_def.model
+                from jjkingcode.core.providers import resolve_subagent_model
+                eff_config["model"] = resolve_subagent_model(agent_def.model, eff_config)
+                eff_config.pop("_provider_name", None)
             if agent_def.system_prompt:
                 eff_system = agent_def.system_prompt.rstrip() + "\n\n" + system_prompt
 

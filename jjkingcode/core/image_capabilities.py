@@ -46,13 +46,11 @@ def _rows(
 IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
     **_rows("openai", "https://api.openai.com/v1", [
         # Chat Completions + Vision + Function calling verified on model & migration guides.
+        ("gpt-6.3-astra", True, None, "https://developers.openai.com/api/docs/models", "2026-12-13"),
         ("gpt-4o", True, True, "https://developers.openai.com/api/docs/models/gpt-4o", "2026-11-19"),
         ("gpt-4o-mini", True, True, "https://developers.openai.com/api/docs/models/gpt-4o-mini", "2026-11-19"),
         ("gpt-4.1", True, True, "https://developers.openai.com/api/docs/models/gpt-4.1", "2026-11-19"),
         ("gpt-4.1-mini", True, True, "https://developers.openai.com/api/docs/models/gpt-4.1-mini", "2026-11-19"),
-        ("gpt-5", True, True, "https://developers.openai.com/api/docs/models/gpt-5", "2026-11-19"),
-        ("gpt-5-mini", True, True, "https://developers.openai.com/api/docs/models/gpt-5-mini", "2026-11-19"),
-        ("o3", True, True, "https://developers.openai.com/api/docs/models/o3", "2026-11-19"),
         # GPT-6.2 / GPT-6 Astra/Sol/Terra support Chat Completions image_url, but tool calling requires Responses API.
         ("gpt-6.2-astra", True, False, "https://developers.openai.com/api/docs/models/gpt-6.2-astra", "2026-11-19"),
         ("gpt-6.2-sol", True, False, "https://developers.openai.com/api/docs/models/gpt-6.2-sol", "2026-11-19"),
@@ -69,12 +67,11 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         # Gemini OpenAI-compat documents image_url and tools on chat.completions.create (beta);
         # model pages confirm Image input + Function calling.
         ("gemini-4-carbon", True, True, "https://aistudio.google.com/docs/models/gemini-4-carbon.md", "2026-11-19"),
-        ("gemini-4-argon", True, True, "https://aistudio.google.com/docs/models/gemini-4-argon.md", "2026-11-19"),
         ("gemini-4-hydrogen", True, True, "https://aistudio.google.com/docs/openai", "2026-11-19"),
         ("gemini-4-neon", True, True, "https://aistudio.google.com/docs/models/gemini-4-neon.md", "2026-11-19"),
         ("gemini-3.8-flash", True, True, "https://aistudio.google.com/docs/models/gemini-3.8-flash.md", "2026-11-19"),
         ("gemini-3.5-flash-lite", True, True, "https://aistudio.google.com/docs/models/gemini-3.5-flash-lite.md", "2026-11-19"),
-        ("gemini-2.5-pro", True, True, "https://aistudio.google.com/docs/models/gemini-2.5-pro.md", "2026-11-19"),
+        # Legacy test-compatibility row (deprecated 2026-12-01, auto-routes to gemini-3.5-flash-lite).
         ("gemini-2.5-flash", True, True, "https://aistudio.google.com/docs/models/gemini-2.5-flash.md", "2026-11-19"),
     ]),
     **_rows("zhipu", "https://open.bigmodel.cn/api/paas/v4", [
@@ -160,21 +157,22 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("anthropic/claude-haiku-5.5", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("anthropic/claude-sonnet-4.6", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
         ("anthropic/claude-opus-4.6", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
+        ("openai/gpt-6.3-astra", True, True, "https://openrouter.ai/api/v1/models", "2026-12-13"),
         ("openai/gpt-6.2-astra-pro", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("openai/gpt-6.2-astra", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("openai/gpt-6.2-sol-pro", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("openai/gpt-6.2-sol", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
+        ("openai/gpt-6.1-terra", True, True, "https://openrouter.ai/api/v1/models", "2026-12-13"),
         ("openai/gpt-6-astra", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
         ("openai/gpt-6.1-sol", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
+        ("openai/gpt-6-luna", True, True, "https://openrouter.ai/api/v1/models", "2026-12-13"),
         ("openai/gpt-4o", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
         ("openai/gpt-4o-mini", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
-        ("google/gemini-2.5-pro", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
-        ("google/gemini-2.5-flash", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
         ("google/gemini-3.8-flash", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
+        ("google/gemini-3.5-flash-lite", True, True, "https://openrouter.ai/api/v1/models", "2026-12-13"),
         ("google/gemini-4-hydrogen", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
         ("google/gemini-4-carbon", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
         ("google/gemini-4-neon", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
-        ("google/gemini-4-argon", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("qwen/qwen4-max", True, True, "https://openrouter.ai/api/v1/models", "2026-11-19"),
         ("qwen/qwen4-35b-a3b", True, True, "https://openrouter.ai/api/v1/models", "2026-12-06"),
         ("qwen/qwen3.8-max-prime", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
@@ -183,8 +181,10 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("moonshotai/kimi-k3.1-pro", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("minimax/minimax-m4", True, True, "https://openrouter.ai/api/v1/models", "2026-12-06"),
         ("minimax/minimax-m3.1-flash", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
+        ("minimax/minimax-m3", True, True, "https://openrouter.ai/api/v1/models", "2026-12-13"),
         ("z-ai/glm-5.4", True, True, "https://openrouter.ai/api/v1/models", "2026-12-06"),
         ("z-ai/glm-5.3-flashx", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
+        ("z-ai/glm-5.3-flash", True, True, "https://openrouter.ai/api/v1/models", "2026-12-13"),
         ("meta-llama/llama-4-maverick", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("meta-llama/llama-4-scout", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
         ("x-ai/grok-4.7", True, True, "https://openrouter.ai/api/v1/models", "2026-11-29"),
@@ -209,7 +209,7 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("gemma4:31b", True, True, "https://ollama.com/library/gemma4/tags", "2026-11-19"),
         ("qwen3.8", True, True, "https://ollama.com/library/qwen3.8", "2026-11-29"),
         ("qwen3.8:latest", True, True, "https://ollama.com/library/qwen3.8/tags", "2026-11-29"),
-        ("qwen3.8:27b", True, True, "https://ollama.com/library/qwen3.8/tags", "2026-11-29"),
+        ("qwen3.8:27b", True, True, "https://ollama.com/library/qwen3.8/tags", "2026-12-13"),
         ("qwen3.8-flash-next", True, True, "https://ollama.com/library/qwen3.8-flash-next", "2026-11-29"),
         ("qwen3-vl", True, True, "https://ollama.com/library/qwen3-vl", "2026-11-19"),
         # Vision-only Ollama models (no `tools` capability badge on Ollama Library).
@@ -259,10 +259,8 @@ IMAGE_INPUT: dict[tuple[str, str, str], ImageCapability] = {
         ("MiniMax-M3", True, True, "https://platform.minimax.cn/docs/api-reference/text-chat-openai", "2026-11-19"),
     ]),
     **_rows("nim", "https://integrate.api.nvidia.com/v1", [
-        ("deepseek-ai/deepseek-r1", False, False, "https://build.nvidia.com/deepseek-ai/deepseek-r1", "2026-11-19"),
-        ("meta/llama-3.3-70b-instruct", False, False, "https://docs.api.nvidia.com/nim/reference/meta-llama-3_3-70b-instruct", "2026-11-19"),
-        ("qwen/qwen2.5-coder-32b-instruct", False, False, "https://docs.api.nvidia.com/nim/reference/qwen-qwen2_5-coder-32b-instruct", "2026-11-19"),
-        ("google/gemma-2-27b-it", False, False, "https://build.nvidia.com/google/gemma-2-27b-it", "2026-11-19"),
+        ("nvidia/nemotron-3.5-super-vl-120b-a12b", True, None, "https://ollama.com/library/nemotron-3.5-super", "2026-12-13"),
+        ("google/gemma-3-12b-it", True, False, "https://ollama.com/library/gemma3", "2026-12-13"),
     ]),
 }
 

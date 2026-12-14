@@ -21,7 +21,9 @@ from typing import Callable, Optional
 
 # ── Re-exports (backward compat) ──────────────────────────────────────────
 
-from jjkingcode.tools.security import _check_path_allowed, _is_safe_bash  # noqa: F401
+from jjkingcode.tools.security import (
+    FILE_PATH_FIELDS, _check_path_allowed, _is_safe_bash, scoped_file_params,
+)  # noqa: F401
 from . import file  # noqa: F401
 
 from jjkingcode.tools.file import (  # noqa: F401
@@ -33,7 +35,7 @@ from jjkingcode.tools.shell import _bash, _grep, _kill_proc_tree, _has_rg  # noq
 
 from jjkingcode.tools.web import _webfetch, _websearch  # noqa: F401
 
-from jjkingcode.tools.notebook import _notebook_edit, _notebook_edit_outcome, _parse_cell_id  # noqa: F401
+from jjkingcode.tools.notebook import _notebook_edit_outcome, _parse_cell_id  # noqa: F401
 
 from jjkingcode.tools.diagnostics import (  # noqa: F401
     _get_diagnostics, _detect_language, _run_quietly,
@@ -41,17 +43,21 @@ from jjkingcode.tools.diagnostics import (  # noqa: F401
 
 from jjkingcode.tools.interaction import (  # noqa: F401
     _is_in_web_turn,
-    _ask_user_question, ask_input_interactive, question_tool,
-    _sleeptimer, _INPUT_WAIT_TIMEOUT,
+    _ask_user_question, question_tool,
+    _sleeptimer,
 )
 
 from jjkingcode.tools.registry import ToolDef, ToolOutcome, register_tool
 from jjkingcode.tools.raster import RASTER_OPTIONS_SCHEMA
 from jjkingcode.tools.vector import VECTOR_OPTIONS_SCHEMA
+from jjkingcode.voice.stt import PURE_AUDIO_EXTENSIONS as _PURE_AUDIO_EXTENSIONS
+from jjkingcode.web.interaction_protocol import QuestionRequest
 from jjkingcode.tools.registry import execute_tool_outcome as _registry_execute
 
 
 # ── Tool JSON schemas (sent to the LLM API) ───────────────────────────────
+
+_AUDIO_EXT_DESC = ", ".join(sorted(_PURE_AUDIO_EXTENSIONS))
 
 TOOL_SCHEMAS = [
     {
@@ -61,7 +67,10 @@ TOOL_SCHEMAS = [
             "(with 6-digit line numbers and offset/limit slicing), spreadsheets (.xlsx, .xls, .csv, .tsv), "
             "columnar tables (.parquet), documents (.pdf, .docx, .pptx), "
             "images with OCR and multimodal vision (.png, .jpg, .webp, .bmp, .gif), "
-            "agricultural remote sensing rasters (.tif, .tiff, .geotiff, .dem), "
+            f"audio recordings ({_AUDIO_EXT_DESC}) transcribed via the user's configured speech engine & hotwords "
+            "(with native audio attached for verification when supported by the main model; always use Read directly "
+            "for audio files rather than writing Bash/Python ASR scripts), "
+            "agricultural remote sensing rasters (.tif, .tiff, .geotiff, .dem, .hgt, .asc), "
             "GIS vector datasets (.shp, .gpkg, .geojson, .kml, .gpx, .gdb), "
             "scientific multidimensional arrays (.nc, .h5, .hdf, .npy, .npz), "
             "and read-only ZIP archive listings (.zip)."
@@ -70,8 +79,8 @@ TOOL_SCHEMAS = [
             "type": "object",
             "properties": {
                 "file_path": {"type": "string", "description": "Absolute file path"},
-                "limit":     {"type": "integer", "description": "Max lines, records/rows, or archive entries to read"},
-                "offset":    {"type": "integer", "description": "Start line (0-indexed, forces raw line-numbered slice on .csv/.tsv/.geojson/.kml/.gpx)"},
+                "limit":     {"type": "integer", "description": "Max lines, transcript segments, records/rows, or archive entries to read"},
+                "offset":    {"type": "integer", "description": "Start line or transcript segment (0-indexed, forces raw line-numbered slice on .csv/.tsv/.geojson/.kml/.gpx)"},
                 "pages":     {"type": "string", "description": "Page/section/slide range for PDF, DOCX, or PPTX files (e.g. '1-5', '3', '1,3,5-8')"},
                 "sheet":     {"type": "string", "description": "Sheet name or 1-based index for Excel files (.xlsx/.xls)"},
                 "mode":      {"type": "string", "description": "Inspection mode: 'auto'/'data'/'summary'/'both' for spreadsheets, 'summary' for structured data (.json/.yaml/.yml/.xml/.sql), 'both'/'ocr'/'visual' for images, or 'raw' for raw text slice"},
@@ -187,7 +196,7 @@ TOOL_SCHEMAS = [
     },
     {
         "name": "WebSearch",
-        "description": "Search the web via DuckDuckGo and return top results.",
+        "description": "Search the web and return titles, links and snippets.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -274,32 +283,7 @@ TOOL_SCHEMAS = [
             "Large declarations may use form_file, a JSON file relative to this run's workspace. "
             "Tool execution follows the host's permission policy."
         ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "question": {
-                    "type": "string",
-                    "description": "The question to ask the user.",
-                },
-                "options": {
-                    "type": "array",
-                    "description": "Optional list of choices. Each item: {label, description}.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "label":       {"type": "string"},
-                            "description": {"type": "string"},
-                        },
-                        "required": ["label"],
-                    },
-                },
-                "allow_freetext": {
-                    "type": "boolean",
-                    "description": "If true (default), user may type a free-text answer instead of selecting an option.",
-                },
-            },
-            "required": ["question"],
-        },
+        "input_schema": QuestionRequest.model_json_schema(),
     },
     {
         "name": "SleepTimer",
@@ -319,18 +303,6 @@ TOOL_SCHEMAS = [
 ]
 
 
-# Keep the Web declaration and model-visible schema on the same strict contract.
-# Minimal core installations without Pydantic v2 retain ordinary clarification.
-try:
-    from jjkingcode.web.interaction_protocol import QuestionRequest as _QuestionRequest
-except ImportError:
-    _QuestionRequest = None
-if _QuestionRequest is not None:
-    next(item for item in TOOL_SCHEMAS if item['name'] == 'AskUserQuestion')['input_schema'] = _QuestionRequest.model_json_schema()
-
-
-# ── Dispatcher (backward-compatible wrapper) ──────────────────────────────
-
 def execute_tool_outcome(
     name: str,
     inputs: dict,
@@ -341,15 +313,10 @@ def execute_tool_outcome(
     """Dispatch tool execution; ask permission for write/destructive ops."""
     cfg = config or {}
 
-    # This check must run *before* the registry's read-only cache lookup.  A
-    # cache key can cover normal config values, but it cannot safely encode
-    # ambient authorization such as the filesystem sandbox environment or the
-    # credential-path denylist.  Keep the wrapper check too as defense in depth
-    # for callers that invoke the registry directly.
-    if name == "Read" and inputs.get("file_path"):
-        denied = _check_path_allowed(inputs["file_path"], cfg)
-        if denied:
-            return ToolOutcome(denied, 'denied', 'path_denied')
+    # Reject disallowed paths before prompting; registry calls also check before cache lookup.
+    inputs, denied = scoped_file_params(name, inputs, cfg)
+    if denied:
+        return ToolOutcome(denied, 'denied', 'path_denied')
 
     def _check(desc: str) -> bool:
         if permission_mode == "accept-all":
@@ -420,10 +387,13 @@ def _read_with_overflow_check(p: dict, c: dict = None) -> str:
     # version when the native text preview is returned to the caller.
     observation = result.meta.pop('_file_observation', None) if isinstance(result, ToolOutcome) else None
     if not p.get('force') and p.get('mode') != 'raw' and not p.get('offset') and result and len(result) >= 8000:
-        if _Path(p['file_path']).suffix.lower() not in {
-            '.xlsx', '.xls', '.tif', '.tiff', '.geotiff', '.dem', '.shp', '.gpkg',
-            '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.geojson',
-        }:
+        if _Path(p['file_path']).suffix.lower() not in (
+            {
+                '.xlsx', '.xls', '.tif', '.tiff', '.geotiff', '.dem', '.hgt', '.asc', '.shp', '.gpkg',
+                '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.geojson',
+            }
+            | _PURE_AUDIO_EXTENSIONS
+        ):
             from jjkingcode.tools.file import _maybe_redirect_to_summarize
             redirect = _maybe_redirect_to_summarize(result, p['file_path'], cfg)
             if redirect:
@@ -516,6 +486,16 @@ def _guarded_mutation(func, params: dict, config: dict):
 
 # ── Register built-in tools with the plugin registry ─────────────────────
 
+def _scoped_handler(name, handler):
+    # ToolDef.func is also a public entry point independent of the dispatcher.
+    def invoke(params, config):
+        params, denied = scoped_file_params(name, params, config or {})
+        if denied:
+            return ToolOutcome(denied, 'denied', 'path_denied')
+        return handler(params, config or {})
+    return invoke
+
+
 def _register_builtins() -> None:
     """Register all built-in tools into the central registry."""
     _schemas = {s["name"]: s for s in TOOL_SCHEMAS}
@@ -566,7 +546,7 @@ def _register_builtins() -> None:
                 "Error: Glob requires a non-empty 'pattern' argument "
                 "(e.g. \"**/*.py\")."
                 if not (isinstance(p.get("pattern"), str) and p["pattern"].strip())
-                else _glob(p["pattern"], p.get("path"), c.get("_worktree_cwd"))
+                else _glob(p["pattern"], p.get("path"), c.get("_worktree_cwd"), config=c)
             ),
             read_only=True, concurrent_safe=True, cacheable=True,
         ),
@@ -607,7 +587,7 @@ def _register_builtins() -> None:
             schema=_schemas["WebSearch"],
             func=lambda p, c: (
                 _websearch(
-                    p["query"],
+                    p["query"], config=c,
                     max_bytes=c.get("web_search_max_bytes", 512 * 1024),
                     max_seconds=c.get("web_search_max_seconds", 30),
                 )
@@ -649,6 +629,8 @@ def _register_builtins() -> None:
         ),
     ]
     for td in _tool_defs:
+        if td.name in FILE_PATH_FIELDS:
+            td.func = _scoped_handler(td.name, td.func)
         register_tool(td)
 
 

@@ -13,7 +13,7 @@ from jjkingcode.web.artifact_preview import describe
 from jjkingcode.web.attachment_routes import get_attachments
 from jjkingcode.web.file_protocol import BrowserDocument, BrowserListing, FileImportReply, ImportFile
 from jjkingcode.web.file_responses import AUDIO_MIME_BY_SUFFIX, download_file, stream_media_range
-from jjkingcode.web.preview_service import DOCUMENT_BYTES, PreviewService
+from jjkingcode.web.preview_service import DOCUMENT_BYTES, IMAGE_PREVIEW_BYTES, PreviewService
 from jjkingcode.web.security import require_user
 from jjkingcode.web.session_files import SessionFiles
 from .context import owned_chat
@@ -50,19 +50,27 @@ def read_content(sid: SessionId, path: FilePath, request: Request, space: Space 
         attachment = get_attachments().read(str(uid), value["id"])
         data = attachment["data"]
         filename = value["filename"]
-        if len(data) > DOCUMENT_BYTES:
+        if len(data) > IMAGE_PREVIEW_BYTES:
             raise HTTPException(413, "文件超过安全内容预览上限")
     elif kind == "run":
-        result = files.workspace.read_file(uid, value[0], value[1], binary=True, max_bytes=DOCUMENT_BYTES)
+        result = files.workspace.read_file(uid, value[0], value[1], binary=True, max_bytes=IMAGE_PREVIEW_BYTES)
         data = result["data"]
         filename = value[1].split("/")[-1]
+    elif kind == "project":
+        _, _, target = value
+        if not target.is_file():
+            raise HTTPException(415, "此文件不支持图片内联预览，请下载原文件")
+        if target.stat().st_size > IMAGE_PREVIEW_BYTES:
+            raise HTTPException(413, "文件超过安全内容预览上限")
+        data = target.read_bytes()
+        filename = target.name
     else:
         with files.open_reference(uid, value) as (metadata, source):
-            if metadata["size_bytes"] > DOCUMENT_BYTES:
+            if metadata["size_bytes"] > IMAGE_PREVIEW_BYTES:
                 raise HTTPException(413, "文件超过安全内容预览上限")
-            data = source.read(DOCUMENT_BYTES + 1)
+            data = source.read(IMAGE_PREVIEW_BYTES + 1)
             filename = metadata["filename"]
-        if len(data) > DOCUMENT_BYTES:
+        if len(data) > IMAGE_PREVIEW_BYTES:
             raise HTTPException(413, "文件超过安全内容预览上限")
     _, file_kind, _ = describe(filename, data)
     if file_kind != "image":
@@ -120,6 +128,27 @@ def stream_session_media(sid: SessionId, path: FilePath, request: Request,
             sha256=meta["sha256"],
             range_header=range_header,
         )
+    if kind == "project":
+        _, _, target = value
+        if not target.is_file():
+            raise HTTPException(415, "此文件不支持音频播放")
+        suffix = target.suffix.lower()
+        if suffix not in AUDIO_MIME_BY_SUFFIX:
+            raise HTTPException(415, "此文件不支持音频播放")
+        size_bytes = target.stat().st_size
+        if size_bytes > PreviewService.MAX_AUDIO_PREVIEW_BYTES:
+            raise HTTPException(413, "音频文件超过在线播放上限")
+        digest = hashlib.sha256()
+        with target.open("rb") as fh:
+            while chunk := fh.read(65536):
+                digest.update(chunk)
+        return stream_media_range(
+            target.open("rb"),
+            size_bytes=size_bytes,
+            media_type=AUDIO_MIME_BY_SUFFIX[suffix],
+            sha256=digest.hexdigest(),
+            range_header=range_header,
+        )
     raise HTTPException(415, "此文件不支持音频播放")
 
 
@@ -140,6 +169,15 @@ def download(sid: SessionId, path: FilePath, request: Request, space: Space = "s
     if kind == "run":
         result = files.workspace.read_file(uid, value[0], value[1], binary=True)
         return download_file(BytesIO(result["data"]), value[1].split("/")[-1], result["size_bytes"], result["sha256"])
+    if kind == "project":
+        _, _, target = value
+        if not target.is_file():
+            raise HTTPException(400, "暂不支持直接下载目录，请到项目目录查看")
+        digest = hashlib.sha256()
+        with target.open("rb") as fh:
+            while chunk := fh.read(65536):
+                digest.update(chunk)
+        return download_file(target.open("rb"), target.name, target.stat().st_size, digest.hexdigest())
     metadata, source = files.open_reference_file(uid, value)
     return download_file(source, metadata["filename"], metadata["size_bytes"], metadata["sha256"])
 

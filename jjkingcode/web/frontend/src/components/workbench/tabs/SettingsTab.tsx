@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   Check,
   ChevronRight,
   Code,
   Copy,
+  FileCode2,
+  Loader2,
+  Pencil,
   Plus,
   Settings,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { JsonValue } from '@/generated/protocol';
-import { apiRequest } from '@/lib/api';
+import { providerNeedsApiKey, resolveProviderHealth } from '@/lib/providerHealth';
 import { useConfigStore } from '@/store/useConfigStore';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
@@ -36,6 +41,7 @@ import {
 import { ErrorNotice, Loading } from '@/components/Feedback';
 import { GatewayModels } from './GatewayModels';
 import { ModelLimitsSettings } from './ModelLimitsSettings';
+import { ProviderIcon } from './ProviderIcon';
 import { SpeechSettings } from './SpeechSettings';
 
 export interface ProviderMeta {
@@ -104,10 +110,10 @@ function SettingsForm({ sid }: { sid: string }) {
   const formModeRef = useRef<'closed' | 'add' | 'edit'>('closed');
   formModeRef.current = providerFormMode;
 
-  const [checkingProvider, setCheckingProvider] = useState<Record<string, boolean>>({});
-  const [checkResults, setCheckResults] = useState<
-    Record<string, { ok: boolean; status: string; latency_ms: number; message: string }>
-  >({});
+  const checkResults = useConfigStore((state) => state.providerChecks);
+  const checkingProvider = useConfigStore((state) => state.checkingProviders);
+  const checkProviderStore = useConfigStore((state) => state.checkProvider);
+  const clearProviderCheck = useConfigStore((state) => state.clearProviderCheck);
 
   const [configViewerOpen, setConfigViewerOpen] = useState(false);
   const [copiedConfig, setCopiedConfig] = useState(false);
@@ -278,6 +284,20 @@ function SettingsForm({ sid }: { sid: string }) {
     }
   };
 
+  const updatePatch = async (patch: Record<string, JsonValue>): Promise<boolean> => {
+    setSaving(true);
+    setLocalError(null);
+    try {
+      await useConfigStore.getState().updateConfigPatch(sid, patch);
+      return true;
+    } catch (cause) {
+      setLocalError(cause instanceof Error ? cause.message : '保存失败。');
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const closeProviderForm = () => {
     setProviderFormMode('closed');
     setEditingProvider(null);
@@ -358,12 +378,6 @@ function SettingsForm({ sid }: { sid: string }) {
         const keyName = providerPresets[chatProvider]?.keyName ?? `${chatProvider}_api_key`;
         await useConfigStore.getState().updateConfig(sid, keyName, chatKey.trim());
         setChatKey('');
-        setCheckResults((prev) => {
-          if (!(chatProvider in prev)) return prev;
-          const next = { ...prev };
-          delete next[chatProvider];
-          return next;
-        });
       }
       await useConfigStore.getState().updateConfig(sid, 'model', fullModelId);
       closeProviderForm();
@@ -374,22 +388,30 @@ function SettingsForm({ sid }: { sid: string }) {
     }
   };
 
-  const handleClearChatKey = async (targetProvider: string) => {
+  const handleRemoveProvider = async (targetProvider: string) => {
     setSaving(true);
     setLocalError(null);
     try {
       const keyName = providerPresets[targetProvider]?.keyName ?? `${targetProvider}_api_key`;
-      await useConfigStore.getState().updateConfig(sid, keyName, '');
+      const patch: Record<string, JsonValue> = {};
+      if (!['ollama', 'lmstudio'].includes(targetProvider)) {
+        patch[keyName] = '';
+      }
+      if (targetProvider === 'custom') {
+        patch.custom_base_url = '';
+      }
+      if (targetProvider === savedChatProvider) {
+        const fallback = configuredChatProviders.find(
+          (candidate) => candidate !== targetProvider && chatModelsFor(candidate).length > 0,
+        );
+        patch.model = fallback ? chatModelsFor(fallback)[0] : '';
+      }
+      await useConfigStore.getState().updateConfigPatch(sid, patch);
       setChatKey('');
       if (editingProvider === targetProvider) {
         closeProviderForm();
       }
-      setCheckResults((prev) => {
-        if (!(targetProvider in prev)) return prev;
-        const next = { ...prev };
-        delete next[targetProvider];
-        return next;
-      });
+      clearProviderCheck(targetProvider);
     } catch (cause) {
       setLocalError(cause instanceof Error ? cause.message : '清除失败，请重试。');
     } finally {
@@ -398,29 +420,7 @@ function SettingsForm({ sid }: { sid: string }) {
   };
 
   const handleCheckProvider = async (p: string) => {
-    setCheckingProvider((prev) => ({ ...prev, [p]: true }));
-    try {
-      const res = await apiRequest<{ ok: boolean; status: string; latency_ms: number; message: string }>(
-        '/api/providers/check',
-        {
-          method: 'POST',
-          body: JSON.stringify({ session_id: sid, provider: p }),
-        },
-      );
-      setCheckResults((prev) => ({ ...prev, [p]: res }));
-    } catch (cause) {
-      setCheckResults((prev) => ({
-        ...prev,
-        [p]: {
-          ok: false,
-          status: 'error',
-          latency_ms: 0,
-          message: cause instanceof Error ? cause.message : '检测失败',
-        },
-      }));
-    } finally {
-      setCheckingProvider((prev) => ({ ...prev, [p]: false }));
-    }
+    await checkProviderStore(sid, p, { force: true });
   };
 
   if (!config) {
@@ -541,8 +541,9 @@ function SettingsForm({ sid }: { sid: string }) {
             variant="outline"
             size="sm"
             onClick={() => setConfigViewerOpen(true)}
-            className="h-8 text-xs rounded-lg shadow-none text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
+            className="h-8 gap-1.5 text-xs rounded-lg shadow-none text-muted-foreground hover:text-foreground cursor-pointer shrink-0"
           >
+            <FileCode2 className="size-3.5" />
             查看配置
           </Button>
         </div>
@@ -550,13 +551,23 @@ function SettingsForm({ sid }: { sid: string }) {
         {/* Basic Settings Tab */}
         {activeTab === 'basic' && (
         <div className="space-y-4">
-          <div className="space-y-2.5">
+          <section aria-label="模型提供商列表" className="space-y-2.5">
             {visibleChatRows.map((p) => {
               const isCurrentRow = p === savedChatProvider;
               const isRowConfigured = config.api_keys_configured?.[p] === true;
               const isEditingThis = providerFormMode === 'edit' && editingProvider === p;
               const checkResult = checkResults[p];
               const isChecking = Boolean(checkingProvider[p]);
+              const canCheckRow =
+                isRowConfigured || !providerNeedsApiKey(p) || (p === 'custom' && Boolean(config.custom_base_url?.trim()));
+              const health = resolveProviderHealth({
+                provider: p,
+                model: isCurrentRow ? savedChatRaw : undefined,
+                configured: isRowConfigured,
+                customBaseUrl: config.custom_base_url,
+                checking: isChecking,
+                result: checkResult ?? null,
+              });
 
               if (isEditingThis) {
                 return (
@@ -667,36 +678,54 @@ function SettingsForm({ sid }: { sid: string }) {
               return (
                 <div
                   key={p}
-                  className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 transition-colors duration-150 ${
+                  className={`flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition-colors duration-150 ${
                     isCurrentRow
                       ? 'border-border bg-card shadow-[0_1px_2px_rgba(25,24,21,0.04)] dark:shadow-none'
                       : 'border-border/80 bg-background/55 hover:border-border'
                   }`}
                 >
-                  <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                    <span className="font-semibold text-sm text-foreground">
-                      {providerDisplayName(p)}
-                    </span>
-                    <span className="inline-block size-2 rounded-full bg-agri" />
-                    <span className="text-xs text-muted-foreground font-medium">
-                      {isCurrentRow ? '当前' : '已配置'}
-                    </span>
-                    {isCurrentRow && savedChatRaw && (
-                      <span className="truncate font-mono text-xs text-muted-foreground">
-                        {savedChatRaw}
-                      </span>
-                    )}
-                    {checkResult && (
-                      <span
-                        className={`text-xs font-medium tabular-nums ${
-                          checkResult.ok ? 'text-agri' : 'text-destructive'
-                        }`}
-                      >
-                        {checkResult.ok ? `连通 · ${checkResult.latency_ms}ms` : checkResult.message}
-                      </span>
-                    )}
+                  <div className="flex items-center gap-3 min-w-0 flex-1">
+                    <ProviderIcon provider={p} active={isCurrentRow} tone={health.tone} />
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="truncate font-semibold text-sm text-foreground">
+                          {providerDisplayName(p)}
+                        </span>
+                        <span
+                          className={`inline-block size-2 shrink-0 rounded-full ${health.dotClass}`}
+                          title={health.tooltip}
+                        />
+                        <span
+                          className={`text-xs font-medium shrink-0 ${
+                            isCurrentRow && !isRowConfigured && providerNeedsApiKey(p)
+                              ? 'text-destructive'
+                              : 'text-muted-foreground'
+                          }`}
+                        >
+                          {isCurrentRow
+                            ? isRowConfigured || !providerNeedsApiKey(p)
+                              ? '当前'
+                              : '未配密钥'
+                            : '已配置'}
+                        </span>
+                      </div>
+                      {((isCurrentRow && savedChatRaw) || health.rowStatusLabel) && (
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                          {isCurrentRow && savedChatRaw && (
+                            <span className="truncate font-mono text-muted-foreground">
+                              {savedChatRaw}
+                            </span>
+                          )}
+                          {health.rowStatusLabel && (
+                            <span className={`font-medium tabular-nums ${health.textClass}`}>
+                              {health.rowStatusLabel}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex items-center gap-1 shrink-0">
                     {!isCurrentRow && (
                       <Button
                         type="button"
@@ -704,49 +733,63 @@ function SettingsForm({ sid }: { sid: string }) {
                         size="sm"
                         disabled={saving}
                         onClick={() => void handleQuickActivate(p)}
-                        className="h-7 px-2.5 text-xs rounded-lg shadow-none cursor-pointer"
+                        className="h-7 gap-1 px-2.5 text-xs rounded-lg shadow-none cursor-pointer"
                       >
+                        <Check className="size-3.5" />
                         启用
                       </Button>
                     )}
-                    {isRowConfigured && (
+                    {canCheckRow && (
                       <Button
                         type="button"
-                        variant="outline"
-                        size="sm"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label="测连通"
+                        title={isChecking ? '正在检测连通性…' : '测连通'}
                         disabled={isChecking || saving}
                         onClick={() => void handleCheckProvider(p)}
-                        className="h-7 px-2.5 text-xs rounded-lg shadow-none text-muted-foreground hover:text-foreground cursor-pointer"
+                        className="size-7 rounded-lg text-muted-foreground hover:text-foreground cursor-pointer"
                       >
-                        {isChecking ? '检测中…' : '测连通'}
+                        {isChecking ? (
+                          <Loader2 className="size-3.5 animate-spin text-ochre" />
+                        ) : (
+                          <Activity className="size-3.5" />
+                        )}
                       </Button>
                     )}
                     <Button
                       type="button"
-                      variant="outline"
-                      size="sm"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label="编辑"
+                      title="编辑配置"
                       disabled={saving}
                       onClick={() => openEditProvider(p)}
-                      className="h-7 px-2.5 text-xs rounded-lg shadow-none text-muted-foreground hover:text-foreground cursor-pointer"
+                      className="size-7 rounded-lg text-muted-foreground hover:text-foreground cursor-pointer"
                     >
-                      编辑
+                      <Pencil className="size-3.5" />
                     </Button>
-                    {isRowConfigured && (
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        disabled={saving}
-                        onClick={() => void handleClearChatKey(p)}
-                        className="h-7 px-2.5 text-xs rounded-lg text-destructive hover:text-destructive hover:bg-destructive/10 cursor-pointer"
-                      >
-                        删除
-                      </Button>
-                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-label="删除"
+                      title="删除供应商"
+                      disabled={saving}
+                      onClick={() => void handleRemoveProvider(p)}
+                      className="size-7 rounded-lg text-muted-foreground hover:text-destructive hover:bg-destructive/10 cursor-pointer"
+                    >
+                      <Trash2 className="size-3.5" />
+                    </Button>
                   </div>
                 </div>
               );
             })}
+            {visibleChatRows.length === 0 && providerFormMode !== 'add' && (
+              <div className="rounded-xl border border-dashed border-border/80 bg-background/40 px-4 py-3 text-center text-xs text-muted-foreground">
+                尚未配置模型提供商，点击下方按钮添加后即可开始对话。
+              </div>
+            )}
 
             {providerFormMode === 'add' ? (
               <form
@@ -882,7 +925,7 @@ function SettingsForm({ sid }: { sid: string }) {
                 <span>添加模型提供商</span>
               </button>
             )}
-          </div>
+          </section>
 
           <div className="space-y-3 border-t border-border/60 pt-4">
 
@@ -1083,13 +1126,18 @@ function SettingsForm({ sid }: { sid: string }) {
                   disabled={saving || (!amapKeyInput.trim() && !amapSecInput.trim() && !tiandituKeyInput.trim())}
                   onClick={async () => {
                     setMapKeyNotice(null);
-                    if (amapKeyInput.trim()) await update('amap_key', amapKeyInput.trim());
-                    if (amapSecInput.trim()) await update('amap_security_key', amapSecInput.trim());
-                    if (tiandituKeyInput.trim()) await update('tianditu_key', tiandituKeyInput.trim());
-                    setAmapKeyInput('');
-                    setAmapSecInput('');
-                    setTiandituKeyInput('');
-                    setMapKeyNotice('地图密钥已保存。');
+                    const patch: Record<string, JsonValue> = {};
+                    if (amapKeyInput.trim()) patch.amap_key = amapKeyInput.trim();
+                    if (amapSecInput.trim()) patch.amap_security_key = amapSecInput.trim();
+                    if (tiandituKeyInput.trim()) patch.tianditu_key = tiandituKeyInput.trim();
+                    if (Object.keys(patch).length === 0) return;
+                    const ok = await updatePatch(patch);
+                    if (ok) {
+                      setAmapKeyInput('');
+                      setAmapSecInput('');
+                      setTiandituKeyInput('');
+                      setMapKeyNotice('地图密钥已保存，底图将自动生效。');
+                    }
                   }}
                 >
                   保存地图密钥
@@ -1102,9 +1150,11 @@ function SettingsForm({ sid }: { sid: string }) {
                     className="h-8 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
                     disabled={saving}
                     onClick={async () => {
-                      await update('amap_key', '');
-                      await update('amap_security_key', '');
-                      setMapKeyNotice('已清除高德密钥。');
+                      setMapKeyNotice(null);
+                      const ok = await updatePatch({ amap_key: '', amap_security_key: '' });
+                      if (ok) {
+                        setMapKeyNotice('已清除高德密钥。');
+                      }
                     }}
                   >
                     清除高德密钥
@@ -1118,8 +1168,11 @@ function SettingsForm({ sid }: { sid: string }) {
                     className="h-8 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
                     disabled={saving}
                     onClick={async () => {
-                      await update('tianditu_key', '');
-                      setMapKeyNotice('已清除天地图密钥。');
+                      setMapKeyNotice(null);
+                      const ok = await updatePatch({ tianditu_key: '' });
+                      if (ok) {
+                        setMapKeyNotice('已清除天地图密钥。');
+                      }
                     }}
                   >
                     清除天地图密钥

@@ -354,6 +354,7 @@ BACKENDS: dict[str, SpeechBackend] = {
         model_options=(
             "qwen-audio-3.1-asr-flash-streaming",
             "paraformer-realtime-v2",
+            "paraformer-realtime-8k-v2",
             "fun-asr-realtime",
         ),
         credential_fields=(
@@ -467,9 +468,6 @@ BACKENDS: dict[str, SpeechBackend] = {
         model_field="file_model",
         model_options=(
             "gpt-transcribe",
-            "gpt-4o-transcribe",
-            "gpt-4o-mini-transcribe",
-            "whisper-1",
         ),
         credential_fields=(
             CredentialField("api_key", "OpenAI API Key", secret=True, required=True),
@@ -492,7 +490,7 @@ BACKENDS: dict[str, SpeechBackend] = {
         hotword_limit=100,
         reuse_llm_provider="gemini",
         model_field="file_model",
-        model_options=("gemini-2.5-flash", "gemini-2.5-pro"),
+        model_options=("gemini-3.8-flash", "gemini-3.5-flash-lite"),
         credential_fields=(
             CredentialField("api_key", "Gemini API Key", secret=True, required=True),
             CredentialField("model", "Live 模型", secret=False, required=False, default=ws_adapters.DEFAULT_GEMINI_LIVE_MODEL),

@@ -4,27 +4,60 @@ import type { GisProviderInfo, MapPacketRequest, RasterInfo } from '@/generated/
 import type {
   IdentifiedRasterPoint,
   IdentifiedTileFeature,
+  MapCanvasState,
   MapDraft,
   MapLayer,
   MapLocation,
   MapRasterLayer,
   MapSelection,
+  MapSessionQuote,
   MapVectorTileLayer,
   RemovedMapFeature,
 } from '@/types/map';
 import type { MapPreviewState } from '@/types/preview';
 import { apiRequest } from '@/lib/api';
+import { invalidateAmapSession, markAmapNeedsReload } from '@/lib/amapSdk';
 import { featureKey, geometryVertices, mapSnapshot, parseMapInfo, validateMapCreate } from '@/lib/maps';
 import { useChatStore } from './useChatStore';
 import { usableBasemap } from '@/lib/gis';
 import { isAgriLayerId, MAX_MAP_ZOOM } from '@/lib/mapConstants';
 import { drawingProperties } from '@/lib/mapDrawing';
 import { computeBoundsCenterAndZoom, computeGeoJsonCenterAndZoom } from '@/lib/mapCoordinates';
-import { buildRasterLayerUrl, defaultBandRange, pickDistinctLayerColor, type RasterPalette } from '@/lib/vectorStyling';
+import {
+  buildRasterLayerUrl,
+  defaultBandRange,
+  inferDefaultRgbFixedRange,
+  inferDefaultRgbStretch,
+  pickDistinctLayerColor,
+  type RasterPalette,
+  type RgbStretchMode,
+} from '@/lib/vectorStyling';
 
 const MAX_DRAFTS = 20;
-const blank = (): MapDraft => ({ label: '地图范围', view: { center: [0, 0], zoom: 2, geometry: null, points: [] }, focus: null, basemap: null,
-  layers: [], rasterLayers: [], vectorTileLayers: [], drawingVisible: true, selected: [], selection: 'drawing', identifiedTileFeature: null, identifiedRasterPoint: null, reference: null, references: [], pendingPlotBind: null, pending: null, creating: false, error: null });
+const blankCanvas = (): MapCanvasState => ({
+  label: '地图范围',
+  view: { center: [0, 0], zoom: 2, geometry: null, points: [] },
+  focus: null,
+  basemap: null,
+  preferredBasemap: null,
+  layers: [],
+  rasterLayers: [],
+  vectorTileLayers: [],
+  drawingVisible: true,
+  selected: [],
+  selection: 'drawing',
+  identifiedTileFeature: null,
+  identifiedRasterPoint: null,
+  pendingPlotBind: null,
+  error: null,
+});
+const blankQuote = (): MapSessionQuote => ({
+  reference: null,
+  references: [],
+  pending: null,
+  creating: false,
+});
+const blank = (): MapDraft => ({ ...blankCanvas(), ...blankQuote() });
 export const EMPTY_MAP_DRAFT = blank();
 const controllers = new Map<string, AbortController>();
 const sent = new Map<string, { sid: string; identity: number; selection: MapSelection }>();
@@ -60,9 +93,12 @@ function reindexSelection(draft: MapDraft, layerId: string, index: number, delta
 }
 
 interface State {
+  canvas: MapCanvasState;
   sessions: Record<string, MapDraft>;
+  configVersion: number;
   error: string | null;
   ensure: (sid: string) => boolean;
+  clearTemporaryLayers: () => void;
   updateView: (sid: string, view: MapPreviewState) => void;
   setLabel: (sid: string, label: string) => void;
   setError: (sid: string, error: string | null) => void;
@@ -70,6 +106,7 @@ interface State {
   focus: (sid: string, latitude: number, longitude: number, zoom?: number, location?: MapLocation) => void;
   acknowledgeFocus: (sid: string, revision: number) => void;
   setBasemap: (sid: string, provider: GisProviderInfo | null) => void;
+  invalidateBasemaps: () => void;
   addLayer: (sid: string, layer: MapLayer) => boolean;
   removeLayer: (sid: string, id: string) => void;
   setLayerStyle: (sid: string, id: string, styleField: string | null) => void;
@@ -87,6 +124,10 @@ interface State {
       vmax?: number;
       palette?: RasterPalette;
       rgbBands?: [number, number, number];
+      rgbStretch?: RgbStretchMode;
+      rgbClip?: string;
+      rgbVmin?: number;
+      rgbVmax?: number;
     },
   ) => void;
   updateRasterTemporal: (
@@ -135,10 +176,10 @@ interface State {
   markSent: (sid: string, key: string, selection: MapSelection | MapSelection[]) => void;
   reset: () => void;
 }
-export const MAX_INLINE_MAP_LAYERS = 20;
-export const MAX_INLINE_MAP_FEATURES = 5000;
-export const MAX_INLINE_MAP_VERTICES = 200000;
-export const MAX_INLINE_MAP_BYTES = 16 * 1024 * 1024;
+export const MAX_INLINE_MAP_LAYERS = 50;
+export const MAX_INLINE_MAP_FEATURES = 20000;
+export const MAX_INLINE_MAP_VERTICES = 1000000;
+export const MAX_INLINE_MAP_BYTES = 64 * 1024 * 1024;
 
 const exceedsLayerBudget = (layers: MapLayer[]): boolean => {
   if (layers.length > MAX_INLINE_MAP_LAYERS) return true;
@@ -168,12 +209,42 @@ function collectUsedColors(draft: MapDraft): Array<string | undefined> {
   ];
 }
 export const useMapStore = create<State>((set, get) => {
-  const patch = (sid: string, values: Partial<MapDraft>) => {
+  const resolveDraft = (sid: string): MapDraft | undefined => {
+    const existing = get().sessions[sid];
+    if (existing) return existing;
+    const chat = useChatStore.getState();
+    if (chat.userId !== null && chat.activeSessionId === sid) {
+      return { ...get().canvas, ...blankQuote() };
+    }
+    return undefined;
+  };
+  const patchCanvas = (values: Partial<MapCanvasState>) => {
+    set((state) => {
+      const nextCanvas: MapCanvasState = { ...state.canvas, ...values };
+      const nextSessions: Record<string, MapDraft> = {};
+      for (const [key, sessionDraft] of Object.entries(state.sessions)) {
+        nextSessions[key] = { ...sessionDraft, ...values };
+      }
+      return { canvas: nextCanvas, sessions: nextSessions };
+    });
+  };
+  const patchQuote = (sid: string, values: Partial<MapSessionQuote & { error?: string | null }>) => {
     const current = get().sessions[sid];
-    if (current) set({ sessions: { ...get().sessions, [sid]: { ...current, ...values } } });
+    if (current) {
+      set((state) => ({
+        sessions: { ...state.sessions, [sid]: { ...current, ...values } },
+      }));
+    } else if (useChatStore.getState().activeSessionId === sid) {
+      set((state) => ({
+        sessions: { ...state.sessions, [sid]: { ...state.canvas, ...blankQuote(), ...values } },
+      }));
+    }
+  };
+  const patch = (_sid: string, values: Partial<MapDraft>) => {
+    patchCanvas(values as Partial<MapCanvasState>);
   };
   return {
-    sessions: {}, error: null,
+    canvas: blankCanvas(), sessions: {}, configVersion: 0, error: null,
     ensure(sid) {
       const chat = useChatStore.getState();
       if (chat.userId === null || chat.activeSessionId !== sid) return false;
@@ -181,10 +252,38 @@ export const useMapStore = create<State>((set, get) => {
       if (Object.keys(get().sessions).length >= MAX_DRAFTS) {
         set({ error: '最多保留 20 份地图草稿，请先清理部分草稿。' }); return false;
       }
-      set({ sessions: { ...get().sessions, [sid]: blank() }, error: null }); return true;
+      set((state) => ({
+        sessions: { ...state.sessions, [sid]: { ...state.canvas, ...blankQuote() } },
+        error: null,
+      }));
+      return true;
+    },
+    clearTemporaryLayers() {
+      const cur = get().canvas;
+      const agriOnly = cur.layers.filter((l) => isAgriLayerId(l.id));
+      patchCanvas({
+        layers: agriOnly,
+        rasterLayers: [],
+        vectorTileLayers: [],
+        selected: [],
+        selection: 'drawing',
+        identifiedTileFeature: null,
+        identifiedRasterPoint: null,
+        pendingPlotBind: null,
+        error: null,
+        view: {
+          ...cur.view,
+          mode: 'pan',
+          points: [],
+          geometry: null,
+          geometryApproximate: false,
+          selectedKey: null,
+          selectedIndex: null,
+        },
+      });
     },
     updateView(sid, view) {
-      const current = get().sessions[sid];
+      const current = resolveDraft(sid);
       if (!current) return;
       const prev = current.view;
       const next: MapPreviewState = { ...prev, ...view };
@@ -222,22 +321,53 @@ export const useMapStore = create<State>((set, get) => {
       patch(sid, { focus: { revision: ++revision, center: [latitude, longitude], zoom }, location: location ? structuredClone(location) : null, error: null });
     },
     acknowledgeFocus(sid, appliedRevision) {
-      if (get().sessions[sid]?.focus?.revision === appliedRevision) patch(sid, { focus: null });
+      if ((resolveDraft(sid)?.focus?.revision) === appliedRevision) patch(sid, { focus: null });
     },
     setBasemap(sid, provider) {
       if (provider !== null && !usableBasemap(provider)) { patch(sid, { error: '该底图尚未启用或未就绪。' }); return; }
-      patch(sid, { basemap: provider ? structuredClone(provider) : null, error: null });
+      patch(sid, {
+        basemap: provider ? structuredClone(provider) : null,
+        preferredBasemap: provider ? provider.provider : null,
+        error: null,
+      });
+    },
+    invalidateBasemaps() {
+      markAmapNeedsReload();
+      set((state) => {
+        const preferred = state.canvas.basemap?.provider ?? state.canvas.preferredBasemap ?? null;
+        const nextCanvas: MapCanvasState = {
+          ...state.canvas,
+          basemap: null,
+          preferredBasemap: preferred,
+          error: null,
+        };
+        const nextSessions: Record<string, MapDraft> = {};
+        for (const [sid, draft] of Object.entries(state.sessions)) {
+          nextSessions[sid] = {
+            ...draft,
+            basemap: null,
+            preferredBasemap: draft.basemap?.provider ?? draft.preferredBasemap ?? preferred,
+            error: null,
+          };
+        }
+        return {
+          canvas: nextCanvas,
+          sessions: nextSessions,
+          configVersion: state.configVersion + 1,
+          error: null,
+        };
+      });
     },
     addLayer(sid, layer) {
-      const draft = get().sessions[sid]; if (!draft) return false;
+      const draft = resolveDraft(sid); if (!draft) return false;
       const layers = [...draft.layers, structuredClone(layer)];
       if (exceedsLayerBudget(layers)) {
-        patch(sid, { error: '地图已达上限（20 图层 / 5000 要素 / 16 MB），请先清理部分图层。' }); return false;
+        patch(sid, { error: '地图已达上限（50 图层 / 20000 要素 / 64 MB），请先清理部分图层。' }); return false;
       }
       patch(sid, { layers, error: null }); return true;
     },
     addDrawing(sid, customGeometry, approximate, customLabel) {
-      const draft = get().sessions[sid];
+      const draft = resolveDraft(sid);
       const geometry = customGeometry ?? draft?.view.geometry;
       if (!draft || !geometry) { patch(sid, { error: '请先完成当前绘制。' }); return false; }
       const id = `draw_${crypto.randomUUID().slice(0, 8)}`;
@@ -261,7 +391,7 @@ export const useMapStore = create<State>((set, get) => {
       patch(sid, { selected: [...draft.selected, featureKey(id, 0)], selection: 'features' }); return true;
     },
     renameLayer(sid, id, label) {
-      const draft = get().sessions[sid];
+      const draft = resolveDraft(sid);
       if (!draft) return false;
       const clean = label.trim();
       if (!clean) return false;
@@ -290,7 +420,7 @@ export const useMapStore = create<State>((set, get) => {
       return true;
     },
     renameFeature(sid, key, label) {
-      const draft = get().sessions[sid];
+      const draft = resolveDraft(sid);
       if (!draft) return false;
       const clean = label.trim();
       if (!clean) return false;
@@ -323,7 +453,7 @@ export const useMapStore = create<State>((set, get) => {
       return true;
     },
     focusLayer(sid, layerId) {
-      const draft = get().sessions[sid];
+      const draft = resolveDraft(sid);
       if (!draft) return false;
       const target = draft.layers.find((item) => item.id === layerId);
       if (!target) return false;
@@ -342,7 +472,7 @@ export const useMapStore = create<State>((set, get) => {
       return true;
     },
     removeFeature(sid, key) {
-      const draft = get().sessions[sid]; if (!draft) return null;
+      const draft = resolveDraft(sid); if (!draft) return null;
       const colonIndex = key.lastIndexOf(':');
       if (colonIndex === -1) return null;
       const layerId = key.slice(0, colonIndex);
@@ -374,7 +504,7 @@ export const useMapStore = create<State>((set, get) => {
         layerMetadata: structuredClone(layerMetadata) };
     },
     restoreFeature(sid, item) {
-      const draft = get().sessions[sid]; if (!draft) return false;
+      const draft = resolveDraft(sid); if (!draft) return false;
       if (!Number.isSafeInteger(item.index) || item.index < 0) return false;
       const existingLayerIndex = draft.layers.findIndex((l) => l.id === item.layerId);
       const selection = existingLayerIndex >= 0
@@ -412,7 +542,7 @@ export const useMapStore = create<State>((set, get) => {
       return true;
     },
     selectFeature(sid, key, selected) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       if (draft.selection === 'features' && draft.selected.includes(key) === selected && !draft.identifiedTileFeature && !draft.identifiedRasterPoint) return;
       patch(sid, {
         selected: selected ? [...new Set([...draft.selected, key])] : draft.selected.filter((value) => value !== key),
@@ -421,7 +551,7 @@ export const useMapStore = create<State>((set, get) => {
       });
     },
     selectOnlyFeature(sid, key) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const selected = key ? [key] : [];
       if (draft.selection === 'features' && draft.view.selectedKey === key && JSON.stringify(draft.selected) === JSON.stringify(selected) && !draft.identifiedTileFeature && !draft.identifiedRasterPoint) return;
       patch(sid, {
@@ -433,41 +563,41 @@ export const useMapStore = create<State>((set, get) => {
       });
     },
     setLayerVisible(sid, id, visible) {
-      const draft = get().sessions[sid]; if (draft) patch(sid, { layers: draft.layers.map((item) => item.id === id ? { ...item, visible } : item) });
+      const draft = resolveDraft(sid); if (draft) patch(sid, { layers: draft.layers.map((item) => item.id === id ? { ...item, visible } : item) });
     },
     setLayerStyle(sid, id, styleField) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       patch(sid, { layers: draft.layers.map((item) => item.id === id ? { ...item, styleField } : item) });
     },
     removeLayer(sid, id) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       patch(sid, {
         layers: draft.layers.filter((l) => l.id !== id),
         ...remapSelection(draft, (key) => belongsToLayer(key, id) ? null : key),
       });
     },
     addRasterLayer(sid, layer) {
-      const draft = get().sessions[sid]; if (!draft) return false;
+      const draft = resolveDraft(sid); if (!draft) return false;
       const filtered = draft.rasterLayers.filter((l) => l.id !== layer.id);
       patch(sid, { rasterLayers: [...filtered, structuredClone(layer)], error: null });
       return true;
     },
     removeRasterLayer(sid, id) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const clearRasterPt = draft.identifiedRasterPoint?.layerId === id ? { identifiedRasterPoint: null } : {};
       patch(sid, { rasterLayers: draft.rasterLayers.filter((l) => l.id !== id), ...clearRasterPt });
     },
     setRasterVisible(sid, id, visible) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const clearRasterPt = !visible && draft.identifiedRasterPoint?.layerId === id ? { identifiedRasterPoint: null } : {};
       patch(sid, { rasterLayers: draft.rasterLayers.map((l) => l.id === id ? { ...l, visible } : l), ...clearRasterPt });
     },
     setRasterOpacity(sid, id, opacity) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       patch(sid, { rasterLayers: draft.rasterLayers.map((l) => l.id === id ? { ...l, opacity: Math.max(0, Math.min(1, opacity)) } : l) });
     },
     updateRasterStyle(sid, id, stylePatch) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       patch(sid, {
         rasterLayers: draft.rasterLayers.map((layer) => {
           if (layer.id !== id) return layer;
@@ -488,9 +618,25 @@ export const useMapStore = create<State>((set, get) => {
           }
           const nextPalette = stylePatch.palette ?? layer.palette ?? 'viridis';
           const nextRgbBands = stylePatch.rgbBands ?? layer.rgbBands ?? [1, 2, 3];
+          const nextRgbStretch =
+            stylePatch.rgbStretch ?? layer.rgbStretch ?? inferDefaultRgbStretch(layer.bandDetails, nextRgbBands);
+          const nextRgbClip = stylePatch.rgbClip ?? layer.rgbClip ?? '2,98';
+          let nextRgbVmin = stylePatch.rgbVmin ?? layer.rgbVmin;
+          let nextRgbVmax = stylePatch.rgbVmax ?? layer.rgbVmax;
+          if (
+            (nextRgbStretch === 'fixed' && (nextRgbVmin === undefined || nextRgbVmax === undefined)) ||
+            (stylePatch.rgbStretch === 'fixed' && stylePatch.rgbVmin === undefined && stylePatch.rgbVmax === undefined) ||
+            (stylePatch.rgbBands !== undefined && nextRgbStretch === 'fixed' && stylePatch.rgbVmin === undefined && stylePatch.rgbVmax === undefined)
+          ) {
+            [nextRgbVmin, nextRgbVmax] = inferDefaultRgbFixedRange(layer.bandDetails, nextRgbBands);
+          }
           const validSingleband = nextMode === 'singleband' && Number.isFinite(nextVmin) && Number.isFinite(nextVmax) && nextVmin < nextVmax;
+          const validRgb =
+            nextMode === 'rgb' &&
+            (nextRgbStretch !== 'fixed' ||
+              (nextRgbVmin !== undefined && nextRgbVmax !== undefined && Number.isFinite(nextRgbVmin) && Number.isFinite(nextRgbVmax) && nextRgbVmin < nextRgbVmax));
           const nextUrl =
-            layer.tileUrlBase && (nextMode === 'rgb' || validSingleband)
+            layer.tileUrlBase && (validRgb || validSingleband)
               ? buildRasterLayerUrl(layer.tileUrlBase, {
                   mode: nextMode,
                   band: nextBand,
@@ -498,6 +644,10 @@ export const useMapStore = create<State>((set, get) => {
                   vmax: nextVmax,
                   palette: nextPalette,
                   rgbBands: nextRgbBands,
+                  rgbStretch: nextRgbStretch,
+                  rgbClip: nextRgbClip,
+                  rgbVmin: nextRgbVmin,
+                  rgbVmax: nextRgbVmax,
                   variable: layer.variable,
                   timeIndex: layer.timeIndex,
                 })
@@ -510,13 +660,17 @@ export const useMapStore = create<State>((set, get) => {
             vmax: nextVmax,
             palette: nextPalette,
             rgbBands: nextRgbBands,
+            rgbStretch: nextRgbStretch,
+            rgbClip: nextRgbClip,
+            rgbVmin: nextRgbVmin,
+            rgbVmax: nextRgbVmax,
             url: nextUrl,
           };
         }),
       });
     },
     updateRasterTemporal(sid, id, update) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       patch(sid, {
         rasterLayers: draft.rasterLayers.map((layer) => {
           if (layer.id !== id) return layer;
@@ -536,8 +690,12 @@ export const useMapStore = create<State>((set, get) => {
           const nextRgbBands = layer.rgbBands ?? [1, 2, 3];
           const validSingleband =
             nextMode === 'singleband' && Number.isFinite(nextVmin) && Number.isFinite(nextVmax) && nextVmin < nextVmax;
+          const validRgb =
+            nextMode === 'rgb' &&
+            (layer.rgbStretch !== 'fixed' ||
+              (layer.rgbVmin !== undefined && layer.rgbVmax !== undefined && Number.isFinite(layer.rgbVmin) && Number.isFinite(layer.rgbVmax) && layer.rgbVmin < layer.rgbVmax));
           const nextUrl =
-            layer.tileUrlBase && (nextMode === 'rgb' || validSingleband)
+            layer.tileUrlBase && (validRgb || validSingleband)
               ? buildRasterLayerUrl(layer.tileUrlBase, {
                   mode: nextMode,
                   band: nextBand,
@@ -545,6 +703,10 @@ export const useMapStore = create<State>((set, get) => {
                   vmax: nextVmax,
                   palette: nextPalette,
                   rgbBands: nextRgbBands,
+                  rgbStretch: layer.rgbStretch,
+                  rgbClip: layer.rgbClip,
+                  rgbVmin: layer.rgbVmin,
+                  rgbVmax: layer.rgbVmax,
                   variable: update.variable,
                   timeIndex: update.timeIndex,
                 })
@@ -581,7 +743,7 @@ export const useMapStore = create<State>((set, get) => {
       });
     },
     addVectorTileLayer(sid, layer) {
-      const draft = get().sessions[sid]; if (!draft) return false;
+      const draft = resolveDraft(sid); if (!draft) return false;
       const existing = draft.vectorTileLayers ?? [];
       const cloned = structuredClone(layer);
       if (!cloned.color) {
@@ -592,13 +754,13 @@ export const useMapStore = create<State>((set, get) => {
       return true;
     },
     removeVectorTileLayer(sid, id) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const existing = draft.vectorTileLayers ?? [];
       const clearIdentified = draft.identifiedTileFeature?.layerId === id ? { identifiedTileFeature: null } : {};
       patch(sid, { vectorTileLayers: existing.filter((l) => l.id !== id), ...clearIdentified });
     },
     setVectorTileVisible(sid, id, visible) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const existing = draft.vectorTileLayers ?? [];
       const clearIdentified = !visible && draft.identifiedTileFeature?.layerId === id ? { identifiedTileFeature: null } : {};
       patch(sid, {
@@ -607,21 +769,21 @@ export const useMapStore = create<State>((set, get) => {
       });
     },
     setVectorTileOpacity(sid, id, opacity) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const existing = draft.vectorTileLayers ?? [];
       patch(sid, {
         vectorTileLayers: existing.map((l) => l.id === id ? { ...l, opacity: Math.max(0, Math.min(1, opacity)) } : l),
       });
     },
     setVectorTileStyle(sid, id, styleField) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const existing = draft.vectorTileLayers ?? [];
       patch(sid, {
         vectorTileLayers: existing.map((l) => l.id === id ? { ...l, styleField } : l),
       });
     },
     setVectorTileFilter(sid, id, filterField, filterValue) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const existing = draft.vectorTileLayers ?? [];
       const clearIdentified = draft.identifiedTileFeature?.layerId === id ? { identifiedTileFeature: null } : {};
       patch(sid, {
@@ -632,7 +794,7 @@ export const useMapStore = create<State>((set, get) => {
       });
     },
     setVectorTileLabel(sid, id, labelField) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       const existing = draft.vectorTileLayers ?? [];
       patch(sid, {
         vectorTileLayers: existing.map((l) =>
@@ -641,7 +803,7 @@ export const useMapStore = create<State>((set, get) => {
       });
     },
     focusVectorTileLayer(sid, id) {
-      const draft = get().sessions[sid]; if (!draft) return false;
+      const draft = resolveDraft(sid); if (!draft) return false;
       const existing = draft.vectorTileLayers ?? [];
       const target = existing.find((l) => l.id === id);
       if (!target) return false;
@@ -656,7 +818,7 @@ export const useMapStore = create<State>((set, get) => {
       return true;
     },
     setIdentifiedTileFeature(sid, feature) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       if (feature) {
         patch(sid, {
           identifiedTileFeature: structuredClone(feature),
@@ -671,7 +833,7 @@ export const useMapStore = create<State>((set, get) => {
       }
     },
     setIdentifiedRasterPoint(sid, point) {
-      const draft = get().sessions[sid]; if (!draft) return;
+      const draft = resolveDraft(sid); if (!draft) return;
       if (point) {
         patch(sid, {
           identifiedRasterPoint: structuredClone(point),
@@ -688,7 +850,7 @@ export const useMapStore = create<State>((set, get) => {
       patch(sid, { drawingVisible: visible });
     },
     setPendingPlotBind(sid, target) {
-      const draft = get().sessions[sid];
+      const draft = resolveDraft(sid);
       if (!draft) return;
       patch(sid, {
         pendingPlotBind: target,
@@ -697,7 +859,7 @@ export const useMapStore = create<State>((set, get) => {
       });
     },
     syncAgriPlotLayers(sid, fc) {
-      const draft = get().sessions[sid];
+      const draft = resolveDraft(sid);
       if (!draft) return;
       const existingAgriLayers = draft.layers.filter((item) => isAgriLayerId(item.id));
       const existingById = new Map(existingAgriLayers.map((item) => [item.id, item]));
@@ -745,7 +907,7 @@ export const useMapStore = create<State>((set, get) => {
       }
     },
     detachAgriLayers(sid, plotId, geometryId, unboundGeometries) {
-      const draft = get().sessions[sid];
+      const draft = resolveDraft(sid);
       if (!draft) return 0;
       const matchesLayer = (l: MapLayer) =>
         geometryId
@@ -821,7 +983,7 @@ export const useMapStore = create<State>((set, get) => {
         patch(sid, {
           layers: remainingLayers,
           ...remappedSelection,
-          error: '地图图层数量已达上限（20 图层 / 5000 要素 / 16 MB），无法再保留更多取消关联的图形。',
+          error: '地图图层数量已达上限（50 图层 / 20000 要素 / 64 MB），无法再保留更多取消关联的图形。',
         });
         return 0;
       }
@@ -834,7 +996,7 @@ export const useMapStore = create<State>((set, get) => {
       return detachedLayers.length;
     },
     focusAgriPlot(sid, plotId, feature, geometryId) {
-      const draft = get().sessions[sid];
+      const draft = resolveDraft(sid);
       if (!draft) return false;
       let layers = draft.layers;
       let matched = geometryId
@@ -887,15 +1049,22 @@ export const useMapStore = create<State>((set, get) => {
     },
     async quote(sid) {
       const chat = useChatStore.getState(), identity = chat.identityVersion;
-      const draft = get().sessions[sid];
-      if (!draft || draft.creating || chat.userId === null || chat.activeSessionId !== sid) return false;
+      const sessionDraft = resolveDraft(sid);
+      if (!sessionDraft || sessionDraft.creating || chat.userId === null || chat.activeSessionId !== sid) return false;
+      const canvasSnapshot: MapDraft = {
+        ...get().canvas,
+        reference: sessionDraft.reference,
+        references: sessionDraft.references,
+        pending: sessionDraft.pending,
+        creating: sessionDraft.creating,
+      };
       let body: MapPacketRequest;
       try {
-        body = draft.pending ?? { request_key: crypto.randomUUID(), snapshot: mapSnapshot(draft) };
+        body = sessionDraft.pending ?? { request_key: crypto.randomUUID(), snapshot: mapSnapshot(canvasSnapshot) };
         validateMapCreate(body);
-      } catch (cause) { patch(sid, { error: cause instanceof Error ? cause.message : '地图引用无效。' }); return false; }
+      } catch (cause) { patchQuote(sid, { error: cause instanceof Error ? cause.message : '地图引用无效。' }); return false; }
       const controller = new AbortController(); controllers.set(sid, controller);
-      patch(sid, { pending: structuredClone(body), creating: true, error: null });
+      patchQuote(sid, { pending: structuredClone(body), creating: true, error: null });
       const current = () => identity === useChatStore.getState().identityVersion && get().sessions[sid]?.pending?.request_key === body.request_key;
       try {
         const packet = parseMapInfo(await apiRequest(`/api/map-packets/${encodeURIComponent(sid)}`, {
@@ -903,41 +1072,43 @@ export const useMapStore = create<State>((set, get) => {
         }));
         if (packet.session_id !== sid || packet.packet_file.id !== packet.reference.packet_id || packet.packet_file.sha256 !== packet.reference.sha256) throw new Error('地图选区与当前对话不匹配。');
         if (!current() || controller.signal.aborted) return false;
-        const geomType = draft.view?.geometry?.type
-          || draft.layers.find((l) => draft.selected.some((s) => s.startsWith(l.id)))?.data.features[0]?.geometry?.type;
-        const newSelection: MapSelection = { packet, revision: ++revision, geomType, label: packet.label || draft.label };
+        const canvasNow = get().canvas;
+        const geomType = canvasNow.view?.geometry?.type
+          || canvasNow.layers.find((l) => canvasNow.selected.some((s) => s.startsWith(l.id)))?.data.features[0]?.geometry?.type;
+        const newSelection: MapSelection = { packet, revision: ++revision, geomType, label: packet.label || canvasNow.label };
         const currentDraft = get().sessions[sid];
         const existingRefs = currentDraft?.references ?? (currentDraft?.reference ? [currentDraft.reference] : []);
         const existsIndex = existingRefs.findIndex((r) => r.packet.reference.packet_id === packet.reference.packet_id);
         const newReferences = existsIndex >= 0
           ? existingRefs.map((r, i) => i === existsIndex ? newSelection : r)
           : [...existingRefs, newSelection];
-        patch(sid, { reference: newSelection, references: newReferences, pending: null, creating: false, error: null });
+        patchQuote(sid, { reference: newSelection, references: newReferences, pending: null, creating: false, error: null });
         return true;
       } catch (cause) {
-        if (current() && !controller.signal.aborted) patch(sid, { creating: false, error: cause instanceof Error ? cause.message : '地图引用创建未确认，请重试。' });
+        if (current() && !controller.signal.aborted) patchQuote(sid, { creating: false, error: cause instanceof Error ? cause.message : '地图引用创建未确认，请重试。' });
         return false;
       } finally { if (controllers.get(sid) === controller) controllers.delete(sid); }
     },
     discardPending(sid) {
       controllers.get(sid)?.abort(); controllers.delete(sid);
-      patch(sid, { pending: null, creating: false, error: null });
+      patchQuote(sid, { pending: null, creating: false, error: null });
     },
     removeReference: (sid, packetId) => {
       const currentDraft = get().sessions[sid];
       if (!currentDraft) return;
       if (!packetId) {
-        patch(sid, { reference: null, references: [] });
+        patchQuote(sid, { reference: null, references: [] });
       } else {
         const existingRefs = currentDraft.references ?? (currentDraft.reference ? [currentDraft.reference] : []);
         const filtered = existingRefs.filter((r) => r.packet.reference.packet_id !== packetId);
-        patch(sid, {
+        patchQuote(sid, {
           reference: filtered[0] ?? null,
           references: filtered,
         });
       }
     },
     clear(sid) {
+      invalidateAmapSession(sid);
       controllers.get(sid)?.abort(); controllers.delete(sid);
       const sessions = { ...get().sessions }; delete sessions[sid]; set({ sessions, error: null });
     },
@@ -949,8 +1120,9 @@ export const useMapStore = create<State>((set, get) => {
       clearAccepted();
     },
     reset() {
+      markAmapNeedsReload();
       for (const controller of controllers.values()) controller.abort(); controllers.clear(); sent.clear();
-      set({ sessions: {}, error: null });
+      set((state) => ({ canvas: blankCanvas(), sessions: {}, error: null, configVersion: state.configVersion + 1 }));
     },
   };
 });
@@ -989,7 +1161,10 @@ const unsubscribe = useChatStore.subscribe((state, previous) => {
   }
 });
 const beforeUnload = (event: BeforeUnloadEvent) => {
-  if (!Object.values(useMapStore.getState().sessions).some((draft) => draft.layers.length || draft.view.geometry || draft.view.points?.length || draft.reference || draft.pending)) return;
+  const state = useMapStore.getState();
+  const hasCanvasData = Boolean(state.canvas.layers.length || state.canvas.view.geometry || state.canvas.view.points?.length);
+  const hasQuoteData = Object.values(state.sessions).some((draft) => Boolean(draft.reference || draft.pending));
+  if (!hasCanvasData && !hasQuoteData) return;
   event.preventDefault(); event.returnValue = '';
 };
 if (typeof window !== 'undefined') window.addEventListener('beforeunload', beforeUnload);

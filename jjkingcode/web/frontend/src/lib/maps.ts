@@ -98,11 +98,17 @@ export function resolveSelectionLabel(draft: MapDraft, features: Feature[]): str
   }
   return rawLabel || '地图范围';
 }
+export const MAX_MAP_QUOTE_FEATURES = 1000;
+export const MAX_MAP_QUOTE_VERTICES = 100_000;
+export const MAX_MAP_QUOTE_BYTES = 4 * 1024 * 1024;
+
 export function mapSnapshot(draft: MapDraft): MapSnapshot {
   const { data, sources } = selectedMapFeatures(draft);
   const selectedSet = new Set(draft.selected);
   const vertices = data.features.reduce((sum, feature) => sum + geometryVertices(feature.geometry), 0);
-  if (data.features.length > 50 || vertices > 4000) throw new Error('单次最多引用 50 个要素或 4000 个顶点，请减少选择。');
+  if (data.features.length > MAX_MAP_QUOTE_FEATURES || vertices > MAX_MAP_QUOTE_VERTICES) {
+    throw new Error(`单次最多引用 ${MAX_MAP_QUOTE_FEATURES} 个要素或 ${MAX_MAP_QUOTE_VERTICES} 个顶点，请减少选择。`);
+  }
   const center = draft.view.center ?? [0, 0];
   const location = draft.selection === 'viewport' && draft.location
     && Math.abs(center[0] - draft.location.latitude) < 1e-6 && Math.abs(center[1] - draft.location.longitude) < 1e-6 ? draft.location : null;
@@ -116,7 +122,9 @@ export function mapSnapshot(draft: MapDraft): MapSnapshot {
     viewport: { center: [center[1], center[0]], zoom: draft.view.zoom ?? 2, bounds: draft.view.bounds ?? null },
     basemap: draft.basemap?.provider ?? 'none', origin: { selection: draft.selection, display_crs: gcjDisplay ? 'GCJ02' : 'WGS84', approximate: gcjDisplay || !!location, accuracy_m: location?.accuracyM ?? null },
     features: data as unknown as MapSnapshot['features'], source_refs: sources };
-  if (new TextEncoder().encode(JSON.stringify(snapshot)).length > 64 * 1024) throw new Error('选区数据超过 64 KB，请减少选择。');
+  if (new TextEncoder().encode(JSON.stringify(snapshot)).length > MAX_MAP_QUOTE_BYTES) {
+    throw new Error(`选区数据超过 ${MAX_MAP_QUOTE_BYTES / (1024 * 1024)} MB，请减少选择。`);
+  }
   return structuredClone(snapshot);
 }
 export function validateMapCreate(value: unknown): asserts value is MapPacketRequest {

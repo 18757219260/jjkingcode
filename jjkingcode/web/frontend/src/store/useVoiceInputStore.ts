@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { SpeechClientMessage } from '@/generated/protocol';
 import { getCsrfToken } from '@/lib/api';
 import {
+  type SpeechBackend,
   SPEECH_MAX_SECONDS,
   SPEECH_MAX_SEGMENTS,
   SPEECH_MAX_TEXT_CHARS,
@@ -31,7 +32,7 @@ interface State {
   replacement: string | null;
   canUndo: boolean;
   restore: TextSnapshot | null;
-  start: (sid: string, before: TextSnapshot, confirmedBackend: string, confirmedTarget?: string) => Promise<void>;
+  start: (sid: string, before: TextSnapshot, confirmedBackend: string | SpeechBackend, confirmedTarget?: string) => Promise<void>;
   stop: () => Promise<void>;
   cancel: () => void;
   manualEdit: () => void;
@@ -139,9 +140,9 @@ export const useVoiceInputStore = create<State>((set, get) => ({
     active = take; last = null;
     set({ phase: 'preparing', buffering: false, sessionId: sid, error: null, transcript: '', replacement: null, canUndo: false, restore: null });
     try {
-      const backend = await readySpeechBackend(sid, 'live');
+      const backend = typeof confirmedBackend === 'string' ? await readySpeechBackend(sid, 'live') : confirmedBackend;
       if (!current(take)) return;
-      if (backend.id !== confirmedBackend) throw new Error('语音服务已变更，请重新确认。');
+      if (!backend.ready || (typeof confirmedBackend === 'string' && backend.id !== confirmedBackend)) throw new Error('语音服务已变更，请重新确认。');
       const cloudConsent = backend.cloud;
       if (cloudConsent && (!confirmedTarget || backend.target_fingerprint !== confirmedTarget || backend.cloud_consent_granted !== true)) {
         throw new Error('云端语音设置已变更，请重新点击麦克风确认。');

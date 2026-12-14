@@ -85,7 +85,7 @@ def accounted_adapter(provider):
             limits = configured_model_limits(config, model)
             if limits.get("context_window"):
                 config["context_window"] = limits["context_window"]
-            elif detect_provider(model) in ("requesty", "runcrate"):
+            elif not config.get("context_window") and detect_provider(model) in ("requesty", "runcrate"):
                 config["context_window"] = 32768
             tracker = RequestBudget(
                 model,

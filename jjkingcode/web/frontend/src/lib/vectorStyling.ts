@@ -206,6 +206,35 @@ export function buildVectorTileUrl(
 }
 
 export type RasterPalette = 'viridis' | 'RdYlGn' | 'terrain' | 'hot' | 'gray';
+export type RgbStretchMode = 'native' | 'per_channel' | 'shared' | 'fixed';
+
+export function inferDefaultSinglebandPalette(info: {
+  driver?: string | null;
+  filename?: string | null;
+}): RasterPalette {
+  const driver = (info.driver ?? '').trim();
+  if (driver === 'USGSDEM' || driver === 'SRTMHGT' || driver === 'AAIGrid') {
+    return 'terrain';
+  }
+  if (/\.(dem|hgt|asc)$/i.test(info.filename ?? '')) {
+    return 'terrain';
+  }
+  return 'viridis';
+}
+
+export const RGB_STRETCH_OPTIONS: ReadonlyArray<{ value: RgbStretchMode; label: string }> = [
+  { value: 'native', label: '原生 (0–255)' },
+  { value: 'per_channel', label: '分通道' },
+  { value: 'shared', label: '共享' },
+  { value: 'fixed', label: '固定范围' },
+];
+
+export const RGB_CLIP_PRESETS = [
+  { value: '2,98', label: '2–98%' },
+  { value: '1,99', label: '1–99%' },
+  { value: '5,95', label: '5–95%' },
+  { value: '0,100', label: '0–100%' },
+] as const;
 
 export const RASTER_PALETTE_GRADIENTS: Record<RasterPalette, string> = {
   viridis: 'linear-gradient(to right, #440154, #3b528b, #21918c, #5ec962, #fde725)',
@@ -214,6 +243,75 @@ export const RASTER_PALETTE_GRADIENTS: Record<RasterPalette, string> = {
   hot: 'linear-gradient(to right, #000000, #e60000, #ffd200, #ffffff)',
   gray: 'linear-gradient(to right, #000000, #ffffff)',
 };
+
+export interface RasterBandStyleMeta {
+  index?: number;
+  band?: number;
+  dtype?: string;
+  color_interpretation?: string;
+  scale?: number;
+  offset?: number;
+  p2?: number | null;
+  p98?: number | null;
+  min_value?: number | null;
+  max_value?: number | null;
+  valid_pixels?: number | null;
+}
+
+export function inferDefaultRgbBands(bands: readonly RasterBandStyleMeta[] | undefined): [number, number, number] | null {
+  if (!bands || bands.length < 3) return null;
+  const mapping: number[] = [];
+  for (const targetColor of ['red', 'green', 'blue'] as const) {
+    const hits = bands.filter(
+      (b) => (b.color_interpretation ?? '').trim().toLowerCase() === targetColor && (b.valid_pixels ?? 1) > 0,
+    );
+    if (hits.length !== 1) return null;
+    const idx = hits[0].index ?? hits[0].band;
+    if (typeof idx !== 'number') return null;
+    mapping.push(idx);
+  }
+  if (mapping.length === 3 && new Set(mapping).size === 3) {
+    return mapping as [number, number, number];
+  }
+  return null;
+}
+
+export function inferDefaultRgbStretch(
+  bands: readonly RasterBandStyleMeta[] | undefined,
+  rgbBands: readonly [number, number, number],
+): RgbStretchMode {
+  if (!bands || !bands.length) return 'per_channel';
+  const isNative = rgbBands.every((idx) => {
+    const detail = bands.find((b) => (b.index ?? b.band) === idx);
+    return (
+      detail?.dtype === 'uint8' &&
+      (detail.scale ?? 1) === 1 &&
+      (detail.offset ?? 0) === 0
+    );
+  });
+  return isNative ? 'native' : 'per_channel';
+}
+
+export function inferDefaultRgbFixedRange(
+  bands: readonly RasterBandStyleMeta[] | undefined,
+  rgbBands: readonly [number, number, number],
+): [number, number] {
+  if (!bands || !bands.length) return [0, 255];
+  if (inferDefaultRgbStretch(bands, rgbBands) === 'native') return [0, 255];
+  const lows: number[] = [];
+  const highs: number[] = [];
+  for (const idx of rgbBands) {
+    const detail = bands.find((b) => (b.index ?? b.band) === idx);
+    if (!detail) continue;
+    const [lo, hi] = defaultBandRange(detail);
+    lows.push(lo);
+    highs.push(hi);
+  }
+  if (!lows.length) return [0, 1];
+  const minVal = Math.min(...lows);
+  const maxVal = Math.max(...highs);
+  return minVal < maxVal ? [minVal, maxVal] : [minVal, minVal + 1];
+}
 
 export function defaultBandRange(band: {
   p2?: number | null;
@@ -273,6 +371,10 @@ export function buildRasterLayerUrl(
     vmax?: number;
     palette?: RasterPalette;
     rgbBands?: [number, number, number];
+    rgbStretch?: RgbStretchMode;
+    rgbClip?: string;
+    rgbVmin?: number;
+    rgbVmax?: number;
     variable?: string | null;
     timeIndex?: number;
   },
@@ -282,6 +384,15 @@ export function buildRasterLayerUrl(
     const [r, g, b] = opts.rgbBands ?? [1, 2, 3];
     qs.set('mode', 'rgb');
     qs.set('bands', `${r},${g},${b}`);
+    if (opts.rgbStretch) {
+      qs.set('stretch', opts.rgbStretch);
+      if (opts.rgbStretch === 'fixed') {
+        qs.set('vmin', String(opts.rgbVmin ?? 0));
+        qs.set('vmax', String(opts.rgbVmax ?? 255));
+      } else if (opts.rgbStretch === 'per_channel' || opts.rgbStretch === 'shared') {
+        qs.set('clip', opts.rgbClip ?? '2,98');
+      }
+    }
   } else {
     qs.set('mode', 'singleband');
     qs.set('band', String(opts.band ?? 1));

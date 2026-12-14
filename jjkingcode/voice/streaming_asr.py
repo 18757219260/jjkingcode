@@ -79,7 +79,7 @@ class SpeechLeases:
                 del self._users[uid]
 
 
-def _worker_main(target, secret, audio, events, overflow, address_limit=512 * 1024 * 1024):
+def _worker_main(target, secret, audio, events, overflow, address_limit=512 * 1024 * 1024, lifetime=MAX_SECONDS + 30):
     # A killed Web parent cannot run its finally block. Bound the worker even
     # when the SDK is blocked inside start/stop, and close its cloud socket by
     # exiting the process if the parent dies.
@@ -89,7 +89,7 @@ def _worker_main(target, secret, audio, events, overflow, address_limit=512 * 10
     def watchdog():
         parent = mp.parent_process()
         if parent is not None:
-            wait([parent.sentinel], timeout=MAX_SECONDS + 30)
+            wait([parent.sentinel], timeout=lifetime)
         else:
             time.sleep(MAX_SECONDS + 30)
         os._exit(1)
@@ -106,7 +106,8 @@ def _worker_main(target, secret, audio, events, overflow, address_limit=512 * 10
 
 
 class StreamingRecognizer:
-    def __init__(self, *, target, address_limit=512 * 1024 * 1024):
+    def __init__(self, *, target, address_limit=512 * 1024 * 1024, lifetime=MAX_SECONDS + 30):
+        self._lifetime = lifetime
         self._target = target
         self._address_limit = address_limit
         self._context = mp.get_context("spawn")
@@ -120,7 +121,7 @@ class StreamingRecognizer:
     def start(self, key: str):
         reader, writer = self._context.Pipe(duplex=False)
         self._process = self._context.Process(target=_worker_main,
-            args=(self._target, reader, self._audio, self._events, self._overflow, self._address_limit), daemon=True)
+            args=(self._target, reader, self._audio, self._events, self._overflow, self._address_limit, self._lifetime), daemon=True)
         try:
             self._process.start()
             reader.close()

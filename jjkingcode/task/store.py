@@ -2,22 +2,21 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
+import os
+from contextlib import contextmanager
+from collections import OrderedDict
 import re
 import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from jjkingcode.common.atomic_text import atomic_write_text
+
 from .types import Task, TaskStatus, VALID_STATUSES
 
 _lock = threading.RLock()
-
-# Tasks are stored in memory and persisted to disk.
-# To support workspace switching (/cwd or _worktree_cwd) and multi-session isolation
-# (web chat sessions, concurrent users), stores are keyed by resolved JSON file path.
-_stores: dict[str, dict[str, Task]] = {}
-_tasks: dict[str, Task] = {}  # Backward-compatible alias for default store
-
 
 # ── Context and persistence helpers ───────────────────────────────────────────
 
@@ -66,29 +65,86 @@ def _tasks_file(
     return base / ".jjkingcode" / "tasks.json"
 
 
-def _get_store(file_path: Path) -> dict[str, Task]:
-    key = str(file_path.resolve())
-    if key in _stores:
-        return _stores[key]
-
-    tasks: dict[str, Task] = {}
-    if file_path.exists():
-        try:
-            content = file_path.read_text(encoding="utf-8")
-            data = json.loads(content)
-            for item in data.get("tasks", []):
-                t = Task.from_dict(item)
-                tasks[t.id] = t
-        except Exception:
-            pass
-    _stores[key] = tasks
+def _load(file_path: Path) -> dict[str, Task]:
+    try:
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    tasks = {}
+    for item in data["tasks"]:
+        task = Task.from_dict(item)
+        if task.id in tasks:
+            raise ValueError(f"Duplicate task ID: {task.id}")
+        tasks[task.id] = task
     return tasks
 
 
+_snapshots: OrderedDict[Path, tuple[tuple[int, ...], dict[str, Task]]] = OrderedDict()
+
+
+def _version(file_path: Path) -> tuple[int, ...]:
+    st = file_path.stat()
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
+
+
+def _remember(file_path, version, tasks):
+    _snapshots[file_path] = (version, tasks)
+    _snapshots.move_to_end(file_path)
+    if len(_snapshots) > 64:
+        _snapshots.popitem(last=False)
+
+
+def _get_store(file_path: Path) -> dict[str, Task]:
+    try:
+        version = _version(file_path)
+    except FileNotFoundError:
+        _snapshots.pop(file_path, None)
+        return {}
+    cached = _snapshots.get(file_path)
+    if cached is None or cached[0] != version:
+        _remember(file_path, version, _load(file_path))
+    else:
+        _snapshots.move_to_end(file_path)
+    return _snapshots[file_path][1]
+
+
+def _take_store(file_path: Path) -> dict[str, Task]:
+    # Writers own the snapshot exclusively until atomic replacement succeeds.
+    tasks = _get_store(file_path)
+    _snapshots.pop(file_path, None)
+    return tasks
+
+
+@contextmanager
+def _writer(file_path: Path):
+    # Lock a stable sibling: atomic replacement changes the data file's inode.
+    with _lock:
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        with file_path.with_suffix(".lock").open("a+b") as lock:
+            if os.name == "posix":
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            elif os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            yield
+
+
 def _save(file_path: Path, store: dict[str, Task]) -> None:
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    data = {"tasks": [t.to_dict() for t in store.values()]}
-    file_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    def chunks():
+        yield '{"tasks":['
+        from itertools import islice
+        tasks = iter(store.values())
+        separator = ''
+        while batch := [task.to_dict() for task in islice(tasks, 128)]:
+            yield separator
+            yield json.dumps(batch, ensure_ascii=False, separators=(',', ':'))[1:-1]
+            separator = ',\n'
+        yield ']}'
+
+    atomic_write_text(file_path, chunks())
+    _remember(file_path, _version(file_path), store)
 
 
 def _next_id(store: dict[str, Task]) -> str:
@@ -111,15 +167,15 @@ def create_task(
     user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> Task:
-    with _lock:
-        file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
-        store = _get_store(file_path)
+    file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    with _writer(file_path):
+        store = _take_store(file_path)
         task = Task(
             id=_next_id(store),
             subject=subject,
             description=description,
             active_form=active_form,
-            metadata=dict(metadata) if metadata else {},
+            metadata=deepcopy(metadata) if metadata else {},
         )
         store[task.id] = task
         _save(file_path, store)
@@ -168,20 +224,13 @@ def update_task(
     config: dict[str, Any] | None = None,
 ) -> tuple[Task | None, list[str]]:
     """Update a task. Returns (updated_task, list_of_updated_fields)."""
-    with _lock:
-        file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
-        store = _get_store(file_path)
+    if status == "deleted":
+        ok = delete_task(task_id, cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+        return None, ["status"] if ok else []
+    file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    with _writer(file_path):
+        store = _take_store(file_path)
         str_id = str(task_id)
-
-        if status == "deleted":
-            ok = delete_task(
-                str_id,
-                cwd=cwd,
-                session_id=session_id,
-                user_id=user_id,
-                config=config,
-            )
-            return None, ["status"] if ok else []
 
         task = store.get(str_id)
         if task is None:
@@ -212,40 +261,43 @@ def update_task(
                 updated_fields.append("status")
 
         if metadata is not None:
+            changed = False
             for k, v in metadata.items():
                 if v is None:
-                    task.metadata.pop(k, None)
-                else:
-                    task.metadata[k] = v
-            updated_fields.append("metadata")
+                    if k in task.metadata:
+                        del task.metadata[k]
+                        changed = True
+                elif k not in task.metadata or task.metadata[k] != v or type(task.metadata[k]) is not type(v):
+                    task.metadata[k] = deepcopy(v)
+                    changed = True
+            if changed:
+                updated_fields.append("metadata")
 
-        if add_blocks:
-            clean_blocks = [str(b) for b in add_blocks]
-            new_blocks = [b for b in clean_blocks if b not in task.blocks]
-            if new_blocks:
-                task.blocks.extend(new_blocks)
-                # Register reverse edge on target tasks
-                for b_id in new_blocks:
-                    target = store.get(b_id)
-                    if target and str_id not in target.blocked_by:
-                        target.blocked_by.append(str_id)
-                updated_fields.append("blocks")
-
-        if add_blocked_by:
-            clean_bb = [str(b) for b in add_blocked_by]
-            new_bb = [b for b in clean_bb if b not in task.blocked_by]
-            if new_bb:
-                task.blocked_by.extend(new_bb)
-                # Register reverse edge on blocker tasks
-                for blocker_id in new_bb:
-                    blocker = store.get(blocker_id)
-                    if blocker and str_id not in blocker.blocks:
-                        blocker.blocks.append(str_id)
-                updated_fields.append("blocked_by")
+        for field, reverse, requested in (
+            ("blocks", "blocked_by", add_blocks),
+            ("blocked_by", "blocks", add_blocked_by),
+        ):
+            if not requested:
+                continue
+            edges = getattr(task, field)
+            existing = set(edges)
+            added = [key for key in dict.fromkeys(map(str, requested))
+                     if key != str_id and key not in existing]
+            if added:
+                edges.extend(added)
+                for key in added:
+                    target = store.get(key)
+                    if target is not None:
+                        back = getattr(target, reverse)
+                        if str_id not in back:
+                            back.append(str_id)
+                updated_fields.append(field)
 
         if updated_fields:
             task.updated_at = datetime.now().isoformat()
             _save(file_path, store)
+        else:
+            _remember(file_path, _version(file_path), store)
 
         return task.copy(), updated_fields
 
@@ -257,9 +309,9 @@ def delete_task(
     user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> bool:
-    with _lock:
-        file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
-        store = _get_store(file_path)
+    file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    with _writer(file_path):
+        store = _take_store(file_path)
         str_id = str(task_id)
         if str_id not in store:
             return False
@@ -284,21 +336,15 @@ def clear_all_tasks(
     config: dict[str, Any] | None = None,
     all_sessions: bool = False,
 ) -> None:
-    """Remove tasks for the active context (or all sessions if all_sessions=True)."""
-    with _lock:
-        if all_sessions:
-            _stores.clear()
-            _tasks.clear()
-            return
-
-        file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
-        key = str(file_path.resolve())
-        _stores.pop(key, None)
-        if file_path.exists():
-            try:
-                file_path.unlink()
-            except OSError:
-                pass
+    """Clear the current task file, or only flush cached snapshots for all sessions."""
+    if all_sessions:
+        with _lock:
+            _snapshots.clear()
+        return
+    file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    with _writer(file_path):
+        file_path.unlink(missing_ok=True)
+        _snapshots.pop(file_path, None)
 
 
 def reload_from_disk(
@@ -310,6 +356,5 @@ def reload_from_disk(
     """Force reload from disk for the current context."""
     with _lock:
         file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
-        key = str(file_path.resolve())
-        _stores.pop(key, None)
+        _snapshots.pop(file_path, None)
         _get_store(file_path)

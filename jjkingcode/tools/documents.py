@@ -51,6 +51,27 @@ def available(suffix: str) -> bool:
     return bool(packages) and all(importlib.util.find_spec(name) is not None for name in packages)
 
 
+def _new_doc_result(processor: str) -> dict:
+    return {
+        "text": "",
+        "segments": [],
+        "processor": processor,
+        "status": "text_extracted",
+        "_parts": [],
+        "_text_len": 0,
+    }
+
+
+def _finalize_doc_result(result: dict, *, empty_status: str) -> dict:
+    parts = result.pop("_parts", None)
+    result.pop("_text_len", None)
+    if parts is not None:
+        result["text"] = "\n\n".join(parts)
+    if not result["text"]:
+        result["status"] = empty_status
+    return result
+
+
 def _add_segment(result: dict, raw: str, **locator) -> None:
     if not raw.strip():
         return
@@ -63,9 +84,18 @@ def _add_segment(result: dict, raw: str, **locator) -> None:
     else:
         label = f"工作表{locator['sheet']} {locator['cell_range']}"
     text = f"[{label}]\n{raw}"
-    if len(result["text"]) + len(text) + (2 if result["text"] else 0) > MAX_TEXT_CHARS:
-        raise MediaError("提取文本超过32K字符，请拆分文档后上传", code="document_too_large", status=413)
-    result["text"] += ("\n\n" if result["text"] else "") + text
+    parts = result.get("_parts")
+    if parts is not None:
+        cur_len = result.get("_text_len", 0)
+        added = len(text) + (2 if parts else 0)
+        if cur_len + added > MAX_TEXT_CHARS:
+            raise MediaError(f"提取文本超过{MAX_TEXT_CHARS // 1024}K字符，请拆分文档后上传", code="document_too_large", status=413)
+        parts.append(text)
+        result["_text_len"] = cur_len + added
+    else:
+        if len(result["text"]) + len(text) + (2 if result["text"] else 0) > MAX_TEXT_CHARS:
+            raise MediaError(f"提取文本超过{MAX_TEXT_CHARS // 1024}K字符，请拆分文档后上传", code="document_too_large", status=413)
+        result["text"] += ("\n\n" if result["text"] else "") + text
     result["segments"].append({"raw": raw, **locator})
 
 
@@ -76,13 +106,11 @@ def _pdf(data: bytes) -> dict:
         raise MediaError("PDF已加密，请先自行解密再上传", code="encrypted_document")
     if len(reader.pages) > MAX_PDF_PAGES:
         raise MediaError("PDF超过50页，请拆分后上传", code="document_too_large", status=413)
-    result = {"text": "", "segments": [], "processor": "pdf_local", "status": "text_extracted"}
+    result = _new_doc_result("pdf_local")
     for index, page in enumerate(reader.pages, 1):
         raw = page.extract_text(extraction_mode="layout") if page.get("/Contents") is not None else ""
         _add_segment(result, raw or "", page=index)
-    if not result["text"]:
-        result["status"] = "needs_ocr"
-    return result
+    return _finalize_doc_result(result, empty_status="needs_ocr")
 
 
 def _check_zip(data: bytes, *, label: str = "XLSX") -> None:
@@ -259,22 +287,18 @@ def extract_pptx_slides(
 
 def _docx(data: bytes) -> dict:
     pages = extract_docx_pages(data, max_pages=100)
-    result = {"text": "", "segments": [], "processor": "docx_local", "status": "text_extracted"}
+    result = _new_doc_result("docx_local")
     for idx, page_text in enumerate(pages, 1):
         _add_segment(result, page_text, section=idx)
-    if not result["text"]:
-        result["status"] = "empty_document"
-    return result
+    return _finalize_doc_result(result, empty_status="empty_document")
 
 
 def _pptx(data: bytes) -> dict:
     slides = extract_pptx_slides(data, max_slides=200)
-    result = {"text": "", "segments": [], "processor": "pptx_local", "status": "text_extracted"}
+    result = _new_doc_result("pptx_local")
     for slide in slides:
         _add_segment(result, slide["text"], slide=slide["slide"])
-    if not result["text"]:
-        result["status"] = "empty_document"
-    return result
+    return _finalize_doc_result(result, empty_status="empty_document")
 
 
 def _preview_docx(data: bytes, page: int) -> dict:
@@ -346,7 +370,7 @@ def _xls(data: bytes) -> dict:
     import xlrd
 
     wb = xlrd.open_workbook(file_contents=data, on_demand=True)
-    result = {"text": "", "segments": [], "processor": "xls_local", "status": "text_extracted"}
+    result = _new_doc_result("xls_local")
     count = 0
     try:
         if wb.nsheets > MAX_SHEETS:
@@ -373,9 +397,7 @@ def _xls(data: bytes) -> dict:
                                  cell_range=f"{coordinates[0]}:{coordinates[-1]}")
     finally:
         wb.release_resources()
-    if not result["text"]:
-        result["status"] = "empty_document"
-    return result
+    return _finalize_doc_result(result, empty_status="empty_document")
 
 
 def _preview_xls(data: bytes, sheet_name: str | None) -> dict:
@@ -438,7 +460,7 @@ def _xlsx(data: bytes) -> dict:
     _check_zip(data)
     workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=False, keep_links=False)
     values_wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
-    result = {"text": "", "segments": [], "processor": "xlsx_local", "status": "text_extracted"}
+    result = _new_doc_result("xlsx_local")
     count = 0
     try:
         if len(workbook.worksheets) > MAX_SHEETS:
@@ -469,9 +491,7 @@ def _xlsx(data: bytes) -> dict:
     finally:
         workbook.close()
         values_wb.close()
-    if not result["text"]:
-        result["status"] = "empty_document"
-    return result
+    return _finalize_doc_result(result, empty_status="empty_document")
 
 
 def _open_pymupdf(data: bytes | None = None, file_path: str | None = None):

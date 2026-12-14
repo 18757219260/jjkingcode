@@ -14,7 +14,7 @@ import time
 from jjkingcode.common.media import MediaError
 from .pcm import SAMPLE_RATE
 from .streaming_asr import (
-    MAX_AUDIO_BYTES, MAX_FRAME_BYTES, MAX_SEGMENT_CHARS, MAX_SEGMENTS, MAX_TEXT_CHARS, PCM_BYTES_PER_SECOND,
+    MAX_AUDIO_BYTES, MAX_SECONDS, MAX_FRAME_BYTES, MAX_SEGMENT_CHARS, MAX_SEGMENTS, MAX_TEXT_CHARS, PCM_BYTES_PER_SECOND,
     SpeechFailure, StreamingRecognizer,
 )
 
@@ -123,7 +123,7 @@ class _Segment:
     last_partial: str = ""
 
 
-def _recognize_local(control, audio, events, overflow):
+def _recognize_local(control, audio, events, overflow, *, reusable=False):
     """Run model loading and native inference in the killable worker process."""
     def emit(item: dict) -> None:
         try:
@@ -146,68 +146,212 @@ def _recognize_local(control, audio, events, overflow):
             decoding_method="modified_beam_search",
             max_active_paths=4, enable_endpoint_detection=True,
         )
-        stream = recognizer.create_stream()
-        segment = _Segment()
-        total_audio = total_text = 0
-
-        def result(final: bool) -> None:
-            nonlocal total_text
-            text = recognizer.get_result(stream).strip()
-            if (len(text) > MAX_SEGMENT_CHARS or total_text + len(text) > MAX_TEXT_CHARS
-                    or text and segment.index >= MAX_SEGMENTS):
-                raise SpeechFailure("backpressure")
-            if text and (final or (partial and text != segment.last_partial)):
-                emit({"type": "result", "segment_id": segment.index, "text": text, "final": final})
-                if final:
-                    total_text += len(text)
-                    segment.index += 1
-                else:
-                    segment.last_partial = text
-            elif final and segment.last_partial:
-                # Clear a transient draft if the final decoder output is empty.
-                emit({"type": "result", "segment_id": segment.index, "text": "", "final": True})
-                segment.index += 1
-            if final:
-                segment.last_partial = ""
-
-        def drain() -> bool:
-            decoded = False
-            while recognizer.is_ready(stream) and not overflow.is_set():
-                recognizer.decode_stream(stream)
-                decoded = True
-            return decoded
-
-        emit({"type": "ready"})
-        while not overflow.is_set():
+        if not reusable:
+            _decode_stream(recognizer, partial, audio, overflow, emit)
+            return
+        while not overflow.is_set() and audio.get() == 'start':
+            # Only weights survive a take. Each take gets its own stream and hard deadline.
+            timer = threading.Timer(MAX_SECONDS + 30, os._exit, args=(1,))
+            timer.daemon = True
+            timer.start()
             try:
-                frame = audio.get(timeout=.25)
-            except queue.Empty:
-                continue
-            if frame is None:
-                if total_audio:
-                    stream.accept_waveform(SAMPLE_RATE, [0.0] * (SAMPLE_RATE // 2))
-                    stream.input_finished()
-                    drain()
-                    result(True)
-                if not overflow.is_set():
-                    emit({"type": "end"})
-                return
-            total_audio += len(frame)
-            if not frame or len(frame) % 2 or len(frame) > MAX_FRAME_BYTES or total_audio > MAX_AUDIO_BYTES:
-                raise SpeechFailure("invalid_audio")
-            stream.accept_waveform(SAMPLE_RATE, _waveform(frame))
-            if drain():
-                if recognizer.is_endpoint(stream):
-                    result(True)
-                    recognizer.reset(stream)
-                elif partial:
-                    result(False)
+                _decode_stream(recognizer, True, audio, overflow, emit)
+            finally:
+                timer.cancel()
     except ImportError:
         emit({"type": "error", "code": "not_supported"})
     except SpeechFailure as exc:
         emit({"type": "error", "code": exc.code})
     except Exception:
         emit({"type": "error", "code": "service_unavailable"})
+
+
+def _decode_stream(recognizer, partial, audio, overflow, emit):
+    stream = recognizer.create_stream()
+    segment = _Segment()
+    total_audio = total_text = 0
+
+    def result(final: bool) -> None:
+        nonlocal total_text
+        text = recognizer.get_result(stream).strip()
+        if (len(text) > MAX_SEGMENT_CHARS or total_text + len(text) > MAX_TEXT_CHARS
+                or text and segment.index >= MAX_SEGMENTS):
+            raise SpeechFailure("backpressure")
+        if text and (final or (partial and text != segment.last_partial)):
+            emit({"type": "result", "segment_id": segment.index, "text": text, "final": final})
+            if final:
+                total_text += len(text)
+                segment.index += 1
+            else:
+                segment.last_partial = text
+        elif final and segment.last_partial:
+            # Clear a transient draft if the final decoder output is empty.
+            emit({"type": "result", "segment_id": segment.index, "text": "", "final": True})
+            segment.index += 1
+        if final:
+            segment.last_partial = ""
+
+    def drain() -> bool:
+        decoded = False
+        while recognizer.is_ready(stream) and not overflow.is_set():
+            recognizer.decode_stream(stream)
+            decoded = True
+        return decoded
+
+    emit({"type": "ready"})
+    while not overflow.is_set():
+        try:
+            frame = audio.get(timeout=.25)
+        except queue.Empty:
+            continue
+        if frame is None:
+            if total_audio:
+                stream.accept_waveform(SAMPLE_RATE, [0.0] * (SAMPLE_RATE // 2))
+                stream.input_finished()
+                drain()
+                result(True)
+            if not overflow.is_set():
+                emit({"type": "end"})
+            return
+        total_audio += len(frame)
+        if not frame or len(frame) % 2 or len(frame) > MAX_FRAME_BYTES or total_audio > MAX_AUDIO_BYTES:
+            raise SpeechFailure("invalid_audio")
+        stream.accept_waveform(SAMPLE_RATE, _waveform(frame))
+        if drain():
+            if recognizer.is_endpoint(stream):
+                result(True)
+                recognizer.reset(stream)
+            elif partial:
+                result(False)
+
+
+def _live_main(control, audio, events, overflow):
+    _recognize_local(control, audio, events, overflow, reusable=True)
+
+
+class _LiveProcess(StreamingRecognizer):
+    def __init__(self):
+        super().__init__(target=_live_main, address_limit=_xasr_as_limit(), lifetime=None)
+
+    def begin(self):
+        self._audio.put_nowait('start')
+
+    def retire(self):
+        # Only an idle worker can consume the shutdown sentinel without flushing audio.
+        if self.is_alive():
+            try:
+                self.finish()
+            except SpeechFailure:
+                pass
+        self.close()
+
+
+class LiveModel:
+    """One idle local model per Web host. The shared inference slot is held only during use."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._idle = None
+        self._in_use = False
+        self._key = None
+        self._closed = False
+
+    def _prepare(self):
+        if self._closed:
+            raise SpeechFailure('service_unavailable')
+        directory = _model_dir()
+        files = _resolve_model_files(directory) if directory else None
+        if not files:
+            raise SpeechFailure('not_configured')
+        key = (_xasr_provider(), _xasr_num_threads(), _xasr_as_limit(),
+               tuple((path, path.stat().st_mtime_ns) for path in files))
+        if self._idle is not None:
+            if self._key == key and self._idle.is_alive():
+                return
+            self._idle.retire()
+            self._idle = None
+        worker = _LiveProcess()
+        try:
+            worker.start((str(directory), True))
+        except BaseException:
+            worker.close()
+            raise
+        self._idle, self._key = worker, key
+
+    def prewarm(self):
+        with self._lock:
+            if not self._closed and not self._in_use and readiness()['available']:
+                self._prepare()
+
+    def acquire(self):
+        if not _LOCAL_SLOT.acquire(blocking=False):
+            raise SpeechFailure('quota_exceeded')
+        try:
+            with self._lock:
+                self._prepare()
+                worker = self._idle
+                worker.begin()
+                self._idle = None
+                self._in_use = True
+                return worker
+        except BaseException:
+            _LOCAL_SLOT.release()
+            raise
+
+    def release(self, worker, clean):
+        with self._lock:
+            if clean and not self._closed and self._idle is None and worker.is_alive():
+                self._idle = worker
+            else:
+                worker.close()
+            self._in_use = False
+            _LOCAL_SLOT.release()
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            if self._idle is not None:
+                self._idle.retire()
+                self._idle = None
+
+
+class LiveSession:
+    def __init__(self, model: LiveModel):
+        self._model = model
+        self._worker = None
+        self._clean = False
+        self._lock = threading.Lock()
+
+    def start(self, credentials=None, *, keyterms=None):
+        with self._lock:
+            if self._worker is not None:
+                raise SpeechFailure('quota_exceeded')
+            self._clean = False
+            self._worker = self._model.acquire()
+
+    def send_audio(self, data):
+        self._worker.send_audio(data)
+
+    def finish(self):
+        self._worker.finish()
+
+    def is_alive(self):
+        return self._worker is not None and self._worker.is_alive()
+
+    def poll(self):
+        return self.wait_event(0)
+
+    def wait_event(self, timeout=.05):
+        event = self._worker.wait_event(timeout) if timeout else self._worker.poll()
+        if event and event.get('type') == 'end':
+            self._clean = True
+        return event
+
+    def close(self):
+        with self._lock:
+            if self._worker is not None:
+                self._model.release(self._worker, self._clean)
+                self._worker = None
 
 
 class XasrWorker(StreamingRecognizer):

@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Download, FolderOpen, Loader2, MapPin, Maximize2, PanelLeftClose, PanelLeftOpen, RefreshCw } from 'lucide-react';
+import { ArrowLeft, Download, FolderCode, FolderOpen, Loader2, MapPin, Maximize2, PanelLeftClose, PanelLeftOpen, RefreshCw, Send } from 'lucide-react';
 import type { GeoJsonObject } from 'geojson';
 import type { BrowserDocument, BrowserEntry, BrowserListing, FileImportReply, PreviewResponse } from '@/generated/protocol';
 import { fileBrowserUrl, fileRequest } from '@/lib/fileBrowser';
 import { parsePreview, previewUrl } from '@/lib/previews';
-import { isRasterFilename, isSpatialFilename, isVectorFilename, openAssetSpatialInMap } from '@/lib/openInMap';
+import { isGdbDirectoryName, isRasterFilename, isSpatialFilename, isVectorFilename, openAssetSpatialInMap, openProjectSpatialInMap } from '@/lib/openInMap';
 import { apiRequest } from '@/lib/api';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
@@ -25,15 +25,80 @@ import { RasterAssetViewer } from '@/components/viewers/RasterAssetViewer';
 import { VectorAssetViewer } from '@/components/viewers/VectorAssetViewer';
 import { VectorTileAssetViewer } from '@/components/viewers/VectorTileAssetViewer';
 import { ArtifactPreview } from './ArtifactPreview';
+import { ProjectFilePreviewBody, isProjectDocSpatial, useProjectFileDocument } from './ProjectFilePreview';
+import { SplitFilename, splitFilenameParts } from './SplitFilename';
 import { formatBytes, isPreviewableImageFilename } from '@/lib/format';
 
-const sourceNames: Record<BrowserEntry['source'], string> = { folder: '目录', input: '输入', run: '输出文件', artifact: '输出文件', history: '历史导出', upload: '上传资料', attachment: '媒体附件' };
+const sourceNames: Record<BrowserEntry['source'], string> = {
+  folder: '目录',
+  input: '对话引用',
+  run: '工作区文件',
+  artifact: '输出文件',
+  history: '历史导出',
+  upload: '上传文件',
+  attachment: '聊天附件',
+  project: '项目引用',
+};
 const rootFolderDisplay: Record<string, { label: string; hint: string; order: number }> = {
   artifacts: { label: '输出文件', hint: '最终产出文件', order: 0 },
   skill_inputs: { label: '输入文件', hint: '输入文件与附件', order: 1 },
   run_files: { label: '中间文件', hint: '任务运行期间生成或修改的文件', order: 2 },
   skill_outputs: { label: '中间文件', hint: '任务运行期间生成或修改的文件', order: 2 },
 };
+
+type GroupedBrowserEntry = BrowserEntry & { companions?: BrowserEntry[] };
+const SHP_COMPANION_EXT_RE = /\.(dbf|shx|prj|cpg|qix|sbn|sbx|shp\.xml)$/i;
+
+function shapefileGroupKey(entry: BrowserEntry): string | null {
+  if (entry.kind !== 'file') return null;
+  const normalized = entry.name.replace(/\\/g, '/');
+  const lower = normalized.toLowerCase();
+  const dir = normalized.includes('/')
+    ? normalized.slice(0, normalized.lastIndexOf('/')).toLowerCase()
+    : entry.source;
+  const base = normalized.split('/').pop()?.toLowerCase() ?? lower;
+  if (base.endsWith('.shp')) {
+    return `${dir}:${base.slice(0, -4)}`;
+  }
+  const match = base.match(SHP_COMPANION_EXT_RE);
+  if (match) {
+    return `${dir}:${base.slice(0, base.length - match[0].length)}`;
+  }
+  return null;
+}
+
+export function groupShapefileEntries(entries: BrowserEntry[]): GroupedBrowserEntry[] {
+  const shpByGroup = new Map<string, GroupedBrowserEntry>();
+  for (const entry of entries) {
+    if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.shp')) {
+      const key = shapefileGroupKey(entry);
+      if (key && !shpByGroup.has(key)) {
+        shpByGroup.set(key, { ...entry, companions: [] });
+      }
+    }
+  }
+  if (shpByGroup.size === 0) return entries;
+  const result: GroupedBrowserEntry[] = [];
+  const emitted = new Set<string>();
+  for (const entry of entries) {
+    const key = shapefileGroupKey(entry);
+    const primary = key ? shpByGroup.get(key) : undefined;
+    if (!primary || !key) {
+      result.push(entry);
+      continue;
+    }
+    if (entry.name.toLowerCase().endsWith('.shp') && entry.path === primary.path) {
+      emitted.add(key);
+      result.push(primary);
+    } else {
+      primary.companions = [...(primary.companions ?? []), entry];
+    }
+  }
+  for (const [key, primary] of shpByGroup) {
+    if (!emitted.has(key)) result.push(primary);
+  }
+  return result;
+}
 
 function formatSessionPathDisplay(space: 'session' | 'uploads', path: string): string {
   if (space !== 'session') return '历史上传';
@@ -87,7 +152,7 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
   const [path, setPath] = useState(initialResolvedPath);
   const [location, setLocation] = useState(initialResolvedPath);
   const [listing, setListing] = useState<BrowserListing | null>(null);
-  const [selected, setSelected] = useState<BrowserEntry | null>(null);
+  const [selected, setSelected] = useState<GroupedBrowserEntry | null>(null);
   const [document, setDocument] = useState<BrowserDocument | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -123,11 +188,18 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
       .finally(() => { if (!controller.signal.aborted && listingRevision.current === ticket) setLoading(false); });
     return () => controller.abort();
   }, [sid, space, path, version, identity]);
+  const isProjectEntry = Boolean(selected?.source === 'project' && selected.project_id && selected.project_path);
+  const projectDocState = useProjectFileDocument(
+    selected?.project_id ?? null,
+    selected?.project_path ?? null,
+    isProjectEntry,
+  );
+
   useEffect(() => {
     setImageError(null);
     setInlinePreview(null);
     setInlinePreviewLoading(false);
-    if (!selected) { setDocument(null); return; }
+    if (!selected || isProjectEntry) { setDocument(null); setReading(false); return; }
     const controller = new AbortController(), ticket = ++readingRevision.current;
     setReading(true); setDocument(null); setError(null);
     void fileRequest<BrowserDocument>(fileBrowserUrl(sid, space, selected.path, 'file'), { signal: controller.signal }).then((result) => {
@@ -182,7 +254,7 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
         });
     }
     return () => controller.abort();
-  }, [sid, space, selected, identity, onPick]);
+  }, [sid, space, selected, isProjectEntry, identity, onPick]);
   const navigate = (next: string) => {
     listingRevision.current++; readingRevision.current++;
     const target = next.trim();
@@ -215,6 +287,24 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
   };
 
   const handleOpenEntryInMap = async (entry: BrowserEntry, existingGeoJson?: unknown) => {
+    if (entry.source === 'project' && entry.project_id && entry.project_path) {
+      const isSelectedRow = selected?.path === entry.path;
+      const { basename } = splitFilenameParts(entry.name);
+      if (isSelectedRow) setOpeningMap(true);
+      setOpeningEntryPath(entry.path);
+      setError(null);
+      try {
+        const existingDoc = isSelectedRow ? projectDocState.doc : null;
+        await openProjectSpatialInMap(entry.project_id, entry.project_path, basename, existingDoc);
+        close();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '在地图中打开文件失败。');
+      } finally {
+        if (isSelectedRow) setOpeningMap(false);
+        setOpeningEntryPath(null);
+      }
+      return;
+    }
     if (!entry.reference) return;
     const ref = entry.reference;
     const srcKind = ref.kind === 'artifact' ? 'artifact' : 'data';
@@ -243,6 +333,10 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
 
   const handleOpenSpatialInMap = async () => {
     if (!selected) return;
+    if (isProjectEntry) {
+      await handleOpenEntryInMap(selected);
+      return;
+    }
     if (inlinePreview?.kind === 'vector_tiles' && selected.reference) {
       const ref = selected.reference;
       setOpeningMap(true);
@@ -274,13 +368,56 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
   const selectedRefKey = selected?.reference ? referenceKey(selected.reference) : null;
   const isReferenced = !!(selectedRefKey && sessionRefs?.[selectedRefKey]);
   const isSessionRoot = space === 'session' && path === '';
-  const visibleEntries = listing ? (isSessionRoot ? formatSessionRootEntries(listing.entries) : listing.entries) : [];
+  const rawVisibleEntries = listing ? (isSessionRoot ? formatSessionRootEntries(listing.entries) : listing.entries) : [];
+  const visibleEntries: GroupedBrowserEntry[] = !onPick ? groupShapefileEntries(rawVisibleEntries) : rawVisibleEntries;
   const pathDisplay = formatSessionPathDisplay(space, path);
   const emptyText = space === 'session' && (path === 'run_files' || path === 'skill_outputs')
     ? '暂无任务中间文件（仅记录任务运行期间生成或修改的文件）。'
     : '暂无文件。';
+  const referenceProjectInChat = (relPath: string) => {
+    const store = useChatStore.getState();
+    const activeSid = store.activeSessionId;
+    const currentDraft = activeSid ? (store.sessions[activeSid]?.draft ?? '') : store.homeDraft;
+    const prefix = currentDraft && !/\s$/.test(currentDraft) ? `${currentDraft} ` : currentDraft;
+    store.setDraft(`${prefix}@${relPath} `);
+    close();
+    useWorkbenchStore.getState().setMobileView('chat');
+    requestAnimationFrame(() => documentGlobalFocus());
+  };
   const renderActionButtons = () => {
     if (!selected) return null;
+    if (isProjectEntry && selected.project_id && selected.project_path) {
+      const canOpenMap = isProjectDocSpatial(projectDocState.doc) || isSpatialFilename(selected.name) || isGdbDirectoryName(selected.name);
+      return <>
+        {!onPick && canOpenMap && (
+          <Button size="sm" className="h-7 gap-1 px-2 text-xs" disabled={busy || openingMap} onClick={() => void handleOpenSpatialInMap()}>
+            <MapPin className="size-3.5" />
+            {openingMap ? '打开中…' : '在地图中打开'}
+          </Button>
+        )}
+        <Button size="sm" variant="outline" className="h-7 gap-1 px-2 text-xs" onClick={() => {
+          close();
+          useWorkbenchStore.getState().openProjectFile(selected.project_path!);
+        }}>
+          <FolderCode className="size-3.5" />
+          在项目文件中打开
+        </Button>
+        {!onPick && (
+          <Button size="sm" variant="outline" className="h-7 gap-1 px-2 text-xs" onClick={() => referenceProjectInChat(selected.project_path!)}>
+            <Send className="size-3.5" />
+            引用到对话
+          </Button>
+        )}
+        {!isGdbDirectoryName(selected.name) && (
+          <Button size="sm" variant="ghost" className="h-7 gap-1 px-2 text-xs" asChild>
+            <a href={fileBrowserUrl(sid, space, selected.path, 'download')} download>
+              <Download className="size-3.5" />
+              下载原文件
+            </a>
+          </Button>
+        )}
+      </>;
+    }
     return <>
       {!onPick && selected.reference && (isRasterEntry(selected) || (isVectorEntry(selected) && (inlinePreview?.kind === 'geojson' || inlinePreview?.kind === 'vector_tiles'))) && (
         <Button size="sm" className="h-7 gap-1 px-2 text-xs" disabled={busy || openingMap} onClick={() => void handleOpenSpatialInMap()}>
@@ -341,7 +478,24 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
 
   const renderPreviewBody = (isFullscreen: boolean) => {
     if (!selected) return null;
-    const canEmbedRichPreview = !onPick && !!selected.reference && !isRasterEntry(selected) && !isVectorEntry(selected) && !isImageEntry(selected) && !isAudioEntry(selected);
+    if (isProjectEntry && selected.project_id && selected.project_path) {
+      return (
+        <ProjectFilePreviewBody
+          projectId={selected.project_id}
+          selectedPath={selected.project_path}
+          doc={projectDocState.doc}
+          loading={projectDocState.loading}
+          error={projectDocState.error}
+          isFullscreen={isFullscreen}
+          onReloadOptions={(opts) => { void projectDocState.load(opts); }}
+        />
+      );
+    }
+    const isRichBinaryPreview =
+      selected.reference?.kind === 'artifact'
+      || /\.(pdf|xlsx?|xlsm|docx?|pptx?|chart\.json|html?)$/i.test(selected.name)
+      || /(?:pdf|spreadsheet|excel|wordprocessing|presentation|text\/html)/i.test(selected.content_type || '');
+    const canEmbedRichPreview = !onPick && !!selected.reference && isRichBinaryPreview && !isRasterEntry(selected) && !isVectorEntry(selected) && !isImageEntry(selected) && !isAudioEntry(selected);
     const previewTarget = selected.reference ? {
       key: `${selected.reference.kind === 'artifact' ? 'artifact' : 'data'}:${selected.reference.id}:${selected.reference.sha256}`,
       source: (selected.reference.kind === 'artifact' ? 'artifact' : 'data') as 'artifact' | 'data',
@@ -430,7 +584,7 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
                     />
                   : <p className="text-xs text-muted-foreground">{document.reason}</p>)
               : <pre className="max-h-[60dvh] overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2 font-mono text-xs">{document.text}</pre>}
-          {document.truncated && <p role="status" className="text-xs text-muted-foreground">{document.reason}</p>}
+          {document.text !== null && document.truncated && <p role="status" className="text-xs text-muted-foreground">{document.reason}</p>}
         </>
       )}
       {selected.attachment_id && !selected.session_id && <p className="text-xs text-muted-foreground">原对话已删除，仍可下载；如需引用请重新上传。</p>}
@@ -474,16 +628,26 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
       {!listCollapsed && <section className="min-h-0 max-h-60 space-y-1 overflow-y-auto rounded-lg border p-2 md:h-full md:max-h-none" aria-label="文件列表">
         {loading ? <Loading text="加载中…" /> : visibleEntries.length === 0 ? <EmptyState>{emptyText}</EmptyState> : visibleEntries.map((entry) => {
           const rootMeta = isSessionRoot ? rootFolderDisplay[entry.path] : undefined;
-          const canQuickOpenMap = !onPick && entry.kind === 'file' && !!entry.reference && isSpatialFilename(entry.name);
+          const isProjectRowSpatial = entry.source === 'project' && (isSpatialFilename(entry.name) || isGdbDirectoryName(entry.name));
+          const canQuickOpenMap = !onPick && entry.kind === 'file' && ((Boolean(entry.reference) && isSpatialFilename(entry.name)) || isProjectRowSpatial);
           const isRowOpening = openingEntryPath === entry.path;
+          const displayName = entry.source === 'project' ? splitFilenameParts(entry.name).basename : entry.name;
+          const companionCount = entry.companions?.length ?? 0;
           return <div key={entry.path} className={`flex w-full items-center gap-1 rounded-md px-1 py-0.5 text-xs transition-colors ${selected?.path === entry.path ? 'bg-secondary font-medium text-foreground' : 'hover:bg-muted/60 text-foreground/85'}`}>
             <button type="button"
               className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1 text-left"
               data-session-file-path={entry.path}
-              title={rootMeta ? `${rootMeta.label} - ${rootMeta.hint}` : `${entry.name} (${sourceNames[entry.source]})`}
+              title={rootMeta ? `${rootMeta.label} - ${rootMeta.hint}` : `${entry.name} (${sourceNames[entry.source]})${companionCount ? ` · 含 ${companionCount} 个配套文件` : ''}`}
               onClick={() => choose(entry)}>
-              <FileIcon filename={entry.name} isDirectory={entry.kind === 'directory'} className="size-3.5 shrink-0" />
-              <span className="min-w-0 flex-1 truncate">{rootMeta?.label ?? entry.name}</span>
+              <FileIcon filename={displayName} isDirectory={entry.kind === 'directory' || isGdbDirectoryName(displayName)} className="size-3.5 shrink-0" />
+              {rootMeta ? (
+                <span className="min-w-0 flex-1 truncate">{rootMeta.label}</span>
+              ) : (
+                <SplitFilename name={displayName} className="flex-1" />
+              )}
+              {companionCount > 0 && (
+                <span className="shrink-0 rounded bg-muted px-1 py-0.5 text-[10px] font-medium text-muted-foreground">+{companionCount}</span>
+              )}
               {!rootMeta && <span className="shrink-0 text-[11px] text-muted-foreground">
                 {entry.kind === 'directory' ? '目录' : formatBytes(entry.size_bytes)}
               </span>}
@@ -494,7 +658,7 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
                 size="icon"
                 variant="ghost"
                 className="h-6 w-6 shrink-0 text-muted-foreground hover:text-seal"
-                aria-label={`在地图中打开 ${entry.name}`}
+                aria-label={`在地图中打开 ${displayName}`}
                 title="直接在地图中打开"
                 disabled={busy || isRowOpening}
                 onClick={() => void handleOpenEntryInMap(entry, selected?.path === entry.path && inlinePreview?.kind === 'geojson' ? inlinePreview.data : undefined)}
@@ -510,8 +674,28 @@ export function SessionFileBrowserBody({ sid, initialSpace, initialPath = '', hi
         {!selected ? <div className="flex h-48 items-center justify-center text-xs text-muted-foreground">点击左侧文件可预览、下载或引用到对话。</div> : <>
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b pb-1.5">
             <div className="min-w-0 flex-1">
-              <h3 className="truncate text-sm font-medium" title={selected.name}>{selected.name}</h3>
-              <p className="text-[11px] text-muted-foreground">{sourceNames[selected.source]} · {formatBytes(selected.size_bytes)}</p>
+              <h3 className="truncate text-sm font-medium" title={selected.name}>
+                {selected.source === 'project' ? splitFilenameParts(selected.name).basename : selected.name}
+              </h3>
+              <p className="truncate text-[11px] text-muted-foreground" title={selected.project_path ?? selected.name}>
+                {selected.project_path ? `${selected.project_path} · ` : ''}{sourceNames[selected.source]} · {formatBytes(selected.size_bytes)}
+              </p>
+              {selected.companions && selected.companions.length > 0 && (
+                <div className="mt-1 flex flex-wrap items-center gap-1 text-[11px] text-muted-foreground">
+                  <span>配套文件：</span>
+                  {selected.companions.map((comp) => (
+                    <a
+                      key={comp.path}
+                      href={fileBrowserUrl(sid, space, comp.path, 'download')}
+                      download
+                      className="rounded border border-border/70 bg-muted/40 px-1.5 py-0.5 hover:bg-muted hover:text-foreground"
+                      title={`下载 ${comp.name}`}
+                    >
+                      {splitFilenameParts(comp.name).ext || comp.name}
+                    </a>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-1">
               {renderActionButtons()}

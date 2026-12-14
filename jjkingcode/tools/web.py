@@ -9,7 +9,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 
 _DEFAULT_WEB_FETCH_MAX_BYTES = 512 * 1024
@@ -195,96 +195,12 @@ class _DuckDuckGoResultParser(HTMLParser):
         self._finish_current()
 
 
-def _read_response_bytes(
-    response,
-    max_bytes: int,
-    max_seconds: int | float = _DEFAULT_WEB_MAX_SECONDS,
-    deadline: float | None = None,
-) -> tuple[bytes, bool]:
-    """Consume at most ``max_bytes`` from a streamed HTTP response."""
-    data = bytearray()
-    truncated = False
-    deadline = deadline if deadline is not None else time.monotonic() + _coerce_max_seconds(max_seconds)
-    try:
-        content_length = int(response.headers.get("content-length", ""))
-    except (TypeError, ValueError):
-        content_length = None
-
-    if time.monotonic() >= deadline:
-        return b"", True
-    # With identity encoding, raw chunks avoid HTTPX's decoded-byte chunker
-    # buffering a slow drip until it reaches 64 KiB before we can check time.
-    iterator = response.iter_raw() if hasattr(response, "iter_raw") else response.iter_bytes(chunk_size=64 * 1024)
-    for chunk in iterator:
-        if time.monotonic() >= deadline:
-            truncated = True
-            break
-        remaining = max_bytes - len(data)
-        if remaining <= 0:
-            truncated = True
-            break
-        if len(chunk) > remaining:
-            data.extend(chunk[:remaining])
-            truncated = True
-            break
-        data.extend(chunk)
-        if len(data) == max_bytes:
-            # Stop immediately: an unknown length is conservatively marked as
-            # truncated rather than waiting for another possibly slow chunk.
-            truncated = content_length is None or content_length > len(data)
-            break
-
-    if content_length is not None:
-        truncated = truncated or content_length > len(data)
-    return bytes(data), truncated
-
-
-def _stream_identity_bytes(httpx, url: str, *, params: dict | None,
-                           headers: dict[str, str], max_bytes: int,
-                           deadline: float) -> tuple[bytes | None, bool, dict, str, str | None]:
-    """Follow a small redirect chain without resetting the total deadline."""
-    current_url = url
-    current_params = params
-    for redirect_count in range(6):
-        blocked = validate_public_url(current_url)
-        if blocked:
-            return None, True, {}, "utf-8", blocked
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None, True, {}, "utf-8", "Error: web request exceeded its elapsed-time budget."
-        with httpx.stream(
-            "GET", current_url, params=current_params, headers=headers,
-            timeout=remaining, follow_redirects=False,
-        ) as response:
-            response_headers = dict(response.headers)
-            status = getattr(response, "status_code", 0)
-            location = response_headers.get("location")
-            if status in {301, 302, 303, 307, 308} and location:
-                if redirect_count == 5:
-                    return None, True, {}, "utf-8", "Error: web request exceeded 5 redirects."
-                current_url = urljoin(str(getattr(response, "url", current_url)), location)
-                current_params = None
-                continue
-            response.raise_for_status()
-            content_encoding = response_headers.get("content-encoding", "identity").lower()
-            if content_encoding not in {"", "identity"}:
-                return (
-                    None, True, {}, "utf-8",
-                    "Error: compressed HTTP responses are not accepted; retry with identity encoding.",
-                )
-            raw, truncated = _read_response_bytes(
-                response, max_bytes, deadline=deadline,
-            )
-            return raw, truncated, response_headers, response.encoding or "utf-8", None
-    return None, True, {}, "utf-8", "Error: web request could not resolve redirects."
-
-
 async def _read_response_bytes_async(
     response,
     max_bytes: int,
     deadline: float,
 ) -> tuple[bytes, bool]:
-    """Async counterpart that permits cancellation while a body is stalled."""
+    """Bound raw response bytes while allowing cancellation of a stalled body."""
     data = bytearray()
     truncated = False
     try:
@@ -339,9 +255,7 @@ async def _stream_identity_bytes_async_impl(
             blocked = validate_public_url(current_url)
             if blocked:
                 return None, True, {}, "utf-8", blocked
-            request = client.build_request(
-                "GET", current_url, params=current_params,
-            )
+            request = client.build_request("GET", current_url, params=current_params)
             response = await client.send(request, stream=True)
             try:
                 response_headers = dict(response.headers)
@@ -410,14 +324,6 @@ def _get_async_dispatch_pool() -> ThreadPoolExecutor:
 def _stream_bounded_identity_bytes(httpx, url: str, *, params: dict | None,
                                    headers: dict[str, str], max_bytes: int,
                                    deadline: float) -> tuple[bytes | None, bool, dict, str, str | None]:
-    """Use cancellable async I/O in production, retaining a minimal test fallback."""
-    if not hasattr(httpx, "AsyncClient"):
-        # Lightweight fake HTTP clients used by unit tests only implement the
-        # synchronous ``stream`` API. Real httpx always exposes AsyncClient.
-        return _stream_identity_bytes(
-            httpx, url, params=params, headers=headers,
-            max_bytes=max_bytes, deadline=deadline,
-        )
     coro = _stream_identity_bytes_async(
         httpx, url, params=params, headers=headers,
         max_bytes=max_bytes, deadline=deadline,
@@ -473,42 +379,192 @@ def _webfetch(
         return f"Error: {e}"
 
 
-def _websearch(
-    query: str,
-    max_bytes: int = _DEFAULT_WEB_FETCH_MAX_BYTES,
-    max_seconds: int | float = _DEFAULT_WEB_MAX_SECONDS,
-) -> str:
+_ENGINES = {
+    "bing": ("https://cn.bing.com/search", "q"),
+    "baidu": ("https://www.baidu.com/s", "wd"),
+    "google": ("https://www.google.com/search", "q"),
+    "duckduckgo": ("https://html.duckduckgo.com/html/", "q"),
+}
+_ROUTES = {"domestic": ("bing", "baidu"), "international": ("google", "duckduckgo")}
+
+
+def search_provider(config: dict) -> str:
+    default = os.environ.get("JJKINGCODE_WEB_SEARCH_PROVIDER") or "auto"
+    return str(config.get("web_search_provider") or default).strip().lower()
+
+
+class _SearchParser(HTMLParser):
+    """Read static result headings, including links wrapping Google headings."""
+
+    def __init__(self, engine):
+        super().__init__()
+        self.engine = engine
+        self.results = []
+        self.anchor = ""
+        self.heading = "h2" if engine == "bing" else "h3"
+        self.in_heading = False
+        self.snippet_tag = ""
+        self.snippet_depth = 0
+        self.current = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "a":
+            self.anchor = (attrs.get("href") or "")[:4000]
+            if self.in_heading:
+                self.current["link"] = self.anchor
+        if tag == self.heading:
+            self.current = {"title": "", "link": self.anchor, "snippet": ""}
+            self.in_heading = True
+            self.snippet_depth = 0
+        elif self.snippet_depth:
+            self.snippet_depth += tag == self.snippet_tag
+        elif self.current and not self.in_heading and not self.current["snippet"]:
+            classes = (attrs.get("class") or "").split()
+            prefixes = ("c-abstract", "content-right", "VwiC3b", "IsZvec", "BNeawe")
+            if tag == "p" or any(c.startswith(prefixes) for c in classes):
+                self.snippet_tag = tag
+                self.snippet_depth = 1
+
+    def handle_endtag(self, tag):
+        if tag == "a":
+            self.anchor = ""
+        if tag == self.heading and self.in_heading:
+            self.in_heading = False
+            if self.current["title"] and self.current["link"] and len(self.results) < 8:
+                self.results.append(self.current)
+        if self.snippet_depth and tag == self.snippet_tag:
+            self.snippet_depth -= 1
+
+    def handle_data(self, data):
+        if self.in_heading or self.snippet_depth:
+            field = "title" if self.in_heading else "snippet"
+            self.current[field] = (self.current[field] + data)[:4000]
+
+
+def _result_url(engine, href):
+    if not href or href.startswith("#"):
+        return ""
+    url = urljoin(_ENGINES[engine][0], href)
+    parsed = urlparse(url)
+    if engine == "google" and parsed.path == "/url" and parsed.hostname == "www.google.com":
+        params = parse_qs(parsed.query)
+        url = (params.get("q") or params.get("url") or [""])[0]
+    elif engine == "duckduckgo" and parsed.hostname in {"duckduckgo.com", "html.duckduckgo.com"}:
+        url = parse_qs(parsed.query).get("uddg", [url])[0]
+    parsed = urlparse(url)
+    return url if parsed.scheme in {"http", "https"} and parsed.hostname else ""
+
+
+_ROUTE_TTL = 300
+_route_lock = threading.Lock()
+_route_cache: tuple[float, tuple[str, str]] = (0.0, _ROUTES["domestic"])
+
+
+def _search_once(httpx, engine, query, limit, deadline):
+    url, key = _ENGINES[engine]
+    used = 0
     try:
-        import httpx
-        byte_limit = max(1, int(max_bytes or _DEFAULT_WEB_FETCH_MAX_BYTES))
-        seconds = _coerce_max_seconds(max_seconds)
-        deadline = time.monotonic() + seconds
-        url = "https://html.duckduckgo.com/html/"
-        raw, source_truncated, _headers, encoding, error = _stream_bounded_identity_bytes(
-            httpx, url, params={"q": query},
-            headers={
-                "User-Agent": "Mozilla/5.0 (compatible)",
-                "Accept-Encoding": "identity",
-            },
-            max_bytes=byte_limit, deadline=deadline,
+        raw, truncated, _, encoding, error = _stream_bounded_identity_bytes(
+            httpx, url, params={key: query},
+            headers={"User-Agent": "Mozilla/5.0 (compatible)", "Accept-Encoding": "identity"},
+            max_bytes=limit, deadline=deadline,
         )
-        if error:
-            return error
-        assert raw is not None
-        parser = _DuckDuckGoResultParser()
+        if error or raw is None:
+            return "", 0
+        used = len(raw)
+        parser = _DuckDuckGoResultParser() if engine == "duckduckgo" else _SearchParser(engine)
         parser.feed(raw.decode(encoding, errors="replace"))
         parser.close()
-        output = "\n\n".join(
-            f"**{result['title']}**\n{result['link']}\n{result['snippet']}"
-            for result in parser.results
-        ) or "No results found"
-        if source_truncated:
-            output += (
-                f"\n\n[... WebSearch stopped after {len(raw):,} response bytes "
-                "at its configured byte bound or elapsed collection budget ...]"
-            )
-        return output
+        entries = {}
+        for item in parser.results:
+            link = _result_url(engine, item["link"])
+            title = " ".join(item["title"].split())
+            if link and title:
+                snippet = " ".join(item["snippet"].split())
+                entries.setdefault(link, f"**{title}**\n{link}\n{snippet}")
+        output = "\n\n".join(entries.values())
+        if output and truncated:
+            output += f"\n\n[... WebSearch stopped after {used:,} response bytes at its configured budget ...]"
+        return output, used
+    except (httpx.HTTPError, OSError, ValueError, LookupError):
+        return "", used
+
+
+def _auto_route(httpx, remaining, deadline):
+    global _route_cache
+    # A single cold caller probes; waiting must not exhaust the search budget.
+    budget = min(3.0, max(0.0, deadline - time.monotonic()) / 3)
+    if not _route_lock.acquire(timeout=budget):
+        return _ROUTES["domestic"], remaining
+    try:
+        expires, route = _route_cache
+        now = time.monotonic()
+        if now < expires:
+            return route, remaining
+        limit = min(128 * 1024, remaining // 4)
+        if limit < 8192 or deadline - now < 1:
+            return _ROUTES["domestic"], remaining
+        available = []
+        for engine in ("google", "bing"):
+            stop = min(deadline, time.monotonic() + budget / 2)
+            output, used = _search_once(httpx, engine, "example", limit, stop)
+            remaining -= used
+            if output:
+                available.append(engine)
+        if len(available) == 2:
+            route = ("google", "bing")
+        elif "google" in available:
+            route = _ROUTES["international"]
+        else:
+            route = _ROUTES["domestic"]
+        _route_cache = (time.monotonic() + (_ROUTE_TTL if available else 30), route)
+        return route, remaining
+    finally:
+        _route_lock.release()
+
+
+def _record_auto_failure(route):
+    global _route_cache
+    if not _route_lock.acquire(blocking=False):
+        return
+    try:
+        expires, current = _route_cache
+        if current == route:
+            # Limit repeated timeouts without permanently reordering the engines.
+            _route_cache = (min(expires, time.monotonic() + 30), route[::-1])
+    finally:
+        _route_lock.release()
+
+
+def _websearch(query: str, max_bytes: int = _DEFAULT_WEB_FETCH_MAX_BYTES,
+               max_seconds: int | float = _DEFAULT_WEB_MAX_SECONDS, *, config=None) -> str:
+    from jjkingcode.tools.registry import ToolOutcome
+
+    provider = search_provider(config or {})
+    engines = _ROUTES.get(provider, (provider,))
+    if provider != "auto" and provider not in _ENGINES and provider not in _ROUTES:
+        return ToolOutcome("Error: unsupported web search provider.", "error", "invalid_provider")
+    try:
+        import httpx
     except ImportError:
         return "Error: httpx not installed — run: pip install httpx"
-    except Exception as e:
-        return f"Error: {e}"
+    attempted = []
+    remaining = max(1, int(max_bytes or _DEFAULT_WEB_FETCH_MAX_BYTES))
+    deadline = time.monotonic() + _coerce_max_seconds(max_seconds)
+    if provider == "auto":
+        engines, remaining = _auto_route(httpx, remaining, deadline)
+    for index, engine in enumerate(engines):
+        now = time.monotonic()
+        if remaining <= 0 or now >= deadline:
+            break
+        attempted.append(engine)
+        stop = now + (deadline - now) / (len(engines) - index)
+        output, used = _search_once(httpx, engine, query, remaining, stop)
+        remaining -= used
+        if output:
+            return output
+        if provider == "auto" and index == 0 and remaining > 0:
+            _record_auto_failure(engines)
+    message = "Error: WebSearch found no usable results from " + ", ".join(attempted) + "."
+    return ToolOutcome(message, "error", "search_unavailable")

@@ -87,6 +87,9 @@ def serve(*, listen: str | None = None, data_dir: str | Path | None = None,
     if config.get("log_level", "warn") == "warn":
         config["log_level"] = "info"
     bootstrap(apply_serve_defaults(config))
+    prev_db_path = schema._db_path
+    if data_dir is not None:
+        schema.set_db_path(directory / "sessions.db")
     schema.init_schema()
     health.install_config(config)
 
@@ -97,7 +100,8 @@ def serve(*, listen: str | None = None, data_dir: str | Path | None = None,
         server = make_unix_server(address, **options)
         actual_address = str(address)
     else:
-        token_file = Path(token_path or DEFAULT_TOKEN_PATH).expanduser()
+        default_token = (directory / "daemon_token") if data_dir is not None else DEFAULT_TOKEN_PATH
+        token_file = Path(token_path or default_token).expanduser()
         token = load_or_create_token(token_file)
         host, port = address
         server = make_tcp_server(host, port, token=token, **options)
@@ -152,4 +156,6 @@ def serve(*, listen: str | None = None, data_dir: str | Path | None = None,
             logger.exception("daemon discovery cleanup failed")
         for signum, handler in previous_signals.items():
             signal.signal(signum, handler)
+        if data_dir is not None:
+            schema.set_db_path(prev_db_path)
     return 0

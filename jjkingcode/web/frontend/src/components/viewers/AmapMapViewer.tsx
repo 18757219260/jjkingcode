@@ -48,9 +48,87 @@ function computeCombinedRasterCenterZoom(
   return computeBoundsCenterAndZoom([minLng, minLat, maxLng, maxLat]);
 }
 
+const TRANSPARENT_TILE_DATA_URL =
+  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
+const AMAP_TILE_BOUNDS_PAD_DEG = 0.002;
+
 function withGcj02Datum(url: string): string {
   if (!/\/(raster|vector)-tiles\//.test(url) || /[?&]datum=/.test(url)) return url;
   return `${url}${url.includes('?') ? '&' : '?'}datum=gcj02`;
+}
+
+function toGcjBounds(bounds?: [number, number, number, number] | null): [number, number, number, number] | null {
+  if (
+    !bounds ||
+    bounds.length !== 4 ||
+    !bounds.every(Number.isFinite) ||
+    bounds[0] < -180 ||
+    bounds[2] > 180 ||
+    bounds[1] < -90 ||
+    bounds[3] > 90 ||
+    bounds[0] >= bounds[2] ||
+    bounds[1] >= bounds[3]
+  ) {
+    return null;
+  }
+  try {
+    const corners: [number, number][] = [
+      [bounds[0], bounds[1]],
+      [bounds[0], bounds[3]],
+      [bounds[2], bounds[1]],
+      [bounds[2], bounds[3]],
+    ];
+    let minLng = Infinity;
+    let minLat = Infinity;
+    let maxLng = -Infinity;
+    let maxLat = -Infinity;
+    for (const pt of corners) {
+      const gcj = wgsToGcj(pt);
+      if (gcj[0] < minLng) minLng = gcj[0];
+      if (gcj[0] > maxLng) maxLng = gcj[0];
+      if (gcj[1] < minLat) minLat = gcj[1];
+      if (gcj[1] > maxLat) maxLat = gcj[1];
+    }
+    return [minLng, minLat, maxLng, maxLat];
+  } catch {
+    return null;
+  }
+}
+
+function tileIntersectsBounds(x: number, y: number, z: number, gcjBounds: [number, number, number, number]): boolean {
+  const n = 2 ** z;
+  if (!Number.isFinite(z) || z < 0 || x < 0 || y < 0 || x >= n || y >= n) return false;
+  const tileWest = (x / n) * 360 - 180;
+  const tileEast = ((x + 1) / n) * 360 - 180;
+  const tileNorth = (Math.atan(Math.sinh(Math.PI * (1 - (2 * y) / n))) * 180) / Math.PI;
+  const tileSouth = (Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 1)) / n))) * 180) / Math.PI;
+  return !(
+    tileEast < gcjBounds[0] - AMAP_TILE_BOUNDS_PAD_DEG ||
+    tileWest > gcjBounds[2] + AMAP_TILE_BOUNDS_PAD_DEG ||
+    tileNorth < gcjBounds[1] - AMAP_TILE_BOUNDS_PAD_DEG ||
+    tileSouth > gcjBounds[3] + AMAP_TILE_BOUNDS_PAD_DEG
+  );
+}
+
+function createAmapOverlayTileLayer(
+  sdk: AmapSdk,
+  opts: { url: string; opacity: number; zIndex?: number; bounds?: [number, number, number, number] | null },
+) {
+  const gcjBounds = toGcjBounds(opts.bounds);
+  const getTile = (x: number, y: number, z: number) => {
+    if (gcjBounds && !tileIntersectsBounds(x, y, z, gcjBounds)) return TRANSPARENT_TILE_DATA_URL;
+    return opts.url.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
+  };
+  return new sdk.TileLayer({
+    getTileUrl: getTile,
+    tileUrl: opts.url,
+    opacity: opts.opacity,
+    zIndex: opts.zIndex ?? 130,
+    zooms: [2, MAX_MAP_ZOOM],
+    dataZooms: [2, MAX_MAP_ZOOM],
+    tileSize: 256,
+    detectRetina: false,
+  });
 }
 
 function getContainerPoint(map: AmapInstance, lnglat: AmapPoint | [number, number]): { x: number; y: number } | null {
@@ -963,7 +1041,7 @@ export function AmapMapViewer({
     engine.map.setZoomAndCenter(Math.min(MAX_MAP_ZOOM, target.zoom), wgsToGcj([target.center[1], target.center[0]]), true);
   }, [engine, initialBounds, initialState?.center]);
 
-  const activeRasterMap = useRef<Map<string, { layer: any; url: string }>>(new Map());
+  const activeRasterMap = useRef<Map<string, { layer: any; url: string; boundsKey: string }>>(new Map());
 
   useEffect(() => {
     if (!engine || !engine.isActive() || (engine.map as any)?.destroyed) return;
@@ -988,10 +1066,11 @@ export function AmapMapViewer({
     }
 
     // Add or update layers
-    nextRasters.forEach(({ id, url, opacity, zIndex }) => {
+    nextRasters.forEach(({ id, url, opacity, zIndex, bounds }) => {
+      const boundsKey = bounds ? bounds.join(',') : '';
       const existing = currentMap.get(id);
       if (existing) {
-        if (existing.url !== url) {
+        if (existing.url !== url || existing.boundsKey !== boundsKey) {
           try {
             if (typeof existing.layer.setMap === 'function') {
               existing.layer.setMap(null);
@@ -999,22 +1078,14 @@ export function AmapMapViewer({
               map.remove(existing.layer);
             }
           } catch { /* ignore */ }
-          const getTile = (x: number, y: number, z: number) =>
-            url.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
-          const layer = new sdk.TileLayer({
-            getTileUrl: getTile,
-            tileUrl: url,
-            opacity,
-            zIndex: zIndex ?? 130,
-            zooms: [2, MAX_MAP_ZOOM],
-          });
+          const layer = createAmapOverlayTileLayer(sdk, { url, opacity, zIndex, bounds });
           if (typeof (layer as any).setMap === 'function') {
             (layer as any).setMap(map);
           }
           try {
             map.add(layer);
           } catch { /* ignore if setMap already attached */ }
-          currentMap.set(id, { layer, url });
+          currentMap.set(id, { layer, url, boundsKey });
         } else {
           if (typeof (existing.layer as any).setOpacity === 'function') {
             (existing.layer as any).setOpacity(opacity);
@@ -1026,22 +1097,14 @@ export function AmapMapViewer({
           }
         }
       } else {
-        const getTile = (x: number, y: number, z: number) =>
-          url.replace('{z}', String(z)).replace('{x}', String(x)).replace('{y}', String(y));
-        const layer = new sdk.TileLayer({
-          getTileUrl: getTile,
-          tileUrl: url,
-          opacity,
-          zIndex: zIndex ?? 130,
-          zooms: [2, MAX_MAP_ZOOM],
-        });
+        const layer = createAmapOverlayTileLayer(sdk, { url, opacity, zIndex, bounds });
         if (typeof (layer as any).setMap === 'function') {
           (layer as any).setMap(map);
         }
         try {
           map.add(layer);
         } catch { /* ignore if setMap already attached */ }
-        currentMap.set(id, { layer, url });
+        currentMap.set(id, { layer, url, boundsKey });
       }
     });
   }, [engine, rasterLayers]);

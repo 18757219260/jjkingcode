@@ -9,19 +9,21 @@ import stat
 import uuid
 
 from jjkingcode.common.media import IMAGE_EXTENSIONS, MediaError
+from jjkingcode.common.raster_formats import classify_direct_raster_head, is_aaigrid_header, is_srtm_hgt_meta
 from . import artifact_preview, db
 from .file_responses import AUDIO_MIME_BY_SUFFIX
 from .gis_constants import (
     CRS_IMPORT_HINT,
     DIRECT_RASTER_SUFFIXES,
     FAST_FILE_HASH_THRESHOLD,
+    MAX_ASCII_DEM_BYTES,
     RASTER_SUFFIXES,
     SHP_ALL_SUFFIXES,
     TEMPORAL_RASTER_SUFFIXES,
     VECTOR_PREVIEW_SUFFIXES,
 )
 from .gis_runtime import run_gis_worker
-from .preview_service import DOCUMENT_BYTES, PDF_PREVIEW_BYTES
+from .preview_service import DOCUMENT_BYTES, IMAGE_PREVIEW_BYTES, PDF_PREVIEW_BYTES
 from .run_requests import content_hash, relative_path
 from .vector_formats import MAX_SOURCE_BYTES as MAX_VECTOR_BYTES
 from .workspace import TEXT_EDIT_BYTES, _CREDENTIAL_NAMES
@@ -51,12 +53,12 @@ def _is_blocked_name(name: str) -> bool:
     return False
 
 
-def _has_tiff_magic(target: Path) -> bool:
+def _read_header_bytes(target: Path, limit: int = 1024) -> bytes:
     try:
         with target.open("rb") as fh:
-            return fh.read(4) in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+")
+            return fh.read(limit)
     except OSError:
-        return False
+        return b""
 
 
 class ProjectFiles:
@@ -224,24 +226,10 @@ class ProjectFiles:
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
 
         if suffix in DIRECT_RASTER_SUFFIXES:
-            if suffix == ".dem" and not _has_tiff_magic(target):
-                return {
-                    "path": rel,
-                    "name": target.name,
-                    "kind": "download",
-                    "content_type": ctype,
-                    "size_bytes": size_bytes,
-                    "sha256": None,
-                    "editable": False,
-                    "text": None,
-                    "truncated": False,
-                    "reason": "非 GeoTIFF 编码的 .dem 暂不支持地图直览；可下载或交由 Agent 读取分析。",
-                }
-            if suffix == ".vrt":
-                from .raster_worker import RasterFailure, validate_safe_vrt
-                try:
-                    validate_safe_vrt(target, root)
-                except (MediaError, RasterFailure) as exc:
+            header = _read_header_bytes(target)
+            raster_driver = classify_direct_raster_head(target.name, header, size_bytes=size_bytes)
+            if suffix == ".dem":
+                if raster_driver is None:
                     return {
                         "path": rel,
                         "name": target.name,
@@ -252,32 +240,95 @@ class ProjectFiles:
                         "editable": False,
                         "text": None,
                         "truncated": False,
-                        "reason": exc.message,
+                        "reason": "未识别为 GeoTIFF、原生 USGSDEM 或 ASCII Grid 高程格式；可下载或交由 Agent 读取分析。",
                     }
-            sha = self.raster_version_digest(project_id, {
-                "path": rel,
-                "size_bytes": size_bytes,
-                "st_dev": st.st_dev,
-                "st_ino": st.st_ino,
-                "st_mtime_ns": st.st_mtime_ns,
-                "target": target,
-            })
-            raster_ctype = (
-                "image/jp2" if suffix == ".jp2"
-                else ("application/xml" if suffix == ".vrt" else "image/tiff")
-            )
-            return {
-                "path": rel,
-                "name": target.name,
-                "kind": "raster",
-                "content_type": raster_ctype,
-                "size_bytes": size_bytes,
-                "sha256": sha,
-                "editable": False,
-                "text": None,
-                "truncated": False,
-                "reason": "",
-            }
+                if raster_driver in {"USGSDEM", "AAIGrid"} and size_bytes > MAX_ASCII_DEM_BYTES:
+                    return {
+                        "path": rel,
+                        "name": target.name,
+                        "kind": "download",
+                        "content_type": ctype,
+                        "size_bytes": size_bytes,
+                        "sha256": None,
+                        "editable": False,
+                        "text": None,
+                        "truncated": False,
+                        "reason": "文本高程文件超过 256 MiB 在线预览上限；可下载查看。",
+                    }
+            elif suffix == ".hgt":
+                if not is_srtm_hgt_meta(target.name, size_bytes):
+                    return {
+                        "path": rel,
+                        "name": target.name,
+                        "kind": "download",
+                        "content_type": ctype,
+                        "size_bytes": size_bytes,
+                        "sha256": None,
+                        "editable": False,
+                        "text": None,
+                        "truncated": False,
+                        "reason": "SRTM .hgt 需符合标准瓦片命名（如 N32E120.hgt）及标准字节大小；可下载查看。",
+                    }
+            elif suffix == ".asc":
+                if is_aaigrid_header(header):
+                    if size_bytes > MAX_ASCII_DEM_BYTES:
+                        return {
+                            "path": rel,
+                            "name": target.name,
+                            "kind": "download",
+                            "content_type": ctype,
+                            "size_bytes": size_bytes,
+                            "sha256": None,
+                            "editable": False,
+                            "text": None,
+                            "truncated": False,
+                            "reason": "ASCII Grid 高程文件超过 256 MiB 在线预览上限；可下载查看。",
+                        }
+                else:
+                    raster_driver = None
+            if suffix != ".asc" or raster_driver is not None:
+                if suffix == ".vrt":
+                    from .raster_worker import RasterFailure, validate_safe_vrt
+                    try:
+                        validate_safe_vrt(target, root)
+                    except (MediaError, RasterFailure) as exc:
+                        return {
+                            "path": rel,
+                            "name": target.name,
+                            "kind": "download",
+                            "content_type": ctype,
+                            "size_bytes": size_bytes,
+                            "sha256": None,
+                            "editable": False,
+                            "text": None,
+                            "truncated": False,
+                            "reason": exc.message,
+                        }
+                sha = self.raster_version_digest(project_id, {
+                    "path": rel,
+                    "size_bytes": size_bytes,
+                    "st_dev": st.st_dev,
+                    "st_ino": st.st_ino,
+                    "st_mtime_ns": st.st_mtime_ns,
+                    "target": target,
+                })
+                raster_ctype = (
+                    "image/jp2" if suffix == ".jp2"
+                    else ("application/xml" if suffix == ".vrt"
+                          else ("image/tiff" if raster_driver == "GTiff" else "application/octet-stream"))
+                )
+                return {
+                    "path": rel,
+                    "name": target.name,
+                    "kind": "raster",
+                    "content_type": raster_ctype,
+                    "size_bytes": size_bytes,
+                    "sha256": sha,
+                    "editable": False,
+                    "text": None,
+                    "truncated": False,
+                    "reason": "",
+                }
 
         if suffix in VECTOR_PREVIEW_SUFFIXES:
             return self._read_vector_preview(
@@ -616,8 +667,8 @@ class ProjectFiles:
         _, target = self._safe_target(root, rel_path)
         if not target.is_file():
             raise MediaError("文件不存在", status=404)
-        if target.stat().st_size > DOCUMENT_BYTES:
-            raise MediaError("图片超过安全预览大小上限（8 MB）", status=413)
+        if target.stat().st_size > IMAGE_PREVIEW_BYTES:
+            raise MediaError("图片超过安全预览大小上限（32 MB）", status=413)
         data = target.read_bytes()
         _, kind, _ = artifact_preview.describe(target.name, data)
         if kind != "image":

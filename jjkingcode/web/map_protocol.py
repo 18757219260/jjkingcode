@@ -11,9 +11,9 @@ from .gis_constants import MAX_MAP_ZOOM
 from .map_types import BasemapId
 from .protocol import FileReference, Identifier, MapContextRef, PublicModel, RequestKey
 
-MAX_MAP_BYTES = 64 * 1024
-MAX_MAP_FEATURES = 50
-MAX_MAP_VERTICES = 4000
+MAX_MAP_BYTES = 4 * 1024 * 1024
+MAX_MAP_FEATURES = 1000
+MAX_MAP_VERTICES = 100_000
 Finite = Annotated[float, Field(allow_inf_nan=False)]
 
 
@@ -66,9 +66,9 @@ class MapSnapshot(PublicModel):
     def selected_budget(self):
         if self.features.get("type") != "FeatureCollection":
             raise ValueError("地图引用须提供FeatureCollection")
-        stats = validate_geojson(self.features)
+        stats = validate_geojson(self.features, max_features=MAX_MAP_FEATURES, max_vertices=MAX_MAP_VERTICES)
         if stats["feature_count"] > MAX_MAP_FEATURES or stats["vertex_count"] > MAX_MAP_VERTICES:
-            raise ValueError("地图引用合计最多50个要素/4000个顶点，请减少选择")
+            raise ValueError(f"地图引用合计最多{MAX_MAP_FEATURES}个要素/{MAX_MAP_VERTICES}个顶点，请减少选择")
         if self.origin.selection == "viewport" and (stats["feature_count"] or self.source_refs):
             raise ValueError("仅视口引用不得隐式包含要素或来源文件")
         if self.origin.selection != "viewport" and not stats["vertex_count"]:
@@ -80,7 +80,7 @@ class MapSnapshot(PublicModel):
         except (ValueError, TypeError, RecursionError) as exc:
             raise ValueError("地图引用包含无效或非有限JSON值") from exc
         if len(data) > MAX_MAP_BYTES:
-            raise ValueError("地图引用超过64KiB，请减少选择；不会截断")
+            raise ValueError(f"地图引用超过{MAX_MAP_BYTES // (1024 * 1024)}MiB，请减少选择")
         return self
 
 

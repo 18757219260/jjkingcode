@@ -18,7 +18,7 @@ export type Basemap = { "provider": "none" | "amap-vector" | "amap-imagery" | "o
 
 export type BrowserDocument = { "name": string; "text": (string | null); "truncated": boolean; "reason": string; "sha256": (string | null) };
 
-export type BrowserEntry = { "name": string; "path": string; "kind": "directory" | "file"; "size_bytes": (number | null); "source": "folder" | "input" | "run" | "artifact" | "history" | "upload" | "attachment"; "content_type": string; "reference": (FileReference | null); "run_id": (string | null); "artifact_id": (string | null); "attachment_id": (string | null); "session_id": (string | null); "editable": boolean };
+export type BrowserEntry = { "name": string; "path": string; "kind": "directory" | "file"; "size_bytes": (number | null); "source": "folder" | "input" | "run" | "artifact" | "history" | "upload" | "attachment" | "project"; "content_type": string; "reference": (FileReference | null); "run_id": (string | null); "artifact_id": (string | null); "attachment_id": (string | null); "session_id": (string | null); "project_id": (string | null); "project_path": (string | null); "editable": boolean };
 
 export type BrowserListing = { "space": "session" | "uploads"; "session_id": string; "path": string; "entries": Array<BrowserEntry>; "truncated": boolean };
 

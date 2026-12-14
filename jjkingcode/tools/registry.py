@@ -56,7 +56,7 @@ class ToolDef:
     Attributes:
         name: unique tool identifier
         schema: JSON-schema dict sent to the API (name, description, input_schema)
-        func: callable(params: dict, config: dict) -> str
+        func: callable returning plain text or a ToolOutcome with metadata
         read_only: True if the tool never mutates state
         concurrent_safe: True if safe to run in parallel with other tools
         cacheable: True if tool results can be deterministically cached (defaults to False).
@@ -98,7 +98,7 @@ _CACHE_CONFIG_KEYS = (
     # Path authorization is checked inside the tool function.  Include it in
     # the cache key so a result authorized under one root cannot bypass a
     # stricter root later in the same session.
-    "allowed_root", "_worktree_cwd",
+    "allowed_root", "_worktree_cwd", "_readonly_roots",
     # These settings change source work or visible content for read-only tools.
     "tool_read_max_bytes", "tool_read_scan_max_bytes", "tool_read_max_output_chars",
     "web_fetch_max_bytes", "web_search_max_bytes", "web_fetch_max_seconds", "web_search_max_seconds",
@@ -122,6 +122,13 @@ def _cache_key(
     in a shared daemon, A's Read of ~/.env never gets handed to B's session.
     """
     cache_config = {}
+    if name == "WebSearch":
+        from jjkingcode.tools.web import search_provider
+        cache_config["web_search_provider"] = search_provider(config or {})
+    if name in {"Glob", "Grep"}:
+        import os
+        cache_config["credential_filter"] = os.environ.get("JJKINGCODE_FS_NO_SANDBOX") != "1"
+
     for key in _CACHE_CONFIG_KEYS:
         if key not in (config or {}):
             continue
@@ -256,11 +263,18 @@ def _truncate_result(
     file_hint = ""
     fpath = (params or {}).get("file_path") if isinstance(params, dict) else None
     if fpath and isinstance(fpath, str):
+        from pathlib import Path as _Path
+        from jjkingcode.voice.stt import PURE_AUDIO_EXTENSIONS
+
+        is_audio = _Path(fpath).suffix.lower() in PURE_AUDIO_EXTENSIONS
         active_names = (config or {}).get("_active_tool_names")
         summary_available = (
-            "SummarizeLargeFile" in active_names
-            if active_names is not None
-            else True
+            not is_audio
+            and (
+                "SummarizeLargeFile" in active_names
+                if active_names is not None
+                else True
+            )
         )
         if summary_available:
             short_path = fpath[:160] + ("…" if len(fpath) > 160 else "")
@@ -313,7 +327,7 @@ def execute_tool_outcome(
         max_output: maximum allowed output length in characters
 
     Returns:
-        Tool result string, possibly truncated.
+        ToolOutcome with bounded content, execution status and result metadata.
     """
     tool = get_tool(name)
     if tool is None:
@@ -431,7 +445,13 @@ def execute_tool_outcome(
     exit_code = outcome.exit_code
 
     # Cache only successful results; status survives truncation.
-    if use_cache and outcome.status == 'success' and not outcome.meta.get('_native_image'):
+    if (
+        use_cache
+        and outcome.status == 'success'
+        and not outcome.meta.get('_native_image')
+        and not outcome.meta.get('_native_audio')
+        and not outcome.meta.get('_skip_tool_cache')
+    ):
         try:
             cache_cap = int((config or {}).get(
                 "max_tool_cache_output", _DEFAULT_CACHE_VALUE_MAX

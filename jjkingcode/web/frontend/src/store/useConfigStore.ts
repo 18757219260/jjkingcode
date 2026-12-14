@@ -1,7 +1,9 @@
 import { create } from 'zustand';
 import type { GatewayCatalogue, JsonValue } from '@/generated/protocol';
 import { apiRequest } from '@/lib/api';
+import type { ProviderCheckResult } from '@/lib/providerHealth';
 import { useChatStore } from './useChatStore';
+import { useMapStore } from './useMapStore';
 
 export interface CustomVisionDeclaration {
   provider: 'custom' | 'lmstudio';
@@ -62,18 +64,141 @@ interface State {
   errors: Record<string, string>;
   models: ProviderInfo[];
   catalogues: Record<string, GatewayCatalogue>;
+  providerChecks: Record<string, ProviderCheckResult>;
+  checkingProviders: Record<string, boolean>;
   refreshGateway: (sid: string, provider: 'requesty' | 'runcrate') => Promise<void>;
+  checkProvider: (sid: string, provider: string, opts?: { force?: boolean }) => Promise<ProviderCheckResult | null>;
+  clearProviderCheck: (provider?: string) => void;
   reset: () => void;
   fetchConfig: (sid: string) => Promise<void>;
   updateConfig: (sid: string, key: string, value: JsonValue) => Promise<void>;
+  updateConfigPatch: (sid: string, patch: Record<string, JsonValue>) => Promise<void>;
   fetchModels: () => Promise<void>;
 }
 
+const MAP_KEY_FIELDS = new Set(['amap_key', 'amap_security_key', 'tianditu_key']);
 const writes = new Map<string, Promise<void>>();
 const revisions = new Map<string, number>();
-export const useConfigStore = create<State>((set) => ({
-  bySession: {}, errors: {}, models: [], catalogues: {},
-  reset() { writes.clear(); revisions.clear(); set({ bySession: {}, errors: {}, models: [], catalogues: {} }); },
+const inflightChecks = new Map<string, Promise<ProviderCheckResult | null>>();
+
+function touchedProvidersFromPatch(patch: Record<string, JsonValue>): {
+  invalidate: Set<string>;
+  cleared: Set<string>;
+} {
+  const invalidate = new Set<string>();
+  const cleared = new Set<string>();
+  for (const [key, val] of Object.entries(patch)) {
+    if (key.endsWith('_api_key')) {
+      const prov = key.slice(0, -'_api_key'.length);
+      if (prov) {
+        invalidate.add(prov);
+        if (val === '') cleared.add(prov);
+      }
+    } else if (key === 'custom_base_url') {
+      invalidate.add('custom');
+      if (val === '') cleared.add('custom');
+    } else if (key === 'ollama_base_url') {
+      invalidate.add('ollama');
+    }
+  }
+  return { invalidate, cleared };
+}
+
+export const useConfigStore = create<State>((set, get) => ({
+  bySession: {}, errors: {}, models: [], catalogues: {}, providerChecks: {}, checkingProviders: {},
+  reset() {
+    writes.clear();
+    revisions.clear();
+    inflightChecks.clear();
+    set({ bySession: {}, errors: {}, models: [], catalogues: {}, providerChecks: {}, checkingProviders: {} });
+  },
+  clearProviderCheck(provider) {
+    set((state) => {
+      if (!provider) return { providerChecks: {} };
+      if (!(provider in state.providerChecks)) return state;
+      const next = { ...state.providerChecks };
+      delete next[provider];
+      return { providerChecks: next };
+    });
+  },
+  async checkProvider(sid, provider, opts) {
+    if (!sid || !provider) return null;
+    if (!opts?.force) {
+      const existing = get().providerChecks[provider];
+      if (existing) return existing;
+      const inflight = inflightChecks.get(provider);
+      if (inflight) return inflight;
+    }
+    const uid = useChatStore.getState().userId;
+    const identity = useChatStore.getState().identityVersion;
+    set((state) => ({ checkingProviders: { ...state.checkingProviders, [provider]: true } }));
+    let task!: Promise<ProviderCheckResult | null>;
+    task = (async (): Promise<ProviderCheckResult | null> => {
+      try {
+        const res = await apiRequest<{
+          ok?: boolean;
+          status?: string;
+          http_status?: number | null;
+          latency_ms?: number;
+          message?: string;
+        }>('/api/providers/check', {
+          method: 'POST',
+          body: JSON.stringify({ session_id: sid, provider }),
+        });
+        if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) {
+          return null;
+        }
+        const normalized: ProviderCheckResult =
+          typeof res?.ok === 'boolean'
+            ? {
+                ok: res.ok,
+                status: typeof res.status === 'string' ? res.status : res.ok ? 'ok' : 'error',
+                http_status: res.http_status ?? null,
+                latency_ms: typeof res.latency_ms === 'number' ? res.latency_ms : 0,
+                message: typeof res.message === 'string' ? res.message : '',
+                checked_at: Date.now(),
+              }
+            : {
+                ok: false,
+                status: 'error',
+                http_status: null,
+                latency_ms: 0,
+                message: '检测响应异常',
+                checked_at: Date.now(),
+              };
+        set((state) => ({
+          providerChecks: { ...state.providerChecks, [provider]: normalized },
+        }));
+        return normalized;
+      } catch (error) {
+        if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) {
+          return null;
+        }
+        const failed: ProviderCheckResult = {
+          ok: false,
+          status: 'error',
+          http_status: null,
+          latency_ms: 0,
+          message: error instanceof Error ? error.message : '检测失败',
+          checked_at: Date.now(),
+        };
+        set((state) => ({
+          providerChecks: { ...state.providerChecks, [provider]: failed },
+        }));
+        return failed;
+      } finally {
+        if (inflightChecks.get(provider) === task) inflightChecks.delete(provider);
+        set((state) => {
+          if (!(provider in state.checkingProviders)) return state;
+          const next = { ...state.checkingProviders };
+          delete next[provider];
+          return { checkingProviders: next };
+        });
+      }
+    })();
+    inflightChecks.set(provider, task);
+    return task;
+  },
   async fetchConfig(sid) {
     const uid = useChatStore.getState().userId;
     const identity = useChatStore.getState().identityVersion;
@@ -92,19 +217,58 @@ export const useConfigStore = create<State>((set) => ({
     }
   },
   async updateConfig(sid, key, value) {
+    return get().updateConfigPatch(sid, { [key]: value });
+  },
+  async updateConfigPatch(sid, patch) {
     const uid = useChatStore.getState().userId;
     const identity = useChatStore.getState().identityVersion;
     const work = (writes.get(sid) ?? Promise.resolve()).catch(() => {}).then(async () => {
       if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) return;
       revisions.set(sid, (revisions.get(sid) ?? 0) + 1);
       const config = await apiRequest<SafeConfig>('/api/config', {
-        method: 'PATCH', body: JSON.stringify({ session_id: sid, config: { [key]: value } }),
+        method: 'PATCH', body: JSON.stringify({ session_id: sid, config: patch }),
       });
       if (uid === useChatStore.getState().userId && identity === useChatStore.getState().identityVersion) {
-        set((state) => ({ bySession: { ...state.bySession, [sid]: config }, errors: { ...state.errors, [sid]: '' },
-          ...(key.endsWith('_api_key') ? { catalogues: {} } : {}) }));
-        if (key.endsWith('_api_key') || key === 'custom_base_url') {
+        const keys = Object.keys(patch);
+        const touchesApiKey = keys.some((k) => k.endsWith('_api_key'));
+        const touchesModelDir = touchesApiKey || keys.includes('custom_base_url');
+        const touchesMapKey = keys.some((k) => MAP_KEY_FIELDS.has(k));
+        const { invalidate, cleared } = touchedProvidersFromPatch(patch);
+        set((state) => {
+          const nextBySession: Record<string, SafeConfig> = { ...state.bySession };
+          if (touchesMapKey || touchesApiKey || cleared.size > 0) {
+            for (const [otherSid, otherConfig] of Object.entries(nextBySession)) {
+              if (otherSid !== sid) {
+                const otherModel = String(otherConfig.model ?? '');
+                const otherProv = otherModel.includes('/') ? otherModel.split('/', 1)[0] : '';
+                const syncClearedModel =
+                  cleared.size > 0 && otherProv && cleared.has(otherProv) && 'model' in config;
+                nextBySession[otherSid] = {
+                  ...otherConfig,
+                  api_keys_configured: config.api_keys_configured,
+                  ...(syncClearedModel ? { model: config.model } : {}),
+                };
+              }
+            }
+          }
+          nextBySession[sid] = config;
+          let nextChecks = state.providerChecks;
+          if (invalidate.size > 0) {
+            nextChecks = { ...state.providerChecks };
+            for (const prov of invalidate) delete nextChecks[prov];
+          }
+          return {
+            bySession: nextBySession,
+            errors: { ...state.errors, [sid]: '' },
+            providerChecks: nextChecks,
+            ...(touchesApiKey ? { catalogues: {} } : {}),
+          };
+        });
+        if (touchesModelDir) {
           void useConfigStore.getState().fetchModels().catch(() => {});
+        }
+        if (touchesMapKey) {
+          useMapStore.getState().invalidateBasemaps();
         }
       }
     });

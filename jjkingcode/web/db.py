@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
@@ -113,6 +114,7 @@ def _ensure_v2_columns(engine) -> None:
         if 'scope_key' not in artifact_cols:
             conn.exec_driver_sql('ALTER TABLE web_artifacts ADD COLUMN scope_key VARCHAR(160)')
         conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_web_artifacts_scope_key ON web_artifacts(scope_key)')
+        conn.exec_driver_sql('CREATE INDEX IF NOT EXISTS ix_web_data_assets_session_scope ON web_data_assets(session_id, scope)')
         indexes = conn.exec_driver_sql("PRAGMA index_list(web_upload_intents)").fetchall()
         has_unique_asset_id = False
         for idx in indexes:
@@ -482,34 +484,16 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
     @staticmethod
     def list_sessions(user_id: int = 1, *, project_id: Optional[str] = None) -> list[dict]:
         with session_scope() as db:
-            query = (
-                select(
-                    ChatSessionRow,
-                    Project.root_path.label("project_path"),
-                    func.count(Message.id).label("msg_count"),
-                )
-                .join(Project, Project.id == ChatSessionRow.project_id)
-                .outerjoin(Message, Message.session_id == ChatSessionRow.id)
-            )
+            count = (select(func.count()).select_from(Message)
+                     .where(Message.session_id == ChatSessionRow.id).scalar_subquery())
+            query = select(
+                ChatSessionRow.id, ChatSessionRow.project_id, Project.root_path.label("project_path"),
+                ChatSessionRow.title, ChatSessionRow.created_at, ChatSessionRow.last_active,
+                count.label("message_count"), ChatSessionRow.folder_id,
+            ).join(Project, Project.id == ChatSessionRow.project_id)
             if project_id is not None:
                 query = query.where(ChatSessionRow.project_id == project_id)
-            rows = db.execute(
-                query.group_by(ChatSessionRow.id)
-                .order_by(desc(ChatSessionRow.last_active))
-            ).all()
-            return [
-                {
-                    "id": r.ChatSessionRow.id,
-                    "project_id": r.ChatSessionRow.project_id,
-                    "project_path": r.project_path,
-                    "title": r.ChatSessionRow.title,
-                    "created_at": r.ChatSessionRow.created_at,
-                    "last_active": r.ChatSessionRow.last_active,
-                    "message_count": int(r.msg_count or 0),
-                    "folder_id": r.ChatSessionRow.folder_id,
-                }
-                for r in rows
-            ]
+            return [dict(row) for row in db.execute(query.order_by(desc(ChatSessionRow.last_active))).mappings()]
 
     @staticmethod
     def get_session(session_id: str, user_id: int = 1) -> Optional[dict]:
@@ -685,7 +669,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             if row:
                 row.last_active = time.time()
                 if (role == "user" and row.title in ("New chat", "Untitled")
-                        and content and not content.startswith("/")):
+                        and content and content.strip() and not content.startswith("/")):
                     row.title = content.strip().splitlines()[0][:60]
             db.flush()
             return m.id
@@ -701,40 +685,66 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 row.usage_json = payload
 
     @staticmethod
-    def _messages(db: Session, session_id: str, *, for_model: bool = False,
-                  after_message_id: int | None = None) -> list[dict]:
+    def _legacy_displays(db: Session, session_id: str, rows) -> dict[int, str]:
         from .message_content import ATTACHMENT_CONTEXT, legacy_attachment_text
+        candidates = sorted((row.created_at, row.id, row.content) for row in rows
+                            if row.role == 'user' and row.model_content is None
+                            and ATTACHMENT_CONTEXT in row.content)
+        if not candidates:
+            return {}
+        timestamps = [entry[0] for entry in candidates]
+        displays = {}
+        origins = db.execute(select(WebRun.created_at, RunEvent.created_at, WebRun.request_json)
+            .join(RunEvent, RunEvent.run_id == WebRun.id).where(WebRun.session_id == session_id,
+                RunEvent.sequence == 1, WebRun.request_json.is_not(None),
+                WebRun.created_at <= timestamps[-1], RunEvent.created_at >= timestamps[0]))
+        for started, observed, payload in origins:
+            first = bisect_left(timestamps, started)
+            stop = bisect_right(timestamps, observed)
+            if first >= stop:
+                continue
+            try:
+                request = json.loads(payload)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(request, dict):
+                continue
+            for index in range(first, stop):
+                _, mid, content = candidates[index]
+                if mid not in displays:
+                    display = legacy_attachment_text(content, request)
+                    if display is not None:
+                        displays[mid] = display
+        return displays
+
+    @staticmethod
+    def _message_views(db: Session, session_id: str, *, ui: bool, model: bool,
+                       after_message_id: int | None = None) -> tuple[list[dict], list[dict]]:
+        from .tool_views import public_tool_calls
         query = select(Message).where(Message.session_id == session_id)
-        if after_message_id is not None:
+        if not ui and after_message_id is not None:
             query = query.where(Message.id > after_message_id)
-        query = query.order_by(Message.id)
-        rows = db.scalars(query).all()
-        legacy = []
-        if not for_model and any(row.role == "user" and row.model_content is None
-                                 and ATTACHMENT_CONTEXT in row.content for row in rows):
-            origins = db.execute(select(WebRun.created_at, RunEvent.created_at, WebRun.request_json)
-                .join(RunEvent, RunEvent.run_id == WebRun.id).where(WebRun.session_id == session_id,
-                    RunEvent.sequence == 1, WebRun.request_json.is_not(None))).all()
-            for started, observed, payload in origins:
-                try:
-                    request = json.loads(payload)
-                except (ValueError, TypeError):
-                    continue
-                if isinstance(request, dict):
-                    legacy.append((started, observed, request))
-        result = []
+        rows = db.scalars(query.order_by(Message.id)).all()
+        displays = repo._legacy_displays(db, session_id, rows) if ui else {}
+        public, private = [], []
         for row in rows:
-            content = row.model_content if for_model and row.model_content is not None else row.content
-            if not for_model and row.role == "user" and row.model_content is None:
-                for started, observed, request in legacy:
-                    if started <= row.created_at <= observed:
-                        display = legacy_attachment_text(content, request)
-                        if display is not None:
-                            content = display
-                            break
-            item = {"role": row.role, "content": content, "created_at": row.created_at}
-            if not for_model:
-                item["db_id"] = row.id
+            calls = None
+            if row.tool_calls_json:
+                try:
+                    calls = json.loads(row.tool_calls_json)
+                except json.JSONDecodeError:
+                    pass
+            if model and (after_message_id is None or row.id > after_message_id):
+                content = row.model_content if row.model_content is not None else row.content
+                item = {"role": row.role, "content": content, "created_at": row.created_at}
+                if calls is not None:
+                    item["tool_calls"] = calls
+                private.append(item)
+            if ui:
+                item = {"role": row.role, "content": displays.get(row.id, row.content),
+                        "created_at": row.created_at, "db_id": row.id}
+                if calls is not None:
+                    item["tool_calls"] = public_tool_calls(calls)
                 if row.thinking:
                     item["thinking"] = row.thinking
                 if row.usage_json:
@@ -744,29 +754,30 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                             item["usage"] = parsed_usage
                     except (ValueError, TypeError):
                         pass
-            if row.tool_calls_json:
-                try:
-                    calls = json.loads(row.tool_calls_json)
-                    if not for_model:
-                        from .tool_views import public_tool_calls
-                        calls = public_tool_calls(calls)
-                    item["tool_calls"] = calls
-                except json.JSONDecodeError:
-                    pass
-            result.append(item)
-        return result
+                public.append(item)
+        return public, private
 
     @staticmethod
     def get_messages(session_id: str) -> list[dict]:
         """UI/export history; never expose private model-only input."""
         with session_scope() as db:
-            return repo._messages(db, session_id)
+            public, _ = repo._message_views(db, session_id, ui=True, model=False)
+            return public
 
     @staticmethod
     def get_model_messages(session_id: str, user_id: int = 1, *,
                            after_message_id: int | None = None) -> list[dict]:
         with session_scope() as db:
-            return repo._messages(db, session_id, for_model=True, after_message_id=after_message_id)
+            _, private = repo._message_views(db, session_id, ui=False, model=True,
+                                             after_message_id=after_message_id)
+            return private
+
+    @staticmethod
+    def restore_message_views(session_id: str, *, after_message_id: int | None = None):
+        """Return full public history and only the model tail after the checkpoint."""
+        with session_scope() as db:
+            return repo._message_views(db, session_id, ui=True, model=True,
+                                       after_message_id=after_message_id)
 
     @staticmethod
     def save_compaction_checkpoint(

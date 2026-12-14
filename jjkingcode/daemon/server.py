@@ -29,6 +29,21 @@ from .originator import CLIENT_ID_HEADER, CLIENT_KIND_HEADER, OriginatorStore
 from .rpc import CallContext, RpcRegistry
 
 
+def _resolve_max_rpc_body_bytes() -> int:
+    raw = os.environ.get("JJKINGCODE_DAEMON_MAX_RPC_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 4 * 1024 * 1024
+
+
+MAX_RPC_BODY_BYTES = _resolve_max_rpc_body_bytes()
+
+
 # ── Shared daemon state ──────────────────────────────────────────────────────
 
 
@@ -212,6 +227,9 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
         if length <= 0:
             self._send_error(400, "empty body")
             return
+        if length > MAX_RPC_BODY_BYTES:
+            self._send_error(413, "payload too large")
+            return
         raw = self.rfile.read(length)
         try:
             envelope = json.loads(raw)
@@ -253,22 +271,20 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
 
         bus = events.get_bus()
         sub = bus.subscribe()
-        # Important: open the SSE response BEFORE backfilling, so the client
-        # sees headers immediately and replay events stream in order.
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.send_header("X-Accel-Buffering", "no")
-        self.send_header(CLIENT_ID_HEADER, client_id)
-        self.end_headers()
-
         try:
-            # Backfill
-            for evt in bus.replay_since(since):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header(CLIENT_ID_HEADER, client_id)
+            self.end_headers()
+
+            last_sent_id = max(0, since)
+            for evt in bus.replay_since(last_sent_id):
                 if not self._sse_send(format_sse(evt)):
                     return
-            # Tail
+                last_sent_id = evt["id"]
             while not self.state.shutdown_event.is_set():
                 try:
                     evt = sub.get(timeout=HEARTBEAT_INTERVAL_S)
@@ -276,10 +292,16 @@ class DaemonRequestHandler(BaseHTTPRequestHandler):
                     if not self._sse_send(heartbeat_frame()):
                         return
                     continue
-                if not self._sse_send(format_sse(evt)):
-                    return
-                if evt.get("type") == "shutdown":
-                    return
+                if evt["id"] <= last_sent_id:
+                    continue
+                # A slow subscriber or out-of-order publisher can skip an ID.
+                pending = (evt,) if evt["id"] == last_sent_id + 1 else bus.replay_since(last_sent_id)
+                for item in pending:
+                    if not self._sse_send(format_sse(item)):
+                        return
+                    last_sent_id = item["id"]
+                    if item.get("type") == "shutdown":
+                        return
         finally:
             bus.unsubscribe(sub)
 

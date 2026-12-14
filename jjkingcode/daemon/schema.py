@@ -1,29 +1,4 @@
-"""schema.py — daemon-owned SQLite tables in ~/.jjkingcode/sessions.db.
-
-Roadmap reference: ``docs/RFC/0002-daemon-foundation-roadmap.md`` §F-2.
-
-The daemon shares the same SQLite file as :mod:`session_store` (so users
-end up with one ``sessions.db`` to back up, not two).  This module owns
-six additive tables — the existing ``sessions`` / ``sessions_fts`` are
-left untouched.
-
-Tables:
-  ``daemon_events``       — append-only event log (replaces F-1's in-memory ring)
-  ``agent_runs``          — one row per ``/agent`` runner (populated in F-4)
-  ``agent_iterations``    — per-iteration log for those runners
-  ``jobs``                — replaces the F-1 ``~/.jjkingcode/jobs.json`` file
-  ``bridges``             — bridge enabled/last-error state (F-6/7/8)
-  ``schema_meta``         — schema version + last-init-at, for future migrations
-
-All connections go through :func:`get_conn` which:
-  * Uses a thread-local connection (matches ``session_store`` pattern).
-  * Enables WAL + 5 s busy timeout.
-  * Calls :func:`init_schema` on first connect for the thread.
-
-:func:`init_schema` is idempotent — running on a fresh DB creates everything;
-running on an already-initialised DB is a no-op.  Schema bumps live in
-:func:`_apply_migrations` and bump ``CURRENT_SCHEMA_VERSION``.
-"""
+"""Daemon tables share sessions.db with session history, but migrate independently."""
 from __future__ import annotations
 
 import sqlite3
@@ -124,7 +99,7 @@ def get_default_db_path() -> Path:
     return CONFIG_DIR / "sessions.db"
 
 
-def set_db_path(path: Path) -> None:
+def set_db_path(path: Optional[Path]) -> None:
     """Override the daemon DB location (used by tests; otherwise default)."""
     global _db_path
     _db_path = path
@@ -154,23 +129,33 @@ def init_schema(db_path: Optional[Path] = None) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
 
     with _init_lock:
-        conn = sqlite3.connect(str(target), timeout=10)
+        conn = _open_database(target)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            # synchronous=NORMAL is safe under WAL: durability across a power
-            # loss is preserved at checkpoint boundaries, with the only risk
-            # being loss of the *most recent* transactions on hard kernel
-            # crash.  For an event log that is already retention-pruned in
-            # 24 h windows that's an acceptable trade for ~5-10× throughput
-            # — see #74 review §7 follow-up benchmark.
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.executescript(_TABLES_DDL)
-            _record_schema_version(conn, CURRENT_SCHEMA_VERSION)
-            _apply_migrations(conn)
-            conn.commit()
+            with conn:
+                # executescript commits pending transactions, so BEGIN belongs in the script.
+                conn.executescript("BEGIN IMMEDIATE;\n" + _TABLES_DDL)
+                row = conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
+                version = int(row[0]) if row else 0
+                if not 0 <= version <= CURRENT_SCHEMA_VERSION:
+                    raise RuntimeError(f"Unsupported daemon schema version: {version}")
+                if version < CURRENT_SCHEMA_VERSION:
+                    _apply_migrations(conn)
+                    _record_schema_version(conn, CURRENT_SCHEMA_VERSION)
         finally:
             conn.close()
+
+
+def _open_database(target: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(target), timeout=10)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        conn.row_factory = sqlite3.Row
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _record_schema_version(conn: sqlite3.Connection, version: int) -> None:
@@ -198,17 +183,15 @@ def _apply_migrations(_conn: sqlite3.Connection) -> None:
 
 def get_conn() -> sqlite3.Connection:
     """Thread-local connection to the daemon DB.  Auto-inits schema."""
+    target = _resolve_path().absolute()
     conn = getattr(_local, "conn", None)
     if conn is not None:
-        return conn
-    target = _resolve_path()
-    target.parent.mkdir(parents=True, exist_ok=True)
+        if getattr(_local, "db_path", None) == target:
+            return conn
+        close_conn()
     init_schema(target)
-    conn = sqlite3.connect(str(target), timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.row_factory = sqlite3.Row
+    conn = _open_database(target)
+    _local.db_path = target
     _local.conn = conn
     return conn
 

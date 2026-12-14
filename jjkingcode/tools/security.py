@@ -710,7 +710,7 @@ def bash_grants_cover(command: str, grants: set[str], config: dict) -> bool:
     segments = _shell_segments(command)
     extra = _extra_readonly(config)
     return bool(segments) and all(
-        _classify_segment(segment.words, extra) or (key := _segment_grant(segment)) and key in grants
+        _classify_segment(segment.words, extra, config) or (key := _segment_grant(segment)) and key in grants
         for segment in segments
     )
 
@@ -809,23 +809,39 @@ def _check_path_allowed(file_path: str, config: dict, *, read_only: bool = True)
     return None
 
 
+def secret_search_excludes(root: Path) -> list[str]:
+    # Both grep backends match basenames. Only exclude common names like
+    # 'root' or 'shadow' when their protected paths are actually in scope.
+    names = {'.[eE][nN][vV]', '.[eE][nN][vV].*'}
+    if os.environ.get('JJKINGCODE_FS_NO_SANDBOX') != '1':
+        dirs, files, ssh = _resolved_secrets()
+        for path in (*dirs, *files, ssh):
+            if path.name.startswith('.') or path.is_relative_to(root):
+                names.add(path.name)
+    return sorted(names)
+
+
+FILE_PATH_FIELDS = {
+    "Read": ("file_path", True), "Write": ("file_path", False),
+    "Edit": ("file_path", False), "NotebookEdit": ("notebook_path", False),
+    "SummarizeLargeFile": ("file_path", True),
+    "Glob": ("path", True), "Grep": ("path", True),
+    "GetDiagnostics": ("file_path", True),
+}
+
+
 def scoped_file_params(name: str, params: dict, config: dict) -> tuple[dict, str | None]:
     """Resolve built-in file-tool paths without changing the process-wide cwd."""
-    fields = {
-        "Read": ("file_path", True), "Write": ("file_path", False),
-        "Edit": ("file_path", False), "NotebookEdit": ("notebook_path", False),
-        "SummarizeLargeFile": ("file_path", True),
-        "Glob": ("path", True), "Grep": ("path", True),
-        "GetDiagnostics": ("file_path", True),
-    }
-    if name not in fields or not isinstance(params, dict):
+    if name not in FILE_PATH_FIELDS or not isinstance(params, dict):
         return params, None
-    key, read_only = fields[name]
+    key, read_only = FILE_PATH_FIELDS[name]
     value = params.get(key)
-    if value is None and name in {"Glob", "Grep"}:
-        value = "."
-    if not isinstance(value, str):
-        return params, None  # The tool retains its normal missing-parameter error.
+    if value is None or value == '':
+        if name not in {'Glob', 'Grep'}:
+            return params, None  # Preserve missing-parameter errors.
+        value = '.'
+    if not isinstance(value, (str, Path)):
+        return params, 'Error: path must be a string.'
     try:
         base = Path((config or {}).get("_worktree_cwd") or Path.cwd())
         resolved = str((base / value).resolve())

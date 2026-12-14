@@ -55,13 +55,13 @@ def _mcp_connection_status() -> dict:
     module = sys.modules.get("jjkingcode.mcp_client.tools")
     getter = getattr(module, "get_connect_errors", None) if module else None
     if not callable(getter):
-        return {"status": "unknown", "errors_count": None, "message": "未发现可安全读取的缓存状态；本页面不会初始化或连接 MCP。"}
+        return {"status": "unknown", "errors_count": None, "message": "MCP 状态暂不可用。"}
     try:
         errors = getter()
         count = sum(bool(value) for value in errors.values()) if isinstance(errors, dict) else 0
     except Exception:
-        return {"status": "unknown", "errors_count": None, "message": "缓存状态读取失败；本页面不会初始化或连接 MCP。"}
-    return {"status": "unknown", "errors_count": count, "message": f"连接状态未知；缓存连接错误 {count} 项，不代表已连接。"}
+        return {"status": "unknown", "errors_count": None, "message": "MCP 状态读取失败。"}
+    return {"status": "unknown", "errors_count": count, "message": f"MCP 连接状态未知；当前记录到 {count} 项异常。"}
 
 
 def _draft(method, tail, values, body, uid, get_session_config):

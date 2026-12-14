@@ -46,9 +46,9 @@ export function VoiceInputButton({ field }: { field: RefObject<HTMLTextAreaEleme
       if (!matches(context)) return;
       if (target.cloud) {
         if (!target.target_fingerprint) throw new Error('云端语音未配置好，请检查语音设置。');
-        await useVoiceInputStore.getState().start(context.sid, before(), target.id, target.target_fingerprint);
+        await useVoiceInputStore.getState().start(context.sid, before(), target, target.target_fingerprint);
       } else {
-        await useVoiceInputStore.getState().start(context.sid, before(), target.id);
+        await useVoiceInputStore.getState().start(context.sid, before(), target);
       }
     } catch (cause) {
       if (context ? matches(context) : useChatStore.getState().identityVersion === identity) report(cause);

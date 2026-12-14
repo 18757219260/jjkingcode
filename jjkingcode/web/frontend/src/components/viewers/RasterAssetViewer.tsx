@@ -7,6 +7,15 @@ import type { MapPreviewState } from '@/types/preview';
 import type { RasterInfo, RasterPointInfo } from '@/generated/protocol';
 import { apiRequest } from '@/lib/api';
 import { parseRasterPoint } from '@/lib/previews';
+import {
+  RGB_CLIP_PRESETS,
+  RGB_STRETCH_OPTIONS,
+  inferDefaultRgbBands,
+  inferDefaultRgbFixedRange,
+  inferDefaultRgbStretch,
+  inferDefaultSinglebandPalette,
+  type RgbStretchMode,
+} from '@/lib/vectorStyling';
 import { useChatStore } from '@/store/useChatStore';
 import { RasterInfoPanel } from '@/components/viewers/RasterInfoPanel';
 import { MapViewer } from '@/components/viewers/MapViewer';
@@ -69,20 +78,33 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
     const firstValid = value.bands.find((item) => (item.valid_pixels ?? 1) > 0)?.index ?? 1;
     setBand(String(firstValid));
     setRange(defaultRange(value, firstValid));
-    if (value.bands.length >= 3) setRgbBands('1,2,3');
+    setPalette(inferDefaultSinglebandPalette(value));
+    const explicitRgb = inferDefaultRgbBands(value.bands);
+    const initialRgb = explicitRgb ?? [1, 2, 3];
+    setRgbBands(initialRgb.join(','));
+    setRgbStretch(inferDefaultRgbStretch(value.bands, initialRgb));
+    setRgbClip('2,98');
+    const [rLo, rHi] = inferDefaultRgbFixedRange(value.bands, initialRgb);
+    setRgbRange([String(rLo), String(rHi)]);
+    setMode(explicitRgb ? 'rgb' : 'singleband');
   }, []);
   const [mode, setMode] = useState<'singleband' | 'rgb'>('singleband');
   const [band, setBand] = useState('1');
   const [range, setRange] = useState<[string, string]>(['', '']);
   const [palette, setPalette] = useState('viridis');
   const [rgbBands, setRgbBands] = useState('1,2,3');
+  const [rgbStretch, setRgbStretch] = useState<RgbStretchMode>('per_channel');
+  const [rgbClip, setRgbClip] = useState('2,98');
+  const [rgbRange, setRgbRange] = useState<[string, string]>(['0', '255']);
   const [tileReload, setTileReload] = useState<string | null>(null);
+  const [overviewBuilding, setOverviewBuilding] = useState(false);
   const [renderPanelOpen, setRenderPanelOpen] = useState(false);
   useEffect(() => {
     setBasemap(null);
     setInfo(null);
     setSelectedVariable(null);
     setTimeIndex(0);
+    setOverviewBuilding(false);
     setRenderPanelOpen(false);
     initialized.current = '';
   }, [target.id, target.sha256, target.projectPath, identity]);
@@ -91,6 +113,65 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
     : target.source === 'artifact'
     ? `/api/artifacts/${encodeURIComponent(target.id)}`
     : `/api/data-assets/${encodeURIComponent(target.id)}`;
+  useEffect(() => {
+    if (!info?.crs || info.pixel_count <= 4_000_000 || info.temporal) {
+      setOverviewBuilding(false);
+      return;
+    }
+    const statusParams = target.source === 'project'
+      ? new URLSearchParams({ path: target.projectPath ?? '' })
+      : new URLSearchParams({ sha256: target.sha256 });
+    const statusUrl = `${base}/raster-overview-status?${statusParams}`;
+    let cancelled = false;
+    let timerId: number | undefined;
+    let sawBuilding = false;
+    let idleAttempts = 0;
+    let buildAttempts = 0;
+    const controller = new AbortController();
+
+    const poll = async () => {
+      if (cancelled) return;
+      try {
+        const res = await apiRequest<{ building?: boolean; ready?: boolean }>(statusUrl, {
+          signal: controller.signal,
+        });
+        if (cancelled) return;
+        const building = Boolean(res?.building);
+        const ready = Boolean(res?.ready);
+        if (building) {
+          sawBuilding = true;
+          setOverviewBuilding(true);
+          buildAttempts += 1;
+          if (buildAttempts < 24) {
+            timerId = window.setTimeout(() => { void poll(); }, 1500);
+          } else {
+            setOverviewBuilding(false);
+          }
+          return;
+        }
+        setOverviewBuilding(false);
+        if (ready) {
+          if (sawBuilding) {
+            setTileReload(crypto.getRandomValues(new Uint32Array(4)).join('-'));
+          }
+          return;
+        }
+        idleAttempts += 1;
+        if (idleAttempts < 2) {
+          timerId = window.setTimeout(() => { void poll(); }, 1500);
+        }
+      } catch {
+        if (!cancelled) setOverviewBuilding(false);
+      }
+    };
+
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      controller.abort();
+    };
+  }, [base, info?.crs, info?.pixel_count, info?.temporal, target.source, target.projectPath, target.sha256]);
   const bounds = info?.bounds_wgs84;
   const initialBounds: LatLngBoundsExpression | undefined = bounds && bounds[0] >= -180 && bounds[2] <= 180
     && bounds[1] >= -90 && bounds[3] <= 90 && bounds[0] < bounds[2] && bounds[1] < bounds[3]
@@ -112,9 +193,18 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
       const values = rgbBands.split(',').map((value) => value.trim());
       if (values.length !== 3 || values.some((value) => !/^\d+$/.test(value)) || new Set(values).size !== 3) return null;
       query.set('mode', mode); query.set('bands', values.join(','));
+      query.set('stretch', rgbStretch);
+      if (rgbStretch === 'fixed') {
+        const low = Number(rgbRange[0]), high = Number(rgbRange[1]);
+        if (!Number.isFinite(low) || !Number.isFinite(high) || low >= high) return null;
+        query.set('vmin', String(low));
+        query.set('vmax', String(high));
+      } else if (rgbStretch === 'per_channel' || rgbStretch === 'shared') {
+        query.set('clip', rgbClip);
+      }
     }
     return { url: `${base}/raster-tiles/{z}/{x}/{y}.png?${query}`, params: query };
-  }, [base, target.source, target.projectPath, target.sha256, selectedVariable, info?.temporal?.selected_variable, timeIndex, mode, band, range, palette, rgbBands]);
+  }, [base, target.source, target.projectPath, target.sha256, selectedVariable, info?.temporal?.selected_variable, timeIndex, mode, band, range, palette, rgbBands, rgbStretch, rgbClip, rgbRange]);
   const rasterLayers = useMemo(() => !info?.crs || !rendering ? [] : [
     {
       id: 'raster-preview',
@@ -177,6 +267,9 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
           <span className="text-[11px] text-muted-foreground">({renderSummary})</span>
           <ChevronDown className={`size-3 text-muted-foreground transition-transform ${renderPanelOpen ? 'rotate-180' : ''}`} />
         </Button>
+        {overviewBuilding && (
+          <span role="status" className="text-[11px] text-muted-foreground">正在构建高清概览…</span>
+        )}
       </div>
       <Button
         type="button"
@@ -237,7 +330,81 @@ export function RasterAssetViewer({ target, initialState, onStateChange, mapClas
                 </SelectContent>
               </Select>
             </div>
-          </> : <label className="space-y-1"><span className="block text-muted-foreground">RGB波段</span><Input className="h-8 w-32 text-xs" value={rgbBands} onChange={(event) => setRgbBands(event.target.value)} aria-label="RGB波段，以逗号分隔" /></label>}
+          </> : <>
+            <label className="space-y-1">
+              <span className="block text-muted-foreground">RGB波段</span>
+              <Input
+                className="h-8 w-28 text-xs"
+                value={rgbBands}
+                onChange={(event) => setRgbBands(event.target.value)}
+                aria-label="RGB波段，以逗号分隔"
+              />
+            </label>
+            <div className="space-y-1">
+              <span className="block text-muted-foreground">拉伸方式</span>
+              <Select
+                value={rgbStretch}
+                onValueChange={(value) => {
+                  const nextStretch = value as RgbStretchMode;
+                  setRgbStretch(nextStretch);
+                  if (nextStretch === 'fixed' && info?.bands) {
+                    const parsed = rgbBands.split(',').map((item) => Number(item.trim())).filter((n) => Number.isInteger(n));
+                    const triple = (parsed.length === 3 ? parsed : [1, 2, 3]) as [number, number, number];
+                    const [lo, hi] = inferDefaultRgbFixedRange(info.bands, triple);
+                    setRgbRange([String(lo), String(hi)]);
+                  }
+                }}
+              >
+                <SelectTrigger aria-label="RGB拉伸方式" size="sm" className="h-8 min-w-28 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {RGB_STRETCH_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            {(rgbStretch === 'per_channel' || rgbStretch === 'shared') && (
+              <div className="space-y-1">
+                <span className="block text-muted-foreground">裁剪比例</span>
+                <Select value={rgbClip} onValueChange={setRgbClip}>
+                  <SelectTrigger aria-label="RGB裁剪比例" size="sm" className="h-8 min-w-24 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {RGB_CLIP_PRESETS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
+            {rgbStretch === 'fixed' && (
+              <>
+                <label className="space-y-1">
+                  <span className="block text-muted-foreground">显示最小值</span>
+                  <Input
+                    className="h-8 w-24 text-xs"
+                    type="number"
+                    step="any"
+                    value={rgbRange[0]}
+                    onChange={(event) => setRgbRange(([_, high]) => [event.target.value, high])}
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="block text-muted-foreground">显示最大值</span>
+                  <Input
+                    className="h-8 w-24 text-xs"
+                    type="number"
+                    step="any"
+                    value={rgbRange[1]}
+                    onChange={(event) => setRgbRange(([low]) => [low, event.target.value])}
+                  />
+                </label>
+              </>
+            )}
+          </>}
         </div>
         {mode === 'singleband' && <p className="text-[11px] text-muted-foreground">默认按 P2–P98 自动拉伸，可手动调整范围；点击地图查询像元值。</p>}
       </div>

@@ -245,7 +245,7 @@ def run_gis_worker(request: dict) -> dict:
                     cwd=directory, env=environment)
             except subprocess.TimeoutExpired as exc:
                 raise MediaError("GIS解析超时，未执行或发布数据", code="gis_timeout", status=422) from exc
-        if process.returncode or len(process.stdout) > 2 * 1024 * 1024:
+        if process.returncode or len(process.stdout) > MAX_REQUEST_BYTES:
             raise MediaError("GIS数据无效或解析资源超限", code="invalid_gis_input")
         try:
             result = json.loads(process.stdout)

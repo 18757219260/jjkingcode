@@ -1,7 +1,11 @@
 """Configuration management for JjKingCode (multi-provider)."""
+import copy
 import os
 import json
+import tempfile
 from pathlib import Path
+
+DEFAULT_MODEL = "ollama/gemma4:e4b"
 
 CONFIG_DIR        = Path.home() / ".jjkingcode"
 CONFIG_FILE       = CONFIG_DIR  / "config.json"
@@ -24,11 +28,11 @@ def get_default_model(config: dict | None = None) -> str:
     selected = (config or {}).get("model")
     if isinstance(selected, str) and selected.strip():
         return selected.strip()
-    return "ollama/gemma4:e4b"
+    return DEFAULT_MODEL
 
 
 DEFAULTS = {
-    "model":            get_default_model(),
+    "model":            DEFAULT_MODEL,
     "max_tokens":       40000,    # max OUTPUT tokens per response (NOT the context window)
     # Context-window override in tokens. 0 = use the model/provider default.
     # Drives the prompt % indicator, /context, and the compaction trigger. Set
@@ -237,18 +241,38 @@ def _migrate_saved_config(saved: dict) -> dict:
     out["config_version"] = CONFIG_VERSION
     if out != saved:
         try:
-            CONFIG_DIR.mkdir(exist_ok=True)
-            CONFIG_FILE.write_text(json.dumps(out, indent=2, ensure_ascii=False),
-                                   encoding="utf-8")
+            _write_config_atomic(out)
         except Exception:
             pass
     return out
 
 
+def _write_config_atomic(data: dict) -> None:
+    """Persist config atomically with owner-only permissions (0o600)."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(CONFIG_DIR))
+    tmp_path = Path(tmp_name)
+    try:
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, CONFIG_FILE)
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+
+
 def load_config() -> dict:
     CONFIG_DIR.mkdir(exist_ok=True)
     SESSIONS_DIR.mkdir(exist_ok=True)
-    cfg = dict(DEFAULTS)
+    cfg = copy.deepcopy(DEFAULTS)
     saved_config: dict = {}
     if CONFIG_FILE.exists():
         try:
@@ -320,13 +344,12 @@ def save_config(cfg: dict):
     data = {k: v for k, v in data.items()
             if k not in DEFAULTS or v != DEFAULTS[k]}
     data["config_version"] = CONFIG_VERSION
-    CONFIG_FILE.write_text(json.dumps(data, indent=2, ensure_ascii=False),
-                           encoding="utf-8")
+    _write_config_atomic(data)
 
 
 def current_provider(cfg: dict) -> str:
     from jjkingcode.core.providers import detect_provider
-    return detect_provider(cfg.get("model", "claude-opus-4-6"))
+    return detect_provider(cfg.get("model") or get_default_model(cfg))
 
 
 def has_api_key(cfg: dict) -> bool:

@@ -35,9 +35,8 @@ def _asset(row):
 class UploadRepository:
     @staticmethod
     def owned_session_ids(user_id: int, identifiers: list[str]) -> set[str]:
-        from .db import session_scope
-        with session_scope() as db:
-            return set(db.scalars(select(ChatSessionRow.id).where(ChatSessionRow.id.in_(identifiers[:501]))))
+        from .db import repo
+        return repo.existing_session_ids(identifiers, user_id)
 
     @staticmethod
     def create_upload_intent(user_id: int, values: dict) -> dict:
@@ -305,7 +304,12 @@ class UploadRepository:
             rows = db.scalars(select(DataAsset).where(
                 DataAsset.session_id == session_id, DataAsset.scope == "input"))
             for row in rows:
-                metadata = json.loads(row.metadata_json)
+                try:
+                    metadata = json.loads(row.metadata_json)
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(metadata, dict):
+                    continue
                 if metadata.get("source_kind") == reference["kind"] and metadata.get("source_id") == reference["id"] \
                         and metadata.get("source_sha256") == reference["sha256"]:
                     return _asset(row)

@@ -24,6 +24,7 @@ from jjkingcode.web.routers import auth, chat, interactions, maps, platform, pre
 from jjkingcode.web.uploads import reap_uploads
 from jjkingcode.web.security import SecurityMiddleware
 from jjkingcode.web.gis_service import GisService
+from jjkingcode.web.raster_cache import RasterCache, default_persistent_overview_dir
 from jjkingcode.web.raster_service import RasterService
 from jjkingcode.web.vector_tiles import VectorTileService
 from jjkingcode.web.frontend_assets import read_build_metadata
@@ -48,7 +49,7 @@ async def runtime_lifespan(app: FastAPI):
         config = await asyncio.to_thread(load_config)
     app.state.base_config = copy.deepcopy(config)
     await asyncio.to_thread(bootstrap, config)
-    app.state.raster = RasterService()
+    app.state.raster = RasterService(cache=RasterCache(overview_dir=default_persistent_overview_dir()))
     app.state.vector_tiles = VectorTileService()
     await asyncio.to_thread(api.initialize_web_tools)
     await asyncio.to_thread(db.repo.ensure_default_project)
@@ -73,11 +74,12 @@ async def runtime_lifespan(app: FastAPI):
                     log.exception("background reaper task failed", extra={"task": name, "err": str(exc)})
 
     task = asyncio.create_task(reaper())
+    warmup = asyncio.create_task(asyncio.to_thread(app.state.speech_runtime.prewarm, config))
     try:
         yield
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(task, warmup, return_exceptions=True)
         await asyncio.to_thread(app.state.speech_runtime.close)
         app.state.gis.clear()
         if app.state.raster is not None:

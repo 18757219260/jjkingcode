@@ -58,7 +58,7 @@ class MapSearchService:
         self.clock, self.monotonic = clock, monotonic
         self.lock = threading.RLock()
         self.cache, self.active = {}, {}
-        self.suggest_cache: dict[str, tuple[float, list[dict]]] = {}
+        self.suggest_cache: dict[tuple, tuple[float, list[dict]]] = {}
         self.busy = False
         self.next_request = 0
 
@@ -77,8 +77,7 @@ class MapSearchService:
         with self.lock:
             self.cache = {key: entry for key, entry in self.cache.items() if not matches(key)}
             self.active = {key: token for key, token in self.active.items() if not matches(key)}
-            if uid is None and sid is None:
-                self.suggest_cache.clear()
+            self.suggest_cache = {key: entry for key, entry in self.suggest_cache.items() if not matches(key)}
 
     def search(self, uid, sid, command: MapSearchRequest):
         if not self.host:
@@ -96,7 +95,7 @@ class MapSearchService:
                 return MapSearchResult(**self.info(sid).model_dump(), results=entry[1], cached=True)
             now = self.monotonic()
             if self.busy or now < self.next_request:
-                raise MediaError("地名搜索全应用最多1请求/秒，当前繁忙或冷却中；不会自动重试", code="gis_search_rate", status=429)
+                raise MediaError("地名搜索请求过于频繁，请稍后重试", code="gis_search_rate", status=429)
             if len(self.cache) >= 256:
                 raise MediaError("地名搜索缓存预算已满，请稍后手动重试", code="gis_search_cache_full", status=503)
             token = uuid.uuid4().hex
@@ -120,7 +119,7 @@ class MapSearchService:
                     self.next_request = self.monotonic() + min(300, max(15, retry))
             raise
         except Exception as exc:
-            raise MediaError("地名搜索未完成；未自动重试或更换来源", code="gis_search_error", status=502) from exc
+            raise MediaError("地名搜索失败，请稍后重试", code="gis_search_error", status=502) from exc
         finally:
             with self.lock:
                 if self.active.get(owner) == token:
@@ -130,38 +129,55 @@ class MapSearchService:
                 self.next_request = max(self.next_request, self.monotonic() + 1)
 
 
-    def _put_suggest_cache(self, cache_key: str, results: list[dict]) -> None:
-        with self.lock:
-            now = self.clock()
-            self.suggest_cache.pop(cache_key, None)
-            self.suggest_cache[cache_key] = (now + 3600, results)
-            while len(self.suggest_cache) > 256:
-                oldest = next(iter(self.suggest_cache))
-                self.suggest_cache.pop(oldest, None)
-
-    def suggest(self, query: str):
+    def suggest(self, query: str, *, uid: int | None = None, sid: str | None = None):
+        if not isinstance(query, str):
+            return []
         query = query.strip()
-        if not query or len(query) < 2:
+        if len(query) < 2 or len(query) > 200 or any(ord(ch) < 32 or 0x202A <= ord(ch) <= 0x202E for ch in query):
             return []
         if not self.host:
             return []
-        cache_key = f"suggest:{query}"
+        cache_key = (uid, sid, query)
         with self.lock:
             cached = self.suggest_cache.get(cache_key)
             if cached and cached[0] > self.clock():
-                return cached[1]
-
-        stored_tdt = ""
+                return [item.copy() for item in cached[1]]
+            now = self.monotonic()
+            if self.busy or now < self.next_request:
+                return []
+            owner = (uid, sid)
+            token = uuid.uuid4().hex
+            self.active[owner] = token
+            self.busy = True
+            self.next_request = now + 1.0
         try:
-            from . import db
-            if db._engine is not None:
-                val = db.repo.get_credentials(1).get("tianditu", "")
-                if isinstance(val, str):
-                    stored_tdt = val.strip()
-        except Exception:
-            stored_tdt = ""
+            results = self._fetch_suggestions(query, uid)
+            with self.lock:
+                if self.active.get(owner) != token:
+                    return []
+                if results:
+                    self.suggest_cache.pop(cache_key, None)
+                    self.suggest_cache[cache_key] = (self.clock() + 3600, [item.copy() for item in results])
+                    if len(self.suggest_cache) > 256:
+                        self.suggest_cache.pop(next(iter(self.suggest_cache)))
+                return results
+        finally:
+            with self.lock:
+                self.active.pop(owner, None)
+                self.busy = False
 
-        tianditu_key = stored_tdt
+    def _fetch_suggestions(self, query: str, uid: int | None) -> list[dict]:
+        tianditu_key = ""
+        if uid is not None:
+            try:
+                from . import db
+                if db._engine is not None:
+                    val = db.repo.get_credentials(uid).get("tianditu", "")
+                    if isinstance(val, str):
+                        tianditu_key = val.strip()
+            except Exception:
+                pass
+        ua = f"JjKingCode-GIS/1.0 (https://{self.host})"
 
         if tianditu_key:
             try:
@@ -174,7 +190,7 @@ class MapSearchService:
                     "start": 0,
                 })
                 path = f"/v2/search?postStr={urllib.parse.quote(post_str)}&type=query&tk={urllib.parse.quote(tianditu_key, safe='')}"
-                data = _pinned_https_json("api.tianditu.gov.cn", path, {"User-Agent": "JjKingCode-GIS/1.0"})
+                data = _pinned_https_json("api.tianditu.gov.cn", path, {"User-Agent": ua})
                 pois = data.get("pois", [])
                 results = []
                 for item in pois:
@@ -188,7 +204,6 @@ class MapSearchService:
                         except ValueError:
                             pass
                 if results:
-                    self._put_suggest_cache(cache_key, results)
                     return results
             except Exception:
                 pass
@@ -201,7 +216,7 @@ class MapSearchService:
                 "addressdetails": "0",
                 "accept-language": "zh,en",
             })
-            data = _pinned_https_json(self.host, f"/search?{q}", {"User-Agent": "JjKingCode-GIS/1.0"})
+            data = _pinned_https_json(self.host, f"/search?{q}", {"User-Agent": ua})
             results = []
             for item in data:
                 name = item.get("display_name", "")
@@ -211,8 +226,6 @@ class MapSearchService:
                 lat = float(item["lat"])
                 lon = float(item["lon"])
                 results.append({"name": title, "address": addr or name, "longitude": lon, "latitude": lat})
-            if results:
-                self._put_suggest_cache(cache_key, results)
             return results
         except Exception:
             return []

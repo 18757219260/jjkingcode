@@ -40,11 +40,15 @@ import {
   serializeGeoJson,
 } from '@/lib/vectorExport';
 import {
+  RGB_CLIP_PRESETS,
+  RGB_STRETCH_OPTIONS,
   defaultBandRange,
   extractIdentifiedFeatureName,
   extractLayerFields,
+  inferDefaultRgbStretch,
   resolveLayerColor,
   type RasterPalette,
+  type RgbStretchMode,
 } from '@/lib/vectorStyling';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -89,7 +93,7 @@ export function MapLayersPanel({
   initialLinkTarget,
   onConsumeInitialLink,
 }: MapLayersPanelProps) {
-  const draft = useMapStore((state) => state.sessions[sid]);
+  const draft = useMapStore((state) => state.sessions[sid] ?? state.canvas);
 
   const vectorLayers = draft?.layers ?? [];
   const rasterLayers = draft?.rasterLayers ?? [];
@@ -103,6 +107,12 @@ export function MapLayersPanel({
     [vectorLayers],
   );
   const hasDraft = Boolean(draft?.view.geometry || (draft?.view.points && draft.view.points.length > 0));
+  const hasTemporaryLayers =
+    uploadedVectorLayers.length > 0 ||
+    handDrawnLayers.length > 0 ||
+    rasterLayers.length > 0 ||
+    vectorTileLayers.length > 0 ||
+    hasDraft;
 
   const [renamingLayerId, setRenamingLayerId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
@@ -1152,25 +1162,45 @@ export function MapLayersPanel({
         className="absolute top-14 right-14 z-[1000] flex max-h-[calc(100%-5rem)] w-76 sm:w-80 flex-col overflow-hidden rounded-xl border border-border bg-card/95 text-xs text-foreground shadow-xl backdrop-blur animate-in fade-in zoom-in-95 duration-150"
         aria-label="图层管理面板"
       >
-        <div className="flex shrink-0 items-center justify-between border-b border-border/70 bg-muted/40 px-3.5 py-2.5">
-          <div className="flex items-center gap-1.5 font-serif text-sm font-bold">
-            <Layers className="h-4 w-4 text-seal" />
-            <span>图层管理</span>
-            {totalCount > 0 && (
-              <span className="ml-0.5 inline-flex items-center rounded-full bg-primary/10 px-1.5 py-0.5 font-sans text-[11px] font-semibold text-foreground">
-                {totalCount}
-              </span>
-            )}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 bg-muted/40 px-3.5 py-2.5">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 font-serif text-sm font-bold">
+              <Layers className="h-4 w-4 text-seal" />
+              <span>图层管理</span>
+              {totalCount > 0 && (
+                <span className="ml-0.5 inline-flex items-center rounded-full bg-primary/10 px-1.5 py-0.5 font-sans text-[11px] font-semibold text-foreground">
+                  {totalCount}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 font-sans text-[10px] font-normal text-muted-foreground">
+              画布图层跨对话保留 · 农事地块全局同步
+            </p>
           </div>
-          <Button
-            size="icon"
-            variant="ghost"
-            className="h-6 w-6 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
-            onClick={onClose}
-            aria-label="关闭图层管理"
-          >
-            <X className="h-3.5 w-3.5" />
-          </Button>
+          <div className="flex shrink-0 items-center gap-1">
+            {hasTemporaryLayers && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-1.5 text-[11px] text-muted-foreground hover:text-destructive"
+                aria-label="清空临时图层"
+                onClick={() => useMapStore.getState().clearTemporaryLayers()}
+              >
+                <Trash2 className="mr-0.5 h-3 w-3" />
+                清空临时
+              </Button>
+            )}
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-6 w-6 rounded-md text-muted-foreground hover:bg-muted hover:text-foreground"
+              onClick={onClose}
+              aria-label="关闭图层管理"
+            >
+              <X className="h-3.5 w-3.5" />
+            </Button>
+          </div>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto divide-y divide-border/60">
@@ -1790,36 +1820,124 @@ export function MapLayersPanel({
                                     </div>
                                   </>
                                 ) : (
-                                  <div className="flex items-center justify-between gap-1">
-                                    {(['R', 'G', 'B'] as const).map((channelName, chIdx) => {
+                                  <div className="space-y-1.5">
+                                    <div className="flex items-center justify-between gap-1">
+                                      {(['R', 'G', 'B'] as const).map((channelName, chIdx) => {
+                                        const curBands = raster.rgbBands ?? [1, 2, 3];
+                                        return (
+                                          <div key={channelName} className="flex items-center gap-1">
+                                            <span className="text-muted-foreground">{channelName}</span>
+                                            <Select
+                                              value={String(curBands[chIdx])}
+                                              onValueChange={(value) => {
+                                                const next: [number, number, number] = [...curBands] as [number, number, number];
+                                                next[chIdx] = Number(value);
+                                                if (new Set(next).size === 3) {
+                                                  useMapStore.getState().updateRasterStyle(sid, raster.id, { rgbBands: next });
+                                                }
+                                              }}
+                                            >
+                                              <SelectTrigger aria-label={`${raster.label} ${channelName}波段`} size="sm" className="h-6 px-1.5 text-[11px]">
+                                                <SelectValue />
+                                              </SelectTrigger>
+                                              <SelectContent>
+                                                {raster.bandDetails?.map((b) => (
+                                                  <SelectItem key={b.index} value={String(b.index)}>
+                                                    B{b.index}
+                                                  </SelectItem>
+                                                ))}
+                                              </SelectContent>
+                                            </Select>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                    {(() => {
                                       const curBands = raster.rgbBands ?? [1, 2, 3];
+                                      const curStretch =
+                                        raster.rgbStretch ?? inferDefaultRgbStretch(raster.bandDetails, curBands);
                                       return (
-                                        <div key={channelName} className="flex items-center gap-1">
-                                          <span className="text-muted-foreground">{channelName}</span>
-                                          <Select
-                                            value={String(curBands[chIdx])}
-                                            onValueChange={(value) => {
-                                              const next: [number, number, number] = [...curBands] as [number, number, number];
-                                              next[chIdx] = Number(value);
-                                              if (new Set(next).size === 3) {
-                                                useMapStore.getState().updateRasterStyle(sid, raster.id, { rgbBands: next });
+                                        <>
+                                          <div className="flex items-center justify-between gap-1.5">
+                                            <span className="text-muted-foreground">拉伸方式</span>
+                                            <Select
+                                              value={curStretch}
+                                              onValueChange={(value) =>
+                                                useMapStore.getState().updateRasterStyle(sid, raster.id, {
+                                                  rgbStretch: value as RgbStretchMode,
+                                                })
                                               }
-                                            }}
-                                          >
-                                            <SelectTrigger aria-label={`${raster.label} ${channelName}波段`} size="sm" className="h-6 px-1.5 text-[11px]">
-                                              <SelectValue />
-                                            </SelectTrigger>
-                                            <SelectContent>
-                                              {raster.bandDetails?.map((b) => (
-                                                <SelectItem key={b.index} value={String(b.index)}>
-                                                  B{b.index}
-                                                </SelectItem>
-                                              ))}
-                                            </SelectContent>
-                                          </Select>
-                                        </div>
+                                            >
+                                              <SelectTrigger aria-label={`${raster.label} 拉伸方式`} size="sm" className="h-6 px-2 text-[11px]">
+                                                <SelectValue />
+                                              </SelectTrigger>
+                                              <SelectContent>
+                                                {RGB_STRETCH_OPTIONS.map((opt) => (
+                                                  <SelectItem key={opt.value} value={opt.value}>
+                                                    {opt.label}
+                                                  </SelectItem>
+                                                ))}
+                                              </SelectContent>
+                                            </Select>
+                                          </div>
+                                          {(curStretch === 'per_channel' || curStretch === 'shared') && (
+                                            <div className="flex items-center justify-between gap-1.5">
+                                              <span className="text-muted-foreground">裁剪比例</span>
+                                              <Select
+                                                value={raster.rgbClip ?? '2,98'}
+                                                onValueChange={(value) =>
+                                                  useMapStore.getState().updateRasterStyle(sid, raster.id, {
+                                                    rgbClip: value,
+                                                  })
+                                                }
+                                              >
+                                                <SelectTrigger aria-label={`${raster.label} 裁剪比例`} size="sm" className="h-6 px-2 text-[11px]">
+                                                  <SelectValue />
+                                                </SelectTrigger>
+                                                <SelectContent>
+                                                  {RGB_CLIP_PRESETS.map((opt) => (
+                                                    <SelectItem key={opt.value} value={opt.value}>
+                                                      {opt.label}
+                                                    </SelectItem>
+                                                  ))}
+                                                </SelectContent>
+                                              </Select>
+                                            </div>
+                                          )}
+                                          {curStretch === 'fixed' && (
+                                            <div className="flex items-center gap-1">
+                                              <Input
+                                                type="number"
+                                                step="any"
+                                                aria-label={`${raster.label} RGB最小值`}
+                                                className="h-6 w-20 px-1.5 text-[11px]"
+                                                value={raster.rgbVmin ?? 0}
+                                                onChange={(e) => {
+                                                  const num = Number(e.target.value);
+                                                  if (Number.isFinite(num)) {
+                                                    useMapStore.getState().updateRasterStyle(sid, raster.id, { rgbVmin: num });
+                                                  }
+                                                }}
+                                              />
+                                              <span className="text-muted-foreground">~</span>
+                                              <Input
+                                                type="number"
+                                                step="any"
+                                                aria-label={`${raster.label} RGB最大值`}
+                                                className="h-6 w-20 px-1.5 text-[11px]"
+                                                value={raster.rgbVmax ?? 255}
+                                                onChange={(e) => {
+                                                  const num = Number(e.target.value);
+                                                  if (Number.isFinite(num)) {
+                                                    useMapStore.getState().updateRasterStyle(sid, raster.id, { rgbVmax: num });
+                                                  }
+                                                }}
+                                              />
+                                            </div>
+                                          )}
+                                        </>
                                       );
-                                    })}
+                                    })()}
                                   </div>
                                 )}
                               </div>

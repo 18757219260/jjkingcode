@@ -274,17 +274,29 @@ def project_raster_tile(
     datum: Literal["wgs84", "gcj02"] = "wgs84",
     variable: str | None = Query(default=None, max_length=128),
     time_index: int = Query(default=0, ge=0, le=10000),
+    stretch: Literal["native", "per_channel", "shared", "fixed"] | None = None,
+    clip: str | None = Query(default=None, max_length=16),
 ):
     data = request.app.state.raster.project_tile(
         pid, path, z, x, y,
         mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands,
         display=display, datum=datum, variable=variable, time_index=time_index,
+        stretch=stretch, clip=clip,
     )
     return Response(
         data,
         media_type="image/png",
         headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
     )
+
+
+@router.get("/api/projects/{pid}/raster-overview-status")
+def project_raster_overview_status(
+    pid: ProjectId,
+    request: Request,
+    path: str = Query(min_length=1, max_length=1024),
+):
+    return request.app.state.raster.project_overview_status(pid, path)
 
 
 @router.get("/api/projects/{pid}/raster-point", response_model=RasterPointInfo)

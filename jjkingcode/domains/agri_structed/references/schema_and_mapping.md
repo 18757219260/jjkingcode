@@ -51,6 +51,7 @@ AgriRecord
 - **载荷结构**：`{record, events, field_meta, sources}`、`raw_inputs` 与可选 `assignment_hint`（`{recommended_action, candidate_plot_ids, reason}`），其中 `events[]` 含 `category` 与 `intent`（`add` / `supplement` / `correct`）。
 - **作季与作物缺省规则**：明确地块归属但农户未提具体作季名称时，可落入 `season_label="未分作季"`（`crop_type` 在已有明确归属时可选）；严禁未经确认直接 `Bash` 改库，档案增删改与批量归属统一走 `AgriManage` 经用户审批确认后执行。
 - **路径定位**：当次新增事件使用 `events[i].字段`，持久化或修改定位使用 `events["event_id"].字段`；已有有效值冲突时先核实，明确清空传 `null`。
+- **顶层备注与面积核对**：顶层 `record.notes[]` 省略时保留原备注，显式传入新数组（含 `[]`）可整体修订或清空原备注（变更会进入核对警告，无需追加“作废声明”）；记录中提及的 `area_mu` 与已确认地块档案面积不同时，系统会沿用地块档案面积并产出核对警告而不阻断预览，确需修改地块面积时通过 `AgriManage(action="update_plot")` 经审批更新。
 - **追问与静默策略（单轮合并不超过 2 问，均不阻塞保存）**：
   1. **归属未定**：缺地块名时提示可存为 `unassigned`，后续在对话或农事台账中批量归属至新建/已有地块；
   2. **关键缺失**：仅当施肥缺品名、植保缺药剂、或有用量缺单位/`basis=unknown` 时生成可选追问；其余未提及字段（面积、日期、品种、行株距、水深、费用等）静默留空；

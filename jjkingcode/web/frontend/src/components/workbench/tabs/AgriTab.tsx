@@ -151,7 +151,7 @@ export function AgriTab() {
   );
 
   const activeSid = chat.activeSessionId;
-  const mapDraft = useMapStore((state) => (activeSid ? state.sessions[activeSid] : undefined));
+  const mapDraft = useMapStore((state) => (activeSid ? (state.sessions[activeSid] ?? state.canvas) : state.canvas));
   const bindableMapLayers = (mapDraft?.layers ?? []).filter(
     (layer) => !isAgriLayerId(layer.id) && layer.data.features.length > 0,
   );

@@ -20,6 +20,7 @@ import zipfile
 from jjkingcode.common.media import MediaError
 from .gis_constants import CRS_IMPORT_HINT, SHP_ALL_SUFFIXES
 from .raster_worker import _gcj_to_wgs_np, _wgs_to_gcj_np
+from .tile_cache import ByteLruCache
 from .vector_tile_protocol import (
     VectorFieldStats,
     VectorFieldStatsItem,
@@ -314,8 +315,7 @@ class VectorTileService:
         self._conn_local = threading.local()
         self._all_conns: set[tuple[str, sqlite3.Connection]] = set()
         self._indexes: OrderedDict[str, dict] = OrderedDict()
-        self._tiles: OrderedDict[tuple, bytes] = OrderedDict()
-        self._tile_bytes = 0
+        self._tile_cache = ByteLruCache(max_tile_bytes)
 
     def _ro_conn(self, tile_id: str, db_path: Path) -> sqlite3.Connection:
         cache: OrderedDict | None = getattr(self._conn_local, "conns", None)
@@ -382,8 +382,7 @@ class VectorTileService:
             if local_cache is not None:
                 local_cache.clear()
             self._indexes.clear()
-            self._tiles.clear()
-            self._tile_bytes = 0
+            self._tile_cache.clear()
             if self._temporary is not None:
                 try:
                     self._temporary.cleanup()
@@ -477,10 +476,7 @@ class VectorTileService:
         while len(self._indexes) >= self.max_indexes:
             old_id, _entry = self._indexes.popitem(last=False)
             self._close_tile_conns(old_id)
-            for k in [key for key in self._tiles if key[0] == old_id]:
-                removed = self._tiles.pop(k, None)
-                if removed is not None:
-                    self._tile_bytes -= len(removed)
+            self._tile_cache.delete_where(lambda key, oid=old_id: key[0] == oid)
 
     def _evict_disk_if_needed(self) -> None:
         if not self.root.is_dir():
@@ -511,10 +507,7 @@ class VectorTileService:
                 break
             self._indexes.pop(old_id, None)
             self._close_tile_conns(old_id)
-            for k in [key for key in self._tiles if key[0] == old_id]:
-                removed = self._tiles.pop(k, None)
-                if removed is not None:
-                    self._tile_bytes -= len(removed)
+            self._tile_cache.delete_where(lambda key, oid=old_id: key[0] == oid)
             shutil.rmtree(old_dir, ignore_errors=True)
             count -= 1
             total_bytes -= size_b
@@ -1550,11 +1543,9 @@ class VectorTileService:
             eff_label,
             datum,
         )
-        with self._lock:
-            cached = self._tiles.get(cache_key)
-            if cached is not None:
-                self._tiles.move_to_end(cache_key)
-                return cached
+        cached = self._tile_cache.get(cache_key)
+        if cached is not None:
+            return cached
 
         lon_left, lat_bottom, lon_right, lat_top = _tile_bounds_wgs84(z, x, y)
         if datum == "gcj02":
@@ -1884,17 +1875,7 @@ class VectorTileService:
         return png
 
     def _save_tile(self, key: tuple, data: bytes):
-        if len(data) > 1024 * 1024 or len(data) > self.max_tile_bytes:
-            return
-        with self._lock:
-            previous = self._tiles.pop(key, None)
-            if previous is not None:
-                self._tile_bytes -= len(previous)
-            while self._tiles and self._tile_bytes + len(data) > self.max_tile_bytes:
-                _, removed = self._tiles.popitem(last=False)
-                self._tile_bytes -= len(removed)
-            self._tiles[key] = data
-            self._tile_bytes += len(data)
+        self._tile_cache.put(key, data)
 
     def identify_point(
         self,

@@ -1029,7 +1029,7 @@
           "type": "string"
         },
         "reason": {
-          "default": "TIFF签名已识别；空间元数据、瓦片与像元查询由可选栅格服务核验，未定义CRS时不会猜测位置。",
+          "default": "",
           "title": "Reason",
           "type": "string"
         },

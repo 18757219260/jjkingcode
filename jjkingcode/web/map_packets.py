@@ -13,7 +13,16 @@ from . import db
 from .artifact_preview import _json, validate_geojson
 from .file_paths import asset_name, asset_parts
 from .gis_runtime import validate_map_topology
-from .map_protocol import MAX_MAP_BYTES, MapPacketCreate, MapPacketDetail, MapPacketInfo, MapSnapshot, canonical_map_json
+from .map_protocol import (
+    MAX_MAP_BYTES,
+    MAX_MAP_FEATURES,
+    MAX_MAP_VERTICES,
+    MapPacketCreate,
+    MapPacketDetail,
+    MapPacketInfo,
+    MapSnapshot,
+    canonical_map_json,
+)
 from .protocol import FileReference, MapContextRef
 from .session_files import MAX_SESSION_INPUTS, SessionFiles
 from .uploads import UploadService
@@ -85,7 +94,7 @@ class MapPackets:
             snapshot = MapSnapshot.model_validate(_json(packet))
         except ValidationError as exc:
             raise MediaError("地图输入声明无效", code="map_packet_changed", status=409) from exc
-        stats = validate_geojson(snapshot.features)
+        stats = validate_geojson(snapshot.features, max_features=MAX_MAP_FEATURES, max_vertices=MAX_MAP_VERTICES)
         if aoi != canonical_map_json(snapshot.features) or row["size_bytes"] != len(packet) + len(aoi) \
                 or row["feature_count"] != stats["feature_count"] or row["vertex_count"] != stats["vertex_count"]:
             raise MediaError("地图快照与AOI不一致", code="map_packet_changed", status=409)
@@ -129,7 +138,7 @@ class MapPackets:
                 if item.get("filename")
             }
             aoi_filename = _aoi_filename(command.snapshot.label, existing_names=existing_names)
-            stats = validate_geojson(command.snapshot.features)
+            stats = validate_geojson(command.snapshot.features, max_features=MAX_MAP_FEATURES, max_vertices=MAX_MAP_VERTICES)
             values = {"id": identifier, "request_key": command.request_key, "sha256": checksum,
                       "aoi_asset_id": aoi_id, "aoi_sha256": hashlib.sha256(aoi).hexdigest(),
                       "label": command.snapshot.label, "feature_count": stats["feature_count"],

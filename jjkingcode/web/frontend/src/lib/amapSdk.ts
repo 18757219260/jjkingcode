@@ -61,20 +61,89 @@ export function parseAmapLaunch(value: unknown, sid: string, provider: string, r
   return value;
 }
 
-let loaded: { identity: string; promise: Promise<AmapSdk> } | null = null;
-export function loadAmap(launch: AmapLaunch): Promise<AmapSdk> {
-  const identity = JSON.stringify([launch.session_id, launch.revision, launch.public_key]);
-  if (loaded) {
-    if (loaded.identity !== identity) return Promise.reject(new Error('高德地图已切换，请先保存当前选区并刷新页面。'));
-    if (window._AMapSecurityConfig) {
-      window._AMapSecurityConfig.serviceHost = new URL(launch.service_host, window.location.origin).href;
+interface LoadedAmap {
+  publicKey: string;
+  loadedSessionId: string;
+  launchKey: string;
+  failed: boolean;
+  promise: Promise<AmapSdk>;
+  cancel?: () => void;
+}
+
+const AMAP_GLOBAL_KEY = /^(?:AMap[A-Za-z0-9_]*|_AMap[A-Za-z0-9_]*|Loca)$/;
+
+let loaded: LoadedAmap | null = null;
+let needsReload = false;
+let loadEpoch = 0;
+
+/** Mark the active AMap SDK to be torn down and reloaded on the next loadAmap call. */
+export function markAmapNeedsReload(): void {
+  if (loaded) needsReload = true;
+}
+
+/** Mark AMap for reload if the cleared/deleted session is the one that bootstrapped it. */
+export function invalidateAmapSession(sessionId: string): void {
+  if (loaded && loaded.loadedSessionId === sessionId) {
+    needsReload = true;
+  }
+}
+
+function teardownAmapSdk(): void {
+  loadEpoch += 1;
+  loaded?.cancel?.();
+  if (typeof document !== 'undefined') {
+    document.querySelectorAll('script').forEach((node) => {
+      if (
+        node.dataset.amapOfficialSdk !== undefined ||
+        node.src.includes('webapi.amap.com/maps') ||
+        node.src.includes('/_AMapService/')
+      ) {
+        node.remove();
+      }
+    });
+  }
+  if (typeof window !== 'undefined') {
+    delete window.AMap;
+    delete window._AMapSecurityConfig;
+    for (const key of Object.keys(window)) {
+      if (AMAP_GLOBAL_KEY.test(key)) {
+        try {
+          delete (window as unknown as Record<string, unknown>)[key];
+        } catch {
+          (window as unknown as Record<string, unknown>)[key] = undefined;
+        }
+      }
     }
-    return loaded.promise;
+  }
+  loaded = null;
+  needsReload = false;
+}
+
+export function loadAmap(launch: AmapLaunch): Promise<AmapSdk> {
+  const launchKey = JSON.stringify([launch.session_id, launch.revision, launch.public_key]);
+  const serviceHost = new URL(launch.service_host, window.location.origin).href;
+  if (loaded) {
+    if (!needsReload && !loaded.failed && loaded.publicKey === launch.public_key) {
+      if (window._AMapSecurityConfig) {
+        window._AMapSecurityConfig.serviceHost = serviceHost;
+      } else {
+        window._AMapSecurityConfig = { serviceHost };
+      }
+      return loaded.promise;
+    }
+    if (!needsReload && loaded.failed && loaded.launchKey === launchKey) {
+      return loaded.promise;
+    }
+    teardownAmapSdk();
   }
   if (window.AMap || window._AMapSecurityConfig) return Promise.reject(new Error('页面中已有未知来源的高德地图配置，请保存草稿后刷新页面。'));
+  const myEpoch = ++loadEpoch;
+  let settled = false;
+  let failed = false;
+  let cancelLoad: (() => void) | undefined;
+  let entryRef: LoadedAmap | null = null;
   const promise = new Promise<AmapSdk>((resolve, reject) => {
     const script = document.createElement('script');
-    let settled = false;
     const originalAlert = typeof window !== 'undefined' ? window.alert : undefined;
     if (typeof window !== 'undefined') {
       window.alert = function (message?: unknown) {
@@ -88,9 +157,26 @@ export function loadAmap(launch: AmapLaunch): Promise<AmapSdk> {
     const finish = (error?: Error) => {
       if (settled) return; settled = true; clearTimeout(timeout); script.onload = null; script.onerror = null;
       if (typeof window !== 'undefined' && originalAlert) window.alert = originalAlert;
-      if (error) { script.remove(); reject(error); } else resolve(window.AMap!);
+      if (entryRef) entryRef.cancel = undefined;
+      if (error) {
+        script.remove();
+        failed = true;
+        if (entryRef) entryRef.failed = true;
+        if (loadEpoch === myEpoch && typeof window !== 'undefined') {
+          delete window._AMapSecurityConfig;
+        }
+        reject(error);
+      } else if (loadEpoch !== myEpoch) {
+        script.remove();
+        failed = true;
+        if (entryRef) entryRef.failed = true;
+        reject(new Error('高德地图配置已更新，正在重新加载。'));
+      } else {
+        resolve(window.AMap!);
+      }
     };
-    window._AMapSecurityConfig = { serviceHost: new URL(launch.service_host, window.location.origin).href };
+    cancelLoad = () => finish(new Error('高德地图配置已更新，正在重新加载。'));
+    window._AMapSecurityConfig = { serviceHost };
     script.src = `https://webapi.amap.com/maps?v=2.0&key=${encodeURIComponent(launch.public_key)}&plugin=AMap.Scale`;
     script.async = true; script.referrerPolicy = 'origin'; script.dataset.amapOfficialSdk = 'true';
     script.onload = () => {
@@ -101,6 +187,14 @@ export function loadAmap(launch: AmapLaunch): Promise<AmapSdk> {
     const timeout = setTimeout(() => finish(new Error('高德地图加载超时，请刷新页面后重试。')), 15000);
     document.head.appendChild(script);
   });
-  loaded = { identity, promise };
+  entryRef = {
+    publicKey: launch.public_key,
+    loadedSessionId: launch.session_id,
+    launchKey,
+    failed,
+    promise,
+    cancel: settled ? undefined : cancelLoad,
+  };
+  loaded = entryRef;
   return promise;
 }

@@ -140,7 +140,7 @@ export function ArtifactPreview({
         <p className="text-xs text-muted-foreground">{asset!.filename} · {asset!.size_bytes} B</p>
       </>}
       {value.truncated && <p role="status" className="rounded-lg border bg-accent/30 p-3 text-xs">预览仅显示部分内容，请下载查看完整文件。</p>}
-      {value.reason && <p role="status" className="text-xs text-muted-foreground">{value.reason}</p>}
+      {value.reason && value.kind !== 'raster' && <p role="status" className="text-xs text-muted-foreground">{value.reason}</p>}
       <Suspense fallback={<Loading text="加载中…" />}>
         {value.kind === 'chart' && <ChartViewer artifactId={target.id} spec={value.data}
           initialState={activeView.chart} onStateChange={(chart) => save({ chart })}

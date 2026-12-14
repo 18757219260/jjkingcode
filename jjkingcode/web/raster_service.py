@@ -78,14 +78,14 @@ class RasterService:
         else:
             valid = metadata["kind"] == "raster" or suffix in RASTER_SUFFIXES
         if not valid:
-            raise MediaError("指定资产不是已识别的TIFF/JP2/VRT/NetCDF/HDF5栅格", code="not_raster", status=415)
+            raise MediaError("指定资产不是已识别的TIFF/DEM/HGT/ASC/JP2/VRT/NetCDF/HDF5栅格", code="not_raster", status=415)
         if kind != "project" and suffix == ".vrt":
             raise MediaError("VRT 虚拟栅格依赖同目录源影像，请放在项目目录中直接打开", code="unsafe_vrt", status=422)
 
     @staticmethod
     def _require_rasterio():
         if not gis_dependencies()["raster"]:
-            raise MediaError("栅格预览需要可选依赖rasterio；不会自动安装", code="raster_not_ready", status=503)
+            raise MediaError("当前环境缺少 rasterio，暂无法预览栅格。", code="raster_not_ready", status=503)
 
     def _prepare_target(
         self,
@@ -111,6 +111,8 @@ class RasterService:
             except RasterFailure as exc:
                 raise MediaError(exc.message, code=exc.code, status=exc.status) from exc
             return source_path, None, str(allowed_root) if allowed_root is not None else None
+        if suffix in {".asc", ".dem"}:
+            return source_path, None, str(allowed_root) if allowed_root is not None else None
         return source_path, None, None
 
     def _identity(self, uid, kind, asset_id, parent_id, metadata):
@@ -124,7 +126,7 @@ class RasterService:
         identity = self._identity(uid, kind, asset_id, parent_id, metadata)
         suffix = Path(metadata["filename"]).suffix.lower() or ".tif"
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
-                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix) as path:
+                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
             eff_path, temporal_meta, allowed_root_str = self._prepare_target(
                 ["asset", identity],
                 path,
@@ -162,9 +164,9 @@ class RasterService:
         return self._info(uid, "data", asset_id, None, sha256, variable=variable, time_index=time_index)
 
     @staticmethod
-    def _rendering(mode, *, band, vmin, vmax, palette, bands, display=None):
+    def _rendering(mode, *, band, vmin, vmax, palette, bands, display=None, stretch=None, clip=None):
         if mode == "fixed":
-            if any(value is not None for value in (band, vmin, vmax, palette, bands)) or not isinstance(display, str) or len(display) > 7500:
+            if any(value is not None for value in (band, vmin, vmax, palette, bands, stretch, clip)) or not isinstance(display, str) or len(display) > 7500:
                 raise MediaError("固定显示须只提供 display 方案", code="invalid_raster_render", status=400)
             try:
                 style = FixedRasterDisplay.model_validate_json(display)
@@ -174,6 +176,8 @@ class RasterService:
         if display is not None:
             raise MediaError("display 仅用于固定显示模式", code="invalid_raster_render", status=400)
         if mode == "singleband":
+            if stretch is not None or clip is not None:
+                raise MediaError("单波段渲染参数无效", code="invalid_raster_render", status=400)
             effective_band = 1 if band is None else band
             effective_palette = "viridis" if palette is None else palette
             effective_vmin = 0.0 if vmin is None else vmin
@@ -183,16 +187,41 @@ class RasterService:
                 raise MediaError("单波段渲染参数无效", code="invalid_raster_render", status=400)
             return {"mode": mode, "band": effective_band, "range": [effective_vmin, effective_vmax], "palette": effective_palette}
         if mode == "rgb":
-            if band is not None or vmin is not None or vmax is not None or palette is not None \
+            if band is not None or palette is not None \
                     or not isinstance(bands, str) or len(bands) > 16:
                 raise MediaError("RGB渲染参数无效", code="invalid_raster_render", status=400)
+            if stretch not in {None, "native", "per_channel", "shared", "fixed"}:
+                raise MediaError("RGB拉伸方式无效", code="invalid_raster_render", status=400)
             try:
                 values = [int(item) for item in bands.split(",")]
             except ValueError as exc:
                 raise MediaError("RGB必须指定三个不同波段", code="invalid_raster_render", status=400) from exc
             if len(values) != 3 or len(set(values)) != 3 or any(not 1 <= item <= 64 for item in values):
                 raise MediaError("RGB必须指定三个不同波段", code="invalid_raster_render", status=400)
-            return {"mode": mode, "bands": values}
+            if stretch == "fixed":
+                if clip is not None or vmin is None or vmax is None or not math.isfinite(vmin) or not math.isfinite(vmax) or vmin >= vmax:
+                    raise MediaError("固定范围RGB必须提供有限且递增的 vmin 和 vmax", code="invalid_raster_render", status=400)
+                return {"mode": mode, "bands": values, "stretch": "fixed", "range": [float(vmin), float(vmax)]}
+            if vmin is not None or vmax is not None:
+                raise MediaError("仅固定范围模式接受 vmin/vmax", code="invalid_raster_render", status=400)
+            if stretch == "native":
+                if clip is not None:
+                    raise MediaError("原生RGB模式不接受百分位裁剪参数", code="invalid_raster_render", status=400)
+                return {"mode": mode, "bands": values, "stretch": "native"}
+            clip_pair = None
+            if clip is not None:
+                if not isinstance(clip, str) or len(clip) > 16:
+                    raise MediaError("RGB裁剪比例参数无效", code="invalid_raster_render", status=400)
+                try:
+                    parts = [float(item) for item in clip.split(",")]
+                except ValueError as exc:
+                    raise MediaError("RGB裁剪比例格式无效", code="invalid_raster_render", status=400) from exc
+                if len(parts) != 2 or not all(math.isfinite(v) for v in parts) or not (0.0 <= parts[0] < parts[1] <= 100.0):
+                    raise MediaError("RGB裁剪比例必须满足 0 <= low < high <= 100", code="invalid_raster_render", status=400)
+                clip_pair = [parts[0], parts[1]]
+            if stretch is None and clip_pair is None:
+                return {"mode": mode, "bands": values}
+            return {"mode": mode, "bands": values, "stretch": stretch or "per_channel", "clip": clip_pair or [2.0, 98.0]}
         raise MediaError("栅格渲染模式无效", code="invalid_raster_render", status=400)
 
     @staticmethod
@@ -210,11 +239,11 @@ class RasterService:
             raise MediaError("栅格瓦片响应类型或大小无效", code="invalid_raster", status=422)
         return image
 
-    def tile(self, uid, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None, datum="wgs84", variable: str | None = None, time_index: int = 0):
+    def tile(self, uid, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None, datum="wgs84", variable: str | None = None, time_index: int = 0, stretch=None, clip=None):
         self._validate_tile_coords(z, x, y)
         if datum not in {"wgs84", "gcj02"}:
             raise MediaError("瓦片坐标系基准无效", code="invalid_raster_render", status=400)
-        rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display)
+        rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display, stretch=stretch, clip=clip)
         metadata = self._metadata(uid, kind, asset_id, parent_id)
         self._version(metadata, sha256)
         self._is_raster(kind, metadata)
@@ -238,7 +267,7 @@ class RasterService:
         if ovr_path is not None:
             payload["overview_path"] = str(ovr_path)
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
-                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix) as path:
+                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
             eff_path, _tmeta, allowed_root_str = self._prepare_target(
                 ["asset", identity],
                 path,
@@ -260,7 +289,7 @@ class RasterService:
         identity = self._identity(uid, kind, asset_id, parent_id, metadata)
         suffix = Path(metadata["filename"]).suffix.lower() or ".tif"
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
-                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix) as path:
+                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
             eff_path, _tmeta, allowed_root_str = self._prepare_target(
                 ["asset", identity],
                 path,
@@ -287,7 +316,7 @@ class RasterService:
         identity = self._identity(uid, kind, asset_id, parent_id, metadata)
         suffix = Path(metadata["filename"]).suffix.lower() or ".tif"
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
-                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix) as path:
+                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
             eff_path, temporal_meta, allowed_root_str = self._prepare_target(
                 ["asset", identity],
                 path,
@@ -398,11 +427,11 @@ class RasterService:
 
     def project_tile(self, project_id: str, rel_path: str, z: int, x: int, y: int, *,
                      mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None, datum="wgs84",
-                     variable: str | None = None, time_index: int = 0) -> bytes:
+                     variable: str | None = None, time_index: int = 0, stretch=None, clip=None) -> bytes:
         self._validate_tile_coords(z, x, y)
         if datum not in {"wgs84", "gcj02"}:
             raise MediaError("瓦片坐标系基准无效", code="invalid_raster_render", status=400)
-        rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display)
+        rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display, stretch=stretch, clip=clip)
         self._require_rasterio()
         root, meta, fp = self._project_stat_and_fingerprint(project_id, rel_path)
         is_temporal = meta["target"].suffix.lower() in TEMPORAL_RASTER_SUFFIXES
@@ -433,7 +462,27 @@ class RasterService:
         result = run_raster_worker(eff_path, payload)
         image = self._decode_tile_png(result)
         self.cache.save_tile(stat_tile_key, image)
+        if not is_temporal and ovr_path is None:
+            self.cache.ensure_overview(["project", list(fp)], eff_path, pixels=5_000_000, sync=False)
         return image
+
+    def project_overview_status(self, project_id: str, rel_path: str) -> dict[str, bool]:
+        self._require_rasterio()
+        _root, meta, fp = self._project_stat_and_fingerprint(project_id, rel_path)
+        if meta["target"].suffix.lower() in TEMPORAL_RASTER_SUFFIXES:
+            return {"building": False, "ready": True}
+        return self.cache.overview_status(["project", list(fp)])
+
+    def overview_status(self, uid: int, kind: str, asset_id: str, parent_id: str | None, sha256: str) -> dict[str, bool]:
+        metadata = self._metadata(uid, kind, asset_id, parent_id)
+        self._version(metadata, sha256)
+        self._is_raster(kind, metadata)
+        self._require_rasterio()
+        suffix = Path(metadata["filename"]).suffix.lower()
+        if suffix in TEMPORAL_RASTER_SUFFIXES:
+            return {"building": False, "ready": True}
+        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        return self.cache.overview_status(["asset", identity])
 
     def project_point(self, project_id: str, rel_path: str, longitude: float, latitude: float, *, variable: str | None = None, time_index: int = 0) -> dict:
         self._require_rasterio()

@@ -153,21 +153,3 @@ def _notebook_edit_outcome(
     if edit_mode == "delete":
         return ToolOutcome(f"Deleted cell '{applied_id[0]}' from {notebook_path}")
     return ToolOutcome(f"NotebookEdit({edit_mode}) applied to cell '{applied_id[0]}' in {notebook_path}")
-
-
-def _notebook_edit(
-    notebook_path: str,
-    new_source: str = "",
-    cell_id: str | None = None,
-    cell_type: str | None = None,
-    edit_mode: str = "replace",
-    config: dict | None = None,
-) -> str:
-    return str(_notebook_edit_outcome(
-        notebook_path,
-        new_source,
-        cell_id=cell_id,
-        cell_type=cell_type,
-        edit_mode=edit_mode,
-        config=config,
-    ))

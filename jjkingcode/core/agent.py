@@ -1,7 +1,10 @@
 """Core agent loop: neutral message format, multi-provider streaming."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+from collections import deque
 import re
 import time
 import uuid
@@ -39,6 +42,7 @@ class AgentState:
     total_cache_write_tokens: int = 0
     turn_count: int = 0
     trace_turn_count: int = 0
+    pending_tool_ends: dict[str, ToolEnd] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass
@@ -97,10 +101,7 @@ class RunFailure:
 
 @dataclass
 class QuotaPause:
-    """Yielded when a configured budget is reached, instead of making a billable
-    call. The REPL auto-saves the session and tells the user how to resume or
-    raise the budget. ``usage`` is the snapshot from quota.get_usage(); the
-    key/scope/unit/limit identify which cap broke so the hint targets it."""
+    """Pause a run before exceeding its configured request budget."""
     reason: str
     usage: dict = field(default_factory=dict)
     key: str | None = None
@@ -122,18 +123,24 @@ def _trace_emit(writer, method: str, *args, **kwargs):
 
 
 def _pair_unfinished_calls(state: AgentState) -> None:
-    pending: list[tuple[str, str]] = []
+    pending: dict[int, tuple[str, str]] = {}
+    positions: dict[str, deque[int]] = {}
+    sequence = 0
     for message in state.messages:
         if message.get("role") == "assistant":
             for call in message.get("tool_calls") or []:
-                pending.append((call["id"], call["name"]))
+                cid = call["id"]
+                pending[sequence] = (cid, call["name"])
+                positions.setdefault(cid, deque()).append(sequence)
+                sequence += 1
         elif message.get("role") == "tool":
             tid = message.get("tool_call_id")
-            for idx, (cid, _) in enumerate(pending):
-                if cid == tid:
-                    pending.pop(idx)
-                    break
-    for call_id, name in pending:
+            queue = positions.get(tid)
+            if queue:
+                del pending[queue.popleft()]
+                if not queue:
+                    del positions[tid]
+    for call_id, name in pending.values():
         state.messages.append({"role": "tool", "tool_call_id": call_id, "name": name,
                                "content": "Tool result unavailable: turn stopped before the result was recorded."})
 
@@ -323,7 +330,6 @@ def _run_native(
 
         # Each actual adapter request performs atomic admission, including
         # retries and helper models. No parallel, optimistic pre-check here.
-        _call_config = config
 
         # NIM-only: when build.nvidia.com rate-limits a model, cycle to
         # the next free-tier model before consuming a regular retry. Capped
@@ -338,13 +344,13 @@ def _run_native(
         _output_cap_reduced_this_turn = False
         _overflow_recovered = False
 
-        # Stream from provider — retry on ANY error (never crash the session)
         max_retries = 3
-        for attempt in range(max_retries + 1):
+        attempt = 0
+        while True:
+            assistant_turn = None
             if cancel_check and cancel_check():
                 return
             try:
-                _call_config = config
                 request_messages = state.messages
                 if run_images:
                     from jjkingcode.core.image_capabilities import image_input_support
@@ -371,8 +377,10 @@ def _run_native(
                     system=system_prompt,
                     messages=request_messages,
                     tool_schemas=active_tool_schemas,
-                    config=_call_config,
+                    config=config,
                 ):
+                    if cancel_check and cancel_check():
+                        return
                     if isinstance(event, (TextChunk, ThinkingChunk)):
                         yield event
                     elif isinstance(event, AssistantTurn):
@@ -433,8 +441,9 @@ def _run_native(
                     yield TextChunk(f"\n[模型请求失败：{cerr.hint}]\n")
                     control.stop_event = RunFailure(cerr.hint, cerr.category.value)
                     yield control.stop_event
-                    break
+                    return
 
+                attempt += 1
                 if cerr.should_compress:
                     _overflow_recovered = True
                     # Before compacting, try to PARSE the error message
@@ -460,7 +469,7 @@ def _run_native(
                             yield TextChunk(
                                 f"\n[Context overflow — reducing output cap "
                                 f"{old_cap}→{new_cap} and retrying (attempt "
-                                f"{attempt+1}/{max_retries})]\n"
+                                f"{attempt}/{max_retries})]\n"
                             )
                             continue
                     try:
@@ -478,16 +487,16 @@ def _run_native(
                         yield control.stop_event
                         return
                     _readonly_sigs_seen.clear()
-                    yield TextChunk(f"\n[Context too long — compacted and retrying (attempt {attempt+1}/{max_retries})]\n")
+                    yield TextChunk(f"\n[Context too long — compacted and retrying (attempt {attempt}/{max_retries})]\n")
                     continue
 
-                backoff = min(2 ** (attempt + 1) * cerr.backoff_multiplier, 30)
+                backoff = min(2 ** attempt * cerr.backoff_multiplier, 30)
                 if cerr.retry_after is not None:
                     backoff = max(backoff, cerr.retry_after)
                 _log.warn("api_retry", session_id=session_id,
-                          attempt=attempt + 1, max_retries=max_retries,
+                          attempt=attempt, max_retries=max_retries,
                           category=cerr.category.value, backoff_s=backoff)
-                yield TextChunk(f"\n[Retry {attempt+1}/{max_retries} after {backoff:g}s — {cerr.category.value}]\n")
+                yield TextChunk(f"\n[Retry {attempt}/{max_retries} after {backoff:g}s — {cerr.category.value}]\n")
                 deadline = time.monotonic() + backoff
                 while time.monotonic() < deadline:
                     if cancel_check and cancel_check():
@@ -579,17 +588,7 @@ def _run_native(
         # The model is stuck retrying without progress (typically because
         # a tool result it can't parse came back, or its tool-call arg
         # parser keeps emitting the same malformed payload).
-        import hashlib as _h_loop
-        import json as _j_loop
-        _sig = tuple(
-            (tc.get("name", ""),
-             _h_loop.md5(
-                 _j_loop.dumps(tc.get("input", {}) or {},
-                                sort_keys=True, default=str).encode(
-                     "utf-8", "ignore"),
-             ).hexdigest())
-            for tc in tool_calls
-        )
+        _sig = tuple(_tool_signature(tc) for tc in tool_calls)
         if _sig == _loop_last_call_sig:
             _loop_repeat_count += 1
         else:
@@ -630,6 +629,8 @@ def _run_native(
         permissions: dict[int, bool] = {}
         if not input_barrier:
             for idx, tc in enumerate(tool_calls):
+                if cancel_check and cancel_check():
+                    return
                 permissions[idx] = yield from _authorize_tool_call(tc, config, active_tool_names)
 
         _step_idx_now = state.turn_count - config["_trace_initial_step"]
@@ -638,61 +639,64 @@ def _run_native(
         _redundant_tcs: dict[int, str] = {}
         deferred: set[int] = set()
 
-
         if input_barrier:
-            for idx, tc in enumerate(tool_calls):
-                if control.stop_event is not None:
-                    deferred.add(idx)
-                    results_by_idx[idx] = (ToolOutcome('Not executed: model run stopped.', 'not_executed'), True)
-                    continue
-                if control.interaction is not None:
-                    import json
-                    deferred.add(idx)
-                    results_by_idx[idx] = (json.dumps({"status": "not_executed", "reason": "awaiting_user_input"}), True)
-                    continue
-                if callable(cancel_check) and cancel_check():
-                    deferred.add(idx)
-                    results_by_idx[idx] = (ToolOutcome('Denied: operation cancelled before execution', 'denied', 'cancelled'), False)
-                    continue
-                permissions[idx] = yield from _authorize_tool_call(tc, config, active_tool_names)
-                dedup_msg = _check_readonly_dedup(
-                    tc, permissions[idx], config, _READ_ONLY_TOOLS, _readonly_sigs_seen, session_id,
-                )
-                if dedup_msg is not None:
-                    _redundant_tcs[idx] = dedup_msg
-                    yield TextChunk(f"\n[deduped {tc['name']}: already in context]\n")
-                else:
-                    yield ToolStart(tc["name"], tc["input"], event_ids[idx])
-                    _log.debug("tool_start", session_id=session_id,
-                               tool=tc["name"], input_keys=list((tc.get("input") or {}).keys()))
-                result, permitted = _execute_tool_call(tc, config, event_ids[idx], permissions[idx], active_tool_names, control, _tw, _turn_idx, _step_idx_now, _redundant_tcs.get(idx))
-                _log.debug("tool_end", session_id=session_id,
-                           tool=tc["name"], permitted=permitted,
-                           result_len=len(result))
-                results_by_idx[idx] = (result, permitted)
-                if _is_causal_barrier(tc, permitted, active_tool_names):
-                    _readonly_sigs_seen.clear()
+            # A tool may suspend this turn, so authorize subsequent calls only on demand.
+            stages = [([], list(enumerate(tool_calls)))]
         else:
             stages, _redundant_tcs = _partition_tool_batch(
                 tool_calls, permissions, active_tool_names, config,
-                _READ_ONLY_TOOLS, _readonly_sigs_seen, session_id,
+                _READ_ONLY_TOOLS, _readonly_sigs_seen, session_id, _sig,
             )
+
+        failed_reads: set[str] = set()
+        dispatched = set()
+        ends = {}
+
+        def record_result(idx, tc, outcome):
+            result, permitted = outcome
+            results_by_idx[idx] = outcome
+            if idx not in _redundant_tcs:
+                end = ToolEnd(tc["name"], result, permitted, event_ids[idx])
+                ends[idx] = end
+                if state.pending_tool_ends is not None:
+                    state.pending_tool_ends[end.tool_call_id] = end
+            _log.debug("tool_end", session_id=session_id, tool=tc["name"],
+                       permitted=permitted, result_len=len(result))
+            if tc["name"] in _READ_ONLY_TOOLS and idx not in _redundant_tcs:
+                if not permitted or (isinstance(result, ToolOutcome) and result.status != "success"):
+                    failed_reads.add(_sig[idx])
+                else:
+                    failed_reads.discard(_sig[idx])
+
+        def execute_one(idx, tc):
+            if cancel_check and cancel_check():
+                return ToolOutcome('Denied: operation cancelled before execution', 'denied', 'cancelled'), False
+            return _execute_tool_call(tc, config, event_ids[idx], permissions[idx], active_tool_names,
+                                      control, _tw, _turn_idx, _step_idx_now, _redundant_tcs.get(idx))
+
+        try:
             for stage_par, stage_seq in stages:
-                if control.stop_event is None and control.interaction is None and stage_par:
-                    if len(stage_par) > 1:
-                        from concurrent.futures import ThreadPoolExecutor
+                if (len(stage_par) > 1 and control.stop_event is None and control.interaction is None
+                        and not (cancel_check and cancel_check())):
+                    from concurrent.futures import ThreadPoolExecutor
+                    for idx, tc in stage_par:
+                        if cancel_check and cancel_check():
+                            return
+                        yield ToolStart(tc["name"], tc["input"], event_ids[idx])
+                    with ThreadPoolExecutor(max_workers=min(len(stage_par), 8)) as pool:
+                        futures = {idx: pool.submit(execute_one, idx, tc) for idx, tc in stage_par}
+                        dispatched.update(futures)
+                        failure = None
                         for idx, tc in stage_par:
-                            yield ToolStart(tc["name"], tc["input"], event_ids[idx])
-                        with ThreadPoolExecutor(max_workers=min(len(stage_par), 8)) as pool:
-                            futures = {pool.submit(_execute_tool_call, tc, config, event_ids[idx], permissions[idx], active_tool_names, control, _tw, _turn_idx, _step_idx_now, _redundant_tcs.get(idx)): (idx, tc) for idx, tc in stage_par}
-                            for future, (idx, tc) in futures.items():
-                                result, permitted = future.result()
-                                _log.debug("tool_end", session_id=session_id,
-                                           tool=tc["name"], permitted=permitted,
-                                           result_len=len(result))
-                                results_by_idx[idx] = (result, permitted)
-                    else:
-                        stage_seq = [*stage_par, *stage_seq]
+                            try:
+                                outcome = futures[idx].result()
+                            except Exception as exc:
+                                if failure is None:
+                                    failure = exc
+                            else:
+                                record_result(idx, tc, outcome)
+                        if failure is not None:
+                            raise failure
                 else:
                     stage_seq = [*stage_par, *stage_seq]
 
@@ -702,49 +706,70 @@ def _run_native(
                         results_by_idx[idx] = (ToolOutcome('Not executed: model run stopped.', 'not_executed'), True)
                         continue
                     if control.interaction is not None:
-                        import json
                         deferred.add(idx)
                         results_by_idx[idx] = (json.dumps({"status": "not_executed", "reason": "awaiting_user_input"}), True)
                         continue
-                    if callable(cancel_check) and cancel_check():
+                    if cancel_check and cancel_check():
                         deferred.add(idx)
                         results_by_idx[idx] = (ToolOutcome('Denied: operation cancelled before execution', 'denied', 'cancelled'), False)
                         continue
-                    if idx not in _redundant_tcs:
+                    if input_barrier:
+                        permissions[idx] = yield from _authorize_tool_call(tc, config, active_tool_names)
+                        dedup_msg = _check_readonly_dedup(
+                            tc, permissions[idx], config, _READ_ONLY_TOOLS, _readonly_sigs_seen, session_id, _sig[idx],
+                        )
+                        if dedup_msg is not None:
+                            _redundant_tcs[idx] = dedup_msg
+                    if _sig[idx] in failed_reads:
+                        _redundant_tcs.pop(idx, None)
+                    if idx in _redundant_tcs:
+                        yield TextChunk(f"\n[deduped {tc['name']}: already in context]\n")
+                    else:
                         yield ToolStart(tc["name"], tc["input"], event_ids[idx])
                         _log.debug("tool_start", session_id=session_id,
                                    tool=tc["name"], input_keys=list((tc.get("input") or {}).keys()))
-                    else:
-                        yield TextChunk(f"\n[deduped {tc['name']}: already in context]\n")
-                    result, permitted = _execute_tool_call(tc, config, event_ids[idx], permissions[idx], active_tool_names, control, _tw, _turn_idx, _step_idx_now, _redundant_tcs.get(idx))
-                    _log.debug("tool_end", session_id=session_id,
-                               tool=tc["name"], permitted=permitted,
-                               result_len=len(result))
-                    results_by_idx[idx] = (result, permitted)
+                    dispatched.add(idx)
+                    record_result(idx, tc, execute_one(idx, tc))
+                    if input_barrier and _is_causal_barrier(tc, results_by_idx[idx][1], active_tool_names):
+                        _readonly_sigs_seen.clear()
+        finally:
+            # The consumer may close the generator at any yield, including the first ToolEnd.
+            history = []
+            for idx, tc in enumerate(tool_calls):
+                if idx in results_by_idx:
+                    result, permitted = results_by_idx[idx]
+                    status = ('not_executed' if idx in deferred else 'denied' if not permitted
+                              else result.status if isinstance(result, ToolOutcome) else 'success')
+                    content = str(result)
+                elif idx in dispatched:
+                    status = 'error'
+                    content = 'Tool result unavailable: execution interrupted. Verify effects before retrying.'
+                else:
+                    status = 'not_executed'
+                    content = 'Not executed: turn stopped before dispatch.'
+                history.append({'role': 'tool', 'tool_call_id': tc['id'], 'name': tc['name'],
+                                'content': content, '_tool_status': status})
+            state.messages.extend(history)
 
-        # Yield results and append to state in the model's original order.
+        _readonly_sigs_seen.difference_update(failed_reads)
+
         _all_errors = bool(results_by_idx)
         for idx, tc in enumerate(tool_calls):
-            tid = tc["id"]
             result, permitted = results_by_idx[idx]
-            if idx not in _redundant_tcs and idx not in deferred:
-                yield ToolEnd(tc["name"], result, permitted, event_ids[idx])
-            status = ('not_executed' if idx in deferred else 'denied' if not permitted
-                      else result.status if isinstance(result, ToolOutcome) else 'success')
+            if idx in ends:
+                yield ends[idx]
+                if state.pending_tool_ends is not None:
+                    state.pending_tool_ends.pop(event_ids[idx], None)
+            if cancel_check and cancel_check():
+                return
             result, fanout_chunks = _maybe_auto_fanout(tc, result, permitted, state, config, session_id, control)
-            for chunk in fanout_chunks:
-                yield chunk
-            content_str = str(result)
             content_str = _collect_tool_images(
-                result, permitted, active_tool_schemas, config, sctx, run_images, content_str,
+                result, permitted, active_tool_schemas, config, sctx, run_images, str(result),
             )
-            state.messages.append({
-                "role":         "tool",
-                "tool_call_id": tid,
-                "name":         tc["name"],
-                "content":      content_str,
-                "_tool_status": status,
-            })
+            history[idx]['content'] = _collect_tool_audios(
+                result, permitted, active_tool_schemas, config, run_audios, content_str,
+            )
+            yield from fanout_chunks
             # Loop guard: track whether this batch was all errors.
             if permitted and (not isinstance(result, ToolOutcome) or result.status == 'success'):
                 _all_errors = False
@@ -1098,6 +1123,12 @@ def _is_causal_barrier(tc: dict, permitted: bool, active_tool_names: frozenset[s
     return _tool_invalidates_cache(get_tool(name), name)
 
 
+def _tool_signature(tc: dict) -> str:
+    args = json.dumps(tc.get("input") or {}, sort_keys=True, default=str, ensure_ascii=False)
+    digest = hashlib.sha256(args.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"{tc.get('name', '')}:{digest}"
+
+
 def _check_readonly_dedup(
     tc: dict,
     permitted: bool,
@@ -1105,6 +1136,7 @@ def _check_readonly_dedup(
     readonly_tools: set[str],
     readonly_sigs_seen: set[str],
     session_id: str,
+    signature: str | None = None,
 ) -> str | None:
     if not permitted or tc.get("name") not in readonly_tools:
         return None
@@ -1112,19 +1144,12 @@ def _check_readonly_dedup(
         from jjkingcode.tools.file import read_requires_fresh_preview
         if read_requires_fresh_preview(tc.get("input") or {}, config):
             return None
-    import hashlib as _h_loop
-    import json as _j_loop
-    try:
-        args_blob = _j_loop.dumps(tc.get("input", {}) or {}, sort_keys=True, default=str)
-    except Exception:
-        return None
-    ro_sig = f"{tc['name']}:{_h_loop.md5(args_blob.encode('utf-8', 'ignore')).hexdigest()}"
+    ro_sig = signature or _tool_signature(tc)
     if ro_sig in readonly_sigs_seen:
-        arg_summary = args_blob[:120]
         _log.info("readonly_dedup", session_id=session_id, tool=tc["name"], sig=ro_sig)
         return (
             f"[deduped] You already called {tc['name']} with these "
-            f"args earlier in this turn ({arg_summary}). The result "
+            f"args earlier in this turn. The result "
             f"is identical to your previous tool result — do not "
             f"re-call read-only tools, use the content already in "
             f"your context."
@@ -1141,6 +1166,7 @@ def _partition_tool_batch(
     readonly_tools: set[str],
     readonly_sigs_seen: set[str],
     session_id: str,
+    signatures: tuple[str, ...] | None = None,
 ) -> tuple[list[tuple[list[tuple[int, dict]], list[tuple[int, dict]]]], dict[int, str]]:
     from jjkingcode.tools.registry import get_tool as _get_tool
     stages: list[tuple[list[tuple[int, dict]], list[tuple[int, dict]]]] = []
@@ -1158,6 +1184,7 @@ def _partition_tool_batch(
             continue
         dedup_msg = _check_readonly_dedup(
             tc, permissions[idx], config, readonly_tools, readonly_sigs_seen, session_id,
+            signatures[idx] if signatures else None,
         )
         if dedup_msg is not None:
             redundant_tcs[idx] = dedup_msg
@@ -1297,6 +1324,39 @@ def _collect_tool_images(
             if getattr(sctx, "pending_image", None) == img:
                 sctx.pending_image = sctx.pending_images[-1] if getattr(sctx, "pending_images", None) else None
     return content_str
+
+
+def _collect_tool_audios(
+    result,
+    permitted: bool,
+    active_tool_schemas: list[dict],
+    config: dict,
+    run_audios: list[dict],
+    content_str: str,
+) -> str:
+    if not (permitted and isinstance(result, ToolOutcome)):
+        return content_str
+    native_aud = result.meta.get("_native_audio")
+    if not isinstance(native_aud, dict):
+        return content_str
+    aud_data = str(native_aud.get("data") or "")
+    aud_fmt = str(native_aud.get("format") or "mp3").lower()
+    if not aud_data:
+        return content_str
+    from jjkingcode.core.audio_capabilities import audio_input_support
+    if audio_input_support(config, with_tools=bool(active_tool_schemas)) is not True:
+        return content_str
+    existing = {a.get("data") if isinstance(a, dict) else str(a) for a in run_audios}
+    if aud_data in existing:
+        return content_str
+    current_bytes = sum(
+        len(a.get("data", "")) if isinstance(a, dict) else len(str(a))
+        for a in run_audios
+    )
+    if len(run_audios) < 5 and current_bytes + len(aud_data) <= 24 * 1024 * 1024:
+        run_audios.append({"data": aud_data, "format": aud_fmt})
+        return content_str
+    return content_str + "\n\n[提示：原声音频未附带，本轮音频数量或体积已达上限；请依据上方转写内容处理或分批读取。]"
 
 
 def _force_compact(state: AgentState, config: dict, *, tool_schemas=()) -> bool:

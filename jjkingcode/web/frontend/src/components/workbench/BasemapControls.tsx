@@ -4,6 +4,7 @@ import type { GisProviderInfo } from '@/generated/protocol';
 import { apiRequest } from '@/lib/api';
 import { parseGisProviders, usableBasemap } from '@/lib/gis';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
+import { useMapStore } from '@/store/useMapStore';
 import { ErrorNotice } from '@/components/Feedback';
 
 const PROVIDER_TITLES: Record<string, string> = {
@@ -32,32 +33,37 @@ export function BasemapControls({
   onSelect: (value: GisProviderInfo | null) => void;
   preferred?: string;
 }) {
+  const mapConfigVersion = useMapStore((state) => state.configVersion);
   const parse = useCallback((value: unknown) => {
     const result = parseGisProviders(value);
     if (result.session_id !== sid) throw new Error('底图配置与当前对话不匹配。');
-    return result;
-  }, [sid]);
+    return { ...result, _configVersion: mapConfigVersion };
+  }, [sid, mapConfigVersion]);
 
-  const query = useOwnedQuery(`/api/map-providers/${encodeURIComponent(sid)}`, { parse, pollMs: 30000 });
+  const query = useOwnedQuery(`/api/map-providers/${encodeURIComponent(sid)}`, { parse, pollMs: 30000, watch: mapConfigVersion });
   const [error, setError] = useState<string | null>(null);
   const change = useRef(onSelect);
   change.current = onSelect;
 
-  // Auto select default amap-vector if none is selected
+  // Auto select default amap-vector if none is selected, and keep active basemap revision in sync
   useEffect(() => {
-    if (!query.data) return;
+    if (!query.data || query.data._configVersion !== mapConfigVersion) return;
     if (!selected) {
-      const amap = query.data.providers.find((p) => p.provider === (preferred || 'amap-vector'));
-      if (amap && usableBasemap(amap)) {
-        change.current(amap);
+      const target = query.data.providers.find((p) => p.provider === (preferred || 'amap-vector'));
+      if (target && usableBasemap(target)) {
+        change.current(target);
       }
       return;
     }
     const current = query.data.providers.find((item) => item.provider === selected.provider);
-    if (current && !usableBasemap(current) && current.revision !== selected.revision) {
-      change.current(null);
+    if (current && !usableBasemap(current)) {
+      if (usableBasemap(selected) || current.revision !== selected.revision) {
+        change.current(null);
+      }
+    } else if (current && (current.revision !== selected.revision || current.expires_at !== selected.expires_at)) {
+      change.current(current);
     }
-  }, [query.data, selected, preferred]);
+  }, [query.data, selected, preferred, mapConfigVersion]);
 
   const handleSelect = async (provider: GisProviderInfo | null) => {
     if (!provider) {
@@ -86,7 +92,7 @@ export function BasemapControls({
           }),
         })
       );
-      query.accept(res);
+      query.accept({ ...res, _configVersion: mapConfigVersion });
       const next = res.providers.find((item) => item.provider === provider.provider);
       if (next && usableBasemap(next)) {
         change.current(next);

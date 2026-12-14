@@ -6,8 +6,14 @@ that handles key-value pairs, inline lists `[a, b]`, bullet lists, and basic typ
 """
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
+
+_FRONTMATTER_RE = re.compile(
+    r"\A---[ \t]*\r?\n(?:(.*?)\r?\n)?---[ \t]*(?:\r?\n|\Z)",
+    re.DOTALL,
+)
 
 
 def _parse_scalar_or_list(val: str) -> Any:
@@ -99,15 +105,12 @@ def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     Returns:
         (metadata_dict, body_markdown)
     """
-    if not text.startswith("---"):
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
         return {}, text
 
-    end = text.find("---", 3)
-    if end == -1:
-        return {}, text
-
-    fm_text = text[3:end].strip()
-    body = text[end + 3:].strip()
+    fm_text = (match.group(1) or "").strip()
+    body = text[match.end():].strip()
 
     try:
         import yaml
@@ -129,7 +132,12 @@ def format_frontmatter(meta: dict[str, Any], body: str = "") -> str:
         if v is None or v == "":
             continue
         if isinstance(v, list):
-            items_str = ", ".join(f'"{x}"' if isinstance(x, str) and ("," in x or " " in x) else str(x) for x in v)
+            items_str = ", ".join(
+                json.dumps(x, ensure_ascii=False)
+                if isinstance(x, str) and any(ch in x for ch in (",", " ", ":", "#", "'", '"', "\n", "\r", "\\"))
+                else str(x)
+                for x in v
+            )
             lines.append(f"{k}: [{items_str}]")
         elif isinstance(v, bool):
             lines.append(f"{k}: {'true' if v else 'false'}")
@@ -137,8 +145,8 @@ def format_frontmatter(meta: dict[str, Any], body: str = "") -> str:
             lines.append(f"{k}: {v}")
         else:
             s = str(v)
-            if any(ch in s for ch in (":", "\n", "#", "'", '"')):
-                lines.append(f'{k}: "{s}"')
+            if any(ch in s for ch in (":", "\n", "\r", "#", "'", '"', "\\")) or s.strip() != s or s == "---":
+                lines.append(f"{k}: {json.dumps(s, ensure_ascii=False)}")
             else:
                 lines.append(f"{k}: {s}")
     lines.append("---")

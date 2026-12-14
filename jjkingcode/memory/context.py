@@ -237,9 +237,11 @@ def _ai_select_memories(
         )
         messages = [{"role": "user", "content": f"Query: {query}\n\nMemories:\n{manifest}"}]
 
+        from jjkingcode.common.config import get_default_model
+
         result_text = ""
         for event in stream(
-            model=config.get("model", "claude-haiku-4-5-20251001"),
+            model=config.get("model") or get_default_model(config),
             system=system,
             messages=messages,
             tool_schemas=[],

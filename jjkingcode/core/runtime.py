@@ -9,9 +9,6 @@ Use get_session_ctx(session_id) to obtain the context for a specific session.
 Use release_session_ctx(session_id) when a session ends to free the entry.
 Use get_ctx(config) as a shortcut: reads config["_session_id"] and returns
 the corresponding RuntimeContext.
-
-The module-level `ctx` alias points to the "default" session and exists only
-for backward compatibility with single-session CLI usage.
 """
 from __future__ import annotations
 
@@ -47,42 +44,6 @@ class RuntimeContext:
     # The active AgentState — message history, token counts, turn count
     agent_state: Optional["AgentState"] = None
 
-    tg_send: Optional[Callable] = None
-
-    # Low-level Slack send helper: (channel, text) → None  (set by _slack_poll_loop)
-    slack_send: Optional[Callable] = None
-
-    # Low-level WeChat send helper: (user_id, text) → None  (set by _wx_poll_loop)
-    wx_send: Optional[Callable] = None
-
-    # Per-bridge synchronous-input synchronisation.
-    # ask_input_interactive() sets the event, the poll loop fires it with the
-    # user-supplied text.  Using RuntimeContext keeps these out of the config dict
-    # and makes the coupling between tools.py and each bridge explicit.
-    tg_input_event:    Optional[threading.Event] = None
-    tg_input_value:    str = ""
-    # Short opaque id baked into inline_keyboard callback_data so a stale
-    # click on an older prompt does not deliver the wrong value.  Empty
-    # string means "no inline-keyboard prompt is currently waiting".
-    tg_callback_prompt_id: str = ""
-    # message_id of the most recent inline-keyboard prompt — set so the
-    # callback handler can edit it (strip the keyboard, append "✓ <choice>")
-    # for clear visual feedback once the user clicks.
-    tg_callback_message_id: int = 0
-    slack_input_event: Optional[threading.Event] = None
-    slack_input_value: str = ""
-    wx_input_event:    Optional[threading.Event] = None
-    wx_input_value:    str = ""
-
-    # ── QQ bridge ───────────────────────────────────────────────────────────────
-    qq_send: Optional[Callable] = None
-    qq_input_event: Optional[threading.Event] = None
-    qq_input_value: str = ""
-    qq_input_target_id: str = ""
-    in_qq_turn: bool = False
-    qq_current_target_id: str = ""
-    qq_current_msg_type: str = ""   # "group" or "c2c"
-
     # ── Live-streaming hooks (set by bridges before run_query; cleared after) ──
     # on_text_chunk(text)          — called for every TextChunk as it streams
     # on_tool_start(name, inputs)  — called when a tool call begins
@@ -107,17 +68,12 @@ class RuntimeContext:
     proactive_target:   str = "auto"   # "auto" | "local" | "daemon"
 
     # Bridge turn flags
+    in_qq_turn: bool = False
     in_telegram_turn: bool = False
     in_wechat_turn:   bool = False
     in_slack_turn:    bool = False
-    telegram_incoming: bool = False
-    qq_incoming: bool = False
-    wx_current_user_id:   str = ""
-    slack_current_channel: str = ""
-
     # Web (chat API) bridge synchronization
     web_input_event:  Optional[threading.Event] = None
-    web_input_value:  str = ""
     web_input_id: str = ""
     in_web_turn:      bool = False
 
@@ -137,9 +93,6 @@ class RuntimeContext:
 
     # Native file read observations are live session state, never persisted.
     file_read_versions: dict = field(default_factory=dict)
-
-    # Voice
-    voice_device_index: Optional[int] = None
 
 
 # ── Per-session registry ───────────────────────────────────────────────────
@@ -168,8 +121,3 @@ def release_session_ctx(session_id: str) -> None:
 def get_ctx(config: dict) -> RuntimeContext:
     """Shortcut: return the RuntimeContext for the session stored in config."""
     return get_session_ctx(config.get("_session_id", "default"))
-
-
-# ── Backward-compat alias ──────────────────────────────────────────────────
-# Single-session CLI code that does `import runtime; runtime.ctx.xxx` still works.
-ctx = get_session_ctx("default")

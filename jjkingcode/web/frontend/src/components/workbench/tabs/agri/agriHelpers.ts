@@ -241,7 +241,7 @@ export function extractAgronomicSnapshot(records: RecordItem[]): AgronomicSnapsh
   let irrigationMode: string | null = null;
   let waterNotes: string | null = null;
   const soilParts: string[] = [];
-  const noteSet = new Set<string>();
+  const notesBySeason = new Map<string, string[]>();
 
   // Traverse oldest -> newest so latest values override older ones cleanly
   const ordered = [...records].reverse();
@@ -291,10 +291,11 @@ export function extractAgronomicSnapshot(records: RecordItem[]): AgronomicSnapsh
     if (om !== null && !soilParts.some((s) => s.startsWith('有机质'))) soilParts.push(`有机质 ${om} g/kg`);
 
     if (Array.isArray(body.notes)) {
-      for (const n of body.notes) {
-        const clean = asCleanString(n);
-        if (clean) noteSet.add(clean);
-      }
+      const seasonKey = item.season_id ?? item.id;
+      const cleanNotes = body.notes
+        .map((n) => asCleanString(n))
+        .filter((n): n is string => Boolean(n));
+      notesBySeason.set(seasonKey, cleanNotes);
     }
   }
 
@@ -334,7 +335,7 @@ export function extractAgronomicSnapshot(records: RecordItem[]): AgronomicSnapsh
     tillageSummary: tillageParts.length ? tillageParts.join(' · ') : null,
     waterSummary: waterParts.length ? waterParts.join(' · ') : null,
     soilSummary: soilParts.length ? soilParts.join(' · ') : null,
-    notes: [...noteSet],
+    notes: [...new Set([...notesBySeason.values()].flat())],
   };
 }
 

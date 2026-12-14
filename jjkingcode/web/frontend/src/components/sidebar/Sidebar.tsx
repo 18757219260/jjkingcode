@@ -2,12 +2,14 @@ import { useEffect, useState } from 'react';
 import {
   Plus, FolderPlus, FolderOpen, FolderCode, FolderInput, Download, MoreHorizontal, Search, Settings, Sparkles, Clock, Files,
   Sprout, MapPin, PanelLeft, ChevronDown, ChevronRight, ChevronsUpDown, Check, Folder, ListChecks, X,
-  Moon, Sun, RefreshCw, ArrowLeft, Pencil, Trash2
+  Moon, Sun, RefreshCw, ArrowLeft, Pencil, Trash2, Loader2
 } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useSessionStore } from '@/store/useSessionStore';
 import { useProjectStore } from '@/store/useProjectStore';
 import { useChatStore } from '@/store/useChatStore';
+import { useConfigStore } from '@/store/useConfigStore';
+import { providerNeedsApiKey, resolveProviderHealth } from '@/lib/providerHealth';
 import { isBusy } from '@/store/chatReducer';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
@@ -22,7 +24,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogD
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { AlertDialog, AlertDialogContent, AlertDialogHeader, AlertDialogTitle, AlertDialogDescription, AlertDialogFooter, AlertDialogCancel, AlertDialogAction } from '@/components/ui/alert-dialog';
-import { ErrorNotice, downloadBlob, statusNames } from '@/components/Feedback';
+import { ErrorNotice, downloadBlob } from '@/components/Feedback';
 
 type Edit = { kind: 'new-folder' } | { kind: 'folder'; id: number } | { kind: 'session'; id: string } | { kind: 'project'; id: string };
 type Removal = { kind: 'sessions'; ids: string[] } | { kind: 'folder'; id: number } | { kind: 'project'; id: string };
@@ -64,17 +66,38 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
   const active = useChatStore((state) => state.activeSessionId);
   const workbench = useWorkbenchStore();
   const caps = useOwnedQuery<Capabilities>('/api/platform/capabilities' + (active ? `?session_id=${encodeURIComponent(active)}` : ''));
-  const { connected, ready, runStatus, pendingPermission } = useChatStore(
+  const { pendingPermission } = useChatStore(
     useShallow((state) => {
       const view = active ? state.sessions[active] : undefined;
       return {
-        connected: view?.connected ?? false,
-        ready: view?.ready ?? false,
-        runStatus: view?.state?.run_status ?? (view?.ready ? 'idle' : 'connecting'),
         pendingPermission: view?.pendingPermission ?? null,
       };
     })
   );
+  const config = useConfigStore((state) => (active ? state.bySession[active] : undefined));
+  const providerChecks = useConfigStore((state) => state.providerChecks);
+  const checkingProviders = useConfigStore((state) => state.checkingProviders);
+  const checkProvider = useConfigStore((state) => state.checkProvider);
+  const savedModel = (config?.model ?? '').trim();
+  const savedProvider = savedModel.includes('/') ? savedModel.split('/', 1)[0] : '';
+  const providerConfigured = Boolean(savedProvider && config?.api_keys_configured?.[savedProvider] === true);
+  const customReady = savedProvider !== 'custom' || Boolean(config?.custom_base_url?.trim());
+  const providerCanCheck = Boolean(
+    active && config && savedProvider && (providerConfigured || !providerNeedsApiKey(savedProvider)) && customReady,
+  );
+  const providerHealth = resolveProviderHealth({
+    provider: savedProvider,
+    model: savedModel,
+    configured: providerConfigured,
+    customBaseUrl: config?.custom_base_url,
+    checking: Boolean(savedProvider && checkingProviders[savedProvider]),
+    result: savedProvider ? providerChecks[savedProvider] : null,
+  });
+  useEffect(() => {
+    if (!active || !config || !providerCanCheck || !savedProvider) return;
+    if (providerChecks[savedProvider] || checkingProviders[savedProvider]) return;
+    void checkProvider(active, savedProvider);
+  }, [active, config, providerCanCheck, savedProvider, providerChecks, checkingProviders, checkProvider]);
   const synchronise = useChatStore((state) => state.synchronise);
   const runningState = useChatStore(
     useShallow((state) => {
@@ -642,10 +665,32 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
     </div>
     <footer className="flex shrink-0 items-center justify-between gap-1.5 border-t border-border/70 px-3.5 py-2 text-xs text-muted-foreground">
       <div className="flex items-center gap-2 min-w-0">
-        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground shrink-0">
-          <span className={`size-2 rounded-full ${connected && ready ? 'bg-agri' : 'bg-ochre'}`} />
-          <span>{active ? (connected && ready ? statusNames[runStatus] ?? runStatus : '同步中') : '就绪'}</span>
-        </span>
+        <button
+          type="button"
+          aria-label="当前模型供应商状态"
+          title={active ? (config ? providerHealth.tooltip : '正在读取当前模型配置…') : '未选择对话，点击打开设置'}
+          onClick={() => {
+            if (!active || !config || providerHealth.openSettingsOnClick || !savedProvider) {
+              workbench.setSettingsOpen(true);
+              return;
+            }
+            void checkProvider(active, savedProvider, { force: true });
+          }}
+          className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted/70 hover:text-foreground cursor-pointer"
+        >
+          {active && config && checkingProviders[savedProvider] ? (
+            <Loader2 className="size-3 shrink-0 animate-spin text-ochre" />
+          ) : (
+            <span
+              className={`size-2 shrink-0 rounded-full ${
+                active ? (config ? providerHealth.dotClass : 'bg-muted-foreground/45') : 'bg-muted-foreground/45'
+              }`}
+            />
+          )}
+          <span className="truncate">
+            {active ? (config ? providerHealth.sidebarLabel : '读取配置…') : '就绪'}
+          </span>
+        </button>
         {pendingPermission && (
           <Button size="xs" variant="destructive" className="h-6 px-2 text-xs" onClick={() => { onCloseMobile?.(); workbench.setMobileView('chat'); }}>
             待确认
@@ -654,7 +699,19 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
       </div>
       <div className="flex items-center gap-0.5 shrink-0">
         {active && (
-          <Button variant="ghost" size="icon-sm" className="h-7 w-7" aria-label="刷新状态" title="刷新状态" onClick={() => { void synchronise(); }}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            className="h-7 w-7"
+            aria-label="刷新状态"
+            title="刷新会话与供应商连通状态"
+            onClick={() => {
+              void synchronise();
+              if (savedProvider && providerCanCheck) {
+                void checkProvider(active, savedProvider, { force: true });
+              }
+            }}
+          >
             <RefreshCw className="size-3.5" />
           </Button>
         )}

@@ -15,7 +15,13 @@ from .pcm import SAMPLE_RATE, CHANNELS, BYTES_PER_SAMPLE
 MAX_AUDIO_SECONDS = 7200
 MAX_AUDIO_FILE_BYTES = 100 * 1024 * 1024
 _PCM_BYTES_PER_SECOND = SAMPLE_RATE * CHANNELS * BYTES_PER_SAMPLE
-_AUDIO_DEMUXERS = {".wav": "wav", ".mp3": "mp3", ".webm": "matroska", ".ogg": "ogg", ".m4a": "mov", ".mp4": "mov"}
+_AUDIO_DEMUXERS = {
+    ".wav": "wav", ".mp3": "mp3", ".webm": "matroska",
+    ".ogg": "ogg", ".m4a": "mov", ".flac": "flac", ".mp4": "mov",
+}
+PURE_AUDIO_EXTENSIONS: frozenset[str] = frozenset(
+    ext for ext in _AUDIO_DEMUXERS if ext != ".mp4"
+)
 
 
 def _run_ffmpeg_audio(audio_bytes: bytes, demuxer: str, output_args: list[str], *, timeout: int = 120) -> bytes:

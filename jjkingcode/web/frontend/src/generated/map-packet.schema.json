@@ -49,17 +49,17 @@
           "type": "boolean"
         },
         "snapshot_max_bytes": {
-          "default": 65536,
+          "default": 4194304,
           "title": "Snapshot Max Bytes",
           "type": "integer"
         },
         "snapshot_max_features": {
-          "default": 50,
+          "default": 1000,
           "title": "Snapshot Max Features",
           "type": "integer"
         },
         "snapshot_max_vertices": {
-          "default": 4000,
+          "default": 100000,
           "title": "Snapshot Max Vertices",
           "type": "integer"
         },
@@ -180,7 +180,7 @@
           "type": "number"
         },
         "feature_count": {
-          "maximum": 50,
+          "maximum": 1000,
           "minimum": 0,
           "title": "Feature Count",
           "type": "integer"
@@ -203,13 +203,13 @@
           "type": "string"
         },
         "size_bytes": {
-          "maximum": 131072,
+          "maximum": 8388608,
           "minimum": 0,
           "title": "Size Bytes",
           "type": "integer"
         },
         "vertex_count": {
-          "maximum": 4000,
+          "maximum": 100000,
           "minimum": 0,
           "title": "Vertex Count",
           "type": "integer"

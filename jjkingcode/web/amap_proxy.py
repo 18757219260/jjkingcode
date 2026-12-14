@@ -77,7 +77,7 @@ def validate_amap(data, content_type, security_key):
                     check(child, depth + 1)
         check(value)
         if isinstance(value, dict) and str(value.get("status", "")) == "0":
-            raise MediaError("高德上游未确认本次访问，请核对自有Key/安全密钥/使用资格；未自动重试", code="gis_amap_auth", status=502)
+            raise MediaError("高德地图鉴权未通过，请核对高德 Key 与安全密钥。", code="gis_amap_auth", status=502)
         return value
     except (ValueError, UnicodeError, TypeError, RecursionError) as exc:
         raise MediaError("高德SDK响应格式、预算或秘密回显检查未通过，未交付浏览器", code="gis_amap_response", status=502) from exc

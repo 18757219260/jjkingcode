@@ -39,14 +39,23 @@ export async function openSpeechCapture(onFrame: (frame: ArrayBuffer) => void,
   try {
     if (signal?.aborted) throw new DOMException('Capture cancelled', 'AbortError');
     context = new AudioContext();
-    await context.resume();
-    if (closed) throw new DOMException('Capture cancelled', 'AbortError');
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } });
-    if (closed) { stream.getTracks().forEach((track) => track.stop()); throw new DOMException('Capture cancelled', 'AbortError'); }
-    await context.audioWorklet.addModule(new URL('./pcm.worklet.js?no-inline', import.meta.url).href);
+    const microphone = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true } })
+      .then((acquired) => {
+        if (closed) {
+          acquired.getTracks().forEach((track) => track.stop());
+          throw new DOMException('Capture cancelled', 'AbortError');
+        }
+        stream = acquired;
+        return acquired;
+      });
+    const [input] = await Promise.all([
+      microphone,
+      context.resume(),
+      context.audioWorklet.addModule(new URL('./pcm.worklet.js?no-inline', import.meta.url).href),
+    ]);
     if (closed) throw new DOMException('Capture cancelled', 'AbortError');
     if (context.sampleRate < 16000) throw new Error('设备采样率过低，请改用音频文件。');
-    source = context.createMediaStreamSource(stream);
+    source = context.createMediaStreamSource(input);
     node = new AudioWorkletNode(context, 'jjkingcode-pcm-input', { numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [1] });
     muted = context.createGain(); muted.gain.value = 0;
     node.connect(muted); muted.connect(context.destination);
@@ -56,7 +65,7 @@ export async function openSpeechCapture(onFrame: (frame: ArrayBuffer) => void,
       else if (event.data === 'flushed') { clearTimeout(timer); flush?.(); flush = undefined; }
     };
     node.onprocessorerror = () => { onError('录音处理失败，已输入文字已保留。'); close(); };
-    stream.getTracks().forEach((track) => { track.onended = () => { onError('麦克风已断开，已输入文字已保留。'); close(); }; });
+    input.getTracks().forEach((track) => { track.onended = () => { onError('麦克风已断开，已输入文字已保留。'); close(); }; });
     return {
       start() {
         if (closed || started) return;

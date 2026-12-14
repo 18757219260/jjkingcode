@@ -15,12 +15,23 @@ import time
 import uuid
 
 from jjkingcode.common.media import MediaError
+from jjkingcode.common.raster_formats import is_srtm_hgt_meta, normalize_srtm_hgt_name
 from .gis_constants import MAX_RASTER_CACHE_BYTES, MAX_RASTER_TILE_CACHE_BYTES, RASTER_SUFFIXES
+from .tile_cache import ByteLruCache
 
 _MIN_OVERVIEW_PIXELS = 4_000_000
 _MAX_OVERVIEW_RAW_BYTES = 64 * 1024 * 1024
 _MAX_CONCURRENT_OVERVIEWS = 1
-_MAX_CACHED_OVERVIEWS = 16
+_MAX_CACHED_OVERVIEWS = 128
+_DEFAULT_PERSISTENT_OVERVIEW_BYTES = 512 * 1024 * 1024
+_MAX_SKIP_OVERVIEWS = 512
+
+
+def default_persistent_overview_dir() -> Path:
+    configured = os.environ.get("JJKINGCODE_RASTER_CACHE_DIR", "").strip()
+    if configured:
+        return Path(configured) / "overviews"
+    return Path.home() / ".jjkingcode" / "raster_cache" / "overviews"
 
 
 def _format_limit(limit_bytes: int) -> str:
@@ -32,13 +43,27 @@ def _format_limit(limit_bytes: int) -> str:
 
 
 class RasterCache:
-    def __init__(self, *, max_source_bytes=MAX_RASTER_CACHE_BYTES, max_tile_bytes=MAX_RASTER_TILE_CACHE_BYTES, max_overview_bytes=256 * 1024 * 1024, max_slice_bytes=512 * 1024 * 1024):
+    def __init__(
+        self,
+        *,
+        max_source_bytes=MAX_RASTER_CACHE_BYTES,
+        max_tile_bytes=MAX_RASTER_TILE_CACHE_BYTES,
+        max_overview_bytes=_DEFAULT_PERSISTENT_OVERVIEW_BYTES,
+        max_slice_bytes=512 * 1024 * 1024,
+        overview_dir: Path | None = None,
+    ):
         self._temporary = tempfile.TemporaryDirectory(prefix="jjkingcode-raster-cache-")
         self.root = Path(self._temporary.name)
         os.chmod(self.root, 0o700)
-        self.overviews_dir = self.root / "overviews"
-        self.overviews_dir.mkdir(exist_ok=True)
-        os.chmod(self.overviews_dir, 0o700)
+        self._persistent_overviews = overview_dir is not None
+        if overview_dir is not None:
+            self.overviews_dir = Path(overview_dir)
+            self.overviews_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.overviews_dir, 0o700)
+        else:
+            self.overviews_dir = self.root / "overviews"
+            self.overviews_dir.mkdir(exist_ok=True)
+            os.chmod(self.overviews_dir, 0o700)
         self.slices_dir = self.root / "slices"
         self.slices_dir.mkdir(exist_ok=True)
         os.chmod(self.slices_dir, 0o700)
@@ -48,14 +73,16 @@ class RasterCache:
         self.max_slice_bytes = max_slice_bytes
         self._sources = OrderedDict()
         self._source_bytes = 0
-        self._tiles = OrderedDict()
-        self._tile_bytes = 0
+        self._tile_cache = ByteLruCache(max_tile_bytes)
         self._overviews: OrderedDict[str, dict] = OrderedDict()
         self._overview_bytes = 0
         self._overviews_building: set[str] = set()
+        self._overview_skip: OrderedDict[str, float] = OrderedDict()
         self._slices: OrderedDict[str, dict] = OrderedDict()
         self._slice_bytes = 0
         self._lock = threading.RLock()
+        if self._persistent_overviews:
+            self._load_persistent_overviews()
 
     @staticmethod
     def _token(key):
@@ -64,10 +91,13 @@ class RasterCache:
     def _remove_source(self, token, entry):
         self._sources.pop(token, None)
         self._source_bytes -= entry["size"]
+        path = entry["path"]
         try:
-            os.unlink(entry["path"])
+            os.unlink(path)
         except FileNotFoundError:
             pass
+        if path.parent != self.root:
+            shutil.rmtree(path.parent, ignore_errors=True)
 
     def _expire(self, now):
         for token, entry in list(self._sources.items()):
@@ -90,7 +120,7 @@ class RasterCache:
             raise MediaError("栅格临时缓存磁盘空间不足", code="raster_cache_full", status=507)
 
     @contextmanager
-    def source(self, key, *, size_bytes, sha256, opener, suffix: str = ".tif"):
+    def source(self, key, *, size_bytes, sha256, opener, suffix: str = ".tif", filename: str | None = None):
         safe_suffix = suffix.lower() if isinstance(suffix, str) and suffix.lower() in RASTER_SUFFIXES else ".tif"
         if size_bytes <= 0:
             raise MediaError("GeoTIFF文件为空", code="invalid_raster", status=422)
@@ -145,7 +175,13 @@ class RasterCache:
                         entry = existing
                     else:
                         self._reserve(total)
-                        final_path = self.root / f"{token}{safe_suffix}"
+                        if safe_suffix == ".hgt" and filename and is_srtm_hgt_meta(filename, size_bytes):
+                            subdir = self.root / token
+                            subdir.mkdir(exist_ok=True)
+                            os.chmod(subdir, 0o700)
+                            final_path = subdir / normalize_srtm_hgt_name(filename)
+                        else:
+                            final_path = self.root / f"{token}{safe_suffix}"
                         os.replace(staging, final_path)
                         entry = {"path": final_path, "size": total, "active": 1, "last": now}
                         self._sources[token] = entry
@@ -167,29 +203,54 @@ class RasterCache:
                     current["last"] = time.monotonic()
 
     def tile(self, key):
-        with self._lock:
-            value = self._tiles.get(key)
-            if value is not None:
-                self._tiles.move_to_end(key)
-            return value
+        return self._tile_cache.get(key)
 
     def save_tile(self, key, data):
-        if len(data) > 1024 * 1024 or len(data) > self.max_tile_bytes:
+        self._tile_cache.put(key, data)
+
+    def _load_persistent_overviews(self) -> None:
+        if not self.overviews_dir.is_dir():
             return
+        entries: list[tuple[int, str, Path, int]] = []
+        for path in self.overviews_dir.iterdir():
+            if path.name.startswith(".") and path.name.endswith(".part.tif"):
+                path.unlink(missing_ok=True)
+                continue
+            if not path.is_file() or not path.name.endswith(".ovr.tif"):
+                continue
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            token = path.name[:-len(".ovr.tif")]
+            entries.append((st.st_mtime_ns, token, path, st.st_size))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        for _mtime, token, path, size in entries:
+            self._overviews[token] = {"path": path, "size": size}
+            self._overview_bytes += size
+        while self._overviews and (
+            self._overview_bytes > self.max_overview_bytes or len(self._overviews) > _MAX_CACHED_OVERVIEWS
+        ):
+            _, evicted = self._overviews.popitem(last=False)
+            self._overview_bytes -= evicted["size"]
+            evicted["path"].unlink(missing_ok=True)
+
+    def _record_overview_skip(self, token: str) -> None:
         with self._lock:
-            previous = self._tiles.pop(key, None)
-            if previous is not None:
-                self._tile_bytes -= len(previous)
-            while self._tiles and self._tile_bytes + len(data) > self.max_tile_bytes:
-                _, removed = self._tiles.popitem(last=False)
-                self._tile_bytes -= len(removed)
-            self._tiles[key] = data
-            self._tile_bytes += len(data)
+            self._overview_skip[token] = time.monotonic()
+            self._overview_skip.move_to_end(token)
+            while len(self._overview_skip) > _MAX_SKIP_OVERVIEWS:
+                self._overview_skip.popitem(last=False)
 
     def _get_overview_locked(self, token: str) -> Path | None:
         entry = self._overviews.get(token)
         if entry is not None and entry["path"].is_file():
             self._overviews.move_to_end(token)
+            if self._persistent_overviews:
+                try:
+                    os.utime(entry["path"], None)
+                except OSError:
+                    pass
             return entry["path"]
         if entry is not None:
             self._overviews.pop(token)
@@ -197,9 +258,16 @@ class RasterCache:
         return None
 
     def get_overview(self, key) -> Path | None:
-        token = self._token(["ovr", key])
+        token = self._token(["ovr-v2", key])
         with self._lock:
             return self._get_overview_locked(token)
+
+    def overview_status(self, key) -> dict[str, bool]:
+        token = self._token(["ovr-v2", key])
+        with self._lock:
+            ready = self._get_overview_locked(token) is not None
+            building = token in self._overviews_building
+            return {"building": building, "ready": ready}
 
     def _build_overview_file(self, token: str, source_path: Path, pixels: int) -> Path | None:
         staging = self.overviews_dir / f".{token}.{uuid.uuid4().hex[:8]}.part.tif"
@@ -209,6 +277,7 @@ class RasterCache:
             import rasterio
             from rasterio.enums import MaskFlags, Resampling
             from rasterio.transform import from_bounds
+            from rasterio.windows import Window
 
             def source_version():
                 info = source_path.stat()
@@ -218,20 +287,29 @@ class RasterCache:
             with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_PAM_ENABLED="NO", PROJ_NETWORK="OFF",
                               GDAL_VRT_ENABLE_PYTHON="NO", GDAL_TIFF_INTERNAL_MASK=True):
                 with rasterio.open(source_path, "r", sharing=False) as ds:
-                    if ds.crs is None or all(bool(ds.overviews(b)) for b in range(1, ds.count + 1)):
+                    real_pixels = ds.width * ds.height
+                    if real_pixels <= _MIN_OVERVIEW_PIXELS or ds.crs is None or all(bool(ds.overviews(b)) for b in range(1, ds.count + 1)):
+                        self._record_overview_skip(token)
                         return None
                     if not (ds.transform.b == 0 and ds.transform.d == 0 and ds.transform.e < 0):
+                        self._record_overview_skip(token)
                         return None
-                    max_dim = 2048 if pixels <= 100_000_000 else 1024
+                    norm_nodata = {("nan" if (isinstance(v, float) and math.isnan(v)) else v) for v in ds.nodatavals}
+                    if len(set(ds.dtypes)) > 1 or len(norm_nodata) > 1:
+                        self._record_overview_skip(token)
+                        return None
+                    max_dim = 2048
                     budget = min(self.max_overview_bytes, _MAX_OVERVIEW_RAW_BYTES)
                     bytes_per_pixel = ds.count * np.dtype(ds.dtypes[0]).itemsize
                     scale = min(1.0, max_dim / max(ds.width, ds.height),
                                 math.sqrt(budget / (ds.width * ds.height * bytes_per_pixel)))
                     if scale >= 0.9:
+                        self._record_overview_skip(token)
                         return None
                     ow = max(1, int(ds.width * scale))
                     oh = max(1, int(ds.height * scale))
                     if ow * oh * bytes_per_pixel > budget:
+                        self._record_overview_skip(token)
                         return None
                     try:
                         colormap = ds.colormap(1)
@@ -239,6 +317,10 @@ class RasterCache:
                         colormap = None
                     is_discrete = bool(colormap) or (ds.dtypes[0] in {"uint8", "int8"} and ds.count == 1)
                     resamp = Resampling.nearest if is_discrete else Resampling.average
+                    has_internal_mask = any(
+                        MaskFlags.per_dataset in flags and MaskFlags.alpha not in flags
+                        for flags in ds.mask_flag_enums
+                    )
                     prof = {
                         "driver": "GTiff",
                         "tiled": True,
@@ -255,16 +337,39 @@ class RasterCache:
                         "nodata": ds.nodata,
                     }
                     with rasterio.open(staging, "w", **prof) as dst:
-                        for band in ds.indexes:
-                            dst.write(ds.read(band, out_shape=(oh, ow), resampling=resamp), band)
+                        is_strip = not ds.profile.get("tiled") and ds.block_shapes[0][0] <= 16
+                        if is_strip and ds.height > oh * 2:
+                            ys = np.linspace(0, ds.height - 1, oh, dtype=int)
+                            buf = np.empty((ds.count, oh, ow), dtype=ds.dtypes[0])
+                            mask_buf = np.empty((oh, ow), dtype=np.uint8) if has_internal_mask else None
+                            for row_idx, y_src in enumerate(ys):
+                                win_row = Window(0, int(y_src), ds.width, 1)
+                                buf[:, row_idx, :] = ds.read(
+                                    window=win_row,
+                                    out_shape=(ds.count, 1, ow),
+                                    resampling=Resampling.nearest,
+                                )[:, 0, :]
+                                if mask_buf is not None:
+                                    mask_buf[row_idx, :] = ds.dataset_mask(
+                                        window=win_row,
+                                        out_shape=(1, ow),
+                                        resampling=Resampling.nearest,
+                                    )[0, :]
+                            dst.write(buf)
+                            if mask_buf is not None:
+                                dst.write_mask(mask_buf)
+                        else:
+                            bh, bw = ds.block_shapes[0]
+                            total_blocks = ((ds.height + bh - 1) // bh) * ((ds.width + bw - 1) // bw) * ds.count
+                            read_resamp = Resampling.nearest if total_blocks > 2048 else resamp
+                            dst.write(ds.read(out_shape=(ds.count, oh, ow), resampling=read_resamp))
+                            if has_internal_mask:
+                                dst.write_mask(ds.dataset_mask(out_shape=(oh, ow), resampling=Resampling.nearest))
                         dst.scales = ds.scales
                         dst.offsets = ds.offsets
                         dst.colorinterp = ds.colorinterp
                         if colormap:
                             dst.write_colormap(1, colormap)
-                        if any(MaskFlags.per_dataset in flags and MaskFlags.alpha not in flags
-                               for flags in ds.mask_flag_enums):
-                            dst.write_mask(ds.dataset_mask(out_shape=(oh, ow), resampling=Resampling.nearest))
                         levels = [lv for lv in (2, 4, 8) if ow // lv >= 16 and oh // lv >= 16]
                         if levels:
                             dst.build_overviews(levels, resamp)
@@ -300,11 +405,13 @@ class RasterCache:
     def ensure_overview(self, key, source_path: Path, *, pixels: int, sync: bool = False) -> Path | None:
         if pixels <= _MIN_OVERVIEW_PIXELS or self.max_overview_bytes <= 0:
             return None
-        token = self._token(["ovr", key])
+        token = self._token(["ovr-v2", key])
         with self._lock:
             existing = self._get_overview_locked(token)
             if existing is not None:
                 return existing
+            if token in self._overview_skip:
+                return None
             if (not self.overviews_dir.is_dir() or token in self._overviews_building
                     or len(self._overviews_building) >= _MAX_CONCURRENT_OVERVIEWS):
                 return None
@@ -372,9 +479,10 @@ class RasterCache:
     def close(self):
         with self._lock:
             self._sources.clear()
-            self._tiles.clear()
+            self._tile_cache.clear()
             self._overviews.clear()
             self._overviews_building.clear()
+            self._overview_skip.clear()
             self._slices.clear()
-            self._source_bytes = self._tile_bytes = self._overview_bytes = self._slice_bytes = 0
+            self._source_bytes = self._overview_bytes = self._slice_bytes = 0
             self._temporary.cleanup()

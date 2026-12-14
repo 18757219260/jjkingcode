@@ -84,7 +84,7 @@ def check_provider_connectivity(provider: str, config: dict, *, timeout: float =
         raise ValueError("不支持的模型服务商")
     prov = PROVIDERS[provider]
     if prov.get("type") == "litellm":
-        raise ValueError("暂不支持检测 LiteLLM 聚合网关")
+        return {"ok": False, "status": "unsupported", "http_status": None, "latency_ms": 0, "message": "暂不支持检测 LiteLLM 聚合网关"}
 
     api_key = get_api_key(provider, config)
     endpoint = (provider_endpoint(provider, config) or "").strip()

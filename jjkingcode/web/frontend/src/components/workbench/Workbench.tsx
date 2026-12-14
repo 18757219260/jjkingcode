@@ -13,7 +13,7 @@ import { AgriTab } from './tabs/AgriTab';
 import { MapTab } from './tabs/MapTab';
 
 export function Workbench() {
-  const { activeTab, setActiveTab, scope, setScope, setIsOpen } = useWorkbenchStore();
+  const { activeTab, setActiveTab, setIsOpen } = useWorkbenchStore();
   const [mapMounted, setMapMounted] = useState(activeTab === 'map');
   useEffect(() => {
     if (activeTab === 'map') setMapMounted(true);
@@ -26,10 +26,6 @@ export function Workbench() {
         <span>研究工作台</span>
       </h2>
       <div className="flex items-center gap-1.5">
-        <Select value={scope} onValueChange={(value) => setScope(value as 'session' | 'all')}>
-          <SelectTrigger className="h-8 w-28 border-border/80 bg-background/60 text-xs shadow-none" aria-label="工作台数据范围"><SelectValue /></SelectTrigger>
-          <SelectContent><SelectItem value="session">当前对话</SelectItem><SelectItem value="all">全部记录</SelectItem></SelectContent>
-        </Select>
         <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-foreground" aria-label="收起工作台" title="收起工作台" onClick={() => setIsOpen(false)}>
           <PanelRight className="size-4" />
         </Button>

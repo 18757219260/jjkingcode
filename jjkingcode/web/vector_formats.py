@@ -22,6 +22,8 @@ from .artifact_preview import _json, validate_geojson
 MAX_SOURCE_BYTES = 8 * 1024 * 1024
 MAX_EXPANDED_BYTES = 32 * 1024 * 1024
 _SUFFIXES = {".geojson", ".json", ".kml", ".gpx", ".shp", ".shx", ".dbf", ".prj", ".cpg", ".gpkg"}
+_IGNORED_ZIP_BASENAMES = frozenset({".ds_store", "thumbs.db"})
+_IGNORED_ZIP_AUX_SUFFIXES = (".sbn", ".sbx", ".fbn", ".fbx", ".ain", ".aih", ".ixs", ".mxs", ".atx", ".qix", ".fix", ".shp.xml")
 
 
 def invalid(message):
@@ -72,6 +74,9 @@ def _unzip(data):
             if stat.S_IFMT(mode) not in {0, stat.S_IFREG, stat.S_IFDIR}:
                 invalid("ZIP不允许符号链接或特殊文件")
             if item.is_dir():
+                continue
+            low_name = path.name.casefold()
+            if "__MACOSX" in parts or low_name in _IGNORED_ZIP_BASENAMES or low_name.endswith(_IGNORED_ZIP_AUX_SUFFIXES):
                 continue
             if path.suffix.casefold() not in _SUFFIXES:
                 invalid("ZIP须为单一矢量数据集，不接受嵌套压缩、脚本或其他文件")
@@ -137,7 +142,7 @@ def _kml_geometry(element):
             _kml_coordinates(item) for item in element if _tag(item) == "innerBoundaryIs"]]}
     if kind == "MultiGeometry":
         return {"type": "GeometryCollection", "geometries": [_kml_geometry(item) for item in element]}
-    invalid("KML含未支持的几何，未自动转换")
+    invalid("KML 包含暂不支持的几何类型")
 
 
 def _xml(data, suffix):
@@ -481,7 +486,7 @@ def import_vectors(request):
                 if not declared or not override:
                     raise
         if not detected and not declared:
-            invalid("SHP没有可确认的PRJ，请明确选择已知EPSG，不会猜测WGS84")
+            invalid("缺少 .prj 坐标系文件，请手动指定 EPSG 坐标系")
         format_name = "shapefile"
     else:
         if len(files) != 1:
@@ -539,10 +544,10 @@ def import_vectors(request):
         for feature in collection["features"]:
             geometry = feature.get("geometry")
             if geometry is not None and not shape(geometry).is_valid:
-                invalid("多边形拓扑无效，不会自动修复")
+                invalid("多边形存在拓扑错误，请检查图形边界")
     encoded = json.dumps(collection, ensure_ascii=False, allow_nan=False).encode()
-    if len(encoded) > 2 * 1024 * 1024:
-        raise MediaError("矢量显示结果超过2MiB，请减少数据", code="vector_too_large", status=413)
+    if len(encoded) > 8 * 1024 * 1024:
+        raise MediaError("矢量显示结果超过8MiB，请减少数据", code="vector_too_large", status=413)
     result = {"data": collection, "format": format_name, "source_crs": source, "target_crs": "EPSG:4326",
               "crs_source": "user_override" if declared and override else "user" if declared else "file_or_format",
               "transformed": transformed, "topology_checked": polygons, "warnings": warnings + ["显示结果只保留几何、属性和Feature id；旧bbox/CRS及其他扩展成员不沿用，原件保留", "Z值按原件保留，未做垂直基准转换"]}

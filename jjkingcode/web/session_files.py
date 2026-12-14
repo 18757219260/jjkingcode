@@ -11,8 +11,10 @@ import codecs
 import datetime as dt
 import hashlib
 import json
+import mimetypes
 import os
 from pathlib import Path
+import re
 import stat
 import uuid
 
@@ -34,6 +36,32 @@ MAX_INPUT_BYTES = 256 * 1024 * 1024
 MAX_SESSION_INPUTS = 1000
 _RUN_FILES_ROOT = "run_files"
 _RUN_FILES_ALIASES = frozenset({"run_files", "skill_outputs"})
+_PROJECT_MENTION_RE = re.compile(
+    r'@"([^"\r\n]+)"|(?:^|[\s,，;；(（\[【])@([^\s@"\'<>|?*，。；：！？)）\]】]+)'
+)
+
+
+def _extract_project_mentions(content: object) -> list[str]:
+    texts: list[str] = []
+    if isinstance(content, str):
+        texts.append(content)
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                texts.append(block["text"])
+            elif isinstance(block, str):
+                texts.append(block)
+    found: list[str] = []
+    for text in texts:
+        for match in _PROJECT_MENTION_RE.finditer(text):
+            raw = (match.group(1) or match.group(2) or "").strip()
+            raw = raw.rstrip(".,;:!?)]}") if not match.group(1) else raw
+            while raw.startswith("./"):
+                raw = raw[2:]
+            raw = raw.replace("\\", "/").strip("/")
+            if raw:
+                found.append(raw)
+    return found
 
 
 class SessionFiles:
@@ -299,6 +327,7 @@ class SessionFiles:
                     content_type=asset["content_type"],
                     reference=FileReference(kind="data", id=asset["id"], sha256=asset["sha256"]),
                 )))
+            extra_combined.extend(self._session_project_input_entries(uid, sid))
             extra_combined.sort(key=lambda item: item[0], reverse=True)
             combined_entries = [*pinned_entries, *(entry for _, entry in extra_combined)]
             entries = combined_entries[:500]
@@ -584,6 +613,63 @@ class SessionFiles:
         )
         return entries[:500], len(entries) > 500
 
+    def _session_project_input_entries(self, uid: int, sid: str) -> list[tuple[float, BrowserEntry]]:
+        from .project_files import ProjectFiles
+
+        session = db.repo.get_session(sid, uid)
+        project_id = session.get("project_id") if isinstance(session, dict) else None
+        if not project_id:
+            return []
+        try:
+            _, root = ProjectFiles._project_root(project_id)
+        except MediaError:
+            return []
+
+        mentions: dict[str, tuple[float, Path]] = {}
+        try:
+            messages = db.repo.get_messages(sid)
+        except Exception:
+            messages = []
+        for idx, message in enumerate(messages):
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            ts_raw = message.get("timestamp")
+            try:
+                ts = float(ts_raw) if ts_raw is not None else 0.0
+            except (TypeError, ValueError):
+                ts = 0.0
+            score = ts + idx * 1e-6
+            for candidate in _extract_project_mentions(message.get("content")):
+                try:
+                    rel, target = ProjectFiles._safe_target(root, candidate)
+                except (MediaError, OSError):
+                    continue
+                is_gdb_dir = target.is_dir() and target.name.lower().endswith(".gdb")
+                if not (target.is_file() or is_gdb_dir):
+                    continue
+                prev = mentions.get(rel)
+                if prev is None or score >= prev[0]:
+                    mentions[rel] = (score, target)
+
+        results: list[tuple[float, BrowserEntry]] = []
+        for rel, (score, target) in mentions.items():
+            try:
+                size_bytes = target.stat().st_size if target.is_file() else None
+            except OSError:
+                continue
+            ctype = mimetypes.guess_type(target.name)[0] or ""
+            results.append((score, BrowserEntry(
+                name=rel,
+                path=f"skill_inputs/project/{rel}",
+                kind="file",
+                size_bytes=size_bytes,
+                source="project",
+                content_type=ctype,
+                project_id=project_id,
+                project_path=rel,
+            )))
+        return results
+
     def _artifact_index(self, uid, sid):
         rows = []
         while len(rows) <= 500:
@@ -619,6 +705,19 @@ class SessionFiles:
             if asset["scope"] != "upload" or asset["session_id"] != sid:
                 raise MediaError("上传文件不属于当前会话", status=404)
             return "reference", FileReference(kind="data", id=asset["id"], sha256=asset["sha256"])
+        if len(parts) >= 3 and parts[:2] == ["skill_inputs", "project"]:
+            from .project_files import ProjectFiles
+
+            session = db.repo.get_session(sid, uid)
+            project_id = session.get("project_id") if isinstance(session, dict) else None
+            if not project_id:
+                raise MediaError("当前会话未关联项目目录", status=404)
+            _, root = ProjectFiles._project_root(project_id)
+            rel, target = ProjectFiles._safe_target(root, "/".join(parts[2:]))
+            referenced = {entry.project_path for _, entry in self._session_project_input_entries(uid, sid)}
+            if rel not in referenced:
+                raise MediaError("该项目文件未在当前对话引用", status=404)
+            return "project", (project_id, rel, target)
         if len(parts) >= 4 and parts[:2] == ["skill_inputs", "attachments"]:
             run = self.workspace.owned_run(uid, parts[2])
             if run["session_id"] != sid:
@@ -671,9 +770,9 @@ class SessionFiles:
             text = codecs.getincrementaldecoder("utf-8")().decode(data, final=not truncated)
         except UnicodeError:
             return BrowserDocument(name=name, text=None, truncated=truncated, sha256=sha256,
-                reason="此文件不是可直接显示的UTF-8文本，可下载或作为版本输入引用。")
+                reason="该文件暂不支持在线预览，请下载查看。")
         return BrowserDocument(name=name, text=text, truncated=truncated, sha256=sha256,
-            reason="仅预览前256 KiB；下载保留完整内容。" if truncated else "")
+            reason="文件较大，当前仅预览前 256 KB，下载可查看完整内容。" if truncated else "")
 
     def read(self, uid, sid, *, space="session", path="") -> BrowserDocument:
         kind, value = self.resolve(uid, sid, space, path)
@@ -693,6 +792,21 @@ class SessionFiles:
             file = self.workspace.read_file(uid, value[0], value[1], binary=True)
             return self.document(value[1].split("/")[-1], file["data"][:TEXT_BYTES],
                 truncated=file["size_bytes"] > TEXT_BYTES, sha256=file["sha256"])
+        if kind == "project":
+            _, rel, target = value
+            if target.is_dir():
+                return BrowserDocument(name=rel, text=None, truncated=False, sha256=None,
+                    reason="该地理数据库暂不支持文本预览，可在地图中打开。")
+            digest = hashlib.sha256()
+            head = bytearray()
+            total_size = 0
+            with target.open("rb") as fh:
+                while chunk := fh.read(CHUNK_BYTES):
+                    total_size += len(chunk)
+                    digest.update(chunk)
+                    if len(head) < TEXT_BYTES + 1:
+                        head.extend(chunk[:TEXT_BYTES + 1 - len(head)])
+            return self.document(rel, bytes(head[:TEXT_BYTES]), truncated=total_size > TEXT_BYTES, sha256=digest.hexdigest())
         with self.open_reference(uid, value) as (metadata, source):
             data = source.read(TEXT_BYTES + 1)
             return self.document(metadata["filename"], data[:TEXT_BYTES], truncated=len(data) > TEXT_BYTES, sha256=metadata["sha256"])

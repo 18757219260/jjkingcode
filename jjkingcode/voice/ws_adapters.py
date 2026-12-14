@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import datetime as dt
 import gzip
 import hashlib
@@ -39,7 +40,7 @@ from .streaming_asr import (
 DEFAULT_DASHSCOPE_MODEL = "qwen-audio-3.1-asr-flash-streaming"
 DEFAULT_DASHSCOPE_REGION = "cn-beijing"
 DASHSCOPE_REGION_ENV = "JJKINGCODE_DASHSCOPE_REGION"
-DEFAULT_VOLCENGINE_RESOURCE_ID = "volc.bigasr.sauc.duration"
+DEFAULT_VOLCENGINE_RESOURCE_ID = "volc.seedasr.sauc.duration"
 VOLCENGINE_WS_URL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
 IFLYTEK_RTASR_WS_URL = "wss://rtasr.xfyun.cn/v1/ws"
 IFLYTEK_LLM_WS_URL = "wss://office-api-ast-dx.iflyaisol.com/ast/communicate/v1"
@@ -54,10 +55,36 @@ DEFAULT_OPENAI_LIVE_MODEL = "gpt-live-transcribe"
 DEFAULT_OPENAI_FILE_MODEL = "gpt-transcribe"
 OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime?intent=transcription"
 OPENAI_REST_URL = "https://api.openai.com/v1/audio/transcriptions"
-DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-3.5-transcribe-live"
-DEFAULT_GEMINI_FILE_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_LIVE_MODEL = "models/gemini-transcribe-live-1"
+DEFAULT_GEMINI_FILE_MODEL = "gemini-3.8-flash"
 GEMINI_LIVE_HOST = "generativelanguage.googleapis.com"
 MAX_VOLC_DECOMPRESSED_BYTES = 2 * 1024 * 1024
+BAIDU_HTTP_TIMEOUT_S = 60.0
+BAIDU_CHUNK_SECONDS = 50
+DEEPGRAM_HTTP_TIMEOUT_S = 60.0
+DEEPGRAM_CHUNK_SECONDS = 120
+OPENAI_HTTP_TIMEOUT_S = 90.0
+OPENAI_CHUNK_SECONDS = 300
+GEMINI_HTTP_TIMEOUT_S = 120.0
+GEMINI_INLINE_MAX_BYTES = 15 * 1024 * 1024
+GEMINI_CHUNK_SECONDS = 1800
+GEMINI_MIN_CHUNK_SECONDS = 600
+
+
+@contextlib.contextmanager
+def _http_post_session(timeout: float):
+    """Reuse an httpx.Client connection pool while honoring monkeypatched httpx.post."""
+    import httpx
+    try:
+        import httpx._api as _httpx_api
+        orig = getattr(_httpx_api, "post", None)
+    except Exception:
+        orig = None
+    if (orig is not None and httpx.post is not orig) or not hasattr(httpx, "Client"):
+        yield httpx.post
+        return
+    with httpx.Client(timeout=timeout) as client:
+        yield client.post
 
 _DNS_LABEL_RE = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 
@@ -154,7 +181,12 @@ def build_dashscope_run_task(
         "input": {},
     }
     if terms and not vid:
-        payload["input"]["context"] = ", ".join(terms)
+        payload["input"]["context"] = [
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": ", ".join(terms)}],
+            }
+        ]
     return {
         "header": {"action": "run-task", "task_id": task_id, "streaming": "duplex"},
         "payload": payload,
@@ -547,41 +579,41 @@ def transcribe_baidu_file(filename: str, data: bytes, config: dict, credentials:
         raise
     except Exception as exc:
         raise MediaError("百度语音授权请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
-    import httpx
     params = {"access_token": auth_info["access_token"]} if auth_info["access_token"] else {}
 
-    def _call_chunk(wav: bytes) -> str:
-        payload = {
-            "model": DEFAULT_BAIDU_MODEL,
-            "format": "wav",
-            "rate": SAMPLE_RATE,
-            "channel": 1,
-            "speech": base64.b64encode(wav).decode("ascii"),
-            "len": len(wav),
-        }
-        try:
-            resp = httpx.post(
-                BAIDU_REST_URL,
-                params=params,
-                headers=auth_info["headers"],
-                json=payload,
-                timeout=60.0,
-            )
-        except Exception as exc:
-            raise MediaError("百度语音转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
-        if resp.status_code in (401, 403):
-            raise MediaError("百度语音授权失败，请核对凭据。", code="cloud_auth_failed", status=503)
-        if resp.status_code == 429:
-            raise MediaError("百度语音频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
-        if resp.status_code != 200:
-            raise MediaError("百度语音转写服务返回错误，请核对凭据或额度。", code="cloud_unavailable", status=503)
-        body = _parse_json_response(resp, "百度")
-        if body.get("err_no") not in (None, 0):
-            raise MediaError("百度语音识别失败，请核对参数与权限。", code="cloud_unavailable", status=503)
-        res = body.get("result")
-        return "".join(res).strip() if isinstance(res, list) else str(res or "").strip()
+    with _http_post_session(BAIDU_HTTP_TIMEOUT_S) as post:
+        def _call_chunk(wav: bytes) -> str:
+            payload = {
+                "model": DEFAULT_BAIDU_MODEL,
+                "format": "wav",
+                "rate": SAMPLE_RATE,
+                "channel": 1,
+                "speech": base64.b64encode(wav).decode("ascii"),
+                "len": len(wav),
+            }
+            try:
+                resp = post(
+                    BAIDU_REST_URL,
+                    params=params,
+                    headers=auth_info["headers"],
+                    json=payload,
+                    timeout=BAIDU_HTTP_TIMEOUT_S,
+                )
+            except Exception as exc:
+                raise MediaError("百度语音转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
+            if resp.status_code in (401, 403):
+                raise MediaError("百度语音授权失败，请核对凭据。", code="cloud_auth_failed", status=503)
+            if resp.status_code == 429:
+                raise MediaError("百度语音频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
+            if resp.status_code != 200:
+                raise MediaError("百度语音转写服务返回错误，请核对凭据或额度。", code="cloud_unavailable", status=503)
+            body = _parse_json_response(resp, "百度")
+            if body.get("err_no") not in (None, 0):
+                raise MediaError("百度语音识别失败，请核对参数与权限。", code="cloud_unavailable", status=503)
+            res = body.get("result")
+            return "".join(res).strip() if isinstance(res, list) else str(res or "").strip()
 
-    text = _transcribe_wav_chunks(pcm, _call_chunk, chunk_seconds=50)
+        text = _transcribe_wav_chunks(pcm, _call_chunk, chunk_seconds=BAIDU_CHUNK_SECONDS)
     return {
         "text": text,
         "segments": [{"raw": text}],
@@ -662,33 +694,33 @@ def transcribe_deepgram_file(
     model = credentials.get("model") or DEFAULT_DEEPGRAM_MODEL
     language = credentials.get("language") or DEFAULT_DEEPGRAM_LANGUAGE
     url = build_deepgram_url(model=model, language=language, keyterms=keyterms, live=False)
-    import httpx
 
-    def _call_chunk(wav: bytes) -> str:
-        try:
-            resp = httpx.post(
-                url,
-                headers={
-                    "Authorization": f"Token {credentials['api_key']}",
-                    "Content-Type": "audio/wav",
-                },
-                content=wav,
-                timeout=60.0,
-            )
-        except Exception as exc:
-            raise MediaError("Deepgram 转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
-        if resp.status_code in (401, 403):
-            raise MediaError("Deepgram 授权失败，请核对 API Key。", code="cloud_auth_failed", status=503)
-        if resp.status_code == 429:
-            raise MediaError("Deepgram 频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
-        if resp.status_code != 200:
-            raise MediaError("Deepgram 语音转写失败；原附件已保留。", code="cloud_unavailable", status=503)
-        body = _parse_json_response(resp, "Deepgram")
-        channels = (body.get("results") or {}).get("channels") or []
-        alts = channels[0].get("alternatives") if channels else []
-        return (alts[0].get("transcript") or "").strip() if alts else ""
+    with _http_post_session(DEEPGRAM_HTTP_TIMEOUT_S) as post:
+        def _call_chunk(wav: bytes) -> str:
+            try:
+                resp = post(
+                    url,
+                    headers={
+                        "Authorization": f"Token {credentials['api_key']}",
+                        "Content-Type": "audio/wav",
+                    },
+                    content=wav,
+                    timeout=DEEPGRAM_HTTP_TIMEOUT_S,
+                )
+            except Exception as exc:
+                raise MediaError("Deepgram 转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
+            if resp.status_code in (401, 403):
+                raise MediaError("Deepgram 授权失败，请核对 API Key。", code="cloud_auth_failed", status=503)
+            if resp.status_code == 429:
+                raise MediaError("Deepgram 频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
+            if resp.status_code != 200:
+                raise MediaError("Deepgram 语音转写失败；原附件已保留。", code="cloud_unavailable", status=503)
+            body = _parse_json_response(resp, "Deepgram")
+            channels = (body.get("results") or {}).get("channels") or []
+            alts = channels[0].get("alternatives") if channels else []
+            return (alts[0].get("transcript") or "").strip() if alts else ""
 
-    text = _transcribe_wav_chunks(pcm, _call_chunk, chunk_seconds=120)
+        text = _transcribe_wav_chunks(pcm, _call_chunk, chunk_seconds=DEEPGRAM_CHUNK_SECONDS)
     return {
         "text": text,
         "segments": [{"raw": text}],
@@ -775,7 +807,6 @@ def transcribe_openai_file(
     del config
     pcm = _audio_file_to_pcm(data, Path(filename).suffix)
     model = credentials.get("file_model") or DEFAULT_OPENAI_FILE_MODEL
-    import httpx
     form_data: list[tuple[str, str]] = [("model", model)]
     terms = [t for t in (keyterms or [])[:100] if t and not any(c in t for c in ("<", ">", "\r", "\n"))]
     if model.startswith("whisper"):
@@ -785,26 +816,27 @@ def transcribe_openai_file(
         for term in terms:
             form_data.append(("keywords", term))
 
-    def _call_chunk(wav: bytes) -> str:
-        try:
-            resp = httpx.post(
-                OPENAI_REST_URL,
-                headers={"Authorization": f"Bearer {credentials['api_key']}"},
-                files={"file": ("audio.wav", wav, "audio/wav")},
-                data=form_data,
-                timeout=90.0,
-            )
-        except Exception as exc:
-            raise MediaError("OpenAI 语音转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
-        if resp.status_code in (401, 403):
-            raise MediaError("OpenAI 语音授权失败，请核对 API Key。", code="cloud_auth_failed", status=503)
-        if resp.status_code == 429:
-            raise MediaError("OpenAI 频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
-        if resp.status_code != 200:
-            raise MediaError("OpenAI 语音转写失败；原附件已保留。", code="cloud_unavailable", status=503)
-        return (_parse_json_response(resp, "OpenAI").get("text") or "").strip()
+    with _http_post_session(OPENAI_HTTP_TIMEOUT_S) as post:
+        def _call_chunk(wav: bytes) -> str:
+            try:
+                resp = post(
+                    OPENAI_REST_URL,
+                    headers={"Authorization": f"Bearer {credentials['api_key']}"},
+                    files={"file": ("audio.wav", wav, "audio/wav")},
+                    data=form_data,
+                    timeout=OPENAI_HTTP_TIMEOUT_S,
+                )
+            except Exception as exc:
+                raise MediaError("OpenAI 语音转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
+            if resp.status_code in (401, 403):
+                raise MediaError("OpenAI 语音授权失败，请核对 API Key。", code="cloud_auth_failed", status=503)
+            if resp.status_code == 429:
+                raise MediaError("OpenAI 频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
+            if resp.status_code != 200:
+                raise MediaError("OpenAI 语音转写失败；原附件已保留。", code="cloud_unavailable", status=503)
+            return (_parse_json_response(resp, "OpenAI").get("text") or "").strip()
 
-    text = _transcribe_wav_chunks(pcm, _call_chunk, chunk_seconds=300)
+        text = _transcribe_wav_chunks(pcm, _call_chunk, chunk_seconds=OPENAI_CHUNK_SECONDS)
     return {
         "text": text,
         "segments": [{"raw": text}],
@@ -849,62 +881,61 @@ def transcribe_gemini_file(
     if terms:
         prompt_text += f"\n参考词表：{', '.join(terms)}"
 
-    import httpx
+    with _http_post_session(GEMINI_HTTP_TIMEOUT_S) as post:
+        def _call_inline(audio_payload: bytes, fmt: str) -> str:
+            body = {
+                "contents": [{
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt_text},
+                        {"inline_data": {
+                            "mime_type": f"audio/{fmt}",
+                            "data": base64.b64encode(audio_payload).decode("ascii"),
+                        }},
+                    ],
+                }],
+                "generationConfig": {"temperature": 0},
+            }
+            try:
+                resp = post(
+                    url,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=body,
+                    timeout=GEMINI_HTTP_TIMEOUT_S,
+                )
+            except Exception as exc:
+                raise MediaError("Gemini 语音转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
+            if resp.status_code in (401, 403):
+                raise MediaError("Gemini 授权失败，请核对 API Key。", code="cloud_auth_failed", status=503)
+            if resp.status_code == 429:
+                raise MediaError("Gemini 频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
+            if resp.status_code != 200:
+                raise MediaError("Gemini 语音转写失败；原附件已保留。", code="cloud_unavailable", status=503)
+            parsed = _parse_json_response(resp, "Gemini")
+            candidates = parsed.get("candidates") or []
+            parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+            return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
 
-    def _call_inline(audio_payload: bytes, fmt: str) -> str:
-        body = {
-            "contents": [{
-                "role": "user",
-                "parts": [
-                    {"text": prompt_text},
-                    {"inline_data": {
-                        "mime_type": f"audio/{fmt}",
-                        "data": base64.b64encode(audio_payload).decode("ascii"),
-                    }},
-                ],
-            }],
-            "generationConfig": {"temperature": 0},
-        }
+        suffix = Path(filename).suffix
+        parts: list[str] = []
         try:
-            resp = httpx.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=body,
-                timeout=120.0,
-            )
-        except Exception as exc:
-            raise MediaError("Gemini 语音转写请求失败；原附件已保留。", code="cloud_unavailable", status=503) from exc
-        if resp.status_code in (401, 403):
-            raise MediaError("Gemini 授权失败，请核对 API Key。", code="cloud_auth_failed", status=503)
-        if resp.status_code == 429:
-            raise MediaError("Gemini 频率或额度受限，请稍后重试。", code="cloud_rate_limited", status=429)
-        if resp.status_code != 200:
-            raise MediaError("Gemini 语音转写失败；原附件已保留。", code="cloud_unavailable", status=503)
-        parsed = _parse_json_response(resp, "Gemini")
-        candidates = parsed.get("candidates") or []
-        parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
-        return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-
-    suffix = Path(filename).suffix
-    parts: list[str] = []
-    try:
-        compact_bytes, fmt = _audio_file_to_compact_audio(data, suffix, max_output_bytes=15 * 1024 * 1024)
-        single = _call_inline(compact_bytes, fmt)
-        if single:
-            parts.append(single)
-    except MediaError as exc:
-        if exc.code != "audio_too_long":
-            raise
-        pcm = _audio_file_to_pcm(data, suffix)
-        total_chars = 0
-        for chunk in split_pcm_chunks(pcm, chunk_seconds=1800, min_chunk_seconds=600):
-            c_bytes, c_fmt = _audio_file_to_compact_audio(_pcm_to_wav(chunk), ".wav", max_output_bytes=15 * 1024 * 1024)
-            piece = _call_inline(c_bytes, c_fmt)
-            if piece:
-                total_chars += len(piece) + (1 if parts else 0)
-                if total_chars > MAX_TRANSCRIPT_CHARS:
-                    raise MediaError("识别文字超过 128K 字符上限，请拆分音频。", code="recognition_too_large", status=413) from exc
-                parts.append(piece)
+            compact_bytes, fmt = _audio_file_to_compact_audio(data, suffix, max_output_bytes=GEMINI_INLINE_MAX_BYTES)
+            single = _call_inline(compact_bytes, fmt)
+            if single:
+                parts.append(single)
+        except MediaError as exc:
+            if exc.code != "audio_too_long":
+                raise
+            pcm = _audio_file_to_pcm(data, suffix)
+            total_chars = 0
+            for chunk in split_pcm_chunks(pcm, chunk_seconds=GEMINI_CHUNK_SECONDS, min_chunk_seconds=GEMINI_MIN_CHUNK_SECONDS):
+                c_bytes, c_fmt = _audio_file_to_compact_audio(_pcm_to_wav(chunk), ".wav", max_output_bytes=GEMINI_INLINE_MAX_BYTES)
+                piece = _call_inline(c_bytes, c_fmt)
+                if piece:
+                    total_chars += len(piece) + (1 if parts else 0)
+                    if total_chars > MAX_TRANSCRIPT_CHARS:
+                        raise MediaError("识别文字超过 128K 字符上限，请拆分音频。", code="recognition_too_large", status=413) from exc
+                    parts.append(piece)
 
     text = "\n".join(parts).strip()
     if not text:
