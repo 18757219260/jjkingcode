@@ -94,7 +94,6 @@ def entry_to_dict(
 def get_memory_context(
     include_guidance: bool = False,
     config: dict | None = None,
-    user_id: str | int | None = None,
 ) -> str:
     """Return memory context for injection into the system prompt.
 
@@ -104,33 +103,25 @@ def get_memory_context(
     Args:
         include_guidance: if True, prepend the full memory system guidance
                           (MEMORY_SYSTEM_PROMPT).
-        config: optional session config dict (may contain user_id, memory_dir,
+        config: optional session config dict (may contain memory_dir,
                 memory_disabled, memory_context_scope, etc.)
-        user_id: optional user identifier for multi-user isolation
     """
-    if config:
-        if config.get("memory_disabled") or config.get("no_memory"):
-            return ""
-        if not user_id:
-            user_id = (
-                config.get("_authenticated_user_id")
-                or config.get("user_id")
-                or config.get("openid")
-            )
+    if config and (config.get("memory_disabled") or config.get("no_memory")):
+        return ""
 
     scope_pref = config.get("memory_context_scope", "all") if config else "all"
     parts: list[str] = []
 
     # User-level index
     if scope_pref in ("all", "user"):
-        user_content = get_index_content("user", user_id=user_id, config=config)
+        user_content = get_index_content("user", config=config)
         if user_content:
             truncated = truncate_index_content(user_content)
             parts.append(truncated)
 
     # Project-level index (labelled separately)
     if scope_pref in ("all", "project"):
-        proj_content = get_index_content("project", user_id=user_id, config=config)
+        proj_content = get_index_content("project", config=config)
         if proj_content:
             truncated = truncate_index_content(proj_content)
             parts.append(f"[Project memories]\n{truncated}")
@@ -152,7 +143,6 @@ def find_relevant_memories(
     use_ai: bool = False,
     config: dict | None = None,
     scope: str = "all",
-    user_id: str | int | None = None,
 ) -> list[dict]:
     """Find memories relevant to a query.
 
@@ -164,15 +154,8 @@ def find_relevant_memories(
         List of dicts with keys: name, description, type, scope, content,
         file_path, mtime_s, freshness_text
     """
-    if config and not user_id:
-        user_id = (
-            config.get("_authenticated_user_id")
-            or config.get("user_id")
-            or config.get("openid")
-        )
-
     # Step 1: Keyword filter
-    keyword_results = search_memory(query, scope=scope, user_id=user_id, config=config)
+    keyword_results = search_memory(query, scope=scope, config=config)
     if not keyword_results:
         return []
 
@@ -181,7 +164,7 @@ def find_relevant_memories(
         # verified first). mtime is kept only as a legacy fallback inside
         # verified_epoch for files that predate the date fields.
         from .scan import scan_all_memories
-        headers = scan_all_memories(scope=scope, user_id=user_id, config=config)
+        headers = scan_all_memories(scope=scope, config=config)
         path_to_mtime = {h.file_path: h.mtime_s for h in headers}
 
         results = [
@@ -198,7 +181,6 @@ def find_relevant_memories(
         max_results,
         config,
         scope=scope,
-        user_id=user_id,
     )
 
 
@@ -208,7 +190,6 @@ def _ai_select_memories(
     max_results: int,
     config: dict,
     scope: str = "all",
-    user_id: str | int | None = None,
 ) -> list[dict]:
     """Use a fast AI call to select the most relevant memories from candidates.
 
@@ -220,7 +201,7 @@ def _ai_select_memories(
         from .scan import scan_all_memories
         from .consolidator import _extract_json
 
-        headers = scan_all_memories(scope=scope, user_id=user_id, config=config)
+        headers = scan_all_memories(scope=scope, config=config)
         path_to_mtime = {h.file_path: h.mtime_s for h in headers}
 
         # Build manifest of candidates only

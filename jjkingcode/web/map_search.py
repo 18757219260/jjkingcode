@@ -61,6 +61,19 @@ class MapSearchService:
         self.suggest_cache: dict[tuple, tuple[float, list[dict]]] = {}
         self.busy = False
         self.next_request = 0
+        self._pending_tianditu_key: str | None = None
+
+    @staticmethod
+    def _tianditu_key() -> str:
+        try:
+            from . import db
+            if db._engine is not None:
+                val = db.repo.get_credentials().get("tianditu", "")
+                if isinstance(val, str):
+                    return val.strip()
+        except Exception:
+            pass
+        return ""
 
     def info(self, sid):
         return MapSearchInfo(session_id=sid, service_host=self.host, enabled=bool(self.host))
@@ -71,15 +84,15 @@ class MapSearchService:
             self.cache = {key: entry for key, entry in self.cache.items() if entry[0] > now}
             self.suggest_cache = {key: entry for key, entry in self.suggest_cache.items() if entry[0] > now}
 
-    def clear(self, uid=None, sid=None):
+    def clear(self, sid=None):
         def matches(key):
-            return (uid is None or key[0] == uid) and (sid is None or key[1] == sid)
+            return sid is None or key[0] == sid
         with self.lock:
             self.cache = {key: entry for key, entry in self.cache.items() if not matches(key)}
             self.active = {key: token for key, token in self.active.items() if not matches(key)}
             self.suggest_cache = {key: entry for key, entry in self.suggest_cache.items() if not matches(key)}
 
-    def search(self, uid, sid, command: MapSearchRequest):
+    def search(self, sid, command: MapSearchRequest):
         if not self.host:
             raise MediaError("管理员已关闭地名服务，仍可使用本地坐标定位", code="gis_search_disabled", status=503)
         if command.service_host != self.host:
@@ -87,7 +100,7 @@ class MapSearchService:
         job = {"kind": "search", "host": self.host, "query": command.query, "contact": command.contact}
         search_target(job)
         fingerprint = hashlib.sha256((command.query + "\0" + command.contact).encode()).hexdigest()
-        key, owner = (uid, sid, fingerprint), (uid, sid)
+        key, owner = (sid, fingerprint), (sid,)
         self.reap()
         with self.lock:
             entry = self.cache.get(key)
@@ -129,7 +142,7 @@ class MapSearchService:
                 self.next_request = max(self.next_request, self.monotonic() + 1)
 
 
-    def suggest(self, query: str, *, uid: int | None = None, sid: str | None = None):
+    def suggest(self, query: str, *, sid: str | None = None):
         if not isinstance(query, str):
             return []
         query = query.strip()
@@ -137,7 +150,9 @@ class MapSearchService:
             return []
         if not self.host:
             return []
-        cache_key = (uid, sid, query)
+        tianditu_key = self._tianditu_key()
+        cred_key = hashlib.sha256(tianditu_key.encode("utf-8")).hexdigest() if tianditu_key else ""
+        cache_key = (sid, query, cred_key)
         with self.lock:
             cached = self.suggest_cache.get(cache_key)
             if cached and cached[0] > self.clock():
@@ -145,13 +160,14 @@ class MapSearchService:
             now = self.monotonic()
             if self.busy or now < self.next_request:
                 return []
-            owner = (uid, sid)
+            owner = (sid,)
             token = uuid.uuid4().hex
             self.active[owner] = token
             self.busy = True
             self.next_request = now + 1.0
         try:
-            results = self._fetch_suggestions(query, uid)
+            self._pending_tianditu_key = tianditu_key
+            results = self._fetch_suggestions(query)
             with self.lock:
                 if self.active.get(owner) != token:
                     return []
@@ -162,21 +178,13 @@ class MapSearchService:
                         self.suggest_cache.pop(next(iter(self.suggest_cache)))
                 return results
         finally:
+            self._pending_tianditu_key = None
             with self.lock:
                 self.active.pop(owner, None)
                 self.busy = False
 
-    def _fetch_suggestions(self, query: str, uid: int | None) -> list[dict]:
-        tianditu_key = ""
-        if uid is not None:
-            try:
-                from . import db
-                if db._engine is not None:
-                    val = db.repo.get_credentials(uid).get("tianditu", "")
-                    if isinstance(val, str):
-                        tianditu_key = val.strip()
-            except Exception:
-                pass
+    def _fetch_suggestions(self, query: str) -> list[dict]:
+        tianditu_key = self._pending_tianditu_key if self._pending_tianditu_key is not None else self._tianditu_key()
         ua = f"JjKingCode-GIS/1.0 (https://{self.host})"
 
         if tianditu_key:

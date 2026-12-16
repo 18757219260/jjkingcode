@@ -21,13 +21,12 @@ def interaction_record(row):
     if row is None:
         return None
     result = {name: getattr(row, name) for name in _FIELDS}
-    result['user_id'] = 1
     if result['status'] == 'pending' and result['expires_at'] <= time.time():
         result['status'] = 'expired'
     return result
 
 
-def owned_interaction_query(user_id=None):
+def owned_interaction_query():
     return select(UserInteraction).join(ChatSessionRow, UserInteraction.session_id == ChatSessionRow.id).join(
         WebRun, UserInteraction.origin_run_id == WebRun.id).where(
         WebRun.session_id == UserInteraction.session_id)
@@ -35,30 +34,30 @@ def owned_interaction_query(user_id=None):
 
 class InteractionRepository:
     @staticmethod
-    def supersede_pending_interactions(db, user_id, session_id):
+    def supersede_pending_interactions(db, session_id):
         changed = []
-        for row in db.scalars(owned_interaction_query(user_id).where(
+        for row in db.scalars(owned_interaction_query().where(
                 UserInteraction.session_id == session_id, UserInteraction.status == 'pending')):
             row.status = 'superseded'
             changed.append(interaction_record(row))
         return changed
 
     @staticmethod
-    def invalidate_run_interactions(user_id, run_id):
+    def invalidate_run_interactions(run_id):
         from .db import session_scope
         with session_scope() as db:
             db.execute(text('BEGIN IMMEDIATE'))
             changed = []
-            for row in db.scalars(owned_interaction_query(user_id).where(
+            for row in db.scalars(owned_interaction_query().where(
                     UserInteraction.origin_run_id == run_id, UserInteraction.status == 'pending')):
                 row.status = 'superseded'
                 changed.append(interaction_record(row))
             return changed
 
     @staticmethod
-    def accept_interaction_reply(db, user_id, session_id, run_id, parent_run_id, reply):
+    def accept_interaction_reply(db, session_id, run_id, parent_run_id, reply):
         """Called only inside create_run's acceptance transaction."""
-        row = db.scalar(owned_interaction_query(user_id).where(UserInteraction.id == reply['interaction_id']))
+        row = db.scalar(owned_interaction_query().where(UserInteraction.id == reply['interaction_id']))
         if row is None or row.session_id != session_id or row.origin_run_id != parent_run_id:
             raise MediaError('交互不存在', code='interaction_not_found', status=404)
         source = db.get(WebRun, parent_run_id)
@@ -79,7 +78,7 @@ class InteractionRepository:
         return {'id': message.id, 'created_at': message.created_at}
 
     @staticmethod
-    def set_interaction_message_context(user_id, session_id, message_id, model_content):
+    def set_interaction_message_context(session_id, message_id, model_content):
         from .db import session_scope
         with session_scope() as db:
             message = db.scalar(select(Message).join(ChatSessionRow).where(
@@ -90,11 +89,11 @@ class InteractionRepository:
             message.model_content = model_content
 
     @staticmethod
-    def cancel_interaction(user_id, interaction_id, schema_sha256, request_key, response_digest):
+    def cancel_interaction(interaction_id, schema_sha256, request_key, response_digest):
         from .db import session_scope
         with session_scope() as db:
             db.execute(text('BEGIN IMMEDIATE'))
-            row = db.scalar(owned_interaction_query(user_id).where(UserInteraction.id == interaction_id))
+            row = db.scalar(owned_interaction_query().where(UserInteraction.id == interaction_id))
             if row is None:
                 raise MediaError('交互不存在', code='interaction_not_found', status=404)
             if row.response_request_key == request_key and row.response_digest == response_digest:
@@ -108,7 +107,7 @@ class InteractionRepository:
             return interaction_record(row)
 
     @staticmethod
-    def create_interaction(user_id, session_id, origin_run_id, question, schema, schema_sha256, origin, ttl):
+    def create_interaction(session_id, origin_run_id, question, schema, schema_sha256, origin, ttl):
         from .db import session_scope
         call_key = digest({'path': origin.get('tool_path', []), 'id': origin.get('tool_call_id')})
         with session_scope() as db:
@@ -117,13 +116,13 @@ class InteractionRepository:
                 WebRun.id == origin_run_id, WebRun.session_id == session_id))
             if source is None or source.status != 'running':
                 raise MediaError('来源任务已停止，不能创建交互', code='interaction_source_unavailable', status=409)
-            existing = db.scalar(owned_interaction_query(user_id).where(
+            existing = db.scalar(owned_interaction_query().where(
                 UserInteraction.origin_run_id == origin_run_id, UserInteraction.tool_call_key == call_key))
             if existing is not None:
                 if existing.schema_sha256 != schema_sha256:
                     raise MediaError('同一调用已创建不同交互', code='interaction_conflict', status=409)
                 return interaction_record(existing)
-            for old in db.scalars(owned_interaction_query(user_id).where(
+            for old in db.scalars(owned_interaction_query().where(
                     UserInteraction.session_id == session_id, UserInteraction.status == 'pending')):
                 old.status = 'superseded'
             row = UserInteraction(id=uuid.uuid4().hex, session_id=session_id,
@@ -141,15 +140,15 @@ class InteractionRepository:
             return interaction_record(row)
 
     @staticmethod
-    def get_interaction(user_id, interaction_id):
+    def get_interaction(interaction_id):
         from .db import session_scope
         with session_scope() as db:
-            return interaction_record(db.scalar(owned_interaction_query(user_id).where(UserInteraction.id == interaction_id)))
+            return interaction_record(db.scalar(owned_interaction_query().where(UserInteraction.id == interaction_id)))
 
     @staticmethod
-    def list_interactions(user_id, session_id):
+    def list_interactions(session_id):
         from .db import session_scope
         with session_scope() as db:
-            rows = list(db.scalars(owned_interaction_query(user_id).where(
+            rows = list(db.scalars(owned_interaction_query().where(
                 UserInteraction.session_id == session_id).order_by(UserInteraction.created_at.desc()).limit(20)))
             return [interaction_record(row) for row in reversed(rows)]

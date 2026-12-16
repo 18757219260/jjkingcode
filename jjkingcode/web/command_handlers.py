@@ -93,17 +93,6 @@ def command_context(_args: str, ctx: CommandContext):
         emit(f"Free space: {summary['free_space']:,}")
 
 
-def command_cost(_args: str, ctx: CommandContext):
-    from jjkingcode.common.config import calc_cost
-    incoming = getattr(ctx.state, "total_input_tokens", 0)
-    outgoing = getattr(ctx.state, "total_output_tokens", 0)
-    cache_read = getattr(ctx.state, "total_cache_read_tokens", 0)
-    cache_write = getattr(ctx.state, "total_cache_write_tokens", 0)
-    cost = calc_cost(ctx.config.get("model", ""), incoming, outgoing, cache_read, cache_write)
-    emit(f"Input tokens: {incoming:,}\nOutput tokens: {outgoing:,}")
-    emit(f"Cache read: {cache_read:,}\nCache write: {cache_write:,}\nEst. cost: ${cost:.4f} USD")
-
-
 def command_compact(args: str, ctx: CommandContext):
     from jjkingcode.core.compaction import manual_compact
     _success, message = manual_compact(ctx.state, ctx.config, focus=args.strip())

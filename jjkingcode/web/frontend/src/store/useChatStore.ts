@@ -11,7 +11,6 @@ import { useProjectStore } from './useProjectStore';
 export type { ChatMessage, ToolCallItem, PendingPermission } from './chatReducer';
 
 type State = {
-  userId: number | null;
   identityVersion: number;
   navigationVersion: number;
   activeSessionId: string | null;
@@ -19,7 +18,7 @@ type State = {
   homeDraft: string;
   sessionVersion: number;
   rollbackFocusNonce: number;
-  bindUser: (id: number | null) => void;
+  reset: () => void;
   connectSession: (sid: string) => void;
   evictSession: (sid: string) => void;
   clearSessions: () => void;
@@ -66,7 +65,7 @@ function patch(sid: string, update: (view: SessionView) => SessionView) {
 
 function current(sid: string, ticket: number): boolean {
   const state = useChatStore.getState();
-  return ticket === generation && state.userId !== null && state.activeSessionId === sid;
+  return ticket === generation && state.activeSessionId === sid;
 }
 
 function stopHttpPolling() {
@@ -339,16 +338,14 @@ async function readInteraction(sid: string, id: string, ticket: number): Promise
 }
 
 export const useChatStore = create<State>()((set, get) => ({
-  userId: null, identityVersion: 0, navigationVersion: 0, activeSessionId: null, sessions: {}, homeDraft: '', sessionVersion: 0, rollbackFocusNonce: 0,
-  bindUser(id) {
-    if (get().userId === id) return;
+  identityVersion: 0, navigationVersion: 0, activeSessionId: null, sessions: {}, homeDraft: '', sessionVersion: 0, rollbackFocusNonce: 0,
+  reset() {
     detach();
     attempts = 0;
-    set({ userId: id, identityVersion: get().identityVersion + 1, navigationVersion: generation,
-      activeSessionId: null, sessions: {}, homeDraft: '', sessionVersion: 0 });
+    set({ identityVersion: get().identityVersion + 1, navigationVersion: generation,
+      activeSessionId: null, sessions: {}, homeDraft: '', sessionVersion: 0, rollbackFocusNonce: 0 });
   },
   connectSession(sid) {
-    if (get().userId === null) throw new Error('请先登录。');
     if (get().activeSessionId === sid && socket && socket.readyState <= WebSocket.OPEN) return;
     const old = get().activeSessionId;
     if (old) { markDisconnected(old); patch(old, (view) => ({ ...view, guideVisible: false })); }
@@ -361,13 +358,11 @@ export const useChatStore = create<State>()((set, get) => ({
   async ensureSession() {
     if (get().activeSessionId) return get().activeSessionId!;
     if (creating) return creating;
-    const uid = get().userId;
-    if (uid === null) throw new Error('请先登录。');
     const ticket = generation;
     const projectId = useProjectStore.getState().activeProjectId;
     const controller = new AbortController();
     requests.add(controller);
-    const stillCurrent = () => get().userId === uid && generation === ticket
+    const stillCurrent = () => generation === ticket
       && useProjectStore.getState().activeProjectId === projectId;
     const pending = (async () => {
       let result: { session_id: string };

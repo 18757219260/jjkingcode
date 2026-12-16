@@ -6,12 +6,10 @@ import os
 import secrets
 from urllib.parse import unquote, urlsplit
 
-from fastapi import Request
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-LOCAL_OWNER_ID = 1
 MAX_BODY_BYTES = 12 * 1024 * 1024
 CSRF_COOKIE_NAME = "ccsrf"
 
@@ -93,14 +91,6 @@ def allowed_origin(scope: Scope, origin: str | None) -> bool:
                 and parsed.scheme == scheme and bool(server) and port == server[1])
     except ValueError:
         return False
-
-
-def get_current_user_id(request: Request) -> int:
-    return LOCAL_OWNER_ID
-
-
-def require_user(request: Request) -> int:
-    return LOCAL_OWNER_ID
 
 
 def same_token(expected: str, supplied: str) -> bool:

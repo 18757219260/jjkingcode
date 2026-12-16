@@ -52,6 +52,7 @@ let recording: { recorder: MediaRecorder; stream: MediaStream; sid: string; iden
 const AUDIO_EXT_RE = /\.(webm|ogg|wav|mp3|m4a|mp4)$/i;
 const MAX_AUDIO_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_NON_AUDIO_UPLOAD_BYTES = 32 * 1024 * 1024;
+export const MAX_MEDIA_ATTACHMENTS = 10;
 
 export function isAudioAttachment(info: Pick<AttachmentInfo, 'filename' | 'content_type'>): boolean {
   return info.content_type.startsWith('audio/') || info.content_type.startsWith('video/') || AUDIO_EXT_RE.test(info.filename);
@@ -85,9 +86,9 @@ function unselect(sid: string, aid: string) {
   patch(sid, (value) => { const selected = { ...value.selected }; delete selected[aid]; return { ...value, selected }; });
 }
 function select(sid: string, aid: string) {
-  patch(sid, (value) => Object.keys(value.selected).length < 5 || aid in value.selected
+  patch(sid, (value) => Object.keys(value.selected).length < MAX_MEDIA_ATTACHMENTS || aid in value.selected
     ? { ...value, selected: { ...value.selected, [aid]: ++selectionRevision } }
-    : { ...value, error: '每条消息最多引用 5 个附件。' });
+    : { ...value, error: `每条消息最多引用 ${MAX_MEDIA_ATTACHMENTS} 个附件。` });
 }
 function cancelRecording() {
   const active = recording;

@@ -337,11 +337,13 @@ class TraceWriter:
             elif kind == "assistant/message":
                 steps += 1
                 usage, metrics = data.get("usage", {}), data.get("metrics", {})
-                for key, source in (("input", "in_tokens"), ("output", "out_tokens"), ("reasoning", "reasoning_tokens"), ("cache_read", "cache_read")):
+                total_input = sum(usage.get(key, 0) for key in ("in_tokens", "cache_read", "cache_write"))
+                tokens["input"] += total_input
+                for key, source in (("output", "out_tokens"), ("reasoning", "reasoning_tokens"), ("cache_read", "cache_read")):
                     tokens[key] += usage.get(source, 0)
                 rec.update(lane=1, kind="message", title="Assistant Response",
                            summary=f"{data.get('output_chars', 0)} chars (payload omitted)",
-                           metrics={**metrics, "input_tokens": usage.get("in_tokens", 0), "output_tokens": usage.get("out_tokens", 0), "reasoning_tokens": usage.get("reasoning_tokens", 0)},
+                           metrics={**metrics, "input_tokens": total_input, "output_tokens": usage.get("out_tokens", 0), "reasoning_tokens": usage.get("reasoning_tokens", 0)},
                            duration_ms=metrics.get("ttft_ms", 0) + metrics.get("decode_ms", 0))
             elif kind == "tool/call":
                 total_calls += 1

@@ -150,11 +150,8 @@ def register(registry: RpcRegistry, daemon_state: "DaemonState") -> None:
         paused runner.
 
         Params:
-          ``budget_overrides`` — dict, any subset of:
-            ``session_token_budget`` / ``session_cost_budget``
-            / ``daily_token_budget``  / ``daily_cost_budget``
-            Values are coerced to int (tokens) or float (cost). A value
-            of ``null`` resets that budget to unlimited.
+          ``budget_overrides`` — optional ``max_model_requests_per_run``
+            (integer 1–500, null restores the default of 50).
           ``name`` (optional) — runner name. When present, the
             supervisor sends a ``resume`` IPC frame to that runner so
             ``_on_quota_exceeded`` unblocks. The runner re-checks the

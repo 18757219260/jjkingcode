@@ -127,7 +127,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   async fetchSessionsAndFolders(explicitProjectId) {
     const activeProjectId = useProjectStore.getState().activeProjectId;
     const projectId = explicitProjectId ?? activeProjectId;
-    if (useChatStore.getState().userId === null || projectId !== activeProjectId) return;
+    if (projectId !== activeProjectId) return;
     const ticket = ++revision;
     controller?.abort();
     controller = new AbortController();

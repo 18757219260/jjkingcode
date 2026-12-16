@@ -62,8 +62,8 @@ class UserInteractions:
                 'selected': UserInteractions.selected_skill(context)}
 
     @staticmethod
-    def prepare_response(user_id, session_id, interaction_id, response):
-        record = db.repo.get_interaction(user_id, interaction_id)
+    def prepare_response(session_id, interaction_id, response):
+        record = db.repo.get_interaction(interaction_id)
         if record is None or record['session_id'] != session_id:
             raise MediaError('交互不存在', code='interaction_not_found', status=404)
         response = response if isinstance(response, InteractionResponse) else InteractionResponse.model_validate(response)
@@ -75,7 +75,7 @@ class UserInteractions:
         if record['schema_sha256'] != response.schema_sha256 or record['status'] != 'pending':
             raise MediaError('交互已提交、失效或版本变化', code='interaction_conflict', status=409)
         if response.action == 'cancel':
-            cancelled = db.repo.cancel_interaction(user_id, interaction_id, response.schema_sha256,
+            cancelled = db.repo.cancel_interaction(interaction_id, response.schema_sha256,
                                                    response.request_key, response_digest)
             return {'receipt': UserInteractions.receipt(cancelled)}
         try:
@@ -83,7 +83,7 @@ class UserInteractions:
             values = validate_values(form, response.values)
         except (ValueError, ValidationError) as exc:
             raise MediaError(str(exc), code='invalid_interaction_values', status=400) from exc
-        source = db.repo.get_run_request(user_id, record['origin_run_id'])
+        source = db.repo.get_run_request(record['origin_run_id'])
         if not source or source.get('kind') != 'agent' or source.get('version') not in {1, 2, 3, 4}:
             raise MediaError('原任务输入快照不可用', code='interaction_source_unavailable', status=409)
         policy = json.loads(record['skill_context_json'] or '{}')
@@ -123,7 +123,7 @@ class UserInteractions:
         return value.model_dump(mode='json')
 
     @staticmethod
-    def create(user_id, session_id, run_id, spec, origin, workspace=None):
+    def create(session_id, run_id, spec, origin, workspace=None):
         if origin.get('run_id') != run_id or not isinstance(origin.get('tool_call_id'), str) or not origin['tool_call_id']:
             raise MediaError('交互缺少原生任务调用归属', code='interaction_source_unavailable', status=409)
         try:
@@ -131,7 +131,7 @@ class UserInteractions:
             if request.form_file is not None:
                 if workspace is None:
                     raise ValueError('当前任务不支持文件声明')
-                source = workspace.read_file(user_id, run_id, request.form_file, binary=True, max_bytes=MAX_SCHEMA_BYTES)
+                source = workspace.read_file(run_id, request.form_file, binary=True, max_bytes=MAX_SCHEMA_BYTES)
                 text = source['data'].decode('utf-8')
                 document = json.loads(text)
                 if isinstance(document, dict) and set(document) == {'form'}:
@@ -143,17 +143,17 @@ class UserInteractions:
         except (ValidationError, ValueError) as exc:
             raise MediaError('交互声明无效：' + str(exc).split('\n')[0], code='invalid_interaction', status=400) from exc
         if origin.get('input_snapshot') is None and workspace is not None:
-            origin = {**origin, 'input_snapshot': workspace.freeze_interaction_inputs(user_id, run_id, origin.get('input_files', []))}
+            origin = {**origin, 'input_snapshot': workspace.freeze_interaction_inputs(run_id, origin.get('input_files', []))}
         schema = form.model_dump(mode='json', exclude_none=True)
         schema_sha256 = digest({'question': request.question, 'form': schema})
-        record = db.repo.create_interaction(user_id, session_id, run_id, request.question,
+        record = db.repo.create_interaction(session_id, run_id, request.question,
             schema, schema_sha256, origin, INTERACTION_TTL)
         return UserInteractions.view(record, detail=True)
 
     @staticmethod
-    def read(user_id, interaction_id):
-        return UserInteractions.view(db.repo.get_interaction(user_id, interaction_id), detail=True)
+    def read(interaction_id):
+        return UserInteractions.view(db.repo.get_interaction(interaction_id), detail=True)
 
     @staticmethod
-    def snapshot(user_id, session_id):
-        return [UserInteractions.view(row) for row in db.repo.list_interactions(user_id, session_id)]
+    def snapshot(session_id):
+        return [UserInteractions.view(row) for row in db.repo.list_interactions(session_id)]

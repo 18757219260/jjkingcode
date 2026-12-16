@@ -63,8 +63,8 @@ class MapPackets:
             packet_file=FileReference(kind="data", id=row["id"], sha256=row["sha256"]),
             aoi_file=FileReference(kind="data", id=row["aoi_asset_id"], sha256=row["aoi_sha256"]))
 
-    def _read_asset(self, uid, sid, identifier, expected, filename=None, *, expected_role=None):
-        metadata, source = self.uploads.open_asset(uid, identifier)
+    def _read_asset(self, sid, identifier, expected, filename=None, *, expected_role=None):
+        metadata, source = self.uploads.open_asset(identifier)
         with source:
             role_ok = True
             if expected_role == "aoi":
@@ -82,14 +82,14 @@ class MapPackets:
             raise MediaError("地图输入内容已变化", code="map_packet_changed", status=409)
         return data
 
-    def read(self, uid, sid, reference: MapContextRef) -> MapPacketDetail:
-        row = db.repo.get_map_packet(uid, sid, reference.packet_id)
+    def read(self, sid, reference: MapContextRef) -> MapPacketDetail:
+        row = db.repo.get_map_packet(sid, reference.packet_id)
         if row is None:
             raise MediaError("当前会话的地图引用不存在", code="map_packet_not_found", status=404)
         if row["sha256"] != reference.sha256:
             raise MediaError("地图引用版本不一致", code="map_packet_changed", status=409)
-        packet = self._read_asset(uid, sid, row["id"], row["sha256"], "packet.json")
-        aoi = self._read_asset(uid, sid, row["aoi_asset_id"], row["aoi_sha256"], expected_role="aoi")
+        packet = self._read_asset(sid, row["id"], row["sha256"], "packet.json")
+        aoi = self._read_asset(sid, row["aoi_asset_id"], row["aoi_sha256"], expected_role="aoi")
         try:
             snapshot = MapSnapshot.model_validate(_json(packet))
         except ValidationError as exc:
@@ -100,38 +100,38 @@ class MapPackets:
             raise MediaError("地图快照与AOI不一致", code="map_packet_changed", status=409)
         return MapPacketDetail(packet=self.info(row), snapshot=snapshot)
 
-    def _existing(self, uid, sid, key, checksum):
-        row = db.repo.find_map_packet_request(uid, sid, key)
+    def _existing(self, sid, key, checksum):
+        row = db.repo.find_map_packet_request(sid, key)
         if row is None:
             return None
         if row["sha256"] != checksum:
             raise MediaError("请求编号已用于不同地图快照", code="map_packet_conflict", status=409)
-        return self.read(uid, sid, self.info(row).reference).packet
+        return self.read(sid, self.info(row).reference).packet
 
-    def create(self, uid: int, sid: str, command: MapPacketCreate) -> MapPacketInfo:
-        if db.repo.get_session(sid, uid) is None:
+    def create(self, sid: str, command: MapPacketCreate) -> MapPacketInfo:
+        if db.repo.get_session(sid) is None:
             raise MediaError("地图所属会话不存在", status=404)
         packet = canonical_map_json(command.snapshot.model_dump(mode="python"))
         aoi = canonical_map_json(command.snapshot.features)
         checksum = hashlib.sha256(packet).hexdigest()
-        existing = self._existing(uid, sid, command.request_key, checksum)
+        existing = self._existing(sid, command.request_key, checksum)
         if existing is not None:
             return existing
         # Validation must not hold the global upload quota lock while a worker runs.
         # Replay reads only the saved quote, never mutable sources or a provider.
-        self.files.references(uid, command.snapshot.source_refs)
+        self.files.references(command.snapshot.source_refs)
         validate_map_topology(command.snapshot.features)
-        self.files.ensure(uid, sid)
-        with self.uploads._lock(0, "quota"), self.workspace._lock(uid, "session_" + sid):
-            existing = self._existing(uid, sid, command.request_key, checksum)
+        self.files.ensure(sid)
+        with self.uploads._lock("quota"), self.workspace._lock("session_" + sid):
+            existing = self._existing(sid, command.request_key, checksum)
             if existing is not None:
                 return existing
-            usage = db.repo.session_input_usage(uid, sid)
+            usage = db.repo.session_input_usage(sid)
             total = len(packet) + len(aoi)
-            if usage["files"] + 2 > MAX_SESSION_INPUTS or db.repo.data_asset_usage(uid) + total > self.uploads.user_asset_bytes:
+            if usage["files"] + 2 > MAX_SESSION_INPUTS or db.repo.data_asset_usage() + total > self.uploads.user_asset_bytes:
                 raise MediaError("地图输入或用户资料存储配额不足", code="input_quota", status=413)
             identifier, aoi_id = uuid.uuid4().hex, uuid.uuid4().hex
-            existing_assets = db.repo.list_data_assets(uid, sid, scope="input", limit=1000)
+            existing_assets = db.repo.list_data_assets(sid, scope="input", limit=1000)
             existing_names = {
                 str(item.get("filename") or "").casefold()
                 for item in existing_assets
@@ -149,7 +149,7 @@ class MapPackets:
                       {"id": aoi_id, "filename": aoi_filename, "content_type": "application/geo+json",
                        "size_bytes": len(aoi), "sha256": values["aoi_sha256"],
                        "metadata": {"purpose": "map_packet", "packet_id": identifier, "role": "aoi", "label": command.snapshot.label}}]
-            _, directory = self.workspace._directory(asset_parts(uid, sid, "input"))
+            _, directory = self.workspace._directory(asset_parts(sid, "input"))
             temporary, staged, keep = [], [], False
             try:
                 if hasattr(os, "fstatvfs"):
@@ -172,7 +172,7 @@ class MapPackets:
                     os.unlink(scratch, dir_fd=directory)
                 os.fsync(directory)
                 try:
-                    row = db.repo.create_map_packet(uid, sid, values, assets)
+                    row = db.repo.create_map_packet(sid, values, assets)
                 except ValueError as exc:
                     raise MediaError(str(exc), code="map_packet_conflict", status=409) from exc
                 keep = row["id"] == identifier
@@ -186,14 +186,14 @@ class MapPackets:
                     os.fsync(directory)
                 finally:
                     os.close(directory)
-        return self.read(uid, sid, self.info(row).reference).packet
+        return self.read(sid, self.info(row).reference).packet
 
-    def inputs(self, uid, sid, reference: MapContextRef, *, cancelled=None) -> list[dict]:
-        detail = self.read(uid, sid, reference)
+    def inputs(self, sid, reference: MapContextRef, *, cancelled=None) -> list[dict]:
+        detail = self.read(sid, reference)
         if callable(cancelled) and cancelled():
             raise MediaError("任务已停止，未交付地图输入", code="input_cancelled", status=409)
         result = []
         for ref, role in ((detail.packet.packet_file, "map_packet"), (detail.packet.aoi_file, "map_aoi")):
-            asset = self.files.pin(uid, sid, ref, cancelled=cancelled)
+            asset = self.files.pin(sid, ref, cancelled=cancelled)
             result.append({**{key: asset[key] for key in ("id", "filename", "path", "sha256", "size_bytes", "content_type")}, "role": role})
         return result

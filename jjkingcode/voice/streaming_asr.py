@@ -62,21 +62,20 @@ class AudioBudget:
 
 
 class SpeechLeases:
-    def __init__(self, total: int = 2):
+    def __init__(self, total: int = 1):
         self.total = total
         self._lock = threading.Lock()
-        self._users: dict[int, str] = {}
+        self._active: set[str] = set()
 
-    def acquire(self, uid: int, speech_id: str):
+    def acquire(self, speech_id: str):
         with self._lock:
-            if uid in self._users or len(self._users) >= self.total:
+            if speech_id in self._active or len(self._active) >= self.total:
                 raise SpeechFailure("quota_exceeded")
-            self._users[uid] = speech_id
+            self._active.add(speech_id)
 
-    def release(self, uid: int, speech_id: str):
+    def release(self, speech_id: str):
         with self._lock:
-            if self._users.get(uid) == speech_id:
-                del self._users[uid]
+            self._active.discard(speech_id)
 
 
 def _worker_main(target, secret, audio, events, overflow, address_limit=512 * 1024 * 1024, lifetime=MAX_SECONDS + 30):

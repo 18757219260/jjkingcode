@@ -13,14 +13,13 @@ import { GlobalImageLightbox } from '@/components/ui/image-lightbox';
 
 export function AppLayout() {
   const { isOpen, sidebarOpen, mobileView, setMobileView } = useWorkbenchStore();
-  const uid = useChatStore((state) => state.userId);
   const sid = useChatStore((state) => state.activeSessionId);
   const identity = useChatStore((state) => state.identityVersion);
   const scope = `${identity}:${sid ?? 'welcome'}`;
   const desktop = useMediaQuery('(min-width: 1100px)');
   return <div className="flex h-dvh min-w-0 flex-col overflow-hidden bg-background">
     <main className="min-h-0 flex-1 overflow-hidden">
-      {desktop ? <PanelGroup direction="horizontal" autoSaveId={`cc-layout-${uid}-${sidebarOpen ? 'sidebar' : 'nosidebar'}-${isOpen ? 'three' : 'two'}`}>
+      {desktop ? <PanelGroup direction="horizontal" autoSaveId={`cc-layout-${sidebarOpen ? 'sidebar' : 'nosidebar'}-${isOpen ? 'three' : 'two'}`}>
         {sidebarOpen && <><Panel id="sessions" order={1} defaultSize={19} minSize={15} maxSize={28}><Sidebar /></Panel>
         <PanelResizeHandle aria-label="调整侧栏宽度" className="ink-handle" /></>}
         <Panel id="chat" order={2} defaultSize={sidebarOpen ? (isOpen ? 39 : 81) : (isOpen ? 56 : 100)} minSize={24}><ChatArea key={scope} /></Panel>

@@ -1010,8 +1010,8 @@ def _db_insert_iteration(handle: "RunnerHandle", msg: dict) -> bool:
         cur = conn.execute(
             "INSERT OR IGNORE INTO agent_iterations "
             "(run_id, iteration, ts, status, duration_s, summary, "
-            " in_tokens, out_tokens, cost_usd) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " in_tokens, out_tokens) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 handle.run_id,
                 iteration,
@@ -1021,7 +1021,6 @@ def _db_insert_iteration(handle: "RunnerHandle", msg: dict) -> bool:
                 str(msg.get("summary", ""))[:400],
                 int(msg.get("tokens_in", 0) or 0),
                 int(msg.get("tokens_out", 0) or 0),
-                float(msg.get("cost_usd", 0.0) or 0.0),
             ),
         )
         if cur.rowcount > 0:

@@ -20,15 +20,9 @@ from .scan import trust_recency
 def _memory_save(params: dict, config: dict) -> str:
     """Save or update a persistent memory entry, with conflict detection."""
     scope = params.get("scope", "user")
-    user_id = (
-        config.get("_authenticated_user_id")
-        or config.get("user_id")
-        or config.get("openid")
-        or params.get("user_id")
-    )
     known_keys = {
         "name", "description", "type", "content", "scope", "confidence",
-        "source", "conflict_group", "user_id",
+        "source", "conflict_group",
     }
     extra = {k: v for k, v in params.items() if k not in known_keys}
     entry = MemoryEntry(
@@ -43,8 +37,8 @@ def _memory_save(params: dict, config: dict) -> str:
         extra=extra,
     )
 
-    conflict = check_conflict(entry, scope=scope, user_id=user_id, config=config)
-    save_memory(entry, scope=scope, user_id=user_id, config=config)
+    conflict = check_conflict(entry, scope=scope, config=config)
+    save_memory(entry, scope=scope, config=config)
 
     scope_label = "project" if scope == "project" else "user"
     msg = f"Memory saved: '{entry.name}' [{entry.type}/{scope_label}]"
@@ -65,13 +59,7 @@ def _memory_delete(params: dict, config: dict) -> str:
     """Delete a persistent memory entry by name."""
     name = params["name"]
     scope = params.get("scope", "user")
-    user_id = (
-        config.get("_authenticated_user_id")
-        or config.get("user_id")
-        or config.get("openid")
-        or params.get("user_id")
-    )
-    delete_memory(name, scope=scope, user_id=user_id, config=config)
+    delete_memory(name, scope=scope, config=config)
     return f"Memory deleted: '{name}' (scope: {scope})"
 
 
@@ -89,12 +77,6 @@ def _memory_search(params: dict, config: dict) -> str:
     use_ai = params.get("use_ai", False)
     max_results = params.get("max_results", 5)
     scope = params.get("scope", "all")
-    user_id = (
-        config.get("_authenticated_user_id")
-        or config.get("user_id")
-        or config.get("openid")
-        or params.get("user_id")
-    )
 
     results = find_relevant_memories(
         query,
@@ -102,7 +84,6 @@ def _memory_search(params: dict, config: dict) -> str:
         use_ai=use_ai,
         config=config,
         scope=scope,
-        user_id=user_id,
     )
 
     if not results:
@@ -144,16 +125,10 @@ def _memory_list(params: dict, config: dict) -> str:
 
     scope_filter = params.get("scope", "all")
     scopes = ["user", "project"] if scope_filter == "all" else [scope_filter]
-    user_id = (
-        config.get("_authenticated_user_id")
-        or config.get("user_id")
-        or config.get("openid")
-        or params.get("user_id")
-    )
 
     all_entries = []
     for s in scopes:
-        all_entries.extend(load_entries(s, user_id=user_id, config=config))
+        all_entries.extend(load_entries(s, config=config))
 
     if not all_entries:
         return "No memories stored." if scope_filter == "all" else f"No {scope_filter} memories stored."
@@ -183,15 +158,9 @@ def _memory_verify(params: dict, config: dict) -> str:
     name = params["name"]
     scope = params.get("scope", "all")
     scopes = ["user", "project"] if scope == "all" else [scope]
-    user_id = (
-        config.get("_authenticated_user_id")
-        or config.get("user_id")
-        or config.get("openid")
-        or params.get("user_id")
-    )
     slug = _slugify(name)
     for s in scopes:
-        fp = get_memory_dir(s, user_id=user_id, config=config) / f"{slug}.md"
+        fp = get_memory_dir(s, config=config) / f"{slug}.md"
         if fp.exists():
             if mark_verified(str(fp)):
                 return (

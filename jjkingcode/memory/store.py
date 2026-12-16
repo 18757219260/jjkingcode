@@ -50,46 +50,22 @@ def get_project_memory_dir(config: dict | None = None) -> Path:
 
 def get_memory_dir(
     scope: str = "user",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> Path:
     """Return the memory directory for the given scope.
 
     Args:
-        scope: "user" (~/.jjkingcode/memory in local single-user mode, or user-isolated) or
+        scope: "user" (~/.jjkingcode/memory) or
                "project" (.jjkingcode/memory relative to project root)
-        user_id: Optional user identifier for multi-user isolation.
-        config: Optional session config dict containing user_id, memory_dir, or _worktree_cwd.
+        config: Optional session config dict containing memory_dir or _worktree_cwd.
     """
     if config and config.get("memory_dir"):
-        base = Path(config["memory_dir"])
-        if scope == "user" and user_id:
-            return base / "users" / str(user_id).strip()
-        return base
+        return Path(config["memory_dir"])
 
     if scope == "project":
         return get_project_memory_dir(config=config)
 
-    root = get_user_memory_root()
-    if config and (config.get("_single_user_local") or (
-        config.get("_command_surface") == "web" and user_id in (None, "", 1, "1", "local")
-    )):
-        return root
-
-    uid = user_id
-    if uid is None and config:
-        if config.get("_command_surface") == "web":
-            return root
-        uid = (
-            config.get("_authenticated_user_id")
-            or config.get("user_id")
-            or config.get("openid")
-        )
-
-    if uid is not None and str(uid).strip():
-        return root / "users" / str(uid).strip()
-
-    return root
+    return get_user_memory_root()
 
 
 # ── Data model ─────────────────────────────────────────────────────────────
@@ -263,7 +239,6 @@ def _format_entry_md(entry: MemoryEntry) -> str:
 def save_memory(
     entry: MemoryEntry,
     scope: str = "user",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> None:
     """Write/update a memory file and rebuild the index for that scope.
@@ -273,39 +248,36 @@ def save_memory(
     Args:
         entry: MemoryEntry to persist
         scope: "user" or "project"
-        user_id: Optional user identifier for multi-user isolation
         config: Optional session config dict
     """
-    mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
+    mem_dir = get_memory_dir(scope, config=config)
     mem_dir.mkdir(parents=True, exist_ok=True)
     fp = _resolve_memory_path(mem_dir, entry.name, for_write=True)
     assert fp is not None
     _atomic_write_text(fp, _format_entry_md(entry))
     entry.file_path = str(fp)
     entry.scope = scope
-    _rewrite_index(scope, user_id=user_id, config=config)
+    _rewrite_index(scope, config=config)
 
 
 def delete_memory(
     name: str,
     scope: str = "user",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> None:
     """Remove the memory file matching name and rebuild the index.
 
     No error if not found.
     """
-    mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
+    mem_dir = get_memory_dir(scope, config=config)
     fp = _resolve_memory_path(mem_dir, name, for_write=False)
     if fp is not None and fp.exists():
         fp.unlink()
-    _rewrite_index(scope, user_id=user_id, config=config)
+    _rewrite_index(scope, config=config)
 
 
 def load_entries(
     scope: str = "user",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> list[MemoryEntry]:
     """Scan all .md files (except MEMORY.md) in a scope and return entries.
@@ -313,7 +285,7 @@ def load_entries(
     Returns:
         List of MemoryEntry sorted alphabetically by name.
     """
-    mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
+    mem_dir = get_memory_dir(scope, config=config)
     if not mem_dir.exists():
         return []
     entries: list[MemoryEntry] = []
@@ -357,30 +329,25 @@ def load_entries(
 
 def load_index(
     scope: str = "all",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> list[MemoryEntry]:
     """Load memory entries from one or both scopes.
 
     Args:
         scope: "user", "project", or "all" (both combined)
-        user_id: Optional user identifier
         config: Optional session config dict
 
     Returns:
         List of MemoryEntry (user entries first, then project).
     """
     if scope == "all":
-        return load_entries("user", user_id=user_id, config=config) + load_entries(
-            "project", user_id=user_id, config=config
-        )
-    return load_entries(scope, user_id=user_id, config=config)
+        return load_entries("user", config=config) + load_entries("project", config=config)
+    return load_entries(scope, config=config)
 
 
 def search_memory(
     query: str,
     scope: str = "all",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> list[MemoryEntry]:
     """Search memory entries by keyword.
@@ -394,7 +361,7 @@ def search_memory(
     terms = [t for t in re.split(r"[\s,;，；]+", raw_q) if t]
 
     results: list[tuple[int, float, MemoryEntry]] = []
-    for entry in load_index(scope, user_id=user_id, config=config):
+    for entry in load_index(scope, config=config):
         extra_text = " ".join(f"{k}:{v}" for k, v in entry.extra.items())
         haystack = f"{entry.name} {entry.description} {entry.content} {extra_text}".lower()
 
@@ -413,15 +380,14 @@ def search_memory(
 
 def _rewrite_index(
     scope: str,
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> None:
     """Rebuild MEMORY.md for the given scope from all .md files in that dir."""
-    mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
+    mem_dir = get_memory_dir(scope, config=config)
     if not mem_dir.exists():
         return
     index_path = mem_dir / INDEX_FILENAME
-    entries = load_entries(scope, user_id=user_id, config=config)
+    entries = load_entries(scope, config=config)
     lines = [
         f"- [{e.name}]({Path(e.file_path).name}) — {e.description}"
         for e in entries
@@ -431,11 +397,10 @@ def _rewrite_index(
 
 def get_index_content(
     scope: str = "user",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> str:
     """Return raw MEMORY.md content for the given scope, or '' if absent."""
-    mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
+    mem_dir = get_memory_dir(scope, config=config)
     index_path = mem_dir / INDEX_FILENAME
     if not index_path.exists():
         return ""
@@ -445,7 +410,6 @@ def get_index_content(
 def check_conflict(
     entry: "MemoryEntry",
     scope: str = "user",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> dict | None:
     """Check whether a same-named memory already exists with different content.
@@ -453,7 +417,7 @@ def check_conflict(
     Returns a dict with the existing memory's key fields if a conflict is found,
     or None if no existing file or if the content is identical.
     """
-    mem_dir = get_memory_dir(scope, user_id=user_id, config=config)
+    mem_dir = get_memory_dir(scope, config=config)
     fp = _resolve_memory_path(mem_dir, entry.name, for_write=False)
     if fp is None or not fp.exists():
         return None

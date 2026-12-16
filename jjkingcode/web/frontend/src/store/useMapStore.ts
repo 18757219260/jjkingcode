@@ -213,7 +213,7 @@ export const useMapStore = create<State>((set, get) => {
     const existing = get().sessions[sid];
     if (existing) return existing;
     const chat = useChatStore.getState();
-    if (chat.userId !== null && chat.activeSessionId === sid) {
+    if (chat.activeSessionId === sid) {
       return { ...get().canvas, ...blankQuote() };
     }
     return undefined;
@@ -247,7 +247,7 @@ export const useMapStore = create<State>((set, get) => {
     canvas: blankCanvas(), sessions: {}, configVersion: 0, error: null,
     ensure(sid) {
       const chat = useChatStore.getState();
-      if (chat.userId === null || chat.activeSessionId !== sid) return false;
+      if (chat.activeSessionId !== sid) return false;
       if (get().sessions[sid]) return true;
       if (Object.keys(get().sessions).length >= MAX_DRAFTS) {
         set({ error: '最多保留 20 份地图草稿，请先清理部分草稿。' }); return false;
@@ -1050,7 +1050,7 @@ export const useMapStore = create<State>((set, get) => {
     async quote(sid) {
       const chat = useChatStore.getState(), identity = chat.identityVersion;
       const sessionDraft = resolveDraft(sid);
-      if (!sessionDraft || sessionDraft.creating || chat.userId === null || chat.activeSessionId !== sid) return false;
+      if (!sessionDraft || sessionDraft.creating || chat.activeSessionId !== sid) return false;
       const canvasSnapshot: MapDraft = {
         ...get().canvas,
         reference: sessionDraft.reference,

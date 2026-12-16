@@ -78,14 +78,14 @@ def _integer(values, key, default, maximum=100000):
     return value
 
 
-def route(method: str, path: str, query: str, body: object, uid: int, *,
+def route(method: str, path: str, query: str, body: object, *,
           get_session_config, base_config: dict, cancel_run, run_action=None) -> RouteResponse:
     method = method.upper()
     values = parse_qs(query)
     parts = path.rstrip("/").split("/")
     try:
         sid = values.get("session_id", [None])[0]
-        config = get_session_config(uid, sid) if sid else base_config
+        config = get_session_config(sid) if sid else base_config
         if sid and config is None:
             return error(404, "对话不存在")
         if parts == ["", "api", "skills"] and method == "GET":
@@ -121,12 +121,12 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                 "agri_records": any(item["name"] == "agri-structed" for item in catalog["skills"]),
             })
         if parts == ["", "api", "runs"] and method == "GET":
-            return json_response({"runs": db.repo.list_runs(uid, sid,
+            return json_response({"runs": db.repo.list_runs(sid,
                 limit=_integer(values, "limit", 50, 100), offset=_integer(values, "offset", 0))})
         if parts == ["", "api", "artifacts"] and method == "GET":
             rid = values.get("run_id", [None])[0]
             if rid is not None:
-                Workspace().owned_run(uid, rid)
+                Workspace().owned_run(rid)
             pid = values.get('project_id', [None])[0]
             scope_key = values.get('scope_key', [None])[0]
             if scope_key is not None and not pid:
@@ -140,7 +140,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                     scope_key = TypeAdapter(ScopeKey).validate_python(scope_key)
                 except ValidationError:
                     return error(400, '工件范围键格式不正确')
-            return json_response({"artifacts": db.repo.list_artifacts(uid, session_id=sid, run_id=rid,
+            return json_response({"artifacts": db.repo.list_artifacts(session_id=sid, run_id=rid,
                 project_id=pid, scope_key=scope_key,
                 limit=_integer(values, "limit", 50, 100), offset=_integer(values, "offset", 0))})
         if len(parts) in (4, 5) and parts[:3] == ["", "api", "runs"]:
@@ -149,15 +149,15 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                 return error(404, "任务不存在")
             workspace = Workspace()
             if len(parts) == 4 and method == "GET":
-                return json_response(workspace.get_run(uid, rid, after=_integer(values, "after", 0)))
-            run = workspace.owned_run(uid, rid)
+                return json_response(workspace.get_run(rid, after=_integer(values, "after", 0)))
+            run = workspace.owned_run(rid)
             action = parts[4] if len(parts) == 5 else ""
             file_path = values.get("path", [""])[0]
             if action == "files" and method == "GET":
-                return json_response(workspace.list_files(uid, rid, file_path))
+                return json_response(workspace.list_files(rid, file_path))
             if action == "file" and method == "GET":
                 download = values.get("download", ["0"])[0] == "1"
-                result = workspace.read_file(uid, rid, file_path, binary=download)
+                result = workspace.read_file(rid, file_path, binary=download)
                 if download:
                     filename = quote(Path(result["path"]).name, safe="")
                     return RouteResponse(200, "application/octet-stream", result["data"],
@@ -166,25 +166,25 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
             if action == "file" and method == "PUT":
                 if not isinstance(body, dict) or set(body) != {"path", "text", "sha256"}:
                     return error(400, "保存只接受 path、text 和 sha256；新建须明确 sha256=null")
-                return json_response(workspace.save_file(uid, rid, body["path"], body["text"], body["sha256"]))
+                return json_response(workspace.save_file(rid, body["path"], body["text"], body["sha256"]))
             if action == "publish" and method == "POST":
                 if not isinstance(body, dict) or not {"path", "sha256"} <= set(body) or set(body) - {"path", "sha256", "title"}:
                     return error(400, "发布只接受文件路径、版本和可选标题")
                 if not isinstance(body.get("title", ""), str) or len(body.get("title", "")) > 200:
                     return error(400, "标题须为不超过200字符的文本")
-                return json_response(workspace.publish_file(uid, rid, body["path"], body["sha256"], body.get("title", "")))
+                return json_response(workspace.publish_file(rid, body["path"], body["sha256"], body.get("title", "")))
             if action == "logs" and method == "GET":
-                return json_response(RunLog(workspace, uid, rid).read(_integer(values, "cursor", 0, LOG_BYTES)))
+                return json_response(RunLog(workspace, rid).read(_integer(values, "cursor", 0, LOG_BYTES)))
             if action in {"execute", "retry"} and method == "POST":
                 if run_action is None:
                     return error(503, "任务执行入口不可用")
                 if not isinstance(body, dict):
                     return error(400, "执行请求须为JSON对象")
-                return json_response(run_action(uid, run["session_id"], rid, action, body))
+                return json_response(run_action(run["session_id"], rid, action, body))
             if action == "cancel" and method == "POST":
                 if not isinstance(body, dict) or body:
                     return error(400, "取消只接受空对象；任务归属由服务端确认")
-                if not cancel_run(uid, run["session_id"], rid):
+                if not cancel_run(run["session_id"], rid):
                     return error(409, "此任务已结束或不再是当前活动任务")
                 return json_response({"stopping": True, "run_id": rid})
             return error(404, "接口不存在")
@@ -200,17 +200,17 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                     sheet, cell = (values.get(name, [None])[0] for name in ('sheet', 'cell'))
                     if not sheet or len(sheet) > 31:
                         return error(400, '请指定工作表')
-                    return json_response(WorkbookReview(workspace).read(uid, aid, sheet, cell))
+                    return json_response(WorkbookReview(workspace).read(aid, sheet, cell))
                 if method == 'POST' and run_action is not None and isinstance(body, dict):
-                    artifact = workspace.artifact(uid, aid)
-                    return json_response(run_action(uid, artifact['session_id'], aid, 'review', body))
+                    artifact = workspace.artifact(aid)
+                    return json_response(run_action(artifact['session_id'], aid, 'review', body))
                 return error(400, '无效的工作簿审阅操作')
             if method != 'GET':
                 return error(404, '工件不存在')
             if not action:
-                return json_response(workspace.artifact(uid, aid))
+                return json_response(workspace.artifact(aid))
             if action == "download":
-                item = workspace.artifact(uid, aid, read=True)
+                item = workspace.artifact(aid, read=True)
                 filename = quote(item["filename"], safe="")
                 return RouteResponse(
                     200,
@@ -220,7 +220,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                 )
             if action != "content":
                 return error(404, "接口不存在")
-            metadata = workspace.artifact(uid, aid)
+            metadata = workspace.artifact(aid)
             kind = metadata["kind"]
             if kind not in {"image", "html"}:
                 return error(415, "此类型不提供内嵌内容，请使用预览或下载")
@@ -229,7 +229,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
             limit = PREVIEW_BYTES if kind == "html" else MAX_DOCUMENT_BYTES
             if metadata["size_bytes"] > limit:
                 return error(413, "文件超过安全内容预览上限")
-            data = workspace.artifact(uid, aid, read=True)["data"]
+            data = workspace.artifact(aid, read=True)["data"]
             if kind == "html":
                 return RouteResponse(200, "text/html; charset=utf-8", static_report(data),
                     _CONTENT_HEADERS + f"Content-Security-Policy: {_HTML_CSP}\r\n")

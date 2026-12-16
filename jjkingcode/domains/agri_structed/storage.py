@@ -23,7 +23,7 @@ from .validation import (RecordError, bind_event_fields, calculated_view, event_
 
 
 PREVIEW_SECONDS = 24 * 3600
-_DDL_VERSION = 5
+_DDL_VERSION = 6
 _GEOJSON_TYPES = {"Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon"}
 _MAX_GEOJSON_VERTICES = 200_000
 _MAX_GEOJSON_BYTES = 8 * 1024 * 1024
@@ -355,27 +355,27 @@ class SQLiteStore:
             db.execute("PRAGMA synchronous=NORMAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS plots (
-                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL,
-                    area_mu REAL, created_at TEXT NOT NULL, UNIQUE(user_id,name));
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    area_mu REAL, created_at TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS seasons (
-                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, plot_id TEXT NOT NULL,
+                    id TEXT PRIMARY KEY, plot_id TEXT NOT NULL,
                     label TEXT NOT NULL, crop_type TEXT, version INTEGER NOT NULL DEFAULT 1,
-                    created_at TEXT NOT NULL, UNIQUE(user_id,plot_id,label), FOREIGN KEY(plot_id) REFERENCES plots(id));
+                    created_at TEXT NOT NULL, UNIQUE(plot_id,label), FOREIGN KEY(plot_id) REFERENCES plots(id));
                 CREATE TABLE IF NOT EXISTS records (
-                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, draft_id TEXT NOT NULL UNIQUE,
+                    id TEXT PRIMARY KEY, draft_id TEXT NOT NULL UNIQUE,
                     plot_id TEXT NOT NULL, season_id TEXT NOT NULL, data TEXT NOT NULL,
                     events TEXT NOT NULL, sources TEXT NOT NULL, field_meta TEXT NOT NULL,
                     raw_inputs TEXT NOT NULL, created_at TEXT NOT NULL,
                     FOREIGN KEY(plot_id) REFERENCES plots(id), FOREIGN KEY(season_id) REFERENCES seasons(id));
-                CREATE INDEX IF NOT EXISTS records_owner_plot ON records(user_id,plot_id,season_id);
-                CREATE INDEX IF NOT EXISTS records_owner_plot_latest ON records(user_id,plot_id,season_id,created_at);
-                CREATE INDEX IF NOT EXISTS records_owner_season_latest ON records(user_id,season_id,created_at);
+                CREATE INDEX IF NOT EXISTS records_plot ON records(plot_id,season_id);
+                CREATE INDEX IF NOT EXISTS records_plot_latest ON records(plot_id,season_id,created_at);
+                CREATE INDEX IF NOT EXISTS records_season_latest ON records(season_id,created_at);
                 CREATE TABLE IF NOT EXISTS pending_records (
-                    id TEXT PRIMARY KEY, user_id TEXT NOT NULL, draft_id TEXT NOT NULL UNIQUE,
+                    id TEXT PRIMARY KEY, draft_id TEXT NOT NULL UNIQUE,
                     plot_id TEXT, season_id TEXT, data TEXT NOT NULL, events TEXT NOT NULL,
                     sources TEXT NOT NULL, field_meta TEXT NOT NULL, raw_inputs TEXT NOT NULL,
                     created_at TEXT NOT NULL, resolved_by TEXT);
-                CREATE INDEX IF NOT EXISTS pending_owner ON pending_records(user_id,resolved_by);
+                CREATE INDEX IF NOT EXISTS pending_resolved ON pending_records(resolved_by);
             """)
             existing_geom_table = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='plot_geometries'"
@@ -390,7 +390,6 @@ class SQLiteStore:
                             CREATE TABLE plot_geometries (
                                 id TEXT PRIMARY KEY,
                                 plot_id TEXT NOT NULL,
-                                user_id TEXT NOT NULL,
                                 name TEXT NOT NULL,
                                 geometry_geojson TEXT NOT NULL,
                                 geometry_meta TEXT NOT NULL,
@@ -399,19 +398,18 @@ class SQLiteStore:
                             );
                         """)
                         legacy_rows = db.execute(
-                            "SELECT g.plot_id, g.user_id, g.geometry_geojson, g.geometry_meta, g.updated_at, "
+                            "SELECT g.plot_id, g.geometry_geojson, g.geometry_meta, g.updated_at, "
                             "p.name AS plot_name "
-                            "FROM _plot_geometries_v3 g LEFT JOIN plots p ON p.id=g.plot_id AND p.user_id=g.user_id"
+                            "FROM _plot_geometries_v3 g LEFT JOIN plots p ON p.id=g.plot_id"
                         ).fetchall()
                         for lrow in legacy_rows:
                             gname = (lrow["plot_name"] or "").strip() or "地块边界 1"
                             db.execute(
-                                "INSERT INTO plot_geometries(id,plot_id,user_id,name,geometry_geojson,geometry_meta,updated_at) "
-                                "VALUES(?,?,?,?,?,?,?)",
+                                "INSERT INTO plot_geometries(id,plot_id,name,geometry_geojson,geometry_meta,updated_at) "
+                                "VALUES(?,?,?,?,?,?)",
                                 (
                                     str(uuid.uuid4()),
                                     lrow["plot_id"],
-                                    lrow["user_id"],
                                     gname,
                                     lrow["geometry_geojson"],
                                     lrow["geometry_meta"],
@@ -427,18 +425,15 @@ class SQLiteStore:
                 CREATE TABLE IF NOT EXISTS plot_geometries (
                     id TEXT PRIMARY KEY,
                     plot_id TEXT NOT NULL,
-                    user_id TEXT NOT NULL,
                     name TEXT NOT NULL,
                     geometry_geojson TEXT NOT NULL,
                     geometry_meta TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     FOREIGN KEY(plot_id) REFERENCES plots(id) ON DELETE CASCADE
                 );
-                CREATE INDEX IF NOT EXISTS plot_geometries_owner ON plot_geometries(user_id);
-                CREATE INDEX IF NOT EXISTS plot_geometries_owner_plot ON plot_geometries(user_id, plot_id);
+                CREATE INDEX IF NOT EXISTS plot_geometries_plot ON plot_geometries(plot_id);
                 CREATE TABLE IF NOT EXISTS commit_journal (
                     record_id TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
                     session_id TEXT NOT NULL,
                     draft_id TEXT NOT NULL,
                     table_name TEXT NOT NULL,
@@ -459,7 +454,7 @@ class SQLiteStore:
                     created_ts REAL NOT NULL,
                     reverted_at TEXT
                 );
-                CREATE INDEX IF NOT EXISTS commit_journal_session ON commit_journal(user_id, session_id, created_ts);
+                CREATE INDEX IF NOT EXISTS commit_journal_session ON commit_journal(session_id, created_ts);
             """)
         self.db_path.chmod(0o600)
 
@@ -554,19 +549,18 @@ class SQLiteStore:
         }
 
     @staticmethod
-    def _read_context_rows(db, tables, user_id):
+    def _read_context_rows(db, tables):
         if db is None or not {"plots", "seasons"} <= tables:
             return {"plots": [], "seasons": []}
-        plots = db.execute("SELECT id,name,area_mu FROM plots WHERE user_id=? ORDER BY name", (str(user_id),)).fetchall()
-        seasons = db.execute("SELECT id,plot_id,label,crop_type,version FROM seasons WHERE user_id=? ORDER BY label", (str(user_id),)).fetchall()
+        plots = db.execute("SELECT id,name,area_mu FROM plots ORDER BY name").fetchall()
+        seasons = db.execute("SELECT id,plot_id,label,crop_type,version FROM seasons ORDER BY label").fetchall()
         plot_name_map = {row["id"]: row["name"] for row in plots}
         geom_by_plot: dict[str, list[dict]] = {}
         if "plot_geometries" in tables:
             cols = {row["name"] for row in db.execute("PRAGMA table_info(plot_geometries)").fetchall()}
             if "id" in cols and "name" in cols:
                 grows = db.execute(
-                    "SELECT id,plot_id,name,geometry_meta FROM plot_geometries WHERE user_id=? ORDER BY updated_at ASC, rowid ASC",
-                    (str(user_id),),
+                    "SELECT id,plot_id,name,geometry_meta FROM plot_geometries ORDER BY updated_at ASC, rowid ASC",
                 ).fetchall()
                 for grow in grows:
                     try:
@@ -579,7 +573,7 @@ class SQLiteStore:
                         "meta": meta,
                     })
             else:
-                for grow in db.execute("SELECT plot_id,geometry_meta FROM plot_geometries WHERE user_id=?", (str(user_id),)).fetchall():
+                for grow in db.execute("SELECT plot_id,geometry_meta FROM plot_geometries").fetchall():
                     try:
                         meta = json.loads(grow["geometry_meta"])
                     except (TypeError, ValueError):
@@ -595,9 +589,8 @@ class SQLiteStore:
                 "SELECT season_id, data FROM ("
                 "  SELECT season_id, data, "
                 "         ROW_NUMBER() OVER (PARTITION BY season_id ORDER BY created_at DESC, rowid DESC) AS rn "
-                "  FROM records WHERE user_id=?"
+                "  FROM records"
                 ") WHERE rn = 1",
-                (str(user_id),),
             ).fetchall():
                 sid_val = rrow["season_id"]
                 try:
@@ -626,30 +619,30 @@ class SQLiteStore:
                 row["wheat_type"] = subtype
         return {"plots": plot_rows, "seasons": rows}
 
-    def _find_record(self, db, tables, user_id, record_id, *, search_tables=("records", "pending_records")):
+    def _find_record(self, db, tables, record_id, *, search_tables=("records", "pending_records")):
         if db is None:
             return None
         for table in search_tables:
             if table in tables:
-                row = db.execute(f"SELECT * FROM {table} WHERE id=? AND user_id=?", (record_id, str(user_id))).fetchone()
+                row = db.execute(f"SELECT * FROM {table} WHERE id=?", (record_id,)).fetchone()
                 if row:
                     return self._record_row(row)
         return None
 
-    def _read_latest_record(self, db, tables, user_id, plot_id, season_id):
+    def _read_latest_record(self, db, tables, plot_id, season_id):
         if db is None or "records" not in tables or not season_id:
             return None
         row = db.execute(
-            "SELECT * FROM records WHERE user_id=? AND plot_id=? AND season_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
-            (str(user_id), plot_id, season_id),
+            "SELECT * FROM records WHERE plot_id=? AND season_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1",
+            (plot_id, season_id),
         ).fetchone()
         return self._record_row(row) if row else None
 
-    def context(self, user_id):
+    def context(self):
         with self._read_tx() as (db, tables):
-            return self._read_context_rows(db, tables, user_id)
+            return self._read_context_rows(db, tables)
 
-    def list_records(self, user_id, plot_id=None, season_id=None):
+    def list_records(self, plot_id=None, season_id=None):
         rows = []
         with self._read_tx() as (db, tables):
             if db is None:
@@ -657,7 +650,7 @@ class SQLiteStore:
             for table in ("records", "pending_records"):
                 if table not in tables:
                     continue
-                query, args = f"SELECT * FROM {table} WHERE user_id=?", [str(user_id)]
+                query, args = f"SELECT * FROM {table} WHERE 1=1", []
                 if table == "pending_records":
                     query += " AND resolved_by IS NULL"
                 for key, value in (("plot_id", plot_id), ("season_id", season_id)):
@@ -667,9 +660,9 @@ class SQLiteStore:
                 rows.extend(self._record_row(row) for row in db.execute(query + " ORDER BY created_at DESC,rowid DESC", args).fetchall())
         return sorted(rows, key=lambda row: row["created_at"], reverse=True)
 
-    def get_record(self, user_id, record_id):
+    def get_record(self, record_id):
         with self._read_tx() as (db, tables):
-            found = self._find_record(db, tables, user_id, record_id)
+            found = self._find_record(db, tables, record_id)
         if found is not None:
             return found
         raise RecordError("农事记录不存在或无权访问", code="record_not_found", status=404)
@@ -707,7 +700,7 @@ class SQLiteStore:
                     context.setdefault(key, old)
         return (plot["id"] if plot else None, season["id"] if season else None, season["version"] if season else 0)
 
-    def _read_preview_snapshot(self, user_id, raw_record, incoming, meta, context,
+    def _read_preview_snapshot(self, raw_record, incoming, meta, context,
                                plot_id, season_id, record_id, base_preview):
         basic = raw_record["basic_info"]
         season = raw_record["season_info"]
@@ -716,7 +709,7 @@ class SQLiteStore:
                  ("season_label", season, "season_label"), ("crop_type", season, "crop_type"), ("wheat_type", season, "wheat_type"))
         with self._read_tx() as (db, tables):
             if record_id:
-                origin = self._find_record(db, tables, str(user_id), record_id)
+                origin = self._find_record(db, tables, record_id)
                 if origin is None:
                     raise RecordError("农事记录不存在或无权访问", code="record_not_found", status=404)
                 if origin.get("resolved_by"):
@@ -742,7 +735,7 @@ class SQLiteStore:
             if basic.get("plot_id") and plot_id and basic["plot_id"] != plot_id or season.get("season_id") and season_id and season["season_id"] != season_id:
                 raise RecordError("记录与选择的地块作季标识冲突", code="context_conflict", status=409)
             context_warnings: list[dict] = []
-            state = self._read_context_rows(db, tables, str(user_id))
+            state = self._read_context_rows(db, tables)
             pid, sid, version = self._resolve_context(
                 state, context, plot_id or basic.get("plot_id"), season_id or season.get("season_id"),
                 warnings=context_warnings,
@@ -757,9 +750,9 @@ class SQLiteStore:
                 parent = next((row for row in state["seasons"] if row["id"] == season["parent_season_id"]), None)
                 if not parent or not pid or parent["plot_id"] != pid:
                     raise RecordError("关联前季不存在或不属于本地块", code="context_conflict", status=409)
-            latest_row = self._read_latest_record(db, tables, str(user_id), pid, sid) if sid else None
+            latest_row = self._read_latest_record(db, tables, pid, sid) if sid else None
             base_pending_id = base_preview.get("pending_record_id") if base_preview is not None else None
-            base_pending = self._find_record(db, tables, str(user_id), base_pending_id, search_tables=("pending_records",)) if (base_pending_id and pending is None) else None
+            base_pending = self._find_record(db, tables, base_pending_id, search_tables=("pending_records",)) if (base_pending_id and pending is None) else None
         return pid, sid, version, pending, latest_row, base_pending, context_warnings
 
     @staticmethod
@@ -796,19 +789,19 @@ class SQLiteStore:
             "reason": clean_reason,
         }
 
-    def preview(self, user_id, session_id, data, *, context=None, plot_id=None, season_id=None,
+    def preview(self, session_id, data, *, context=None, plot_id=None, season_id=None,
                 record_id=None, base_preview=None, assignment_hint=None):
-        if not user_id or not session_id or not isinstance(data, dict):
-            raise RecordError("用户、会话及记录对象不能为空", code="invalid_identity")
+        if not session_id or not isinstance(data, dict):
+            raise RecordError("会话及记录对象不能为空", code="invalid_identity")
         clean_hint = None
         if assignment_hint is not None:
-            clean_hint = self._validate_assignment_hint(assignment_hint, self.context(str(user_id))["plots"])
+            clean_hint = self._validate_assignment_hint(assignment_hint, self.context()["plots"])
         incoming = copy.deepcopy(record_payload(data))
         raw_record = incoming["record"]
         meta = validate_field_meta(raw_record.get("metadata", {}).get("field_meta", {}))
         meta.update(validate_field_meta(incoming.get("field_meta", {})))
         raw_record.setdefault("metadata", {})["field_meta"] = meta
-        for key in ("record_id", "user_id", "version", "created_at", "updated_at", "assignment_state", "completeness"):
+        for key in ("record_id", "version", "created_at", "updated_at", "assignment_state", "completeness"):
             raw_record["metadata"].pop(key, None)
         context = copy.deepcopy(context or {})
         if not isinstance(context, dict) or set(context) - {"plot_name", "season_label", "area_mu", "crop_type", "wheat_type"}:
@@ -830,7 +823,7 @@ class SQLiteStore:
                 context["area_mu"] = checked_area
         reported_profile = {"basic_info": copy.deepcopy(basic), "season_info": copy.deepcopy(season)}
         pid, sid, version, pending, latest_row, base_pending, context_warnings = self._read_preview_snapshot(
-            str(user_id), raw_record, incoming, meta, context, plot_id, season_id, record_id, base_preview
+            raw_record, incoming, meta, context, plot_id, season_id, record_id, base_preview
         )
         reference_year = season.get("crop_year") or season_year(context.get("season_label"))
         input_events = events_from_record(raw_record, meta)
@@ -851,7 +844,7 @@ class SQLiteStore:
         if pending:
             previous.append(pending)
         if base_preview is not None:
-            if base_preview.get("digest") != _digest(base_preview) or base_preview.get("user_id") != str(user_id) or base_preview.get("session_id") != session_id:
+            if base_preview.get("digest") != _digest(base_preview) or base_preview.get("session_id") != session_id:
                 raise RecordError("前轮预览不属于当前会话", code="preview_not_found", status=404)
             old_context = base_preview.get("context", {})
             if any(context.get(key) != value for key, value in old_context.items() if value is not None) or base_preview.get("season_id") and (base_preview["season_id"] != sid or base_preview.get("base_version") != version):
@@ -945,7 +938,7 @@ class SQLiteStore:
         final["metadata"].update(schema_version=3, assignment_state=mode,
                                   completeness="incomplete" if missing or questions or unknowns or any(info.get("issue") for info in meta.values()) or any(not event.get("date") for event in all_events) else "complete",
                                   field_meta=meta, sources=sources, version=version)
-        snapshot = {"id": str(uuid.uuid4()), "user_id": str(user_id), "session_id": session_id,
+        snapshot = {"id": str(uuid.uuid4()), "session_id": session_id,
                     "status": "preview", "can_save": True, "save_mode": mode, "created_at": _now(),
                     "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=PREVIEW_SECONDS)).isoformat(),
                     "plot_id": pid, "season_id": sid, "base_version": version,
@@ -960,14 +953,14 @@ class SQLiteStore:
         snapshot["markdown"] = _markdown(snapshot)
         return snapshot
 
-    def saved_draft(self, user_id, session_id, draft_id, digest=None):
+    def saved_draft(self, session_id, draft_id, digest=None):
         """Recover the original receipt even if the review process died after commit."""
         with self._read_tx() as (db, tables):
             for table in ("records", "pending_records"):
                 if table not in tables:
                     continue
-                row = db.execute(f"SELECT * FROM {table} WHERE user_id=? AND draft_id=?",
-                                 (str(user_id), draft_id)).fetchone()
+                row = db.execute(f"SELECT * FROM {table} WHERE draft_id=?",
+                                 (draft_id,)).fetchone()
                 if row is not None:
                     value = self._record_row(row)
                     if value["data"].get("session_id") == session_id and (
@@ -975,14 +968,14 @@ class SQLiteStore:
                         return value
         return None
 
-    def commit(self, user_id, session_id, preview, *, confirmed=False, acknowledge_warnings=False,
+    def commit(self, session_id, preview, *, confirmed=False, acknowledge_warnings=False,
                allow_duplicate=False, attachment_guard=None):
         if confirmed is not True:
             raise RecordError("必须由用户明确确认后才能保存", code="confirmation_required")
         if not isinstance(preview, dict) or preview.get("digest") != _digest(preview):
             raise RecordError("预览内容已变化，请重新核对", code="preview_changed", status=409)
-        if preview.get("user_id") != str(user_id) or preview.get("session_id") != session_id:
-            raise RecordError("预览不属于当前用户或会话", code="preview_not_found", status=404)
+        if preview.get("session_id") != session_id:
+            raise RecordError("预览不属于当前会话", code="preview_not_found", status=404)
         if dt.datetime.fromisoformat(preview["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
             raise RecordError("预览已过期，请重新核对", code="preview_expired", status=409)
         record = validate_record(preview["record"])
@@ -996,15 +989,15 @@ class SQLiteStore:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             for table in ("records", "pending_records"):
-                saved = db.execute(f"SELECT * FROM {table} WHERE draft_id=? AND user_id=?", (preview["id"], str(user_id))).fetchone()
+                saved = db.execute(f"SELECT * FROM {table} WHERE draft_id=?", (preview["id"],)).fetchone()
                 if saved:
                     db.commit()
                     return self._record_row(saved)
             if attachment_guard is not None:
-                attachment_guard(db, str(user_id), session_id, preview.get("attachment_versions", {}))
+                attachment_guard(db, session_id, preview.get("attachment_versions", {}))
             pending_id = preview.get("pending_record_id")
             if pending_id:
-                pending = db.execute("SELECT * FROM pending_records WHERE id=? AND user_id=?", (pending_id, str(user_id))).fetchone()
+                pending = db.execute("SELECT * FROM pending_records WHERE id=?", (pending_id,)).fetchone()
                 if not pending or pending["resolved_by"]:
                     raise RecordError("待归属记录已被其他提交处理，请重新预览", code="pending_conflict", status=409)
             pid, sid = preview["plot_id"], preview["season_id"]
@@ -1020,14 +1013,14 @@ class SQLiteStore:
             crop_type = record["season_info"].get("crop_type")
             if assigned:
                 context = preview["context"]
-                plot = db.execute("SELECT * FROM plots WHERE user_id=? AND name=?", (str(user_id), context["plot_name"])).fetchone()
+                plot = db.execute("SELECT * FROM plots WHERE name=?", (context["plot_name"],)).fetchone()
                 if pid and (not plot or plot["id"] != pid):
                     raise RecordError("地块信息已变化，请重新预览", code="context_conflict", status=409)
                 area = record["basic_info"].get("area_mu")
                 if plot and area is not None and plot["area_mu"] is not None and not math.isclose(area, plot["area_mu"], rel_tol=1e-9):
                     raise RecordError("地块面积已变化，请重新预览", code="context_conflict", status=409)
                 pid = plot["id"] if plot else str(uuid.uuid4())
-                season = db.execute("SELECT * FROM seasons WHERE user_id=? AND plot_id=? AND label=?", (str(user_id), pid, context["season_label"])).fetchone()
+                season = db.execute("SELECT * FROM seasons WHERE plot_id=? AND label=?", (pid, context["season_label"])).fetchone()
                 if (season["version"] if season else 0) != preview["base_version"] or sid and (not season or season["id"] != sid):
                     raise RecordError("作季已更新，请重新预览", code="season_conflict", status=409)
                 crop, subtype = record["season_info"].get("crop_type"), record["season_info"].get("wheat_type")
@@ -1044,7 +1037,7 @@ class SQLiteStore:
                 new_season_version = (season["version"] + 1) if season else 1
                 prev_season_crop_type = season["crop_type"] if season else None
                 if not plot:
-                    db.execute("INSERT INTO plots(id,user_id,name,area_mu,created_at) VALUES(?,?,?,?,?)", (pid, str(user_id), context["plot_name"], area, now))
+                    db.execute("INSERT INTO plots(id,name,area_mu,created_at) VALUES(?,?,?,?)", (pid, context["plot_name"], area, now))
                 elif plot["area_mu"] is None and area is not None:
                     db.execute("UPDATE plots SET area_mu=? WHERE id=?", (area, pid))
                 stored_crop = (
@@ -1054,39 +1047,38 @@ class SQLiteStore:
                 )
                 crop_type = stored_crop
                 if not season:
-                    db.execute("INSERT INTO seasons(id,user_id,plot_id,label,crop_type,version,created_at) VALUES(?,?,?,?,?,1,?)", (sid, str(user_id), pid, context["season_label"], stored_crop, now))
+                    db.execute("INSERT INTO seasons(id,plot_id,label,crop_type,version,created_at) VALUES(?,?,?,?,1,?)", (sid, pid, context["season_label"], stored_crop, now))
                 else:
                     db.execute("UPDATE seasons SET version=version+1,crop_type=? WHERE id=?", (stored_crop, sid))
                 record["basic_info"]["plot_id"], record["season_info"]["season_id"] = pid, sid
-            record["metadata"].update(record_id=rid, user_id=str(user_id), created_at=now, updated_at=now,
+            record["metadata"].update(record_id=rid, created_at=now, updated_at=now,
                                        version=preview["base_version"] + 1 if assigned else 1)
             payload = {"schema_version": 3, "record": record, "context": preview["context"],
                        "session_id": session_id, "preview_digest": preview["digest"]}
             table = "records" if assigned else "pending_records"
-            db.execute(f"INSERT INTO {table}(id,user_id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                       (rid, str(user_id), preview["id"], pid, sid, encode(payload), encode(preview["events"]), encode(preview["sources"]), encode(preview["field_meta"]), encode(preview["raw_inputs"]), now))
+            db.execute(f"INSERT INTO {table}(id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                       (rid, preview["id"], pid, sid, encode(payload), encode(preview["events"]), encode(preview["sources"]), encode(preview["field_meta"]), encode(preview["raw_inputs"]), now))
             if pending_id:
-                db.execute("UPDATE pending_records SET resolved_by=? WHERE id=? AND user_id=?", (rid, pending_id, str(user_id)))
+                db.execute("UPDATE pending_records SET resolved_by=? WHERE id=?", (rid, pending_id))
             db.execute(
                 """INSERT OR IGNORE INTO commit_journal(
-                    record_id,user_id,session_id,draft_id,table_name,plot_id,season_id,
+                    record_id,session_id,draft_id,table_name,plot_id,season_id,
                     plot_name,season_label,crop_type,created_plot,updated_plot_area,
                     prev_plot_area_mu,created_season,prev_season_version,new_season_version,
                     prev_season_crop_type,promoted_pending_id,created_at,created_ts,reverted_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)""",
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)""",
                 (
-                    rid, str(user_id), session_id, preview["id"], table, pid, sid,
+                    rid, session_id, preview["id"], table, pid, sid,
                     plot_name, season_label, crop_type, created_plot, updated_plot_area,
                     prev_plot_area_mu, created_season, prev_season_version, new_season_version,
                     prev_season_crop_type, pending_id, now, now_ts,
                 ),
             )
             db.commit()
-        return self.get_record(str(user_id), rid)
+        return self.get_record(rid)
 
-    def update_plot(self, user_id, plot_id, *, name=None, area_mu=_UNSET):
+    def update_plot(self, plot_id, *, name=None, area_mu=_UNSET):
         """Directly update plot name and/or area_mu from the workbench UI."""
-        uid = str(user_id)
         new_area = None
         has_area = area_mu is not _UNSET
         if has_area and area_mu not in (None, ""):
@@ -1104,29 +1096,29 @@ class SQLiteStore:
         self._ensure_initialized()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            plot = db.execute("SELECT * FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+            plot = db.execute("SELECT * FROM plots WHERE id=?", (plot_id,)).fetchone()
             if plot is None:
                 raise RecordError("地块不存在或无权访问", code="plot_not_found", status=404)
             target_name = name if name is not None else plot["name"]
             target_area = new_area if has_area else plot["area_mu"]
             if target_name != plot["name"]:
                 dup = db.execute(
-                    "SELECT id FROM plots WHERE user_id=? AND name=? AND id!=?",
-                    (uid, target_name, plot_id),
+                    "SELECT id FROM plots WHERE name=? AND id!=?",
+                    (target_name, plot_id),
                 ).fetchone()
                 if dup is not None:
                     raise RecordError(f"地块「{target_name}」已存在", code="context_conflict", status=409)
             db.execute(
-                "UPDATE plots SET name=?, area_mu=? WHERE id=? AND user_id=?",
-                (target_name, target_area, plot_id, uid),
+                "UPDATE plots SET name=?, area_mu=? WHERE id=?",
+                (target_name, target_area, plot_id),
             )
             db.execute(
-                "UPDATE seasons SET version=version+1 WHERE user_id=? AND plot_id=?",
-                (uid, plot_id),
+                "UPDATE seasons SET version=version+1 WHERE plot_id=?",
+                (plot_id,),
             )
             rows = db.execute(
-                "SELECT id, data FROM records WHERE user_id=? AND plot_id=?",
-                (uid, plot_id),
+                "SELECT id, data FROM records WHERE plot_id=?",
+                (plot_id,),
             ).fetchall()
             for row in rows:
                 payload = json.loads(row["data"])
@@ -1143,15 +1135,15 @@ class SQLiteStore:
                     basic.pop("area_mu", None)
                 else:
                     basic["area_mu"] = target_area
-                db.execute("UPDATE records SET data=? WHERE id=? AND user_id=?", (encode(payload), row["id"], uid))
+                db.execute("UPDATE records SET data=? WHERE id=?", (encode(payload), row["id"]))
             db.commit()
         return {"id": plot_id, "name": target_name, "area_mu": target_area}
 
     @staticmethod
-    def _sync_plot_records_meta(db, uid: str, plot_id: str, *, name: str, area_mu):
+    def _sync_plot_records_meta(db, plot_id: str, *, name: str, area_mu):
         rows = db.execute(
-            "SELECT id, data FROM records WHERE user_id=? AND plot_id=?",
-            (uid, plot_id),
+            "SELECT id, data FROM records WHERE plot_id=?",
+            (plot_id,),
         ).fetchall()
         for row in rows:
             payload = json.loads(row["data"])
@@ -1168,7 +1160,7 @@ class SQLiteStore:
                 basic.pop("area_mu", None)
             else:
                 basic["area_mu"] = area_mu
-            db.execute("UPDATE records SET data=? WHERE id=? AND user_id=?", (encode(payload), row["id"], uid))
+            db.execute("UPDATE records SET data=? WHERE id=?", (encode(payload), row["id"]))
 
     @staticmethod
     def _normalize_crop(crop_type, wheat_type=None) -> tuple[str | None, str | None, str | None]:
@@ -1186,7 +1178,6 @@ class SQLiteStore:
 
     def create_plot(
         self,
-        user_id,
         *,
         name,
         area_mu=None,
@@ -1196,7 +1187,6 @@ class SQLiteStore:
         approximate=False,
     ):
         """Create a management zone (plot) manually, optionally with an initial named GeoJSON boundary."""
-        uid = str(user_id)
         if not isinstance(name, str) or not name.strip():
             raise RecordError("管理分区名称不能为空", code="invalid_payload")
         clean_name = name.strip()
@@ -1221,17 +1211,17 @@ class SQLiteStore:
         pid = str(uuid.uuid4())
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT id FROM plots WHERE user_id=? AND name=?", (uid, clean_name)).fetchone():
+            if db.execute("SELECT id FROM plots WHERE name=?", (clean_name,)).fetchone():
                 raise RecordError(f"管理分区「{clean_name}」已存在", code="context_conflict", status=409)
             db.execute(
-                "INSERT INTO plots(id,user_id,name,area_mu,created_at) VALUES(?,?,?,?,?)",
-                (pid, uid, clean_name, clean_area, now),
+                "INSERT INTO plots(id,name,area_mu,created_at) VALUES(?,?,?,?)",
+                (pid, clean_name, clean_area, now),
             )
             if clean_geom is not None and gmeta is not None and gid is not None and clean_gname is not None:
                 db.execute(
-                    "INSERT INTO plot_geometries(id,plot_id,user_id,name,geometry_geojson,geometry_meta,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (gid, pid, uid, clean_gname, encode(clean_geom), encode(gmeta), now),
+                    "INSERT INTO plot_geometries(id,plot_id,name,geometry_geojson,geometry_meta,updated_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (gid, pid, clean_gname, encode(clean_geom), encode(gmeta), now),
                 )
             db.commit()
         entries = [{"id": gid, "name": clean_gname, "meta": gmeta}] if gid and clean_gname and gmeta else []
@@ -1243,9 +1233,8 @@ class SQLiteStore:
             **summary,
         }
 
-    def create_season(self, user_id, *, plot_id, label, crop_type=None, wheat_type=None):
+    def create_season(self, *, plot_id, label, crop_type=None, wheat_type=None):
         """Create a crop season under an owned plot directly from the workbench UI."""
-        uid = str(user_id)
         if not isinstance(plot_id, str) or not plot_id.strip():
             raise RecordError("请选择所属地块", code="invalid_payload")
         if not isinstance(label, str) or not label.strip():
@@ -1258,13 +1247,13 @@ class SQLiteStore:
         sid = str(uuid.uuid4())
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT id FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone():
+            if not db.execute("SELECT id FROM plots WHERE id=?", (plot_id,)).fetchone():
                 raise RecordError("地块不存在或无权访问", code="plot_not_found", status=404)
-            if db.execute("SELECT id FROM seasons WHERE user_id=? AND plot_id=? AND label=?", (uid, plot_id, clean_label)).fetchone():
+            if db.execute("SELECT id FROM seasons WHERE plot_id=? AND label=?", (plot_id, clean_label)).fetchone():
                 raise RecordError(f"该地块下已存在作季「{clean_label}」", code="season_conflict", status=409)
             db.execute(
-                "INSERT INTO seasons(id,user_id,plot_id,label,crop_type,version,created_at) VALUES(?,?,?,?,?,1,?)",
-                (sid, uid, plot_id, clean_label, stored_crop, now),
+                "INSERT INTO seasons(id,plot_id,label,crop_type,version,created_at) VALUES(?,?,?,?,1,?)",
+                (sid, plot_id, clean_label, stored_crop, now),
             )
             db.commit()
         result = {"id": sid, "plot_id": plot_id, "label": clean_label, "crop_type": base_crop, "version": 1}
@@ -1272,9 +1261,8 @@ class SQLiteStore:
             result["wheat_type"] = base_subtype
         return result
 
-    def update_season(self, user_id, season_id, *, label=None, crop_type=_UNSET, wheat_type=_UNSET):
+    def update_season(self, season_id, *, label=None, crop_type=_UNSET, wheat_type=_UNSET):
         """Update season label and/or crop identity from the workbench UI."""
-        uid = str(user_id)
         if label is not None:
             if not isinstance(label, str) or not label.strip():
                 raise RecordError("作季名称不能为空", code="invalid_payload")
@@ -1286,14 +1274,14 @@ class SQLiteStore:
         self._ensure_initialized()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            season = db.execute("SELECT * FROM seasons WHERE id=? AND user_id=?", (season_id, uid)).fetchone()
+            season = db.execute("SELECT * FROM seasons WHERE id=?", (season_id,)).fetchone()
             if season is None:
                 raise RecordError("作季不存在或无权访问", code="season_not_found", status=404)
             target_label = label if label is not None else season["label"]
             if target_label != season["label"]:
                 dup = db.execute(
-                    "SELECT id FROM seasons WHERE user_id=? AND plot_id=? AND label=? AND id!=?",
-                    (uid, season["plot_id"], target_label, season_id),
+                    "SELECT id FROM seasons WHERE plot_id=? AND label=? AND id!=?",
+                    (season["plot_id"], target_label, season_id),
                 ).fetchone()
                 if dup is not None:
                     raise RecordError(f"该地块下已存在作季「{target_label}」", code="season_conflict", status=409)
@@ -1308,12 +1296,12 @@ class SQLiteStore:
 
             new_version = int(season["version"]) + 1
             db.execute(
-                "UPDATE seasons SET label=?, crop_type=?, version=? WHERE id=? AND user_id=?",
-                (target_label, stored_crop, new_version, season_id, uid),
+                "UPDATE seasons SET label=?, crop_type=?, version=? WHERE id=?",
+                (target_label, stored_crop, new_version, season_id),
             )
             rows = db.execute(
-                "SELECT id, data FROM records WHERE user_id=? AND season_id=?",
-                (uid, season_id),
+                "SELECT id, data FROM records WHERE season_id=?",
+                (season_id,),
             ).fetchall()
             for row in rows:
                 payload = json.loads(row["data"])
@@ -1338,7 +1326,7 @@ class SQLiteStore:
                     sinfo.pop("wheat_type", None)
                 else:
                     sinfo["wheat_type"] = base_subtype
-                db.execute("UPDATE records SET data=? WHERE id=? AND user_id=?", (encode(payload), row["id"], uid))
+                db.execute("UPDATE records SET data=? WHERE id=?", (encode(payload), row["id"]))
             db.commit()
         result = {
             "id": season_id,
@@ -1351,31 +1339,30 @@ class SQLiteStore:
             result["wheat_type"] = base_subtype
         return result
 
-    def delete_season(self, user_id, season_id):
+    def delete_season(self, season_id):
         """Delete an owned season and any committed records bound to it."""
-        uid = str(user_id)
         if not isinstance(season_id, str) or not season_id.strip():
             raise RecordError("作季不存在或无权访问", code="season_not_found", status=404)
 
         self._ensure_initialized()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            season = db.execute("SELECT id, plot_id, label FROM seasons WHERE id=? AND user_id=?", (season_id, uid)).fetchone()
+            season = db.execute("SELECT id, plot_id, label FROM seasons WHERE id=?", (season_id,)).fetchone()
             if season is None:
                 raise RecordError("作季不存在或无权访问", code="season_not_found", status=404)
             record_ids = [
                 row["id"]
-                for row in db.execute("SELECT id FROM records WHERE user_id=? AND season_id=?", (uid, season_id)).fetchall()
+                for row in db.execute("SELECT id FROM records WHERE season_id=?", (season_id,)).fetchall()
             ]
             if record_ids:
                 placeholders = ",".join("?" for _ in record_ids)
                 db.execute(
-                    f"UPDATE pending_records SET resolved_by=NULL WHERE user_id=? AND resolved_by IN ({placeholders})",
-                    (uid, *record_ids),
+                    f"UPDATE pending_records SET resolved_by=NULL WHERE resolved_by IN ({placeholders})",
+                    (*record_ids,),
                 )
-                db.execute("DELETE FROM records WHERE user_id=? AND season_id=?", (uid, season_id))
-            db.execute("UPDATE pending_records SET season_id=NULL WHERE user_id=? AND season_id=?", (uid, season_id))
-            db.execute("DELETE FROM seasons WHERE id=? AND user_id=?", (season_id, uid))
+                db.execute("DELETE FROM records WHERE season_id=?", (season_id,))
+            db.execute("UPDATE pending_records SET season_id=NULL WHERE season_id=?", (season_id,))
+            db.execute("DELETE FROM seasons WHERE id=?", (season_id,))
             db.commit()
         return {
             "id": season_id,
@@ -1385,10 +1372,10 @@ class SQLiteStore:
             "deleted_records": len(record_ids),
         }
 
-    def _load_plot_geometries_summary(self, db, uid: str, plot_id: str) -> dict:
+    def _load_plot_geometries_summary(self, db, plot_id: str) -> dict:
         rows = db.execute(
-            "SELECT id,name,geometry_meta FROM plot_geometries WHERE plot_id=? AND user_id=? ORDER BY updated_at ASC, rowid ASC",
-            (plot_id, uid),
+            "SELECT id,name,geometry_meta FROM plot_geometries WHERE plot_id=? ORDER BY updated_at ASC, rowid ASC",
+            (plot_id,),
         ).fetchall()
         parsed = []
         for row in rows:
@@ -1401,7 +1388,6 @@ class SQLiteStore:
 
     def add_plot_geometries(
         self,
-        user_id,
         plot_id,
         *,
         items,
@@ -1409,7 +1395,6 @@ class SQLiteStore:
         fill_empty_area=False,
     ):
         """Append one or multiple named GeoJSON boundaries to an existing management zone."""
-        uid = str(user_id)
         if not isinstance(items, list) or not items:
             raise RecordError("请至少提供 1 个待绑定的空间边界", code="invalid_payload")
         if len(items) > 200:
@@ -1434,31 +1419,31 @@ class SQLiteStore:
         added = []
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            plot = db.execute("SELECT * FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+            plot = db.execute("SELECT * FROM plots WHERE id=?", (plot_id,)).fetchone()
             if plot is None:
                 raise RecordError("管理分区不存在或无权访问", code="plot_not_found", status=404)
             existing_count = db.execute(
-                "SELECT COUNT(*) AS cnt FROM plot_geometries WHERE plot_id=? AND user_id=?",
-                (plot_id, uid),
+                "SELECT COUNT(*) AS cnt FROM plot_geometries WHERE plot_id=?",
+                (plot_id,),
             ).fetchone()["cnt"]
             for idx, (opt_name, clean_geom, gmeta) in enumerate(validated_items):
                 seq = existing_count + idx + 1
                 clean_name = opt_name or (plot["name"] if seq == 1 else f"{plot['name']}-{seq}")
                 gid = str(uuid.uuid4())
                 db.execute(
-                    "INSERT INTO plot_geometries(id,plot_id,user_id,name,geometry_geojson,geometry_meta,updated_at) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (gid, plot_id, uid, clean_name, encode(clean_geom), encode(gmeta), now),
+                    "INSERT INTO plot_geometries(id,plot_id,name,geometry_geojson,geometry_meta,updated_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (gid, plot_id, clean_name, encode(clean_geom), encode(gmeta), now),
                 )
                 added.append({"id": gid, "name": clean_name, "geometry": clean_geom, "meta": gmeta})
-            summary = self._load_plot_geometries_summary(db, uid, plot_id)
+            summary = self._load_plot_geometries_summary(db, plot_id)
             target_area = plot["area_mu"]
             total_mu = summary.get("total_computed_area_mu")
             if total_mu is not None and total_mu > 0 and (apply_area_mu or (fill_empty_area and target_area is None)):
                 target_area = total_mu
-                db.execute("UPDATE plots SET area_mu=? WHERE id=? AND user_id=?", (target_area, plot_id, uid))
-                db.execute("UPDATE seasons SET version=version+1 WHERE user_id=? AND plot_id=?", (uid, plot_id))
-                self._sync_plot_records_meta(db, uid, plot_id, name=plot["name"], area_mu=target_area)
+                db.execute("UPDATE plots SET area_mu=? WHERE id=?", (target_area, plot_id))
+                db.execute("UPDATE seasons SET version=version+1 WHERE plot_id=?", (plot_id,))
+                self._sync_plot_records_meta(db, plot_id, name=plot["name"], area_mu=target_area)
             db.commit()
         return {
             "plot_id": plot_id,
@@ -1470,7 +1455,6 @@ class SQLiteStore:
 
     def add_plot_geometry(
         self,
-        user_id,
         plot_id,
         *,
         geometry,
@@ -1482,7 +1466,6 @@ class SQLiteStore:
     ):
         """Append a single named GeoJSON boundary to an existing management zone."""
         result = self.add_plot_geometries(
-            user_id,
             plot_id,
             items=[{"geometry": geometry, "name": name, "source": source, "approximate": approximate}],
             apply_area_mu=apply_area_mu,
@@ -1503,7 +1486,6 @@ class SQLiteStore:
 
     def update_plot_geometry(
         self,
-        user_id,
         plot_id,
         geometry_id,
         *,
@@ -1513,7 +1495,6 @@ class SQLiteStore:
         approximate=None,
     ):
         """Rename or update a specific bound boundary under a management zone."""
-        uid = str(user_id)
         if name is not None:
             if not isinstance(name, str) or not name.strip():
                 raise RecordError("地块边界名称不能为空", code="invalid_payload")
@@ -1529,8 +1510,8 @@ class SQLiteStore:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT * FROM plot_geometries WHERE id=? AND plot_id=? AND user_id=?",
-                (geometry_id, plot_id, uid),
+                "SELECT * FROM plot_geometries WHERE id=? AND plot_id=?",
+                (geometry_id, plot_id),
             ).fetchone()
             if row is None:
                 raise RecordError("地块边界不存在或无权访问", code="geometry_not_found", status=404)
@@ -1548,10 +1529,10 @@ class SQLiteStore:
                 target_meta = old_meta
             db.execute(
                 "UPDATE plot_geometries SET name=?, geometry_geojson=?, geometry_meta=?, updated_at=? "
-                "WHERE id=? AND plot_id=? AND user_id=?",
-                (target_name, encode(target_geom), encode(target_meta), now, geometry_id, plot_id, uid),
+                "WHERE id=? AND plot_id=?",
+                (target_name, encode(target_geom), encode(target_meta), now, geometry_id, plot_id),
             )
-            summary = self._load_plot_geometries_summary(db, uid, plot_id)
+            summary = self._load_plot_geometries_summary(db, plot_id)
             db.commit()
         return {
             "id": geometry_id,
@@ -1565,7 +1546,6 @@ class SQLiteStore:
 
     def set_plot_geometry(
         self,
-        user_id,
         plot_id,
         *,
         geometry,
@@ -1576,31 +1556,30 @@ class SQLiteStore:
         fill_empty_area=False,
     ):
         """Attach or replace GeoJSON boundary for an existing plot without breaking agri records."""
-        uid = str(user_id)
         clean_geom, stats = _validate_geojson_geometry(geometry)
         gmeta = {**stats, "source": str(source or "map_draw"), "approximate": bool(approximate)}
         self._ensure_initialized()
         now = _now()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            plot = db.execute("SELECT * FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+            plot = db.execute("SELECT * FROM plots WHERE id=?", (plot_id,)).fetchone()
             if plot is None:
                 raise RecordError("地块不存在或无权访问", code="plot_not_found", status=404)
             clean_name = name.strip() if isinstance(name, str) and name.strip() else plot["name"]
             gid = str(uuid.uuid4())
-            db.execute("DELETE FROM plot_geometries WHERE plot_id=? AND user_id=?", (plot_id, uid))
+            db.execute("DELETE FROM plot_geometries WHERE plot_id=?", (plot_id,))
             db.execute(
-                "INSERT INTO plot_geometries(id,plot_id,user_id,name,geometry_geojson,geometry_meta,updated_at) "
-                "VALUES(?,?,?,?,?,?,?)",
-                (gid, plot_id, uid, clean_name, encode(clean_geom), encode(gmeta), now),
+                "INSERT INTO plot_geometries(id,plot_id,name,geometry_geojson,geometry_meta,updated_at) "
+                "VALUES(?,?,?,?,?,?)",
+                (gid, plot_id, clean_name, encode(clean_geom), encode(gmeta), now),
             )
             target_area = plot["area_mu"]
             computed_mu = stats.get("computed_area_mu")
             if computed_mu is not None and computed_mu > 0 and (apply_area_mu or (fill_empty_area and target_area is None)):
                 target_area = computed_mu
-                db.execute("UPDATE plots SET area_mu=? WHERE id=? AND user_id=?", (target_area, plot_id, uid))
-                db.execute("UPDATE seasons SET version=version+1 WHERE user_id=? AND plot_id=?", (uid, plot_id))
-                self._sync_plot_records_meta(db, uid, plot_id, name=plot["name"], area_mu=target_area)
+                db.execute("UPDATE plots SET area_mu=? WHERE id=?", (target_area, plot_id))
+                db.execute("UPDATE seasons SET version=version+1 WHERE plot_id=?", (plot_id,))
+                self._sync_plot_records_meta(db, plot_id, name=plot["name"], area_mu=target_area)
             db.commit()
         return {
             "id": gid,
@@ -1612,35 +1591,34 @@ class SQLiteStore:
             "meta": gmeta,
         }
 
-    def delete_plot_geometry(self, user_id, plot_id, geometry_id=None):
+    def delete_plot_geometry(self, plot_id, geometry_id=None):
         """Remove one bound boundary (if geometry_id given) or all boundary links for a plot without deleting agri records."""
-        uid = str(user_id)
         self._ensure_initialized()
         unbound = []
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            plot = db.execute("SELECT id FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+            plot = db.execute("SELECT id FROM plots WHERE id=?", (plot_id,)).fetchone()
             if plot is None:
                 raise RecordError("地块不存在或无权访问", code="plot_not_found", status=404)
             if geometry_id is not None:
                 rows = db.execute(
                     "SELECT id,name,geometry_geojson,geometry_meta FROM plot_geometries "
-                    "WHERE id=? AND plot_id=? AND user_id=?",
-                    (geometry_id, plot_id, uid),
+                    "WHERE id=? AND plot_id=?",
+                    (geometry_id, plot_id),
                 ).fetchall()
                 if not rows:
                     raise RecordError("地块边界不存在或无权访问", code="geometry_not_found", status=404)
                 db.execute(
-                    "DELETE FROM plot_geometries WHERE id=? AND plot_id=? AND user_id=?",
-                    (geometry_id, plot_id, uid),
+                    "DELETE FROM plot_geometries WHERE id=? AND plot_id=?",
+                    (geometry_id, plot_id),
                 )
             else:
                 rows = db.execute(
                     "SELECT id,name,geometry_geojson,geometry_meta FROM plot_geometries "
-                    "WHERE plot_id=? AND user_id=? ORDER BY updated_at ASC, rowid ASC",
-                    (plot_id, uid),
+                    "WHERE plot_id=? ORDER BY updated_at ASC, rowid ASC",
+                    (plot_id,),
                 ).fetchall()
-                db.execute("DELETE FROM plot_geometries WHERE plot_id=? AND user_id=?", (plot_id, uid))
+                db.execute("DELETE FROM plot_geometries WHERE plot_id=?", (plot_id,))
             for row in rows:
                 try:
                     geom = json.loads(row["geometry_geojson"])
@@ -1661,13 +1639,12 @@ class SQLiteStore:
             "unbound_geometries": unbound,
         }
 
-    def get_plot_geometry(self, user_id, plot_id):
+    def get_plot_geometry(self, plot_id):
         """Return persisted boundary GeoJSON(s) and computed metadata for one plot."""
-        uid = str(user_id)
         with self._read_tx() as (db, tables):
             if db is None or "plots" not in tables:
                 raise RecordError("地块不存在或无权访问", code="plot_not_found", status=404)
-            plot = db.execute("SELECT id,name,area_mu FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+            plot = db.execute("SELECT id,name,area_mu FROM plots WHERE id=?", (plot_id,)).fetchone()
             if plot is None:
                 raise RecordError("地块不存在或无权访问", code="plot_not_found", status=404)
             entries = []
@@ -1676,8 +1653,8 @@ class SQLiteStore:
                 if "id" in cols and "name" in cols:
                     rows = db.execute(
                         "SELECT id,name,geometry_geojson,geometry_meta FROM plot_geometries "
-                        "WHERE plot_id=? AND user_id=? ORDER BY updated_at ASC, rowid ASC",
-                        (plot_id, uid),
+                        "WHERE plot_id=? ORDER BY updated_at ASC, rowid ASC",
+                        (plot_id,),
                     ).fetchall()
                     for row in rows:
                         entries.append({
@@ -1688,8 +1665,8 @@ class SQLiteStore:
                         })
                 else:
                     row = db.execute(
-                        "SELECT geometry_geojson,geometry_meta FROM plot_geometries WHERE plot_id=? AND user_id=?",
-                        (plot_id, uid),
+                        "SELECT geometry_geojson,geometry_meta FROM plot_geometries WHERE plot_id=?",
+                        (plot_id,),
                     ).fetchone()
                     if row is not None:
                         entries.append({
@@ -1727,9 +1704,8 @@ class SQLiteStore:
             "meta": compat_meta,
         }
 
-    def list_plot_geometries(self, user_id):
+    def list_plot_geometries(self):
         """Return all persisted plot boundaries as a GeoJSON FeatureCollection."""
-        uid = str(user_id)
         features = []
         with self._read_tx() as (db, tables):
             if db is not None and {"plots", "plot_geometries"} <= tables:
@@ -1739,8 +1715,7 @@ class SQLiteStore:
                         "SELECT g.id AS geometry_id, p.id AS plot_id, p.name AS plot_name, p.area_mu, "
                         "g.name AS geom_name, g.geometry_geojson, g.geometry_meta "
                         "FROM plots p INNER JOIN plot_geometries g ON p.id=g.plot_id "
-                        "WHERE p.user_id=? AND g.user_id=? ORDER BY p.name, g.updated_at ASC, g.rowid ASC",
-                        (uid, uid),
+                        "ORDER BY p.name, g.updated_at ASC, g.rowid ASC",
                     ).fetchall()
                     for row in rows:
                         geom = json.loads(row["geometry_geojson"])
@@ -1763,8 +1738,7 @@ class SQLiteStore:
                     rows = db.execute(
                         "SELECT p.id,p.name,p.area_mu,g.geometry_geojson,g.geometry_meta "
                         "FROM plots p INNER JOIN plot_geometries g ON p.id=g.plot_id "
-                        "WHERE p.user_id=? AND g.user_id=? ORDER BY p.name",
-                        (uid, uid),
+                        "ORDER BY p.name",
                     ).fetchall()
                     for row in rows:
                         geom = json.loads(row["geometry_geojson"])
@@ -1869,7 +1843,6 @@ class SQLiteStore:
 
     def upsert_event_manual(
         self,
-        user_id,
         *,
         plot_id=None,
         season_id=None,
@@ -1881,7 +1854,6 @@ class SQLiteStore:
         """Create or update a single agri event directly from the workbench UI."""
         if not isinstance(patch, dict):
             raise RecordError("修改内容必须是对象", code="invalid_payload")
-        uid = str(user_id)
         self._ensure_initialized()
         now = _now()
 
@@ -1893,14 +1865,14 @@ class SQLiteStore:
             plot_row = None
 
             if record_id:
-                row = db.execute("SELECT * FROM records WHERE id=? AND user_id=?", (record_id, uid)).fetchone()
+                row = db.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
                 if row is not None:
                     row_obj = self._record_row(row)
                     plot_id = row_obj["plot_id"]
                     season_id = row_obj["season_id"]
-                    base_row = self._read_latest_record(db, {"records"}, uid, plot_id, season_id) or row_obj
+                    base_row = self._read_latest_record(db, {"records"}, plot_id, season_id) or row_obj
                 else:
-                    pending = db.execute("SELECT * FROM pending_records WHERE id=? AND user_id=?", (record_id, uid)).fetchone()
+                    pending = db.execute("SELECT * FROM pending_records WHERE id=?", (record_id,)).fetchone()
                     if pending is None:
                         raise RecordError("农事记录不存在或无权访问", code="record_not_found", status=404)
                     if pending["resolved_by"]:
@@ -1910,22 +1882,22 @@ class SQLiteStore:
             else:
                 if not plot_id or not season_id:
                     raise RecordError("新增农事记录须指定地块与作季", code="invalid_payload")
-                plot_row = db.execute("SELECT * FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+                plot_row = db.execute("SELECT * FROM plots WHERE id=?", (plot_id,)).fetchone()
                 season_row = db.execute(
-                    "SELECT * FROM seasons WHERE id=? AND plot_id=? AND user_id=?",
-                    (season_id, plot_id, uid),
+                    "SELECT * FROM seasons WHERE id=? AND plot_id=?",
+                    (season_id, plot_id),
                 ).fetchone()
                 if plot_row is None or season_row is None:
                     raise RecordError("地块或作季不存在或无权访问", code="context_conflict", status=404)
-                base_row = self._read_latest_record(db, {"records"}, uid, plot_id, season_id)
+                base_row = self._read_latest_record(db, {"records"}, plot_id, season_id)
 
             if target_pending is None:
                 if plot_row is None:
-                    plot_row = db.execute("SELECT * FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+                    plot_row = db.execute("SELECT * FROM plots WHERE id=?", (plot_id,)).fetchone()
                 if season_row is None:
                     season_row = db.execute(
-                        "SELECT * FROM seasons WHERE id=? AND plot_id=? AND user_id=?",
-                        (season_id, plot_id, uid),
+                        "SELECT * FROM seasons WHERE id=? AND plot_id=?",
+                        (season_id, plot_id),
                     ).fetchone()
                 if plot_row is None or season_row is None:
                     raise RecordError("地块或作季不存在或无权访问", code="context_conflict", status=404)
@@ -2033,7 +2005,6 @@ class SQLiteStore:
                     field_meta=meta,
                     sources=manual_source_list,
                     record_id=new_rid,
-                    user_id=uid,
                     created_at=now,
                     updated_at=now,
                     version=new_version,
@@ -2045,13 +2016,13 @@ class SQLiteStore:
                     "session_id": base_row["data"].get("session_id", "") if base_row else "",
                     "preview_digest": hashlib.sha256(encode(final).encode()).hexdigest(),
                 }
-                db.execute("UPDATE seasons SET version=? WHERE id=? AND user_id=?", (new_version, season_id, uid))
+                db.execute("UPDATE seasons SET version=? WHERE id=?", (new_version, season_id))
                 db.execute(
-                    "INSERT INTO records(id,user_id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (new_rid, uid, draft_id, plot_id, season_id, encode(payload), encode([updated_event]), encode(manual_source_list), encode(meta), encode([]), now),
+                    "INSERT INTO records(id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (new_rid, draft_id, plot_id, season_id, encode(payload), encode([updated_event]), encode(manual_source_list), encode(meta), encode([]), now),
                 )
                 db.commit()
-                return {"record": self.get_record(uid, new_rid), "event": updated_event, "version": new_version}
+                return {"record": self.get_record(new_rid), "event": updated_event, "version": new_version}
             else:
                 final["metadata"].update(
                     schema_version=3,
@@ -2062,29 +2033,28 @@ class SQLiteStore:
                 )
                 payload = {**target_pending["data"], "record": final, "context": context}
                 db.execute(
-                    "UPDATE pending_records SET data=?, events=?, sources=?, field_meta=? WHERE id=? AND user_id=?",
-                    (encode(payload), encode(final_events), encode(manual_source_list), encode(meta), record_id, uid),
+                    "UPDATE pending_records SET data=?, events=?, sources=?, field_meta=? WHERE id=?",
+                    (encode(payload), encode(final_events), encode(manual_source_list), encode(meta), record_id),
                 )
                 db.commit()
-                return {"record": self.get_record(uid, record_id), "event": updated_event, "version": 1}
+                return {"record": self.get_record(record_id), "event": updated_event, "version": 1}
 
-    def delete_event_manual(self, user_id, record_id, event_id, *, expected_version: int | None = None):
+    def delete_event_manual(self, record_id, event_id, *, expected_version: int | None = None):
         """Delete a single agri event directly from the workbench UI using a tombstone event."""
-        uid = str(user_id)
         self._ensure_initialized()
         now = _now()
 
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             target_pending = None
-            row = db.execute("SELECT * FROM records WHERE id=? AND user_id=?", (record_id, uid)).fetchone()
+            row = db.execute("SELECT * FROM records WHERE id=?", (record_id,)).fetchone()
             if row is not None:
                 row_obj = self._record_row(row)
                 plot_id, season_id = row_obj["plot_id"], row_obj["season_id"]
-                base_row = self._read_latest_record(db, {"records"}, uid, plot_id, season_id) or row_obj
+                base_row = self._read_latest_record(db, {"records"}, plot_id, season_id) or row_obj
                 season_row = db.execute(
-                    "SELECT * FROM seasons WHERE id=? AND plot_id=? AND user_id=?",
-                    (season_id, plot_id, uid),
+                    "SELECT * FROM seasons WHERE id=? AND plot_id=?",
+                    (season_id, plot_id),
                 ).fetchone()
                 if season_row is None:
                     raise RecordError("作季不存在或无权访问", code="context_conflict", status=404)
@@ -2092,7 +2062,7 @@ class SQLiteStore:
                 if expected_version is not None and current_version != expected_version:
                     raise RecordError("农事数据已被更新，请刷新后再试", code="season_conflict", status=409)
             else:
-                pending = db.execute("SELECT * FROM pending_records WHERE id=? AND user_id=?", (record_id, uid)).fetchone()
+                pending = db.execute("SELECT * FROM pending_records WHERE id=?", (record_id,)).fetchone()
                 if pending is None:
                     raise RecordError("农事记录不存在或无权访问", code="record_not_found", status=404)
                 if pending["resolved_by"]:
@@ -2133,7 +2103,6 @@ class SQLiteStore:
                     field_meta=meta,
                     sources=sources,
                     record_id=new_rid,
-                    user_id=uid,
                     created_at=now,
                     updated_at=now,
                     version=new_version,
@@ -2145,10 +2114,10 @@ class SQLiteStore:
                     "session_id": base_row["data"].get("session_id", ""),
                     "preview_digest": hashlib.sha256(encode(final).encode()).hexdigest(),
                 }
-                db.execute("UPDATE seasons SET version=? WHERE id=? AND user_id=?", (new_version, season_id, uid))
+                db.execute("UPDATE seasons SET version=? WHERE id=?", (new_version, season_id))
                 db.execute(
-                    "INSERT INTO records(id,user_id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (new_rid, uid, draft_id, plot_id, season_id, encode(payload), encode([tombstone]), encode(sources), encode(meta), encode([]), now),
+                    "INSERT INTO records(id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (new_rid, draft_id, plot_id, season_id, encode(payload), encode([tombstone]), encode(sources), encode(meta), encode([]), now),
                 )
                 db.commit()
                 return {"deleted": True, "event_id": event_id, "version": new_version}
@@ -2162,15 +2131,14 @@ class SQLiteStore:
                 )
                 payload = {**target_pending["data"], "record": final, "context": context}
                 db.execute(
-                    "UPDATE pending_records SET data=?, events=?, sources=?, field_meta=? WHERE id=? AND user_id=?",
-                    (encode(payload), encode(remaining), encode(sources), encode(meta), record_id, uid),
+                    "UPDATE pending_records SET data=?, events=?, sources=?, field_meta=? WHERE id=?",
+                    (encode(payload), encode(remaining), encode(sources), encode(meta), record_id),
                 )
                 db.commit()
                 return {"deleted": True, "event_id": event_id, "version": 1}
 
-    def patch_preview(self, user_id, session_id, current_preview: dict, patch: dict) -> dict:
+    def patch_preview(self, session_id, current_preview: dict, patch: dict) -> dict:
         """Apply structured user edits to a staged preview without losing evidence or provenance."""
-        uid = str(user_id)
         if not isinstance(patch, dict):
             raise RecordError("草稿修改内容必须是对象", code="invalid_payload")
         allowed_keys = {
@@ -2181,8 +2149,8 @@ class SQLiteStore:
         unknown_keys = set(patch) - allowed_keys
         if unknown_keys:
             raise RecordError(f"草稿修改包含未知字段：{', '.join(sorted(unknown_keys))}", code="invalid_payload")
-        if current_preview.get("user_id") != uid or current_preview.get("session_id") != session_id:
-            raise RecordError("预览不属于当前用户或会话", code="preview_not_found", status=404)
+        if current_preview.get("session_id") != session_id:
+            raise RecordError("预览不属于当前会话", code="preview_not_found", status=404)
 
         meta = validate_field_meta(copy.deepcopy(current_preview.get("field_meta") or {}))
         context = copy.deepcopy(current_preview.get("context") or {})
@@ -2242,7 +2210,7 @@ class SQLiteStore:
 
         area_warnings: list[dict] = []
         with self._read_tx() as (db, tables):
-            state = self._read_context_rows(db, tables, uid)
+            state = self._read_context_rows(db, tables)
             if mode_val is None:
                 if patch.get("plot_id"):
                     mode_val = "existing_plot"
@@ -2356,9 +2324,9 @@ class SQLiteStore:
                 season_info["season_label"] = clean_slabel
                 save_mode = "assigned"
 
-            latest_row = self._read_latest_record(db, tables, uid, pid, sid) if sid else None
+            latest_row = self._read_latest_record(db, tables, pid, sid) if sid else None
             pending_id = current_preview.get("pending_record_id")
-            pending_row = self._find_record(db, tables, uid, pending_id, search_tables=("pending_records",)) if pending_id else None
+            pending_row = self._find_record(db, tables, pending_id, search_tables=("pending_records",)) if pending_id else None
 
         prior_events: dict[str, dict] = {}
         profile: dict = {}
@@ -2518,9 +2486,8 @@ class SQLiteStore:
         updated["markdown"] = _markdown(updated)
         return updated
 
-    def delete_plot(self, user_id, plot_id, *, mode="detach"):
+    def delete_plot(self, plot_id, *, mode="detach"):
         """Delete an owned plot cleanly, detaching season records to pending_records or cascading."""
-        uid = str(user_id)
         if not isinstance(plot_id, str) or not plot_id.strip():
             raise RecordError("地块不存在或无权访问", code="plot_not_found", status=404)
         if mode not in {"detach", "cascade"}:
@@ -2531,24 +2498,24 @@ class SQLiteStore:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            plot = db.execute("SELECT * FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+            plot = db.execute("SELECT * FROM plots WHERE id=?", (plot_id,)).fetchone()
             if plot is None:
                 raise RecordError("地块不存在或无权访问", code="plot_not_found", status=404)
             seasons = db.execute(
-                "SELECT * FROM seasons WHERE user_id=? AND plot_id=?",
-                (uid, plot_id),
+                "SELECT * FROM seasons WHERE plot_id=?",
+                (plot_id,),
             ).fetchall()
             geom_count = 0
             if "plot_geometries" in tables:
                 geom_count = db.execute(
-                    "SELECT COUNT(*) FROM plot_geometries WHERE user_id=? AND plot_id=?",
-                    (uid, plot_id),
+                    "SELECT COUNT(*) FROM plot_geometries WHERE plot_id=?",
+                    (plot_id,),
                 ).fetchone()[0]
 
             detached_records = 0
             if mode == "detach":
                 for season_row in seasons:
-                    latest = self._read_latest_record(db, tables, uid, plot_id, season_row["id"])
+                    latest = self._read_latest_record(db, tables, plot_id, season_row["id"])
                     if not latest:
                         continue
                     rec = copy.deepcopy(latest["record"])
@@ -2581,31 +2548,31 @@ class SQLiteStore:
                         "preview_digest": hashlib.sha256(encode(rec).encode()).hexdigest(),
                     }
                     db.execute(
-                        "INSERT INTO pending_records(id,user_id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,resolved_by,created_at) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?,NULL,?)",
-                        (pr_id, uid, f"detach-{uuid.uuid4()}", None, None, encode(payload), encode(live_events), encode(sources), encode(meta), encode(raw_inputs), now),
+                        "INSERT INTO pending_records(id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,resolved_by,created_at) "
+                        "VALUES(?,?,?,?,?,?,?,?,?,NULL,?)",
+                        (pr_id, f"detach-{uuid.uuid4()}", None, None, encode(payload), encode(live_events), encode(sources), encode(meta), encode(raw_inputs), now),
                     )
                     detached_records += 1
 
             record_ids = [
                 row["id"]
-                for row in db.execute("SELECT id FROM records WHERE user_id=? AND plot_id=?", (uid, plot_id)).fetchall()
+                for row in db.execute("SELECT id FROM records WHERE plot_id=?", (plot_id,)).fetchall()
             ]
             if record_ids:
                 placeholders = ",".join("?" for _ in record_ids)
                 db.execute(
-                    f"DELETE FROM pending_records WHERE user_id=? AND resolved_by IN ({placeholders})",
-                    (uid, *record_ids),
+                    f"DELETE FROM pending_records WHERE resolved_by IN ({placeholders})",
+                    (*record_ids,),
                 )
-                db.execute("DELETE FROM records WHERE user_id=? AND plot_id=?", (uid, plot_id))
+                db.execute("DELETE FROM records WHERE plot_id=?", (plot_id,))
             if mode == "detach":
-                db.execute("UPDATE pending_records SET plot_id=NULL, season_id=NULL WHERE user_id=? AND plot_id=?", (uid, plot_id))
+                db.execute("UPDATE pending_records SET plot_id=NULL, season_id=NULL WHERE plot_id=?", (plot_id,))
             else:
-                db.execute("DELETE FROM pending_records WHERE user_id=? AND plot_id=?", (uid, plot_id))
+                db.execute("DELETE FROM pending_records WHERE plot_id=?", (plot_id,))
             if "plot_geometries" in tables:
-                db.execute("DELETE FROM plot_geometries WHERE user_id=? AND plot_id=?", (uid, plot_id))
-            db.execute("DELETE FROM seasons WHERE user_id=? AND plot_id=?", (uid, plot_id))
-            db.execute("DELETE FROM plots WHERE id=? AND user_id=?", (plot_id, uid))
+                db.execute("DELETE FROM plot_geometries WHERE plot_id=?", (plot_id,))
+            db.execute("DELETE FROM seasons WHERE plot_id=?", (plot_id,))
+            db.execute("DELETE FROM plots WHERE id=?", (plot_id,))
             db.commit()
         return {
             "id": plot_id,
@@ -2619,7 +2586,6 @@ class SQLiteStore:
 
     def assign_pending_records(
         self,
-        user_id,
         *,
         record_ids: list[str],
         plot_id=None,
@@ -2632,7 +2598,6 @@ class SQLiteStore:
         event_ids: list[str] | None = None,
     ):
         """Batch-assign pending records (whole records or selected events) into a plot and season."""
-        uid = str(user_id)
         if not isinstance(record_ids, list) or not record_ids or any(not isinstance(x, str) or not x.strip() for x in record_ids):
             raise RecordError("请选择待归属农事记录", code="invalid_payload")
         if len(record_ids) > 50:
@@ -2659,8 +2624,8 @@ class SQLiteStore:
             db.execute("BEGIN IMMEDIATE")
             placeholders = ",".join("?" for _ in record_ids)
             pending_rows = db.execute(
-                f"SELECT * FROM pending_records WHERE user_id=? AND id IN ({placeholders}) AND resolved_by IS NULL",
-                (uid, *record_ids),
+                f"SELECT * FROM pending_records WHERE id IN ({placeholders}) AND resolved_by IS NULL",
+                (*record_ids,),
             ).fetchall()
             if len(pending_rows) != len(set(record_ids)):
                 raise RecordError("部分待归属记录不存在或已归档，请刷新页面", code="pending_conflict", status=409)
@@ -2668,16 +2633,16 @@ class SQLiteStore:
 
             if create_plot_name and str(create_plot_name).strip():
                 clean_pname = str(create_plot_name).strip()
-                if db.execute("SELECT id FROM plots WHERE user_id=? AND name=?", (uid, clean_pname)).fetchone():
+                if db.execute("SELECT id FROM plots WHERE name=?", (clean_pname,)).fetchone():
                     raise RecordError(f"地块「{clean_pname}」已存在，请直接选择已有地块", code="context_conflict", status=409)
                 pid = str(uuid.uuid4())
                 db.execute(
-                    "INSERT INTO plots(id,user_id,name,area_mu,created_at) VALUES(?,?,?,?,?)",
-                    (pid, uid, clean_pname, clean_area, now),
+                    "INSERT INTO plots(id,name,area_mu,created_at) VALUES(?,?,?,?)",
+                    (pid, clean_pname, clean_area, now),
                 )
                 target_area = clean_area
             else:
-                plot_row = db.execute("SELECT * FROM plots WHERE id=? AND user_id=?", (plot_id, uid)).fetchone()
+                plot_row = db.execute("SELECT * FROM plots WHERE id=?", (plot_id,)).fetchone()
                 if plot_row is None:
                     raise RecordError("目标地块不存在或无权访问", code="plot_not_found", status=404)
                 pid = plot_row["id"]
@@ -2687,8 +2652,8 @@ class SQLiteStore:
             season_row = None
             if season_id and season_id != "__new__":
                 season_row = db.execute(
-                    "SELECT * FROM seasons WHERE id=? AND plot_id=? AND user_id=?",
-                    (season_id, pid, uid),
+                    "SELECT * FROM seasons WHERE id=? AND plot_id=?",
+                    (season_id, pid),
                 ).fetchone()
                 if season_row is None:
                     raise RecordError("作季不存在或不属于所选地块", code="season_not_found", status=404)
@@ -2700,12 +2665,12 @@ class SQLiteStore:
                 eff_stored_crop = season_row["crop_type"] or stored_crop
                 sid = season_row["id"]
                 new_version = int(season_row["version"]) + 1
-                db.execute("UPDATE seasons SET version=?, crop_type=? WHERE id=? AND user_id=?", (new_version, eff_stored_crop, sid, uid))
+                db.execute("UPDATE seasons SET version=?, crop_type=? WHERE id=?", (new_version, eff_stored_crop, sid))
             else:
                 clean_slabel = (season_label.strip() if isinstance(season_label, str) and season_label.strip() else None) or "未分作季"
                 existing_s = db.execute(
-                    "SELECT * FROM seasons WHERE user_id=? AND plot_id=? AND label=?",
-                    (uid, pid, clean_slabel),
+                    "SELECT * FROM seasons WHERE plot_id=? AND label=?",
+                    (pid, clean_slabel),
                 ).fetchone()
                 if existing_s is not None:
                     old_crop, old_sub = crop_identity(existing_s["crop_type"])
@@ -2715,17 +2680,17 @@ class SQLiteStore:
                     eff_stored_crop = existing_s["crop_type"] or stored_crop
                     sid = existing_s["id"]
                     new_version = int(existing_s["version"]) + 1
-                    db.execute("UPDATE seasons SET version=?, crop_type=? WHERE id=? AND user_id=?", (new_version, eff_stored_crop, sid, uid))
+                    db.execute("UPDATE seasons SET version=?, crop_type=? WHERE id=?", (new_version, eff_stored_crop, sid))
                 else:
                     eff_crop, eff_sub, eff_stored_crop = base_crop, base_subtype, stored_crop
                     sid = str(uuid.uuid4())
                     new_version = 1
                     db.execute(
-                        "INSERT INTO seasons(id,user_id,plot_id,label,crop_type,version,created_at) VALUES(?,?,?,?,?,1,?)",
-                        (sid, uid, pid, clean_slabel, eff_stored_crop, now),
+                        "INSERT INTO seasons(id,plot_id,label,crop_type,version,created_at) VALUES(?,?,?,?,1,?)",
+                        (sid, pid, clean_slabel, eff_stored_crop, now),
                     )
 
-            latest_row = self._read_latest_record(db, {"records"}, uid, pid, sid)
+            latest_row = self._read_latest_record(db, {"records"}, pid, sid)
             prior_events: dict[str, dict] = {}
             profile: dict = {}
             combined_meta: dict = {}
@@ -2799,7 +2764,6 @@ class SQLiteStore:
                 field_meta=combined_meta,
                 sources=combined_sources,
                 record_id=new_rid,
-                user_id=uid,
                 created_at=now,
                 updated_at=now,
                 version=new_version,
@@ -2812,12 +2776,12 @@ class SQLiteStore:
                 "preview_digest": hashlib.sha256(encode(final).encode()).hexdigest(),
             }
             db.execute(
-                "INSERT INTO records(id,user_id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                (new_rid, uid, f"assign-{uuid.uuid4()}", pid, sid, encode(payload), encode(delta), encode(combined_sources), encode(combined_meta), encode(list(dict.fromkeys(moved_raw_inputs))), now),
+                "INSERT INTO records(id,draft_id,plot_id,season_id,data,events,sources,field_meta,raw_inputs,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (new_rid, f"assign-{uuid.uuid4()}", pid, sid, encode(payload), encode(delta), encode(combined_sources), encode(combined_meta), encode(list(dict.fromkeys(moved_raw_inputs))), now),
             )
             for prow, chosen, remaining in pending_updates:
                 if not remaining:
-                    db.execute("UPDATE pending_records SET resolved_by=? WHERE id=? AND user_id=?", (new_rid, prow["id"], uid))
+                    db.execute("UPDATE pending_records SET resolved_by=? WHERE id=?", (new_rid, prow["id"]))
                 else:
                     rem_rec = copy.deepcopy(prow["record"])
                     rem_meta = validate_field_meta(copy.deepcopy((rem_rec.get("metadata") or {}).get("field_meta", {})))
@@ -2828,8 +2792,8 @@ class SQLiteStore:
                     rem_final["metadata"].update(schema_version=3, assignment_state="unassigned", field_meta=rem_meta, updated_at=now)
                     rem_payload = {**prow["data"], "record": rem_final}
                     db.execute(
-                        "UPDATE pending_records SET data=?, events=?, field_meta=? WHERE id=? AND user_id=?",
-                        (encode(rem_payload), encode(remaining), encode(rem_meta), prow["id"], uid),
+                        "UPDATE pending_records SET data=?, events=?, field_meta=? WHERE id=?",
+                        (encode(rem_payload), encode(remaining), encode(rem_meta), prow["id"]),
                     )
             db.commit()
         return {
@@ -2842,9 +2806,8 @@ class SQLiteStore:
             "moved_events": len(moved_events),
         }
 
-    def delete_pending_records(self, user_id, *, record_ids: list[str], event_ids: list[str] | None = None):
+    def delete_pending_records(self, *, record_ids: list[str], event_ids: list[str] | None = None):
         """Delete whole pending records or selected events within them."""
-        uid = str(user_id)
         if not isinstance(record_ids, list) or not record_ids or any(not isinstance(x, str) or not x.strip() for x in record_ids):
             raise RecordError("请选择要删除的待归属记录", code="invalid_payload")
         event_filter: set[str] | None = None
@@ -2859,15 +2822,15 @@ class SQLiteStore:
             db.execute("BEGIN IMMEDIATE")
             placeholders = ",".join("?" for _ in record_ids)
             rows = db.execute(
-                f"SELECT * FROM pending_records WHERE user_id=? AND id IN ({placeholders}) AND resolved_by IS NULL",
-                (uid, *record_ids),
+                f"SELECT * FROM pending_records WHERE id IN ({placeholders}) AND resolved_by IS NULL",
+                (*record_ids,),
             ).fetchall()
             if len(rows) != len(set(record_ids)):
                 raise RecordError("部分待归属记录不存在或已归档", code="pending_conflict", status=409)
             if event_filter is None:
                 db.execute(
-                    f"DELETE FROM pending_records WHERE user_id=? AND id IN ({placeholders}) AND resolved_by IS NULL",
-                    (uid, *record_ids),
+                    f"DELETE FROM pending_records WHERE id IN ({placeholders}) AND resolved_by IS NULL",
+                    (*record_ids,),
                 )
                 db.commit()
                 return {"deleted": True, "deleted_records": len(rows)}
@@ -2885,7 +2848,7 @@ class SQLiteStore:
                     continue
                 deleted_events += len(removed)
                 if not remaining:
-                    db.execute("DELETE FROM pending_records WHERE id=? AND user_id=?", (prow["id"], uid))
+                    db.execute("DELETE FROM pending_records WHERE id=?", (prow["id"],))
                     deleted_records += 1
                 else:
                     for ev in removed:
@@ -2895,8 +2858,8 @@ class SQLiteStore:
                     rem_final["metadata"].update(schema_version=3, assignment_state="unassigned", field_meta=p_meta, updated_at=now)
                     rem_payload = {**prow["data"], "record": rem_final}
                     db.execute(
-                        "UPDATE pending_records SET data=?, events=?, field_meta=? WHERE id=? AND user_id=?",
-                        (encode(rem_payload), encode(remaining), encode(p_meta), prow["id"], uid),
+                        "UPDATE pending_records SET data=?, events=?, field_meta=? WHERE id=?",
+                        (encode(rem_payload), encode(remaining), encode(p_meta), prow["id"]),
                     )
             if deleted_events == 0:
                 raise RecordError("目标暂存农事事件不存在", code="event_not_found", status=404)
@@ -2904,15 +2867,15 @@ class SQLiteStore:
         return {"deleted": True, "deleted_events": deleted_events, "deleted_records": deleted_records}
 
     @staticmethod
-    def _query_commit_journal(db, tables: set[str], uid: str, session_id: str,
+    def _query_commit_journal(db, tables: set[str], session_id: str,
                               *, since_ts: float | None = None,
                               record_ids: list[str] | None = None) -> list[dict]:
         if db is None or "commit_journal" not in tables:
             return []
         if since_ts is None and record_ids is not None and not record_ids:
             return []
-        query = "SELECT * FROM commit_journal WHERE user_id=? AND session_id=? AND reverted_at IS NULL"
-        args: list[object] = [uid, session_id]
+        query = "SELECT * FROM commit_journal WHERE session_id=? AND reverted_at IS NULL"
+        args: list[object] = [session_id]
         filters: list[str] = []
         if since_ts is not None:
             filters.append("created_ts>=?")
@@ -2926,11 +2889,11 @@ class SQLiteStore:
         query += " ORDER BY created_ts ASC, rowid ASC"
         return [dict(row) for row in db.execute(query, args).fetchall()]
 
-    def list_session_commits(self, user_id, session_id, *, since_ts: float | None = None,
+    def list_session_commits(self, session_id, *, since_ts: float | None = None,
                              record_ids: list[str] | None = None) -> list[dict]:
         with self._read_tx() as (db, tables):
             return self._query_commit_journal(
-                db, tables, str(user_id), session_id,
+                db, tables, session_id,
                 since_ts=since_ts, record_ids=record_ids,
             )
 
@@ -2946,7 +2909,7 @@ class SQLiteStore:
             return "归属暂存记录到作季"
         return "保存农事记录"
 
-    def _evaluate_undo_batch(self, db, tables: set[str], uid: str, entries: list[dict]) -> list[dict]:
+    def _evaluate_undo_batch(self, db, tables: set[str], entries: list[dict]) -> list[dict]:
         ready_record_ids: set[str] = set()
         expected_version_by_season: dict[str, int | None] = {}
         # Each indexed cursor advances only past records already accepted for undo.
@@ -2967,8 +2930,8 @@ class SQLiteStore:
             else:
                 columns = "rowid,created_at" if table == "records" else "resolved_by"
                 row = db.execute(
-                    f"SELECT {columns} FROM {table} WHERE id=? AND user_id=?",
-                    (rid, uid),
+                    f"SELECT {columns} FROM {table} WHERE id=?",
+                    (rid,),
                 ).fetchone()
                 if row is None:
                     status = "already_reverted"
@@ -2981,14 +2944,14 @@ class SQLiteStore:
                     else:
                         if sid not in latest_by_season:
                             season = db.execute(
-                                "SELECT version FROM seasons WHERE id=? AND user_id=?",
-                                (sid, uid),
+                                "SELECT version FROM seasons WHERE id=?",
+                                (sid,),
                             ).fetchone()
                             expected_version_by_season[sid] = season["version"] if season else None
                             cursor = db.execute(
-                                "SELECT id,created_at,rowid FROM records WHERE user_id=? AND plot_id=? AND season_id=? "
+                                "SELECT id,created_at,rowid FROM records WHERE plot_id=? AND season_id=? "
                                 "ORDER BY created_at DESC, rowid DESC",
-                                (uid, pid, sid),
+                                (pid, sid),
                             )
                             latest_by_season[sid] = (cursor, cursor.fetchone())
                         cursor, latest = latest_by_season[sid]
@@ -3034,35 +2997,33 @@ class SQLiteStore:
         evaluated_rev.reverse()
         return evaluated_rev
 
-    def preview_undo_commits(self, user_id, session_id, *, since_ts: float | None = None,
+    def preview_undo_commits(self, session_id, *, since_ts: float | None = None,
                              record_ids: list[str] | None = None) -> list[dict]:
-        uid = str(user_id)
         with self._read_tx() as (db, tables):
             entries = self._query_commit_journal(
-                db, tables, uid, session_id, since_ts=since_ts, record_ids=record_ids,
+                db, tables, session_id, since_ts=since_ts, record_ids=record_ids,
             )
             if not entries:
                 return []
-            evaluated = self._evaluate_undo_batch(db, tables, uid, entries)
+            evaluated = self._evaluate_undo_batch(db, tables, entries)
             return [{k: v for k, v in item.items() if k != "_journal"} for item in evaluated]
 
-    def undo_commits(self, user_id, session_id, *, since_ts: float | None = None,
+    def undo_commits(self, session_id, *, since_ts: float | None = None,
                      record_ids: list[str] | None = None) -> dict:
         if not self.db_path.is_file():
             return {"reverted": [], "skipped": []}
         self._ensure_initialized()
-        uid = str(user_id)
         reverted_at = _now()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             entries = self._query_commit_journal(
-                db, tables, uid, session_id, since_ts=since_ts, record_ids=record_ids,
+                db, tables, session_id, since_ts=since_ts, record_ids=record_ids,
             )
             if not entries:
                 db.commit()
                 return {"reverted": [], "skipped": []}
-            evaluated = self._evaluate_undo_batch(db, tables, uid, entries)
+            evaluated = self._evaluate_undo_batch(db, tables, entries)
             reverted: list[dict] = []
             skipped: list[dict] = []
             for item in reversed(evaluated):
@@ -3074,57 +3035,57 @@ class SQLiteStore:
                 j = item["_journal"]
                 table = j["table_name"]
                 rid = j["record_id"]
-                db.execute(f"DELETE FROM {table} WHERE id=? AND user_id=?", (rid, uid))
+                db.execute(f"DELETE FROM {table} WHERE id=?", (rid,))
                 if j.get("promoted_pending_id"):
                     db.execute(
-                        "UPDATE pending_records SET resolved_by=NULL WHERE id=? AND user_id=? AND resolved_by=?",
-                        (j["promoted_pending_id"], uid, rid),
+                        "UPDATE pending_records SET resolved_by=NULL WHERE id=? AND resolved_by=?",
+                        (j["promoted_pending_id"], rid),
                     )
                 if table == "records":
                     sid = j.get("season_id")
                     pid = j.get("plot_id")
                     if j.get("created_season"):
                         rem_records = db.execute(
-                            "SELECT COUNT(*) FROM records WHERE user_id=? AND season_id=?",
-                            (uid, sid),
+                            "SELECT COUNT(*) FROM records WHERE season_id=?",
+                            (sid,),
                         ).fetchone()[0]
                         if rem_records == 0:
-                            db.execute("DELETE FROM seasons WHERE id=? AND user_id=?", (sid, uid))
+                            db.execute("DELETE FROM seasons WHERE id=?", (sid,))
                     else:
                         db.execute(
-                            "UPDATE seasons SET version=?, crop_type=? WHERE id=? AND user_id=?",
-                            (j.get("prev_season_version"), j.get("prev_season_crop_type"), sid, uid),
+                            "UPDATE seasons SET version=?, crop_type=? WHERE id=?",
+                            (j.get("prev_season_version"), j.get("prev_season_crop_type"), sid),
                         )
                     if j.get("created_plot") and pid:
                         rem_seasons = db.execute(
-                            "SELECT COUNT(*) FROM seasons WHERE user_id=? AND plot_id=?",
-                            (uid, pid),
+                            "SELECT COUNT(*) FROM seasons WHERE plot_id=?",
+                            (pid,),
                         ).fetchone()[0]
                         rem_recs = db.execute(
-                            "SELECT COUNT(*) FROM records WHERE user_id=? AND plot_id=?",
-                            (uid, pid),
+                            "SELECT COUNT(*) FROM records WHERE plot_id=?",
+                            (pid,),
                         ).fetchone()[0]
                         rem_geoms = 0
                         if "plot_geometries" in tables:
                             rem_geoms = db.execute(
-                                "SELECT COUNT(*) FROM plot_geometries WHERE user_id=? AND plot_id=?",
-                                (uid, pid),
+                                "SELECT COUNT(*) FROM plot_geometries WHERE plot_id=?",
+                                (pid,),
                             ).fetchone()[0]
                         if rem_seasons == 0 and rem_recs == 0 and rem_geoms == 0:
-                            db.execute("DELETE FROM plots WHERE id=? AND user_id=?", (pid, uid))
+                            db.execute("DELETE FROM plots WHERE id=?", (pid,))
                     elif j.get("updated_plot_area") and pid:
                         other_seasons = db.execute(
-                            "SELECT COUNT(*) FROM seasons WHERE user_id=? AND plot_id=? AND id!=?",
-                            (uid, pid, sid),
+                            "SELECT COUNT(*) FROM seasons WHERE plot_id=? AND id!=?",
+                            (pid, sid),
                         ).fetchone()[0]
                         if other_seasons == 0:
                             db.execute(
-                                "UPDATE plots SET area_mu=? WHERE id=? AND user_id=?",
-                                (j.get("prev_plot_area_mu"), pid, uid),
+                                "UPDATE plots SET area_mu=? WHERE id=?",
+                                (j.get("prev_plot_area_mu"), pid),
                             )
                 db.execute(
-                    "UPDATE commit_journal SET reverted_at=? WHERE record_id=? AND user_id=?",
-                    (reverted_at, rid, uid),
+                    "UPDATE commit_journal SET reverted_at=? WHERE record_id=?",
+                    (reverted_at, rid),
                 )
                 reverted.append({**public_item, "status": "reverted"})
             db.commit()

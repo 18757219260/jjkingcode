@@ -26,12 +26,12 @@ from .artifact_preview import TEXT_BYTES
 from .attachment_routes import get_attachments
 from .file_paths import asset_name, asset_parts, safe_filename
 from .file_protocol import BrowserDocument, BrowserEntry, BrowserListing
-from .protocol import FileReference
+from .protocol import FileReference, MAX_FILE_REFS
 from .run_requests import relative_path
 from .uploads import CHUNK_BYTES, UploadService
 from .workspace import Workspace, _NOISE_DIRS
 
-MAX_REFERENCES = 10
+MAX_REFERENCES = MAX_FILE_REFS
 MAX_INPUT_BYTES = 256 * 1024 * 1024
 MAX_SESSION_INPUTS = 1000
 _RUN_FILES_ROOT = "run_files"
@@ -69,30 +69,30 @@ class SessionFiles:
         self.workspace = workspace or Workspace()
         self.uploads = UploadService(workspace=self.workspace)
 
-    def ensure(self, uid: int, sid: str):
+    def ensure(self, sid: str):
         try:
-            return self.workspace.ensure_session(uid, sid)
+            return self.workspace.ensure_session(sid)
         except OSError as exc:
             raise MediaError("会话文件目录不可用", code="workspace_unavailable", status=503) from exc
 
-    def describe(self, uid: int, reference: FileReference) -> dict:
+    def describe(self, reference: FileReference) -> dict:
         if reference.kind == "data":
-            source = self.uploads.asset(uid, reference.id).model_dump()
+            source = self.uploads.asset(reference.id).model_dump()
         else:
-            source = self.workspace.artifact(uid, reference.id)
+            source = self.workspace.artifact(reference.id)
         if source["sha256"] != reference.sha256:
             raise MediaError("文件版本与引用时不同，请重新核对", code="input_version_conflict", status=409)
         if source["size_bytes"] <= 0:
             raise MediaError("空文件不能作为任务输入", status=422)
         return source
 
-    def open_reference_file(self, uid: int, reference: FileReference):
-        metadata = self.describe(uid, reference)
+    def open_reference_file(self, reference: FileReference):
+        metadata = self.describe(reference)
         if reference.kind == "data":
-            actual, source = self.uploads.open_asset(uid, reference.id)
+            actual, source = self.uploads.open_asset(reference.id)
             actual_sha256 = actual.sha256
         else:
-            actual, source = self.workspace.open_artifact(uid, reference.id)
+            actual, source = self.workspace.open_artifact(reference.id)
             actual_sha256 = actual["sha256"]
         if actual_sha256 != reference.sha256:
             source.close()
@@ -100,23 +100,23 @@ class SessionFiles:
         return metadata, source
 
     @contextmanager
-    def open_reference(self, uid: int, reference: FileReference):
-        metadata, source = self.open_reference_file(uid, reference)
+    def open_reference(self, reference: FileReference):
+        metadata, source = self.open_reference_file(reference)
         try:
             yield metadata, source
         finally:
             source.close()
 
-    def references(self, uid: int, references, *, max_bytes=MAX_INPUT_BYTES) -> list[tuple[FileReference, dict]]:
+    def references(self, references, *, max_bytes=MAX_INPUT_BYTES) -> list[tuple[FileReference, dict]]:
         if not isinstance(references, list) or len(references) > MAX_REFERENCES:
-            raise MediaError("每条消息最多引用10个资料或工件", status=400)
+            raise MediaError(f"每条消息最多引用{MAX_REFERENCES}个资料或工件", status=400)
         selected, seen, total = [], set(), 0
         for value in references:
             try:
                 reference = value if isinstance(value, FileReference) else FileReference.model_validate(value)
             except ValidationError as exc:
                 raise MediaError("文件引用格式无效", code="invalid_file_reference", status=400) from exc
-            metadata = self.describe(uid, reference)
+            metadata = self.describe(reference)
             key = (reference.kind, reference.id)
             if key in seen:
                 continue
@@ -127,27 +127,27 @@ class SessionFiles:
             selected.append((reference, metadata))
         return selected
 
-    def pin(self, uid: int, sid: str, reference: FileReference, *, cancelled=None) -> dict:
-        root = self.ensure(uid, sid)
+    def pin(self, sid: str, reference: FileReference, *, cancelled=None) -> dict:
+        root = self.ensure(sid)
         # Share the upload quota lock while allocating another immutable copy.
-        with self.uploads._lock(0, "quota"), self.workspace._lock(uid, "session_" + sid):
-            metadata = self.describe(uid, reference)
+        with self.uploads._lock("quota"), self.workspace._lock("session_" + sid):
+            metadata = self.describe(reference)
             if reference.kind == "data" and metadata.get("scope") == "input" and metadata["session_id"] == sid:
                 existing = metadata
             else:
-                existing = db.repo.find_session_input(uid, sid, reference.model_dump())
+                existing = db.repo.find_session_input(sid, reference.model_dump())
             if existing is not None:
-                with self.open_reference(uid, FileReference(kind="data", id=existing["id"], sha256=reference.sha256)) as (_, source):
+                with self.open_reference(FileReference(kind="data", id=existing["id"], sha256=reference.sha256)) as (_, source):
                     os.fchmod(source.fileno(), 0o400)
                 return {**existing, "path": str(root / "skill_inputs" / asset_name(existing["id"], existing["filename"], "input"))}
             if callable(cancelled) and cancelled():
                 raise MediaError("任务已停止，未创建文件输入", code="input_cancelled", status=409)
-            usage = db.repo.session_input_usage(uid, sid)
-            if usage["files"] >= MAX_SESSION_INPUTS or db.repo.data_asset_usage(uid) + metadata["size_bytes"] > self.uploads.user_asset_bytes:
+            usage = db.repo.session_input_usage(sid)
+            if usage["files"] >= MAX_SESSION_INPUTS or db.repo.data_asset_usage() + metadata["size_bytes"] > self.uploads.user_asset_bytes:
                 raise MediaError("会话输入或用户资料存储配额不足", code="input_quota", status=413)
             identifier = uuid.uuid4().hex
             name = asset_name(identifier, metadata["filename"], "input")
-            _, directory = self.workspace._directory(asset_parts(uid, sid, "input"))
+            _, directory = self.workspace._directory(asset_parts(sid, "input"))
             temporary = ".input-" + uuid.uuid4().hex
             linked = registered = False
             try:
@@ -156,7 +156,7 @@ class SessionFiles:
                     reserved = 2 * sum(item["bytes"] for item in db.repo.upload_usage().values())
                     if disk.f_bavail * disk.f_frsize < metadata["size_bytes"] + reserved + 16 * 1024 * 1024:
                         raise MediaError("输入快照磁盘空间不足", code="input_quota", status=507)
-                with self.open_reference(uid, reference) as (_, source):
+                with self.open_reference(reference) as (_, source):
                     descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                                          | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=directory)
                     checksum, total = hashlib.sha256(), 0
@@ -179,7 +179,7 @@ class SessionFiles:
                     os.unlink(temporary, dir_fd=directory)
                     os.fsync(directory)
                 try:
-                    result = db.repo.create_data_asset(uid, asset_id=identifier, session_id=sid, filename=metadata["filename"],
+                    result = db.repo.create_data_asset(asset_id=identifier, session_id=sid, filename=metadata["filename"],
                         content_type=metadata["content_type"], size_bytes=metadata["size_bytes"], sha256=reference.sha256, scope="input",
                         metadata={"source_kind": reference.kind, "source_id": reference.id, "source_sha256": reference.sha256})
                 except Exception:
@@ -198,8 +198,8 @@ class SessionFiles:
                 os.fsync(directory)
                 os.close(directory)
 
-    def pin_all(self, uid: int, sid: str, references, *, cancelled=None) -> list[dict]:
-        return [self.pin(uid, sid, reference, cancelled=cancelled) for reference, _ in self.references(uid, references)]
+    def pin_all(self, sid: str, references, *, cancelled=None) -> list[dict]:
+        return [self.pin(sid, reference, cancelled=cancelled) for reference, _ in self.references(references)]
 
     @staticmethod
     def _resolve_run_inputs_prefix(directory: int) -> str | None:
@@ -222,12 +222,12 @@ class SessionFiles:
         except OSError:
             return None
 
-    def _run_has_input_files(self, uid: int, sid: str, run_id: str) -> bool:
-        storage = db.repo.run_storage(uid, run_id)
+    def _run_has_input_files(self, sid: str, run_id: str) -> bool:
+        storage = db.repo.run_storage(run_id)
         if storage is None or storage["session_id"] != sid or storage["layout"] == "project":
             return False
         try:
-            _, directory = self.workspace._run_directory(uid, sid, run_id)
+            _, directory = self.workspace._run_directory(sid, run_id)
         except (FileNotFoundError, MediaError):
             return False
         inputs_fd = None
@@ -260,17 +260,17 @@ class SessionFiles:
             source="upload" if scope == "upload" else "input", content_type=asset["content_type"],
             reference=FileReference(kind="data", id=asset["id"], sha256=asset["sha256"]))
 
-    def list(self, uid: int, sid: str, *, space="session", path="", flat: bool = False) -> BrowserListing:
-        self.ensure(uid, sid)
+    def list(self, sid: str, *, space="session", path="", flat: bool = False) -> BrowserListing:
+        self.ensure(sid)
         path = relative_path(path, directory=True)
         entries, truncated = [], False
         if space == "uploads":
             if path:
                 raise MediaError("上传池使用资产标识，不接受物理目录", status=404)
-            assets = db.repo.list_data_assets(uid, scope="upload", limit=501)
+            assets = db.repo.list_data_assets(scope="upload", limit=501)
             combined = [(asset["created_at"], self._entry(asset, scope="upload")) for asset in assets]
-            attachments = get_attachments().list_files(str(uid))
-            active_sessions = db.repo.owned_session_ids(uid, [item["session_id"] for item in attachments])
+            attachments = get_attachments().list_files()
+            active_sessions = db.repo.owned_session_ids([item["session_id"] for item in attachments])
             for attachment in attachments:
                 try:
                     created = dt.datetime.fromisoformat(attachment["created_at"]).timestamp()
@@ -290,7 +290,7 @@ class SessionFiles:
                        for role in ("skill_inputs", _RUN_FILES_ROOT, "artifacts")]
             entries.append(BrowserEntry(name="messages.jsonl", path="messages.jsonl", kind="file", source="history", content_type="application/x-ndjson"))
         elif path == "skill_inputs":
-            assets = db.repo.list_data_assets(uid, sid, scope="input", limit=501)
+            assets = db.repo.list_data_assets(sid, scope="input", limit=501)
             pinned_entries = [
                 self._entry(asset, scope="input")
                 for asset in assets[:499]
@@ -306,7 +306,7 @@ class SessionFiles:
                 if isinstance(asset.get("metadata"), dict) and (asset.get("metadata") or {}).get("source_id")
             }
             extra_combined = []
-            for attachment in get_attachments().list_files(str(uid)):
+            for attachment in get_attachments().list_files():
                 if attachment["session_id"] != sid:
                     continue
                 try:
@@ -318,7 +318,7 @@ class SessionFiles:
                     kind="file", size_bytes=attachment["size"], source="attachment",
                     content_type=attachment["content_type"], attachment_id=attachment["id"], session_id=sid,
                 )))
-            for asset in db.repo.list_data_assets(uid, sid, scope="upload", limit=501):
+            for asset in db.repo.list_data_assets(sid, scope="upload", limit=501):
                 if asset["id"] in pinned_source_ids:
                     continue
                 extra_combined.append((asset["created_at"], BrowserEntry(
@@ -327,41 +327,41 @@ class SessionFiles:
                     content_type=asset["content_type"],
                     reference=FileReference(kind="data", id=asset["id"], sha256=asset["sha256"]),
                 )))
-            extra_combined.extend(self._session_project_input_entries(uid, sid))
+            extra_combined.extend(self._session_project_input_entries(sid))
             extra_combined.sort(key=lambda item: item[0], reverse=True)
             combined_entries = [*pinned_entries, *(entry for _, entry in extra_combined)]
             entries = combined_entries[:500]
             truncated = len(assets) > 499 or len(combined_entries) > 500
         elif path == "skill_inputs/attachments":
-            runs = [run for run in self._run_index(uid, sid) if self._run_has_input_files(uid, sid, run["id"])]
+            runs = [run for run in self._run_index(sid) if self._run_has_input_files(sid, run["id"])]
             entries = [BrowserEntry(name=run["title"] + " · " + run["id"][:8], path="skill_inputs/attachments/" + run["id"],
                 kind="directory", source="run", run_id=run["id"]) for run in runs[:500]]
             truncated = len(runs) > 500
         elif path.startswith("skill_inputs/attachments/"):
             parts = path.split("/")
-            run = self.workspace.owned_run(uid, parts[2])
+            run = self.workspace.owned_run(parts[2])
             if run["session_id"] != sid:
                 raise MediaError("任务不属于当前会话", status=404)
-            _, directory = self.workspace._run_directory(uid, sid, parts[2])
+            _, directory = self.workspace._run_directory(sid, parts[2])
             try:
                 prefix = self._resolve_run_inputs_prefix(directory)
             finally:
                 os.close(directory)
             if prefix:
                 relative = "/".join([prefix, *parts[3:]])
-                listing = self.workspace.list_files(uid, parts[2], relative)
+                listing = self.workspace.list_files(parts[2], relative)
                 entries = [BrowserEntry(name=entry["name"], path="skill_inputs/attachments/" + parts[2] + "/" + entry["path"][len(prefix) + 1:],
                     kind=entry["kind"], source="run", run_id=parts[2], size_bytes=entry["size_bytes"])
                     for entry in listing["entries"] if entry["readable"]]
                 truncated = listing["truncated"]
         elif path in _RUN_FILES_ALIASES:
-            runs = self._run_index(uid, sid)
+            runs = self._run_index(sid)
             rids = [run["id"] for run in runs]
-            layouts = db.repo.list_run_layouts(uid, sid, rids)
+            layouts = db.repo.list_run_layouts(sid, rids)
             checkpoints = db.repo.list_turn_checkpoints_by_runs(sid, rids)
             if flat:
                 published_by_run: dict[str, set[tuple[str, int]]] = {}
-                for art in self._artifact_index(uid, sid):
+                for art in self._artifact_index(sid):
                     art_rid = art.get("run_id")
                     if art_rid:
                         published_by_run.setdefault(art_rid, set()).add((art["filename"], art["size_bytes"]))
@@ -369,7 +369,6 @@ class SessionFiles:
                 flat_entries: list[BrowserEntry] = []
                 for run in runs:
                     files = self._run_intermediate_files(
-                        uid,
                         sid,
                         run,
                         layout=layouts.get(run["id"]),
@@ -403,7 +402,6 @@ class SessionFiles:
                 matching_runs = [
                     run for run in runs
                     if self._run_intermediate_files(
-                        uid,
                         sid,
                         run,
                         layout=layouts.get(run["id"]),
@@ -419,13 +417,13 @@ class SessionFiles:
             prefix = parts[0]
             rid = parts[1]
             subpath = "/".join(parts[2:])
-            run = self.workspace.owned_run(uid, rid)
+            run = self.workspace.owned_run(rid)
             if run["session_id"] != sid:
                 raise MediaError("任务不属于当前会话", status=404)
-            files = self._run_intermediate_files(uid, sid, run)
+            files = self._run_intermediate_files(sid, run)
             entries, truncated = self._virtual_dir_entries(files, subpath, prefix=prefix, rid=rid, editable=run["editable"])
         elif path == "artifacts":
-            artifacts = self._artifact_index(uid, sid)
+            artifacts = self._artifact_index(sid)
             entries = [BrowserEntry(name=asset["filename"], path="artifacts/" + asset["id"] + "_" + safe_filename(asset["filename"]),
                 kind="file", size_bytes=asset["size_bytes"], source="artifact", content_type=asset["content_type"],
                 artifact_id=asset["id"], reference=FileReference(kind="artifact", id=asset["id"], sha256=asset["sha256"])) for asset in artifacts[:500]]
@@ -434,10 +432,10 @@ class SessionFiles:
             raise MediaError("目录不存在", status=404)
         return BrowserListing(space=space, session_id=sid, path=path, entries=entries, truncated=truncated)
 
-    def _run_index(self, uid, sid):
+    def _run_index(self, sid):
         rows = []
         while len(rows) <= 500:
-            page = db.repo.list_runs(uid, sid, limit=100, offset=len(rows))
+            page = db.repo.list_runs(sid, limit=100, offset=len(rows))
             rows.extend(page)
             if len(page) < 100:
                 break
@@ -445,7 +443,6 @@ class SessionFiles:
 
     def _run_intermediate_files(
         self,
-        uid: int,
         sid: str,
         run: dict,
         *,
@@ -455,7 +452,7 @@ class SessionFiles:
     ) -> list[dict]:
         rid = run["id"]
         if layout is None:
-            storage = db.repo.run_storage(uid, rid)
+            storage = db.repo.run_storage(rid)
             if storage is None or storage["session_id"] != sid:
                 return []
             layout = storage["layout"]
@@ -465,7 +462,7 @@ class SessionFiles:
             if cp is None:
                 return []
             try:
-                root = self.workspace._run_workspace_path(uid, sid, rid).resolve()
+                root = self.workspace._run_workspace_path(sid, rid).resolve()
             except (MediaError, OSError):
                 return []
             if not root.is_dir():
@@ -482,7 +479,7 @@ class SessionFiles:
                 if not isinstance(raw_path, str) or not raw_path.strip():
                     continue
                 try:
-                    rel = self.workspace._file_path(uid, sid, rid, raw_path.replace("\\", "/"))
+                    rel = self.workspace._file_path(sid, rid, raw_path.replace("\\", "/"))
                 except MediaError:
                     continue
                 parts = Path(rel).parts
@@ -532,7 +529,7 @@ class SessionFiles:
                     continue
                 visited_dirs.add(current_dir)
                 try:
-                    listing = self.workspace.list_files(uid, rid, current_dir)
+                    listing = self.workspace.list_files(rid, current_dir)
                 except MediaError:
                     continue
                 for entry in listing["entries"]:
@@ -613,10 +610,10 @@ class SessionFiles:
         )
         return entries[:500], len(entries) > 500
 
-    def _session_project_input_entries(self, uid: int, sid: str) -> list[tuple[float, BrowserEntry]]:
+    def _session_project_input_entries(self, sid: str) -> list[tuple[float, BrowserEntry]]:
         from .project_files import ProjectFiles
 
-        session = db.repo.get_session(sid, uid)
+        session = db.repo.get_session(sid)
         project_id = session.get("project_id") if isinstance(session, dict) else None
         if not project_id:
             return []
@@ -670,24 +667,24 @@ class SessionFiles:
             )))
         return results
 
-    def _artifact_index(self, uid, sid):
+    def _artifact_index(self, sid):
         rows = []
         while len(rows) <= 500:
-            page = db.repo.list_artifacts(uid, session_id=sid, limit=100, offset=len(rows))
+            page = db.repo.list_artifacts(session_id=sid, limit=100, offset=len(rows))
             rows.extend(page)
             if len(page) < 100:
                 break
         return rows
 
-    def resolve(self, uid: int, sid: str, space: str, path: str):
-        self.ensure(uid, sid)
+    def resolve(self, sid: str, space: str, path: str):
+        self.ensure(sid)
         path = relative_path(path)
         parts = path.split("/")
         if space == "uploads":
             if len(parts) == 2 and parts[0] == "attachments":
-                attachment = get_attachments().metadata(str(uid), parts[1])["attachment"]
+                attachment = get_attachments().metadata(parts[1])["attachment"]
                 return "attachment", attachment
-            asset = self.uploads.asset(uid, path).model_dump()
+            asset = self.uploads.asset(path).model_dump()
             if asset["scope"] != "upload":
                 raise MediaError("文件不属于上传池", status=404)
             return "reference", FileReference(kind="data", id=asset["id"], sha256=asset["sha256"])
@@ -696,59 +693,59 @@ class SessionFiles:
         if path == "messages.jsonl":
             return "history", None
         if len(parts) == 3 and parts[:2] == ["skill_inputs", "attachment"]:
-            attachment = get_attachments().metadata(str(uid), parts[2])["attachment"]
+            attachment = get_attachments().metadata(parts[2])["attachment"]
             if attachment["session_id"] != sid:
                 raise MediaError("附件不属于当前会话", status=404)
             return "attachment", attachment
         if len(parts) == 3 and parts[:2] == ["skill_inputs", "upload"]:
-            asset = self.uploads.asset(uid, parts[2]).model_dump()
+            asset = self.uploads.asset(parts[2]).model_dump()
             if asset["scope"] != "upload" or asset["session_id"] != sid:
                 raise MediaError("上传文件不属于当前会话", status=404)
             return "reference", FileReference(kind="data", id=asset["id"], sha256=asset["sha256"])
         if len(parts) >= 3 and parts[:2] == ["skill_inputs", "project"]:
             from .project_files import ProjectFiles
 
-            session = db.repo.get_session(sid, uid)
+            session = db.repo.get_session(sid)
             project_id = session.get("project_id") if isinstance(session, dict) else None
             if not project_id:
                 raise MediaError("当前会话未关联项目目录", status=404)
             _, root = ProjectFiles._project_root(project_id)
             rel, target = ProjectFiles._safe_target(root, "/".join(parts[2:]))
-            referenced = {entry.project_path for _, entry in self._session_project_input_entries(uid, sid)}
+            referenced = {entry.project_path for _, entry in self._session_project_input_entries(sid)}
             if rel not in referenced:
                 raise MediaError("该项目文件未在当前对话引用", status=404)
             return "project", (project_id, rel, target)
         if len(parts) >= 4 and parts[:2] == ["skill_inputs", "attachments"]:
-            run = self.workspace.owned_run(uid, parts[2])
+            run = self.workspace.owned_run(parts[2])
             if run["session_id"] != sid:
                 raise MediaError("任务不属于当前会话", status=404)
-            _, directory = self.workspace._run_directory(uid, sid, parts[2])
+            _, directory = self.workspace._run_directory(sid, parts[2])
             try:
                 prefix = self._resolve_run_inputs_prefix(directory) or "inputs"
             finally:
                 os.close(directory)
             return "run", (parts[2], f"{prefix}/" + "/".join(parts[3:]))
         if len(parts) == 2 and parts[0] == "skill_inputs":
-            asset = self.uploads.asset(uid, parts[1].split("_", 1)[0]).model_dump()
+            asset = self.uploads.asset(parts[1].split("_", 1)[0]).model_dump()
             if asset["scope"] != "input" or asset["session_id"] != sid or asset_name(asset["id"], asset["filename"], "input") != parts[1]:
                 raise MediaError("会话输入不存在", status=404)
             return "reference", FileReference(kind="data", id=asset["id"], sha256=asset["sha256"])
         if len(parts) == 2 and parts[0] == "artifacts":
-            asset = self.workspace.artifact(uid, parts[1].split("_", 1)[0])
+            asset = self.workspace.artifact(parts[1].split("_", 1)[0])
             if asset["session_id"] != sid or asset["id"] + "_" + safe_filename(asset["filename"]) != parts[1]:
                 raise MediaError("会话工件不存在", status=404)
             return "reference", FileReference(kind="artifact", id=asset["id"], sha256=asset["sha256"])
         if len(parts) >= 3 and parts[0] in _RUN_FILES_ALIASES:
-            run = self.workspace.owned_run(uid, parts[1])
+            run = self.workspace.owned_run(parts[1])
             if run["session_id"] != sid:
                 raise MediaError("任务不属于当前会话", status=404)
             rel = "/".join(parts[2:])
-            storage = db.repo.run_storage(uid, parts[1])
+            storage = db.repo.run_storage(parts[1])
             if storage and storage["layout"] == "project":
-                rel_norm = self.workspace._file_path(uid, sid, parts[1], rel)
+                rel_norm = self.workspace._file_path(sid, parts[1], rel)
                 allowed = {
                     item["path"]
-                    for item in self._run_intermediate_files(uid, sid, run, layout="project")
+                    for item in self._run_intermediate_files(sid, run, layout="project")
                 }
                 if rel_norm not in allowed:
                     raise MediaError("该文件不属于此次任务生成的中间文件", status=404)
@@ -756,8 +753,8 @@ class SessionFiles:
         raise MediaError("文件不存在", status=404)
 
     @staticmethod
-    def history(uid, sid):
-        if db.repo.get_session(sid, uid) is None:
+    def history(sid):
+        if db.repo.get_session(sid) is None:
             raise MediaError("会话不存在", status=404)
         for message in db.repo.get_messages(sid):
             yield (json.dumps(message, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
@@ -774,22 +771,22 @@ class SessionFiles:
         return BrowserDocument(name=name, text=text, truncated=truncated, sha256=sha256,
             reason="文件较大，当前仅预览前 256 KB，下载可查看完整内容。" if truncated else "")
 
-    def read(self, uid, sid, *, space="session", path="") -> BrowserDocument:
-        kind, value = self.resolve(uid, sid, space, path)
+    def read(self, sid, *, space="session", path="") -> BrowserDocument:
+        kind, value = self.resolve(sid, space, path)
         if kind == "history":
             data = bytearray()
-            for line in self.history(uid, sid):
+            for line in self.history(sid):
                 data.extend(line[:max(0, TEXT_BYTES + 1 - len(data))])
                 if len(data) > TEXT_BYTES:
                     break
             return self.document("messages.jsonl", bytes(data[:TEXT_BYTES]), truncated=len(data) > TEXT_BYTES)
         if kind == "attachment":
-            result = get_attachments().read(str(uid), value["id"])
+            result = get_attachments().read(value["id"])
             data = result["data"]
             return self.document(value["filename"], data[:TEXT_BYTES], truncated=len(data) > TEXT_BYTES,
                                  sha256=hashlib.sha256(data).hexdigest())
         if kind == "run":
-            file = self.workspace.read_file(uid, value[0], value[1], binary=True)
+            file = self.workspace.read_file(value[0], value[1], binary=True)
             return self.document(value[1].split("/")[-1], file["data"][:TEXT_BYTES],
                 truncated=file["size_bytes"] > TEXT_BYTES, sha256=file["sha256"])
         if kind == "project":
@@ -807,14 +804,14 @@ class SessionFiles:
                     if len(head) < TEXT_BYTES + 1:
                         head.extend(chunk[:TEXT_BYTES + 1 - len(head)])
             return self.document(rel, bytes(head[:TEXT_BYTES]), truncated=total_size > TEXT_BYTES, sha256=digest.hexdigest())
-        with self.open_reference(uid, value) as (metadata, source):
+        with self.open_reference(value) as (metadata, source):
             data = source.read(TEXT_BYTES + 1)
             return self.document(metadata["filename"], data[:TEXT_BYTES], truncated=len(data) > TEXT_BYTES, sha256=metadata["sha256"])
 
-    def import_file(self, uid, sid, rid, reference, path):
-        self.ensure(uid, sid)
-        run = self.workspace.owned_run(uid, rid)
+    def import_file(self, sid, rid, reference, path):
+        self.ensure(sid)
+        run = self.workspace.owned_run(rid)
         if run["session_id"] != sid:
             raise MediaError("目标任务不属于当前会话", status=404)
-        with self.open_reference(uid, reference) as (metadata, source):
-            return self.workspace.import_file(uid, rid, path, source, metadata["size_bytes"], reference.sha256)
+        with self.open_reference(reference) as (metadata, source):
+            return self.workspace.import_file(rid, path, source, metadata["size_bytes"], reference.sha256)

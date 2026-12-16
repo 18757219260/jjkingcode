@@ -129,7 +129,6 @@ export const useConfigStore = create<State>((set, get) => ({
       const inflight = inflightChecks.get(provider);
       if (inflight) return inflight;
     }
-    const uid = useChatStore.getState().userId;
     const identity = useChatStore.getState().identityVersion;
     set((state) => ({ checkingProviders: { ...state.checkingProviders, [provider]: true } }));
     let task!: Promise<ProviderCheckResult | null>;
@@ -145,7 +144,7 @@ export const useConfigStore = create<State>((set, get) => ({
           method: 'POST',
           body: JSON.stringify({ session_id: sid, provider }),
         });
-        if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) {
+        if (identity !== useChatStore.getState().identityVersion) {
           return null;
         }
         const normalized: ProviderCheckResult =
@@ -171,7 +170,7 @@ export const useConfigStore = create<State>((set, get) => ({
         }));
         return normalized;
       } catch (error) {
-        if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) {
+        if (identity !== useChatStore.getState().identityVersion) {
           return null;
         }
         const failed: ProviderCheckResult = {
@@ -200,18 +199,17 @@ export const useConfigStore = create<State>((set, get) => ({
     return task;
   },
   async fetchConfig(sid) {
-    const uid = useChatStore.getState().userId;
     const identity = useChatStore.getState().identityVersion;
     await writes.get(sid)?.catch(() => {});
     const revision = (revisions.get(sid) ?? 0) + 1;
     revisions.set(sid, revision);
     try {
       const config = await apiRequest<SafeConfig>(`/api/config?sid=${encodeURIComponent(sid)}`);
-      if (uid === useChatStore.getState().userId && identity === useChatStore.getState().identityVersion && revisions.get(sid) === revision) {
+      if (identity === useChatStore.getState().identityVersion && revisions.get(sid) === revision) {
         set((state) => ({ bySession: { ...state.bySession, [sid]: config }, errors: { ...state.errors, [sid]: '' } }));
       }
     } catch (error) {
-      if (uid === useChatStore.getState().userId && identity === useChatStore.getState().identityVersion && revisions.get(sid) === revision) {
+      if (identity === useChatStore.getState().identityVersion && revisions.get(sid) === revision) {
         set((state) => ({ errors: { ...state.errors, [sid]: error instanceof Error ? error.message : '配置读取失败。' } }));
       }
     }
@@ -220,15 +218,14 @@ export const useConfigStore = create<State>((set, get) => ({
     return get().updateConfigPatch(sid, { [key]: value });
   },
   async updateConfigPatch(sid, patch) {
-    const uid = useChatStore.getState().userId;
     const identity = useChatStore.getState().identityVersion;
     const work = (writes.get(sid) ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion) return;
+      if (identity !== useChatStore.getState().identityVersion) return;
       revisions.set(sid, (revisions.get(sid) ?? 0) + 1);
       const config = await apiRequest<SafeConfig>('/api/config', {
         method: 'PATCH', body: JSON.stringify({ session_id: sid, config: patch }),
       });
-      if (uid === useChatStore.getState().userId && identity === useChatStore.getState().identityVersion) {
+      if (identity === useChatStore.getState().identityVersion) {
         const keys = Object.keys(patch);
         const touchesApiKey = keys.some((k) => k.endsWith('_api_key'));
         const touchesModelDir = touchesApiKey || keys.includes('custom_base_url');
@@ -277,27 +274,25 @@ export const useConfigStore = create<State>((set, get) => ({
     finally { if (writes.get(sid) === work) writes.delete(sid); }
   },
   async refreshGateway(sid, provider) {
-    const uid = useChatStore.getState().userId;
     const identity = useChatStore.getState().identityVersion;
     await writes.get(sid)?.catch(() => {});
     const revision = revisions.get(sid) ?? 0;
     const result = await apiRequest<GatewayCatalogue>('/api/models/refresh', {
       method: 'POST', body: JSON.stringify({ session_id: sid, provider }),
     });
-    if (uid !== useChatStore.getState().userId || identity !== useChatStore.getState().identityVersion
+    if (identity !== useChatStore.getState().identityVersion
       || revision !== (revisions.get(sid) ?? 0)) return;
     set((state) => ({ catalogues: { ...state.catalogues, [`${sid}:${provider}`]: result } }));
     void useConfigStore.getState().fetchConfig(sid).catch(() => {});
   },
   async fetchModels() {
-    const uid = useChatStore.getState().userId;
     const identity = useChatStore.getState().identityVersion;
     const result = await apiRequest<{ providers: ProviderInfo[] }>('/api/models');
-    if (uid === useChatStore.getState().userId && identity === useChatStore.getState().identityVersion) set({ models: result.providers });
+    if (identity === useChatStore.getState().identityVersion) set({ models: result.providers });
   },
 }));
 
 const unsubscribe = useChatStore.subscribe((state, previous) => {
-  if (state.userId !== previous.userId) useConfigStore.getState().reset();
+  if (state.identityVersion !== previous.identityVersion) useConfigStore.getState().reset();
 });
 if (import.meta.hot) import.meta.hot.dispose(unsubscribe);

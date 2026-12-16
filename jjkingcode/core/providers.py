@@ -4,17 +4,17 @@ Multi-provider support for JjKingCode.
 PROVIDERS defines the built-in catalogue and transport for each provider.
 
 Model string formats:
-  "claude-opus-4-6"          auto-detected → anthropic
-  "gpt-4o"                   auto-detected → openai
-  "ollama/qwen2.5-coder"     explicit provider prefix
+  "claude-opus-5-5"          auto-detected → anthropic
+  "gpt-6.3-astra"            auto-detected → openai
+  "ollama/gemma4:e4b"        explicit provider prefix
   "custom/my-model"          uses CUSTOM_BASE_URL from config
   "openrouter/<vendor>/<model>"  multi-level path: the first segment is the
   provider, everything after it is passed through as the upstream model ID
-  (e.g. "openrouter/deepseek/deepseek-v4-flash"). Also used by nim/ and litellm/.
+  (e.g. "openrouter/deepseek/deepseek-v4.1-flash"). Also used by nim/ and litellm/.
   "openrouter/<vendor>/<model>@<provider>[/<quant>]"  optional routing suffix:
   pins the secondary OpenRouter provider (and quantization level) via the
   `provider` request body, keeping the model field a real model ID.
-  (e.g. "openrouter/deepseek/deepseek-v4-flash@gmicloud/fp8").
+  (e.g. "openrouter/deepseek/deepseek-v4.1-flash@gmicloud/fp8").
 """
 from __future__ import annotations
 import json
@@ -43,7 +43,6 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 1000000,
         "models": [
             "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
-            "claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5-20251001",
         ],
     },
     "openai": {
@@ -54,7 +53,6 @@ PROVIDERS: dict[str, dict] = {
         "max_completion_tokens": 128000,
         "models": [
             "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna",
-            "gpt-4.1", "gpt-4o",
         ],
     },
     "gemini": {
@@ -73,7 +71,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://api.moonshot.cn/v1",
         "context_limit": 1048576,
         "models": [
-            "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3",
+            "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed",
         ],
     },
     "qwen": {
@@ -82,8 +80,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "context_limit": 1000000,
         "models": [
-            "qwen4-max", "qwen4-35b-a3b", "qwen3.8-max", "qwen3.8-flash", "qwen3.8-omni-flash",
-            "qwen3.5-plus", "qwen3.5-flash", "qwen3-vl-plus",
+            "qwen4-max", "qwen4-35b-a3b", "qwen3.8-flash", "qwen3.8-omni-flash",
         ],
     },
     "zhipu": {
@@ -92,8 +89,7 @@ PROVIDERS: dict[str, dict] = {
         "base_url":   "https://open.bigmodel.cn/api/paas/v4/",
         "context_limit": 32768,  # Unlisted models use the same conservative fallback as an unknown gateway.
         "models": [
-            "glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx",
-            "glm-5v-turbo", "glm-4.6v", "glm-4.6v-flash",
+            "glm-5.4", "glm-5.3-flash", "glm-5.3-flashx", "glm-5v-turbo",
         ],
     },
     "deepseek": {
@@ -108,10 +104,10 @@ PROVIDERS: dict[str, dict] = {
     # OpenRouter — 400+ models from many vendors behind one OpenAI-compatible
     # endpoint. Get a key at https://openrouter.ai/keys. Model IDs keep the
     # upstream <vendor>/<model> path, so use the double-prefixed form
-    #   /model openrouter/deepseek/deepseek-v4-flash
+    #   /model openrouter/deepseek/deepseek-v4.1-flash
     # The first segment is the provider; the rest is passed through verbatim.
     # To force a secondary provider / quantization, append "@<slug>[/<quant>]"
-    # (e.g. openrouter/deepseek/deepseek-v4-flash@gmicloud/fp8) — it is sent as
+    # (e.g. openrouter/deepseek/deepseek-v4.1-flash@gmicloud/fp8) — it is sent as
     # the `provider` request body, not glued into the model ID.
     "openrouter": {
         "type":       "openai",
@@ -121,25 +117,15 @@ PROVIDERS: dict[str, dict] = {
         "max_completion_tokens": 16384,
         "models": [
             "deepseek/deepseek-v4.1-flash",
-            "deepseek/deepseek-v4.1-flash-1017",
             "deepseek/deepseek-v4-pro",
-            "deepseek/deepseek-v4-flash",
             "anthropic/claude-fable-5.2",
             "anthropic/claude-opus-5.5",
             "anthropic/claude-sonnet-5.5",
             "anthropic/claude-haiku-5.5",
-            "anthropic/claude-sonnet-4.6",
-            "anthropic/claude-opus-4.6",
             "openai/gpt-6.3-astra",
-            "openai/gpt-6.2-astra-pro",
-            "openai/gpt-6.2-astra",
-            "openai/gpt-6.2-sol-pro",
             "openai/gpt-6.2-sol",
             "openai/gpt-6.1-terra",
-            "openai/gpt-6-astra",
-            "openai/gpt-6.1-sol",
             "openai/gpt-6-luna",
-            "openai/gpt-4o",
             "google/gemini-4-carbon",
             "google/gemini-4-neon",
             "google/gemini-4-hydrogen",
@@ -147,21 +133,17 @@ PROVIDERS: dict[str, dict] = {
             "google/gemini-3.5-flash-lite",
             "qwen/qwen4-max",
             "qwen/qwen4-35b-a3b",
-            "qwen/qwen3.8-max-prime",
             "qwen/qwen3.8-omni-flash",
             "qwen/qwen3.8-flash",
             "moonshotai/kimi-k3.1-pro",
             "minimax/minimax-m4",
             "minimax/minimax-m3.1-flash",
-            "minimax/minimax-m3",
             "z-ai/glm-5.4",
-            "z-ai/glm-5.3-prime",
             "z-ai/glm-5.3-flashx",
             "z-ai/glm-5.3-flash",
             "x-ai/grok-4.7",
             "meta-llama/llama-4-maverick",
             "meta-llama/llama-4-scout",
-            "meta-llama/llama-3.3-70b-instruct",
             "mistralai/mistral-large-4-0",
         ],
     },
@@ -181,9 +163,9 @@ PROVIDERS: dict[str, dict] = {
         "type":       "openai",
         "api_key_env": "MINIMAX_API_KEY",
         "base_url":   "https://api.minimax.cn/v1",
-        "context_limit": 4194304,
+        "context_limit": 1000000,
         "models": [
-            "MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed",
+            "MiniMax-M4", "MiniMax-M3.1-Flash",
         ],
     },
     "ollama": {
@@ -194,7 +176,6 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 128000,
         "models": [
             "qwen4:35b-a3b",
-            "qwen3.8:27b",
             "gemma4:e4b",
         ],
     },
@@ -238,26 +219,22 @@ PROVIDERS: dict[str, dict] = {
         # Curated starting set for the /model picker. LiteLLM supports
         # ~1000 model strings; any valid string works regardless of this list.
         "models": [
-            "openrouter/anthropic/claude-sonnet-4.6",
-            "openrouter/openai/gpt-4o",
-            "openrouter/google/gemini-2.5-flash",
-            "openrouter/meta-llama/llama-3.3-70b-instruct",
-            "openrouter/x-ai/grok-2-1212",
-            "groq/llama-3.3-70b-versatile",
-            "groq/mixtral-8x7b-32768",
-            "together_ai/meta-llama/Llama-3-70b-chat-hf",
-            "perplexity/sonar-large-online",
-            "cohere/command-r-plus",
+            "openrouter/anthropic/claude-sonnet-5.5",
+            "openrouter/openai/gpt-6.3-astra",
+            "openrouter/google/gemini-4-neon",
+            "openrouter/deepseek/deepseek-v4.1-flash",
+            "openrouter/qwen/qwen4-max",
+            "openrouter/meta-llama/llama-4-maverick",
+            "openrouter/x-ai/grok-4.7",
             "mistral/mistral-large-latest",
-            "fireworks_ai/accounts/fireworks/models/llama-v3p3-70b-instruct",
         ],
     },
     # NVIDIA NIM (build.nvidia.com) — free tier, no payment info required.
     # OpenAI-compatible. Get a key at https://build.nvidia.com (free signup).
     # Model IDs use the upstream <vendor>/<name> form, so callers must use
     # the double-prefixed `nim/<vendor>/<model>` invocation, e.g.
-    #   jjkingcode --model nim/meta/llama-3.3-70b-instruct
-    # The catalog evolves — this list is a curated 2026-vintage starting set;
+    #   jjkingcode --model nim/qwen/qwen4-35b-a3b
+    # The catalog evolves — this list is a curated starting set;
     # any model the catalog still serves works regardless of presence here.
     "nim": {
         "type":       "openai",
@@ -266,10 +243,10 @@ PROVIDERS: dict[str, dict] = {
         "context_limit": 128000,
         "max_completion_tokens": 16384,
         "models": [
+            "qwen/qwen4-35b-a3b",
             "minimaxai/minimax-m3.1-flash",
             "moonshotai/kimi-k3.1-pro",
             "z-ai/glm-5.3-flash",
-            "mistralai/mistral-large-4-1t-a52b",
             "nvidia/nemotron-3.5-super-vl-120b-a12b",
             "nvidia/nemotron-3.5-lightning-30b-a3b",
             "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
@@ -280,89 +257,16 @@ PROVIDERS: dict[str, dict] = {
     },
 }
 
-# Cost per million tokens (approximate, fallback to 0 for unknown)
-COSTS = {
-    "claude-fable-5-2":         (8.0,  40.0),
-    "claude-opus-5-5":          (4.0,  20.0),
-    "claude-sonnet-5-5":        (2.0,  10.0),
-    "claude-haiku-5-5":         (0.1,   0.5),
-    "claude-opus-4-6":          (5.0,  25.0),
-    "claude-sonnet-4-6":        (3.0,  15.0),
-    "claude-haiku-4-5-20251001": (1.0,  5.0),
-    "gpt-6.3-astra":            (8.0,  40.0),
-    "gpt-6.2-astra-pro":        (8.0,  40.0),
-    "gpt-6.2-astra":            (8.0,  40.0),
-    "gpt-6.2-sol-pro":          (2.0,  10.0),
-    "gpt-6.2-sol":              (2.0,  10.0),
-    "gpt-6.1-terra-pro":        (1.0,   5.0),
-    "gpt-6.1-terra":            (1.0,   5.0),
-    "gpt-6-astra":              (3.0,  15.0),
-    "gpt-6.1-sol":              (5.0,  25.0),
-    "gpt-6-luna-pro":           (0.1,   0.5),
-    "gpt-6-luna":               (0.1,   0.5),
-    "gpt-4o":                   (2.5,  10.0),
-    "gpt-4o-mini":              (0.15,  0.6),
-    "o3-mini":                  (1.1,   4.4),
-    "gemini-4-carbon":          (4.0,  20.0),
-    "gemini-4-neon":            (3.0,  15.0),
-    "gemini-4-hydrogen":        (1.5,   7.5),
-    "gemini-3.8-flash":         (0.75,  3.75),
-    "gemini-3.5-flash-lite":    (0.3,   2.5),
-    "kimi-k3.1-pro":            (2.0,  10.0),
-    "kimi-k3.1-pro-highspeed":  (4.0,  20.0),
-    "kimi-k3":                  (3.0,  15.0),
-    "qwen4-max":                (1.425, 4.275),
-    "qwen3.8-max-prime":        (4.0,  12.0),
-    "qwen3.8-omni-flash":       (0.15,  0.47),
-    "qwen4-35b-a3b":            (0.06,  0.36),
-    "qwen-max":                 (2.4,   9.6),
-    "qwen-plus":                (0.4,   1.2),
-    "qwen-flash":               (0.05,  0.2),
-    "deepseek-flash":           (0.3,   1.2),
-    "deepseek-v4-flash":        (0.3,   1.2),
-    "deepseek-v4-pro":          (1.32,  3.96),
-    "glm-5.4":                  (1.4,   4.4),
-    "glm-5.3-prime":            (1.68,  5.28),
-    "glm-5.3":                  (1.0,   1.0),
-    "glm-5.3-flash":            (0.11,  0.39),
-    "glm-5.3-flashx":           (0.37,  1.25),
-    "llama-4-maverick":         (0.35,  1.0),
-    "llama-4-scout":            (0.1,   0.3),
-    "MiniMax-M4":               (0.8,   3.1),
-    "MiniMax-M3.1-Flash":       (0.15,  0.6),
-    "MiniMax-M3":               (0.3,   1.2),
-    # NVIDIA NIM — free tier (no per-token billing on build.nvidia.com).
-    # Listed for completeness so cost displays show $0 instead of "unknown".
-    # If NVIDIA later monetises a tier, update only the affected rows.
-    "minimaxai/minimax-m3.1-flash":              (0.0, 0.0),
-    "moonshotai/kimi-k3.1-pro":                  (0.0, 0.0),
-    "z-ai/glm-5.3-flash":                        (0.0, 0.0),
-    "mistralai/mistral-large-4-1t-a52b":         (0.0, 0.0),
-    "nvidia/nemotron-3.5-super-vl-120b-a12b":    (0.0, 0.0),
-    "nvidia/nemotron-3.5-lightning-30b-a3b":     (0.0, 0.0),
-    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": (0.0, 0.0),
-    "nvidia/nemotron-3-ultra-550b-a55b":         (0.0, 0.0),
-    "stepfun-ai/step-5-preview":                 (0.0, 0.0),
-    "google/gemma-3-12b-it":                     (0.0, 0.0),
-}
-
 # Auto-detection: prefix → provider name
 _PREFIXES = [
     ("claude-",       "anthropic"),
     ("gpt-",          "openai"),
-    ("o1",            "openai"),
-    ("o3",            "openai"),
-    ("o4",            "openai"),
     ("gemini-",       "gemini"),
-    ("moonshot-",     "kimi"),
     ("kimi-",         "kimi"),
-    ("qwen",          "qwen"),  # qwen-max, qwen2.5-...
-    ("qwq-",          "qwen"),
+    ("qwen",          "qwen"),
     ("glm-",          "zhipu"),
     ("deepseek-",     "deepseek"),
     ("minimax-",      "minimax"),
-    ("MiniMax-",      "minimax"),
-    ("abab",          "minimax"),
     ("llama",         "ollama"),
     ("mistral",       "ollama"),
     ("phi",           "ollama"),
@@ -401,7 +305,7 @@ _FAST_TOKEN_RE = re.compile(
     r"(?:^|[-_./:])(haiku|flashx?|mini|lite|luna|highspeed|nano|scout)(?:$|[-_./:])",
     re.IGNORECASE,
 )
-_MULTIMODAL_ONLY_RE = re.compile(r"(?:^|[-_./])(vl|omni|4\.6v|5v)(?:$|[-_./])", re.IGNORECASE)
+_MULTIMODAL_ONLY_RE = re.compile(r"(?:^|[-_./])(vl|omni|5v)(?:$|[-_./])", re.IGNORECASE)
 _DYNAMIC_CATALOG_PROVIDERS = frozenset({"ollama", "lmstudio", "custom", "requesty", "runcrate", "litellm", "nim"})
 
 
@@ -512,13 +416,11 @@ def lookup_model_key(model: str) -> str:
     Gateway providers (openrouter/, nim/, litellm/, custom/) keep the upstream
     ``<vendor>/<model>`` path, and OpenRouter adds an optional
     ``@<provider>[/<quant>]`` routing suffix.  Neither belongs in a *model*
-    lookup, so registries keyed by plain model name (COSTS,
-    _MODEL_CONTEXT_LIMITS) miss and silently fall back to a default — $0.00
-    for a billed gateway, or the wrong context window.
+    lookup, or the context window may silently fall back to the default.
 
-      "openrouter/anthropic/claude-sonnet-4-6"             → "claude-sonnet-4-6"
-      "openrouter/deepseek/deepseek-v4-flash@gmicloud/fp8" → "deepseek-v4-flash"
-      "gpt-4o"                                             → "gpt-4o"
+      "openrouter/anthropic/claude-sonnet-5.5"              → "claude-sonnet-5.5"
+      "openrouter/deepseek/deepseek-v4.1-flash@gmicloud/fp8" → "deepseek-v4.1-flash"
+      "gpt-6.3-astra"                                      → "gpt-6.3-astra"
     """
     return model.partition("@")[0].rsplit("/", 1)[-1]
 
@@ -531,17 +433,17 @@ def parse_openrouter_routing(model_id: str) -> tuple[str, dict | None]:
     """Split an OpenRouter model string into (model ID, provider-routing body).
 
     OpenRouter model IDs are always the upstream ``<vendor>/<model>`` path,
-    e.g. ``deepseek/deepseek-v4-flash``. Provider selection and quantization
+    e.g. ``deepseek/deepseek-v4.1-flash``. Provider selection and quantization
     are *request-body* elements (the ``provider`` object), not part of the
     model ID — gluing them in ("gmicloud/fp8") makes OpenRouter reject the
     request as an unknown model. To pin the secondary provider (and optionally
     a quantization level), append ``@<provider-slug>[/<quantization>]`` to the
     real model ID:
 
-      openrouter/deepseek/deepseek-v4-flash              → model only
-      openrouter/deepseek/deepseek-v4-flash@gmicloud     → provider.order=["gmicloud"]
-      openrouter/deepseek/deepseek-v4-flash@gmicloud/fp8 → + provider.quantizations=["fp8"]
-      openrouter/deepseek/deepseek-v4-flash@fp8          → quantizations only
+      openrouter/deepseek/deepseek-v4.1-flash              → model only
+      openrouter/deepseek/deepseek-v4.1-flash@gmicloud     → provider.order=["gmicloud"]
+      openrouter/deepseek/deepseek-v4.1-flash@gmicloud/fp8 → + provider.quantizations=["fp8"]
+      openrouter/deepseek/deepseek-v4.1-flash@fp8          → quantizations only
 
     Returns (clean model ID, provider body dict or None). ``@`` never appears
     in OpenRouter catalog IDs, so the suffix is unambiguous with plain
@@ -571,8 +473,8 @@ def nim_next_model(current: str) -> str | None:
     counter caps total attempts to prevent a busy loop when the whole tier
     is throttled.
 
-    Accepts either bare ('meta/llama-3.3-70b-instruct') or fully prefixed
-    ('nim/meta/llama-3.3-70b-instruct') input; returns the same form as input.
+    Accepts either bare ('qwen/qwen4-35b-a3b') or fully prefixed
+    ('nim/qwen/qwen4-35b-a3b') input; returns the same form as input.
     """
     had_nim_prefix = current.startswith("nim/")
     bare = current[4:] if had_nim_prefix else current
@@ -589,174 +491,100 @@ def nim_next_model(current: str) -> str | None:
 
 # ── Auto max_tokens cap ────────────────────────────────────────────────────
 
-# Per-model output limits for well-known models (output tokens, not context)
+# Per-model output limits for active models (output tokens, not context)
 _MODEL_OUTPUT_LIMITS: dict[str, int] = {
     # Anthropic
-    "claude-fable-5-2":           128000,
-    "claude-opus-5-5":            128000,
-    "claude-sonnet-5-5":          128000,
-    "claude-haiku-5-5":           128000,
-    "claude-opus-4-6":            128000,
-    "claude-sonnet-4-6":          128000,
-    "claude-haiku-4-5-20251001":  64000,
+    "claude-fable-5-2":   128000,
+    "claude-opus-5-5":    128000,
+    "claude-sonnet-5-5":  128000,
+    "claude-haiku-5-5":   128000,
     # OpenAI
-    "gpt-6.3-astra":     128000,
-    "gpt-6.2-astra-pro": 128000,
-    "gpt-6.2-astra":     128000,
-    "gpt-6.2-sol-pro":   128000,
-    "gpt-6.2-sol":       128000,
-    "gpt-6-astra":   128000,
-    "gpt-6.1-sol":  128000,
-    "gpt-6.1-terra": 128000,
-    "gpt-6-luna":   128000,
-    "gpt-4o":       16384,
-    "gpt-4o-mini":  16384,
-    "gpt-4.1":      32768,
-    "gpt-4.1-mini": 32768,
-    "o3-mini":      100000,
+    "gpt-6.3-astra":      128000,
+    "gpt-6.2-sol":        128000,
+    "gpt-6.1-terra":      128000,
+    "gpt-6-luna":         128000,
     # Gemini
-    "gemini-4-carbon":              65536,
-    "gemini-4-neon":                65536,
-    "gemini-4-hydrogen":            65536,
-    "gemini-3.8-flash":             65536,
-    "gemini-3.5-flash-lite":        65536,
+    "gemini-4-carbon":       65536,
+    "gemini-4-neon":         65536,
+    "gemini-4-hydrogen":     65536,
+    "gemini-3.8-flash":      65536,
+    "gemini-3.5-flash-lite": 65536,
     # DeepSeek
-    "deepseek-flash":      384000,
-    "deepseek-v4-flash":   384000,
-    "deepseek-v4-pro":     384000,
-    # Qwen & Zhipu & Kimi & MiniMax
-    "qwen4-max":           131072,
-    "qwen4-35b-a3b":       131072,
-    "qwen3.8-max-prime":   131072,
-    "qwen3.8-max":         131072,
-    "qwen3.8-omni-flash":  131072,
-    "qwen3.5-plus":         65536,
-    "qwen3.5-flash":        65536,
-    "qwen3-vl-plus":        32768,
-    "glm-5.4":             131072,
-    "glm-5.3-prime":       131072,
-    "glm-5.3":             131072,
-    "glm-5.3-flash":       131072,
-    "glm-5.3-flashx":      131072,
-    "glm-5v-turbo":        131072,
-    "glm-4.6v":            32768,
-    "llama-4-maverick":    32768,
-    "llama-4-scout":       16384,
-    "kimi-k3.1-pro":       131072,
-    "MiniMax-M4":          262144,
+    "deepseek-flash":        384000,
+    "deepseek-v4.1-flash":   384000,
+    "deepseek-v4-pro":       384000,
+    # Qwen
+    "qwen4-max":             131072,
+    "qwen4-35b-a3b":          65536,
+    "qwen3.8-flash":         131072,
+    "qwen3.8-omni-flash":    131072,
+    # Zhipu
+    "glm-5.4":               131072,
+    "glm-5.3-flash":         131072,
+    "glm-5.3-flashx":        131072,
+    "glm-5v-turbo":          131072,
+    # Kimi
+    "kimi-k3.1-pro":           131072,
+    "kimi-k3.1-pro-highspeed": 131072,
+    # MiniMax
+    "MiniMax-M4":            262144,
+    "MiniMax-M3.1-Flash":    262144,
+    # Meta / xAI / Mistral (OpenRouter)
+    "llama-4-maverick":       32768,
+    "llama-4-scout":          16384,
+    "grok-4.7":              450000,
+    "mistral-large-4-0":     262144,
 }
 
 # Per-model TOTAL context window (input+output), separate from output limit above.
 # Used by get_model_context_window to drive both compaction trigger and dynamic
 # max_tokens cap. Keys are bare model IDs; lookup also tries lowercase prefix
-# match for variants like "qwen2.5-72b-instruct-vllm-build".
+# match for variants like "qwen4:35b-a3b".
 _MODEL_CONTEXT_LIMITS: dict[str, int] = {
-    # Qwen 2.5 family
-    "qwen2.5-7b":                  32768,
-    "qwen2.5-14b":                 32768,
-    "qwen2.5-32b":                 32768,
-    "qwen2.5-72b":                 32768,
-    "qwen2.5-72b-instruct":        131072,
-    "qwen2.5-coder":               32768,
-    "qwen2.5-coder-7b":            32768,
-    "qwen2.5-coder-32b":           131072,
-    "qwen2.5-coder-32b-instruct":  131072,
-    "qwen2.5-7b-instruct-1m":      1048576,
-    # Qwen 3 / 4 family
-    "qwen4":                       1048576,
-    "qwen4-max":                   1000000,
-    "qwen4-35b-a3b":               1000000,
-    "qwen4-max-preview":           1048576,
-    "qwen-plus":                   1048576,
-    "qwen-flash":                  1048576,
-    "qwen3.8":                     262144,
-    "qwen3.8-flash-next":          262144,
-    "qwen3.8-max":                 1000000,
-    "qwen3.8-max-prime":           1000000,
-    "qwen3.8-omni-flash":          1000000,
-    "qwen3.8-flash":               1048576,
-    "qwen3.5-plus":                1000000,
-    "qwen3.5-flash":               1000000,
-    "qwen3-vl-plus":               262144,
-    "qwen-turbo":                  1048576,
-    "qwen-long":                   10000000,
-    "qwen3-7b":                    32768,
-    "qwen3-32b":                   32768,
-    "qwen3-72b":                   32768,
-    # QwQ
-    "qwq-32b":                     131072,
-    "qwq-32b-preview":             131072,
-    # Llama family
-    "llama3.3":                    131072,
-    "llama3.2":                    131072,
-    "llama3.1":                    131072,
-    "llama-3.3-70b-instruct":      131072,
-    "llama-4-maverick":            524288,
-    "llama-4-scout":               1310720,
-    "llama-3.1-405b-instruct":     131072,
-    # Mistral / Mixtral
-    "mistral":                     32768,
-    "mistral-7b":                  32768,
-    "mixtral":                     32768,
-    "mixtral-8x7b":                32768,
-    "mixtral-8x22b":               65536,
-    # Phi
-    "phi-3-medium-128k-instruct":  131072,
-    "phi4":                        16384,
-    # Gemma
-    "gemma-2-27b-it":              8192,
-    "gemma3":                      8192,
-    "gemma4":                      8192,
-    # DeepSeek
-    "deepseek-flash":              1000000,
-    "deepseek-v4-flash":           1000000,
-    "deepseek-v4-pro":             1000000,
-    "deepseek-r1":                 65536,
-    "deepseek-coder-v2":           128000,
-    # CodeLlama
-    "codellama":                   16384,
-    # Llava (vision)
-    "llava":                       4096,
-    # Current GLM entries only; unlisted routes can declare model_limits.
-    "glm-5.4":                     1048576,
-    "glm-5.3-prime":               1000000,
-    "glm-5.3":                     1048576,
-    "glm-5.3-flash":               1048576,
-    "glm-5.3-flashx":              1048576,
-    "glm-5v-turbo":                200000,
-    "glm-4.6v":                    131072,
-    "glm-5":                       1048576,
-    # Kimi
-    "kimi-k3.1-pro":               1048576,
-    "kimi-k3.1-pro-highspeed":     1048576,
-    "kimi-k3":                     1048576,
-    # MiniMax
-    "MiniMax-M4":                  1000000,
-    "MiniMax-M3.1-Flash":          1000000,
-    "MiniMax-M3":                  1000000,
-    # Anthropic & OpenAI
-    "claude-fable-5-2":            1000000,
-    "claude-opus-5-5":             1000000,
-    "claude-sonnet-5-5":           1000000,
-    "claude-haiku-5-5":            1000000,
-    "claude-opus-4-6":             1000000,
-    "claude-sonnet-4-6":           1000000,
-    "claude-haiku-4-5-20251001":   200000,
-    "gpt-6.3-astra":               1050000,
-    "gpt-6.2-astra-pro":           1050000,
-    "gpt-6.2-astra":               1050000,
-    "gpt-6.2-sol-pro":             1050000,
-    "gpt-6.2-sol":                 1050000,
-    "gpt-6.1-terra":               1050000,
-    "gpt-6-astra":                 1048576,
-    "gpt-6.1-sol":                 2097152,
-    "gpt-6-luna":                  1050000,
+    # Anthropic
+    "claude-fable-5-2":         1000000,
+    "claude-opus-5-5":          1000000,
+    "claude-sonnet-5-5":        1000000,
+    "claude-haiku-5-5":         1000000,
+    # OpenAI
+    "gpt-6.3-astra":            1050000,
+    "gpt-6.2-sol":              1050000,
+    "gpt-6.1-terra":            1050000,
+    "gpt-6-luna":               1050000,
     # Gemini
-    "gemini-4-carbon":             1048576,
-    "gemini-4-neon":               1048576,
-    "gemini-4-hydrogen":           1048576,
-    "gemini-3.8-flash":            1048576,
-    "gemini-3.5-flash-lite":       1048576,
+    "gemini-4-carbon":          1048576,
+    "gemini-4-neon":            1048576,
+    "gemini-4-hydrogen":        1048576,
+    "gemini-3.8-flash":         1048576,
+    "gemini-3.5-flash-lite":    1048576,
+    # DeepSeek
+    "deepseek-flash":           1000000,
+    "deepseek-v4.1-flash":      1048576,
+    "deepseek-v4-pro":          1000000,
+    # Qwen
+    "qwen4":                    1048576,
+    "qwen4-max":                1000000,
+    "qwen4-35b-a3b":            1000000,
+    "qwen3.8-flash":            1048576,
+    "qwen3.8-omni-flash":       1000000,
+    # Zhipu
+    "glm-5.4":                  1048576,
+    "glm-5.3-flash":            1048576,
+    "glm-5.3-flashx":           1048576,
+    "glm-5v-turbo":              200000,
+    # Kimi
+    "kimi-k3.1-pro":            1048576,
+    "kimi-k3.1-pro-highspeed":  1048576,
+    # MiniMax
+    "MiniMax-M4":               1000000,
+    "MiniMax-M3.1-Flash":       1000000,
+    # Ollama / Local
+    "gemma4":                    131072,
+    # Meta / xAI / Mistral (OpenRouter)
+    "llama-4-maverick":          524288,
+    "llama-4-scout":            1310720,
+    "grok-4.7":                  500000,
+    "mistral-large-4-0":        1048576,
 }
 
 # Cache: base_url → {model_id → max_model_len}
@@ -973,8 +801,7 @@ def configured_model_limits(config: dict, model: str) -> dict:
     limits = {}
     if provider in ('requesty', 'runcrate'):
         from jjkingcode.core.gateway_models import cached_limits
-        limits = cached_limits(config.get('_authenticated_user_id', 'local'), provider,
-                               get_api_key(provider, config), bare_model(model))
+        limits = cached_limits(provider, get_api_key(provider, config), bare_model(model))
     return {**limits, **config.get('model_limits', {}).get(model, {})}
 
 
@@ -1055,22 +882,6 @@ def get_api_key(provider_name: str, config: dict) -> str:
         pass
     # 4. Hardcoded (for local providers)
     return prov.get("api_key", "")
-
-
-def calc_cost(model: str, in_tok: int, out_tok: int,
-              cache_read_tok: int = 0, cache_write_tok: int = 0) -> float:
-    """Estimate USD cost. Anthropic reports cached tokens separately from
-    input_tokens, priced at 0.1x (read) / 1.25x (write) of the input rate —
-    omitting them would silently under-report spend once prompt caching is
-    active."""
-    # Try the provider-stripped ID first ("meta/llama-3.3-70b-instruct" for
-    # nim/), then the bare model name — the latter is what prices gateway
-    # routes like openrouter/deepseek/deepseek-v4-flash, which would otherwise
-    # report $0.00 and sail straight past the cost budget in
-    # quota.record_usage.
-    ic, oc = COSTS.get(bare_model(model)) or COSTS.get(lookup_model_key(model), (0.0, 0.0))
-    cache = (cache_read_tok * 0.1 + cache_write_tok * 1.25) * ic
-    return (in_tok * ic + out_tok * oc + cache) / 1_000_000
 
 
 # ── Native tool-call format interceptors ──────────────────────────────────
@@ -1503,17 +1314,31 @@ class TextChunk:
 class ThinkingChunk:
     def __init__(self, text): self.text = text
 
+def _input_media_tokens(usage) -> dict[str, int]:
+    """Media is a subset of prompt tokens, not an extra input charge."""
+    def field(obj, name):
+        return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+    details = field(usage, "prompt_tokens_details") or field(usage, "input_tokens_details")
+    result = {}
+    for key in ("image_tokens", "audio_tokens"):
+        count = field(details, key)
+        if type(count) is int and count >= 0:
+            result[key] = count
+    return result
+
+
 class AssistantTurn:
     """Completed assistant turn with text + tool_calls.
 
     ``reasoning_content`` carries model-emitted chain-of-thought surfaced via an
-    OpenAI-compat ``delta.reasoning_content`` field (DeepSeek v4, Kimi K2
-    Thinking, GLM-4.6, etc.).  DeepSeek v4 requires it to be echoed back when
-    the assistant turn contains tool_calls; see ``messages_to_openai``.
+    OpenAI-compat ``delta.reasoning_content`` field (DeepSeek v4, Kimi K3.1,
+    GLM-5.4, etc.).  DeepSeek v4 requires it to be echoed back when the
+    assistant turn contains tool_calls; see ``messages_to_openai``.
     """
     def __init__(self, text, tool_calls, in_tokens, out_tokens,
                  cache_read_tokens=0, cache_write_tokens=0,
-                 reasoning_content="", thinking_blocks=None):
+                 reasoning_content="", thinking_blocks=None, *, image_tokens=None, audio_tokens=None):
         self.text                 = text
         self.tool_calls           = tool_calls   # list of {id, name, input}
         self.in_tokens            = in_tokens
@@ -1522,6 +1347,8 @@ class AssistantTurn:
         self.cache_write_tokens = cache_write_tokens
         self.reasoning_content    = reasoning_content
         self.thinking_blocks      = thinking_blocks
+        self.image_tokens = image_tokens
+        self.audio_tokens = audio_tokens
 
 
 # ── SDK client reuse ───────────────────────────────────────────────────────
@@ -1668,9 +1495,7 @@ def _release_openai_client(api_key: str, base_url: str) -> None:
 
 # ── Anthropic prompt caching ───────────────────────────────────────────────
 # cache_control breakpoints let Anthropic reuse the shared request prefix
-# (tools → system → history) across the tool loop's sequential calls: reads
-# bill at 0.1x input price, writes at 1.25x, so caching pays off from the
-# second call on any shared prefix (break-even hit-rate ≈ 22%). Three
+# (tools → system → history) across the tool loop's sequential calls. Three
 # breakpoints of the API's maximum four are used; annotation is strictly
 # copy-on-write because tool_schemas aliases the live registry dicts and
 # messages aliases the neutral session history.
@@ -1685,11 +1510,9 @@ _cache_control_disabled: set[str] = set()
 def is_prompt_cache_active(config: dict) -> bool:
     """True when the next Anthropic request will actually carry cache_control.
 
-    Single source of truth shared by stream_anthropic (whether to annotate)
-    and the agent's quota projection (whether to reserve the 1.25x
-    cache-write premium): once a proxy rejection disables an endpoint,
-    requests go out raw, and reserving the premium would wrongly pause a
-    budget that the real request fits within.
+    Single source of truth for whether ``stream_anthropic`` annotates requests
+    with cache breakpoints: once a proxy rejection disables an endpoint,
+    requests go out raw so subsequent turns do not hit the same 400.
     """
     if not config.get("prompt_cache", True):
         return False
@@ -1835,7 +1658,7 @@ def stream_anthropic(
             yielded = False
 
             try:
-                config['_request_budget'].start(call_kwargs, cache=use_cache and attempt_idx == 0)
+                config['_request_budget'].start(call_kwargs)
                 with client.messages.stream(**call_kwargs) as stream:
                     config['_request_budget'].response_started = True
                     for event in stream:
@@ -1878,7 +1701,6 @@ def stream_anthropic(
                                 })
 
                     cache_r, cache_w = _anthropic_cache_tokens(final.usage)
-                    config['_request_budget'].usage_received = True
                     yield AssistantTurn(
                         "".join(text_parts), tool_calls,
                         final.usage.input_tokens,
@@ -1898,7 +1720,6 @@ def stream_anthropic(
                 # streamed text.
                 if (attempt_idx == 0 and len(attempts) > 1 and not yielded
                         and _is_cache_control_rejection(e)):
-                    config['_request_budget'].reject(e)
                     _cache_control_disabled.add(base_url)
                     from jjkingcode.common import logging_utils as _log
                     _log.warn("prompt_cache_rejected")
@@ -1931,9 +1752,10 @@ def _openai_cached_read_tokens(usage) -> int:
     their side), so the write-side is always 0 for this family of providers.
     """
     details = getattr(usage, "prompt_tokens_details", None)
-    if details is None:
-        return 0
-    return int(getattr(details, "cached_tokens", 0) or 0)
+    cached = details.get("cached_tokens") if isinstance(details, dict) else getattr(details, "cached_tokens", None)
+    if cached is None:
+        cached = getattr(usage, "prompt_cache_hit_tokens", 0)
+    return int(cached or 0)
 
 
 def _extract_openai_reasoning_delta(delta) -> str:
@@ -2072,16 +1894,16 @@ def stream_openai_compat(
         prov_cap = PROVIDERS.get(_prov, {}).get("max_completion_tokens")
         val = min(_effective_mt, prov_cap) if prov_cap else _effective_mt
         # Per-call dynamic cap: shrink based on current prompt size so input +
-        # output never overflows the real context window. Critical for 32k
-        # local models (qwen2.5, mistral) where the static cap alone is not
-        # enough — input grows turn-by-turn.
+        # output never overflows the real context window. Critical for local
+        # models where the static cap alone is not enough — input grows
+        # turn-by-turn.
         _ctx_window = get_model_context_window(_prov, model, base_url, api_key)
         _ov = context_window_override(config)
         if _ov:
             _ctx_window = _ov
         # Pass the system prompt as a single-element list so dynamic_cap counts it.
         val = dynamic_cap_max_tokens(messages, system, kwargs.get("tools"), _ctx_window, val)
-        # Newer OpenAI models (o1/o3/o4/gpt-5 family) dropped max_tokens in favour of
+        # Newer OpenAI models dropped max_tokens in favour of
         # max_completion_tokens.  Use max_completion_tokens for the openai provider so
         # all current and future OpenAI models work without per-model special-casing.
         # All other OpenAI-compatible providers (Ollama, vLLM, Gemini, etc.) still
@@ -2096,6 +1918,8 @@ def stream_openai_compat(
     tool_buf: dict = {}   # index → {id, name_parts, args_parts, extra_content}
     in_tok = out_tok = 0
     cache_read_tok = cache_write_tok = 0
+
+    media_tokens = {}
 
     # Native tool-call interceptor state — see comments around
     # `_extract_native_tool_calls`. Gemma 4 + vLLM hermes parser is the
@@ -2130,13 +1954,12 @@ def stream_openai_compat(
         for chunk in stream:
             if chunk.choices and getattr(chunk.choices[0], 'finish_reason', None):
                 finished = True
+            if getattr(chunk, "usage", None):
+                in_tok = chunk.usage.prompt_tokens or in_tok
+                out_tok = chunk.usage.completion_tokens or out_tok
+                cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
+                media_tokens.update(_input_media_tokens(chunk.usage))
             if not chunk.choices:
-                # usage-only chunk (some providers send this last)
-                if hasattr(chunk, "usage") and chunk.usage:
-                    config['_request_budget'].usage_received = True
-                    in_tok  = chunk.usage.prompt_tokens
-                    out_tok = chunk.usage.completion_tokens
-                    cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
                 continue
 
             choice = chunk.choices[0]
@@ -2145,7 +1968,6 @@ def stream_openai_compat(
             # Surface reasoning deltas across OpenAI-compat providers:
             # - reasoning_content (DeepSeek, Qwen, GLM, Kimi, MiniMax M3.1+, NIM, Requesty)
             # - reasoning (OpenRouter Chat Completions)
-            # - reasoning_details (MiniMax M2.5/M2.7 reasoning_split)
             # - extra_content.google.thought (Gemini OpenAI-compat fallback)
             reasoning_delta = _extract_openai_reasoning_delta(delta)
             if reasoning_delta:
@@ -2192,13 +2014,6 @@ def stream_openai_compat(
             if delta.tool_calls:
                 _append_tool_deltas(tool_buf, delta.tool_calls)
 
-            # Some providers include usage in the last chunk
-            if hasattr(chunk, "usage") and chunk.usage:
-                config['_request_budget'].usage_received = True
-                in_tok  = chunk.usage.prompt_tokens  or in_tok
-                out_tok = chunk.usage.completion_tokens or out_tok
-                cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
-
         text = "".join(text_parts)
         reasoning_text = "".join(reasoning_parts)
         native_tool_buffer = "".join(native_tool_parts)
@@ -2223,7 +2038,7 @@ def stream_openai_compat(
             raise PartialResponseError('模型连接在结束标志之前关闭')
         yield AssistantTurn(
             text, tool_calls, max(0, in_tok - cache_read_tok), out_tok, cache_read_tok, cache_write_tok,
-            reasoning_content=reasoning_text,
+            reasoning_content=reasoning_text, **media_tokens,
         )
     finally:
         if _debug_file is not None:
@@ -2304,7 +2119,6 @@ def stream_ollama(
                 " Retrying in chat-only mode (no file editing, search, etc.).\033[0m"
             )
             payload.pop("tools", None)
-            config['_request_budget'].reject(e)
             config['_request_budget'].start(payload, options=True)
             req = _make_request(payload)
             resp_cm = urllib.request.urlopen(req)
@@ -2334,8 +2148,6 @@ def stream_ollama(
             
             if data.get("done"):
                 finished = True
-                config['_request_budget'].usage_received = all(
-                    type(data.get(key)) is int and data[key] >= 0 for key in ('prompt_eval_count', 'eval_count'))
                 try:
                     input_tokens = max(0, int(data.get("prompt_eval_count") or 0))
                 except (TypeError, ValueError):
@@ -2432,9 +2244,7 @@ def stream_litellm(
         "messages":       oai_messages,
         "stream":         True,
         "drop_params":    True,
-        # Ask for usage on the terminal chunk; without this every
-        # streamed call would silently record tokens=0/0 and bypass
-        # ledger accounting.
+        # Ask for usage on the terminal chunk.
         "stream_options": {"include_usage": True},
     }
     if api_key:
@@ -2464,6 +2274,7 @@ def stream_litellm(
     in_tok = out_tok = cache_read_tok = 0
     finished = False
 
+    media_tokens = {}
     kwargs['num_retries'] = 0
     config['_request_budget'].start(kwargs)
     stream = litellm.completion(**kwargs)
@@ -2473,10 +2284,10 @@ def stream_litellm(
             if chunk.choices and getattr(chunk.choices[0], 'finish_reason', None):
                 finished = True
             if hasattr(chunk, 'usage') and chunk.usage:
-                config['_request_budget'].usage_received = True
                 in_tok = chunk.usage.prompt_tokens or in_tok
                 out_tok = chunk.usage.completion_tokens or out_tok
                 cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
+                media_tokens.update(_input_media_tokens(chunk.usage))
             if not chunk.choices:
                 continue
             delta = chunk.choices[0].delta
@@ -2498,7 +2309,7 @@ def stream_litellm(
     yield AssistantTurn(
         "".join(text_parts), _finish_tool_deltas(tool_buf),
         max(0, in_tok - cache_read_tok), out_tok, cache_read_tok,
-        reasoning_content="".join(reasoning_parts),
+        reasoning_content="".join(reasoning_parts), **media_tokens,
     )
 
 
@@ -2576,8 +2387,8 @@ def stream(
     if prov["type"] == "anthropic":
         inner = stream_anthropic(api_key, model_name, system, messages, tool_schemas, config)
     elif prov["type"] == "litellm":
-        # `bare_model("litellm/openai/gpt-4o")` strips the leading
-        # "litellm/" prefix only, leaving "openai/gpt-4o" — which is
+        # `bare_model("litellm/openai/gpt-6.3-astra")` strips the leading
+        # "litellm/" prefix only, leaving "openai/gpt-6.3-astra" — which is
         # exactly the form litellm.completion expects.
         inner = stream_litellm(api_key, model_name, system, messages, tool_schemas, config)
     elif prov["type"] == "ollama":

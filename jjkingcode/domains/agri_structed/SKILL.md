@@ -1,6 +1,6 @@
 ---
 name: agri-structed
-description: 农事结构化：从水稻和小麦的口述、田间日志或附件提取农事记录，查询、补充或纠正已有记录，或核查地块作季的土壤、历史气象与品种资料。
+description: 农事结构化：从水稻和小麦的口述、录音、图片、文档等提取农事记录，查询、补充或纠正已有记录，或核查地块作季的土壤、历史气象与品种资料。
 when_to_use: 用户要记录、补充或纠正水稻和小麦农事，查询已有记录，或核查指定地块作季的土壤、历史气象和品种资料时使用。
 allowed-tools: [AgriRead, AgriPreview, AgriCommit, AgriManage, AskUserQuestion, Read, Bash]
 triggers: [/agri-structed, /agri]

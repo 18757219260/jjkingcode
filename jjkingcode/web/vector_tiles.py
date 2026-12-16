@@ -425,7 +425,6 @@ class VectorTileService:
         meta_path: Path = entry["work_dir"] / "meta.json"
         payload = {
             "schema_version": VECTOR_INDEX_SCHEMA_VERSION,
-            "uid": entry["uid"],
             "tile_id": entry["tile_id"],
             "info": entry["info"],
             "fields_lookup": self._serialize_fields_lookup(entry["fields_lookup"]),
@@ -452,7 +451,6 @@ class VectorTileService:
             return None
         now_wall = time.time()
         entry = {
-            "uid": meta.get("uid"),
             "tile_id": tile_id,
             "db_path": db_path,
             "work_dir": index_dir,
@@ -512,7 +510,7 @@ class VectorTileService:
             count -= 1
             total_bytes -= size_b
 
-    def _get_index(self, uid: int | None, tile_id: str) -> dict:
+    def _get_index(self, tile_id: str) -> dict:
         with self._lock:
             entry = self._indexes.get(tile_id)
             if entry is None:
@@ -523,9 +521,6 @@ class VectorTileService:
                     entry = disk_entry
             if entry is None or not entry["db_path"].is_file():
                 raise MediaError("矢量瓦片索引不存在或已过期，请重新打开文件", code="vector_tile_not_found", status=404)
-            owner = entry["uid"]
-            if owner is not None and uid is not None and owner != uid:
-                raise MediaError("矢量瓦片索引不存在或无权访问", code="vector_tile_not_found", status=404)
             entry["last"] = time.monotonic()
             self._indexes.move_to_end(tile_id)
             return entry
@@ -573,7 +568,6 @@ class VectorTileService:
     def _build_index_from_geoparquet(
         self,
         *,
-        uid: int | None,
         tile_id: str,
         display_name: str,
         source_path: Path,
@@ -616,7 +610,6 @@ class VectorTileService:
                 yield wkbs, col_arrays
 
         return self._ingest_feature_batches(
-            uid=uid,
             tile_id=tile_id,
             display_name=display_name,
             work_dir=work_dir,
@@ -633,7 +626,6 @@ class VectorTileService:
     def _build_index(
         self,
         *,
-        uid: int | None,
         tile_id: str,
         display_name: str,
         source_path: Path,
@@ -646,7 +638,6 @@ class VectorTileService:
     ) -> dict:
         if source_path.suffix.lower() in {".parquet", ".geoparquet"}:
             return self._build_index_from_geoparquet(
-                uid=uid,
                 tile_id=tile_id,
                 display_name=display_name,
                 source_path=source_path,
@@ -747,7 +738,6 @@ class VectorTileService:
                     break
 
         return self._ingest_feature_batches(
-            uid=uid,
             tile_id=tile_id,
             display_name=display_name,
             work_dir=work_dir,
@@ -764,7 +754,6 @@ class VectorTileService:
     def _ingest_feature_batches(
         self,
         *,
-        uid: int | None,
         tile_id: str,
         display_name: str,
         work_dir: Path,
@@ -1066,7 +1055,6 @@ class VectorTileService:
 
         now_wall = time.time()
         return {
-            "uid": uid,
             "tile_id": tile_id,
             "db_path": db_path,
             "work_dir": work_dir,
@@ -1083,7 +1071,6 @@ class VectorTileService:
     def _get_or_build(
         self,
         *,
-        uid: int | None,
         identity_key: list,
         display_name: str,
         stage_fn,
@@ -1096,7 +1083,7 @@ class VectorTileService:
 
         tile_id = hashlib.sha256(
             json.dumps(
-                [uid, identity_key, layer, crs, bool(override_crs), encoding],
+                [identity_key, layer, crs, bool(override_crs), encoding],
                 sort_keys=True,
                 separators=(",", ":"),
                 allow_nan=False,
@@ -1122,7 +1109,6 @@ class VectorTileService:
         try:
             source_path, fmt = stage_fn(staged_src_dir)
             entry = self._build_index(
-                uid=uid,
                 tile_id=tile_id,
                 display_name=display_name,
                 source_path=source_path,
@@ -1202,7 +1188,6 @@ class VectorTileService:
             file_stats.sort()
             fp_digest = hashlib.sha256(json.dumps(file_stats, separators=(",", ":")).encode("utf-8")).hexdigest()
             return self._get_or_build(
-                uid=None,
                 identity_key=["project-gdb", project_id, rel, fp_digest],
                 display_name=target.name,
                 stage_fn=lambda _wd: (target, "gdb"),
@@ -1261,7 +1246,6 @@ class VectorTileService:
 
         fp = ["project", project_id, rel, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
         return self._get_or_build(
-            uid=None,
             identity_key=fp,
             display_name=target.name,
             stage_fn=stage,
@@ -1273,7 +1257,6 @@ class VectorTileService:
 
     def asset_info(
         self,
-        uid: int,
         source_kind: str,
         asset_id: str,
         sha256: str,
@@ -1288,11 +1271,10 @@ class VectorTileService:
 
         ref = FileReference(kind="artifact" if source_kind == "artifact" else "data", id=asset_id, sha256=sha256)
         service = SessionFiles()
-        selected = service.references(uid, [ref], max_bytes=MAX_TILED_VECTOR_BYTES)
+        selected = service.references([ref], max_bytes=MAX_TILED_VECTOR_BYTES)
         _, expected = selected[0]
         filename = expected["filename"]
         return self._build_from_references(
-            uid=uid,
             refs=[ref],
             display_name=filename,
             layer=layer,
@@ -1303,7 +1285,6 @@ class VectorTileService:
 
     def import_tiled_assets(
         self,
-        uid: int,
         sources: list,
         *,
         layer: str | None = None,
@@ -1314,7 +1295,7 @@ class VectorTileService:
         from .session_files import SessionFiles
 
         service = SessionFiles()
-        selected = service.references(uid, sources, max_bytes=MAX_TILED_VECTOR_BYTES)
+        selected = service.references(sources, max_bytes=MAX_TILED_VECTOR_BYTES)
         display_name = next(
             (
                 meta["filename"]
@@ -1325,7 +1306,6 @@ class VectorTileService:
             selected[0][1]["filename"],
         )
         return self._build_from_references(
-            uid=uid,
             refs=[ref for ref, _ in selected],
             display_name=display_name,
             layer=layer,
@@ -1337,7 +1317,6 @@ class VectorTileService:
     def _build_from_references(
         self,
         *,
-        uid: int,
         refs: list,
         display_name: str,
         layer: str | None,
@@ -1353,7 +1332,7 @@ class VectorTileService:
         def stage(work_dir: Path) -> tuple[Path, str]:
             staged_files: list[Path] = []
             for ref in refs:
-                with service.open_reference(uid, ref) as (meta, src):
+                with service.open_reference(ref) as (meta, src):
                     safe_name = Path(meta["filename"]).name
                     ext = Path(safe_name).suffix.lower()
                     if ext != ".zip" and ext not in _ALLOWED_VECTOR_SUFFIXES:
@@ -1388,7 +1367,6 @@ class VectorTileService:
             return primary, primary.suffix.lower().lstrip(".")
 
         return self._get_or_build(
-            uid=uid,
             identity_key=identity,
             display_name=display_name,
             stage_fn=stage,
@@ -1398,8 +1376,8 @@ class VectorTileService:
             encoding=encoding,
         )
 
-    def info(self, uid: int, tile_id: str) -> dict:
-        return self._get_index(uid, tile_id)["info"]
+    def info(self, tile_id: str) -> dict:
+        return self._get_index(tile_id)["info"]
 
     @staticmethod
     def _parse_props(props_json: str) -> dict | None:
@@ -1513,7 +1491,6 @@ class VectorTileService:
 
     def render_tile(
         self,
-        uid: int | None,
         tile_id: str,
         z: int,
         x: int,
@@ -1533,7 +1510,7 @@ class VectorTileService:
 
         if datum not in {"wgs84", "gcj02"}:
             raise MediaError("瓦片坐标系基准无效", code="invalid_vector_render", status=400)
-        entry = self._get_index(uid, tile_id)
+        entry = self._get_index(tile_id)
         active_filter = bool(filter_field and filter_value is not None and filter_value != "")
         eff_label = (label_field or "").strip() if z >= label_min_zoom else ""
         cache_key = (
@@ -1879,7 +1856,6 @@ class VectorTileService:
 
     def identify_point(
         self,
-        uid: int | None,
         tile_id: str,
         longitude: float,
         latitude: float,
@@ -1892,7 +1868,7 @@ class VectorTileService:
         import shapely
         from shapely.geometry import Point
 
-        entry = self._get_index(uid, tile_id)
+        entry = self._get_index(tile_id)
         active_filter = bool(filter_field and filter_value is not None and filter_value != "")
         tol = max(1e-5, (360.0 / (256.0 * (1 << max(0, min(int(zoom), 22))))) * 6.0)
         row_limit = 1000 if active_filter else 200
@@ -1965,8 +1941,8 @@ class VectorTileService:
             properties=props,
         ).model_dump(mode="json")
 
-    def field_stats(self, uid: int | None, tile_id: str, field: str) -> dict:
-        entry = self._get_index(uid, tile_id)
+    def field_stats(self, tile_id: str, field: str) -> dict:
+        entry = self._get_index(tile_id)
         field_meta = next((f for f in entry["info"].get("fields", []) if f["name"] == field), None)
         if field_meta is None or field_meta.get("kind") != "categorical":
             raise MediaError("字段不存在或不支持分类统计", code="invalid_vector_field", status=400)
@@ -2039,14 +2015,13 @@ class VectorTileService:
 
     def search_features(
         self,
-        uid: int | None,
         tile_id: str,
         query: str,
         *,
         field: str | None = None,
         limit: int = 20,
     ) -> dict:
-        entry = self._get_index(uid, tile_id)
+        entry = self._get_index(tile_id)
         q_clean = query.strip()
         if not q_clean:
             return VectorSearchResult(tile_id=tile_id, query=q_clean, items=[]).model_dump(mode="json")

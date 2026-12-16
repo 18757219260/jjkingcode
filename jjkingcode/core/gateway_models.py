@@ -18,7 +18,7 @@ _lock = threading.Lock()
 _slots = threading.BoundedSemaphore(4)
 _cache = OrderedDict()
 _inflight = set()
-_revisions = {}
+_revision = 0
 
 
 def _pick_gateway_limit(item: dict, limits: dict, *names: str) -> int | None:
@@ -29,28 +29,22 @@ def _pick_gateway_limit(item: dict, limits: dict, *names: str) -> int | None:
     return None
 
 
-def invalidate_owner(owner):
+def invalidate():
+    global _revision
     with _lock:
-        _revisions[owner] = _revisions.get(owner, 0) + 1
-        for key in list(_cache):
-            if key[0] == owner:
-                del _cache[key]
-        if len(_revisions) > 1024:
-            # Nonces only reject stale cache writes; dropped owners have no cached data.
-            for key in list(_revisions)[:512]:
-                if not any(k[0] == key for k in _inflight):
-                    _revisions.pop(key, None)
+        _revision += 1
+        _cache.clear()
 
 
-def _key(owner, provider, api_key):
+def _key(provider, api_key):
     from jjkingcode.core.providers import PROVIDERS
-    return owner, provider, PROVIDERS[provider]['base_url'], hashlib.sha256(api_key.encode()).digest()
+    return provider, PROVIDERS[provider]['base_url'], hashlib.sha256(api_key.encode()).digest()
 
 
-def cached_limits(owner, provider, api_key, model):
+def cached_limits(provider, api_key, model):
     if provider not in GATEWAYS:
         return {}
-    key = _key(owner, provider, api_key)
+    key = _key(provider, api_key)
     with _lock:
         record = _cache.get(key)
         if not record or record[0] <= time.monotonic() or record[1] is None:
@@ -61,11 +55,11 @@ def cached_limits(owner, provider, api_key, model):
     return {}
 
 
-def cached_image_capability(owner, provider, api_key, model) -> tuple[bool | None, bool | None] | None:
+def cached_image_capability(provider, api_key, model) -> tuple[bool | None, bool | None] | None:
     """Pure in-memory cache lookup for gateway model vision/tool capabilities."""
-    if provider not in GATEWAYS or owner is None or not api_key:
+    if provider not in GATEWAYS or not api_key:
         return None
-    key = _key(owner, provider, api_key)
+    key = _key(provider, api_key)
     with _lock:
         record = _cache.get(key)
         if not record or record[0] <= time.monotonic() or record[1] is None:
@@ -76,11 +70,11 @@ def cached_image_capability(owner, provider, api_key, model) -> tuple[bool | Non
     return None
 
 
-def cached_thinking_capability(owner, provider, api_key, model) -> tuple[bool | None, list[str] | None] | None:
+def cached_thinking_capability(provider, api_key, model) -> tuple[bool | None, list[str] | None] | None:
     """Pure in-memory cache lookup for gateway model reasoning capabilities."""
-    if provider not in GATEWAYS or owner is None or not api_key:
+    if provider not in GATEWAYS or not api_key:
         return None
-    key = _key(owner, provider, api_key)
+    key = _key(provider, api_key)
     with _lock:
         record = _cache.get(key)
         if not record or record[0] <= time.monotonic() or record[1] is None:
@@ -213,7 +207,7 @@ def _fetch(provider, api_key):
         connection.close()
 
 
-def refresh(owner, provider, config):
+def refresh(provider, config):
     from jjkingcode.core.providers import get_api_key
     if provider not in GATEWAYS:
         raise MediaError('只支持刷新 Requesty / Runcrate', code='gateway_provider_invalid', status=400)
@@ -222,7 +216,7 @@ def refresh(owner, provider, config):
         raise MediaError('请先保存此网关的 API Key', code='gateway_key_missing', status=400)
     if len(api_key) > 8192 or any(c in api_key for c in ('\n', '\r', '\x00')):
         raise MediaError('网关凭据格式无效', code='gateway_key_invalid', status=400)
-    key = _key(owner, provider, api_key)
+    key = _key(provider, api_key)
     with _lock:
         now = time.monotonic()
         record = _cache.get(key)
@@ -235,7 +229,7 @@ def refresh(owner, provider, config):
             raise MediaError('此网关目录正在刷新', code='gateway_busy', status=409)
         if not _slots.acquire(blocking=False):
             raise MediaError('目录刷新繁忙，请稍后重试', code='gateway_busy', status=429)
-        revision = _revisions.get(owner, 0)
+        revision = _revision
         _inflight.add(key)
     result = None
     try:
@@ -244,7 +238,7 @@ def refresh(owner, provider, config):
     finally:
         with _lock:
             _inflight.discard(key)
-            if revision == _revisions.get(owner, 0):
+            if revision == _revision:
                 _cache[key] = (time.monotonic() + (300 if result is not None else 15), result)
                 _cache.move_to_end(key)
                 while len(_cache) > 128:

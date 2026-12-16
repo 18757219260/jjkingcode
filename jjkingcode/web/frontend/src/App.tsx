@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { useAuthStore } from '@/store/useAuthStore';
+import { useBootstrapStore } from '@/store/useBootstrapStore';
 import { useChatStore } from '@/store/useChatStore';
 import { emptySession, isBusy } from '@/store/chatReducer';
 import { useProjectStore } from '@/store/useProjectStore';
@@ -9,8 +9,8 @@ import { useConfigStore } from '@/store/useConfigStore';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { ErrorNotice, Loading } from '@/components/Feedback';
 
-function OwnedWorkspace() {
-  const defaultProjectId = useAuthStore((state) => state.defaultProjectId);
+function WorkspaceShell() {
+  const defaultProjectId = useBootstrapStore((state) => state.defaultProjectId);
   const activeProjectId = useProjectStore((state) => state.activeProjectId);
   const sid = useChatStore((state) => state.activeSessionId);
   const sessionVersion = useChatStore((state) => state.sessionVersion);
@@ -62,8 +62,8 @@ function OwnedWorkspace() {
 }
 
 export function App() {
-  const { ready, loading, error, checkAuth } = useAuthStore();
-  useEffect(() => { void checkAuth(); }, [checkAuth]);
+  const { ready, loading, error, bootstrap } = useBootstrapStore();
+  useEffect(() => { void bootstrap(); }, [bootstrap]);
   if (loading && !ready) {
     return <main className="flex h-dvh items-center justify-center"><Loading text="加载中…" /></main>;
   }
@@ -71,10 +71,10 @@ export function App() {
     return (
       <main className="flex h-dvh items-center justify-center p-6">
         <div className="w-full max-w-md space-y-4">
-          <ErrorNotice message={error ?? '无法连接服务，请重试。'} onRetry={() => { void checkAuth(); }} />
+          <ErrorNotice message={error ?? '无法连接服务，请重试。'} onRetry={() => { void bootstrap(); }} />
         </div>
       </main>
     );
   }
-  return <OwnedWorkspace />;
+  return <WorkspaceShell />;
 }

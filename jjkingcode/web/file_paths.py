@@ -10,11 +10,11 @@ def safe_filename(name: str) -> str:
     return re.sub(r"[^\w.\-]", "_", name)[-100:] or "input"
 
 
-def asset_parts(uid: int, sid: str, scope: str) -> tuple[str, ...]:
+def asset_parts(sid: str, scope: str) -> tuple[str, ...]:
     if scope == "upload":
-        return ("data_assets", str(uid))
+        return ("data_assets",)
     if scope == "input":
-        return ("sessions", str(uid), sid, "skill_inputs")
+        return ("sessions", sid, "skill_inputs")
     raise MediaError("资料存储类型无效", code="data_asset_unavailable", status=409)
 
 

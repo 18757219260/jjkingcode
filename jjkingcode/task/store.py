@@ -23,43 +23,30 @@ _lock = threading.RLock()
 def _resolve_context(
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
-) -> tuple[Path, str, str | None]:
+) -> tuple[Path, str]:
     eff_cwd = cwd
     eff_sid = session_id
-    eff_uid = user_id
     if config:
         if eff_cwd is None:
             eff_cwd = config.get("_worktree_cwd")
         if eff_sid is None:
             eff_sid = config.get("_session_id")
-        if eff_uid is None:
-            eff_uid = (
-                config.get("_authenticated_user_id")
-                or config.get("user_id")
-                or config.get("openid")
-            )
 
     base = Path(eff_cwd).resolve() if eff_cwd else Path.cwd().resolve()
     sid_str = str(eff_sid).strip() if eff_sid is not None else "default"
-    uid_str = str(eff_uid).strip() if eff_uid is not None else None
-    return base, sid_str, uid_str
+    return base, sid_str
 
 
 def _tasks_file(
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> Path:
-    base, sid, uid = _resolve_context(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    base, sid = _resolve_context(cwd=cwd, session_id=session_id, config=config)
 
     if sid and sid != "default":
         safe_sid = re.sub(r"[^a-zA-Z0-9_\-.]", "_", sid)
-        if uid:
-            safe_uid = re.sub(r"[^a-zA-Z0-9_\-.]", "_", uid)
-            return base / ".jjkingcode" / "tasks" / safe_uid / f"{safe_sid}.json"
         return base / ".jjkingcode" / "tasks" / f"{safe_sid}.json"
 
     return base / ".jjkingcode" / "tasks.json"
@@ -164,10 +151,9 @@ def create_task(
     metadata: dict[str, Any] | None = None,
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> Task:
-    file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    file_path = _tasks_file(cwd=cwd, session_id=session_id, config=config)
     with _writer(file_path):
         store = _take_store(file_path)
         task = Task(
@@ -186,11 +172,10 @@ def get_task(
     task_id: str,
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> Task | None:
     with _lock:
-        file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+        file_path = _tasks_file(cwd=cwd, session_id=session_id, config=config)
         store = _get_store(file_path)
         task = store.get(str(task_id))
         return task.copy() if task else None
@@ -199,11 +184,10 @@ def get_task(
 def list_tasks(
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> list[Task]:
     with _lock:
-        file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+        file_path = _tasks_file(cwd=cwd, session_id=session_id, config=config)
         store = _get_store(file_path)
         return [t.copy() for t in store.values()]
 
@@ -220,14 +204,13 @@ def update_task(
     metadata: dict[str, Any] | None = None,
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> tuple[Task | None, list[str]]:
     """Update a task. Returns (updated_task, list_of_updated_fields)."""
     if status == "deleted":
-        ok = delete_task(task_id, cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+        ok = delete_task(task_id, cwd=cwd, session_id=session_id, config=config)
         return None, ["status"] if ok else []
-    file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    file_path = _tasks_file(cwd=cwd, session_id=session_id, config=config)
     with _writer(file_path):
         store = _take_store(file_path)
         str_id = str(task_id)
@@ -306,10 +289,9 @@ def delete_task(
     task_id: str,
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> bool:
-    file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    file_path = _tasks_file(cwd=cwd, session_id=session_id, config=config)
     with _writer(file_path):
         store = _take_store(file_path)
         str_id = str(task_id)
@@ -332,7 +314,6 @@ def delete_task(
 def clear_all_tasks(
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
     all_sessions: bool = False,
 ) -> None:
@@ -341,7 +322,7 @@ def clear_all_tasks(
         with _lock:
             _snapshots.clear()
         return
-    file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+    file_path = _tasks_file(cwd=cwd, session_id=session_id, config=config)
     with _writer(file_path):
         file_path.unlink(missing_ok=True)
         _snapshots.pop(file_path, None)
@@ -350,11 +331,10 @@ def clear_all_tasks(
 def reload_from_disk(
     cwd: Path | str | None = None,
     session_id: str | None = None,
-    user_id: str | None = None,
     config: dict[str, Any] | None = None,
 ) -> None:
     """Force reload from disk for the current context."""
     with _lock:
-        file_path = _tasks_file(cwd=cwd, session_id=session_id, user_id=user_id, config=config)
+        file_path = _tasks_file(cwd=cwd, session_id=session_id, config=config)
         _snapshots.pop(file_path, None)
         _get_store(file_path)

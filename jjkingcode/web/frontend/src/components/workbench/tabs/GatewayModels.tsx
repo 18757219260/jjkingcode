@@ -1,6 +1,5 @@
 import { useRef, useState, useEffect } from 'react';
 import { useConfigStore } from '@/store/useConfigStore';
-import { useChatStore } from '@/store/useChatStore';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ErrorNotice } from '@/components/Feedback';
@@ -9,12 +8,11 @@ export function GatewayModels({ sid, provider, onSelect }: {
   sid: string; provider: 'requesty' | 'runcrate'; onSelect: (model: string) => void;
 }) {
   const catalogue = useConfigStore((s) => s.catalogues[`${sid}:${provider}`]);
-  const uid = useChatStore((s) => s.userId);
   const generation = useRef(0);
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => () => { generation.current += 1; }, [sid, provider, uid]);
+  useEffect(() => () => { generation.current += 1; }, [sid, provider]);
   const refresh = async () => {
     const current = generation.current;
     setBusy(true); setError(null);

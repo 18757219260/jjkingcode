@@ -1,8 +1,8 @@
 """Local secret management for encrypting stored API credentials.
 
-Single-user local workbench: login passwords and JWT cookies are no longer used.
-The 32-byte server secret is persisted to ~/.jjkingcode/web_secret (mode 0600)
-for HKDF-SHA256 derivation of the AES-256-GCM key used by db.repo.
+Single-user local workbench: the 32-byte server secret is persisted to
+~/.jjkingcode/web_secret (mode 0600) for HKDF-SHA256 derivation of the
+AES-256-GCM key used by db.repo.
 """
 from __future__ import annotations
 
@@ -64,11 +64,11 @@ def _load_or_create_secret() -> str:
     return secret
 
 
-_JWT_SECRET: Optional[str] = None
+_WEB_SECRET: Optional[str] = None
 
 
 def _secret() -> str:
-    global _JWT_SECRET
-    if _JWT_SECRET is None:
-        _JWT_SECRET = _load_or_create_secret()
-    return _JWT_SECRET
+    global _WEB_SECRET
+    if _WEB_SECRET is None:
+        _WEB_SECRET = _load_or_create_secret()
+    return _WEB_SECRET

@@ -101,19 +101,19 @@ class WorkbookReview:
     def _manifest(spec):
         return {item['path']: item for item in spec['manifest'] if item['kind'] == 'file'}
 
-    def _input(self, uid, spec, path):
+    def _input(self, spec, path):
         item = self._manifest(spec).get(path)
         if item is None:
             raise MediaError('声明的来源未包含在执行快照内', code='review_input_missing', status=409)
-        return item, self.workspace.read_frozen_file(uid, spec['snapshot_run_id'], item)
+        return item, self.workspace.read_frozen_file(spec['snapshot_run_id'], item)
 
-    def prepare(self, uid, spec):
+    def prepare(self, spec):
         """Freeze and validate the recipe before presenting the command approval."""
         import json
 
         if not documents.available('.xlsx'):
             raise MediaError('本地XLSX审阅依赖未安装', code='document_not_ready', status=503)
-        _, data = self._input(uid, spec, spec['review_file'])
+        _, data = self._input(spec, spec['review_file'])
         if not 0 < len(data) <= 64 * 1024:
             raise MediaError('审阅声明须为64 KiB以内的JSON', code='invalid_workbook_review', status=400)
         try:
@@ -132,10 +132,10 @@ class WorkbookReview:
                 raise MediaError('请冻结所有声明来源，每份XLSX须在8 MiB以内', code='review_input_missing', status=409)
         return recipe.model_dump(mode='json')
 
-    def _open(self, uid, aid):
-        artifact = self.workspace.artifact(uid, aid)
+    def _open(self, aid):
+        artifact = self.workspace.artifact(aid)
         review = artifact['metadata'].get('workbook_review')
-        spec = db.repo.get_run_request(uid, artifact['run_id']) or {}
+        spec = db.repo.get_run_request(artifact['run_id']) or {}
         if not isinstance(review, dict) or review.get('version') != 1 or not spec.get('review_recipe') \
                 or review.get('recipe_sha256') != digest(spec['review_recipe']):
             raise MediaError('此成果没有已冻结的审阅声明', code='review_unavailable', status=404)
@@ -148,8 +148,8 @@ class WorkbookReview:
             raise MediaError('此结果单元格没有声明来源', code='review_invalid_cell', status=404)
         return match
 
-    def read(self, uid, aid, sheet, cell=None):
-        artifact, spec, recipe = self._open(uid, aid)
+    def read(self, aid, sheet, cell=None):
+        artifact, spec, recipe = self._open(aid)
         if cell is None:
             return {'cells': [entry.cell for entry in recipe.cells if entry.sheet == sheet]}
         address = _parse(CellAddress, {'sheet': sheet, 'cell': cell})
@@ -159,15 +159,15 @@ class WorkbookReview:
             groups[item.path].append({'sheet': item.sheet, 'cell': item.cell})
         sources = []
         for path, addresses in groups.items():
-            item, data = self._input(uid, spec, path)
+            item, data = self._input(spec, path)
             for value in documents.workbook_review(data, addresses)['cells']:
                 sources.append({**value, 'path': path, 'sha256': item['sha256']})
         return {'artifact_sha256': artifact['sha256'], 'output': address.model_dump(), 'sources': sources}
 
-    def revision(self, uid, sid, aid, body):
+    def revision(self, sid, aid, body):
         correction = _parse(Correction, body)
-        artifact, spec, recipe = self._open(uid, aid)
-        if artifact['session_id'] != sid or self.workspace.owned_run(uid, artifact['run_id'])['status'] != 'completed':
+        artifact, spec, recipe = self._open(aid)
+        if artifact['session_id'] != sid or self.workspace.owned_run(artifact['run_id'])['status'] != 'completed':
             raise MediaError('只能纠错已完成的本会话成果', code='review_unavailable', status=409)
         if correction.artifact_sha256 != artifact['sha256']:
             raise MediaError('成果版本已变化，请重新打开', code='input_version_conflict', status=409)
@@ -189,14 +189,14 @@ class WorkbookReview:
             raise MediaError('纠错值未变化，无需重新运行', code='review_no_change', status=409)
         return result['data'], old
 
-    def output_metadata(self, uid, spec, data):
+    def output_metadata(self, spec, data):
         recipe = _parse(ReviewRecipe, spec['review_recipe'])
         addresses = [{'sheet': entry.sheet, 'cell': entry.cell} for entry in recipe.cells]
         current = documents.workbook_review(data, addresses)['cells']
         value = {'version': 1, 'recipe_sha256': digest(spec['review_recipe'])}
         revision = spec.get('review_revision')
         if revision is not None:
-            prior = self.workspace.artifact(uid, revision['parent_artifact_id'], read=True)
+            prior = self.workspace.artifact(revision['parent_artifact_id'], read=True)
             if prior['sha256'] != revision['artifact_sha256']:
                 raise MediaError('原成果版本不可用', code='input_version_conflict', status=409)
             previous = documents.workbook_review(prior['data'], addresses)['cells']

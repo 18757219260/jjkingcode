@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path as FsPath
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
 from jjkingcode.web.artifact_preview import describe
@@ -14,7 +14,6 @@ from jjkingcode.web.attachment_routes import get_attachments
 from jjkingcode.web.file_protocol import BrowserDocument, BrowserListing, FileImportReply, ImportFile
 from jjkingcode.web.file_responses import AUDIO_MIME_BY_SUFFIX, download_file, stream_media_range
 from jjkingcode.web.preview_service import DOCUMENT_BYTES, IMAGE_PREVIEW_BYTES, PreviewService
-from jjkingcode.web.security import require_user
 from jjkingcode.web.session_files import SessionFiles
 from .context import owned_chat
 
@@ -26,34 +25,32 @@ Space = Literal["session", "uploads"]
 
 @router.get("/api/session-files/{sid}", response_model=BrowserListing)
 def list_files(sid: SessionId, request: Request, path: str = "", space: Space = "session",
-               flat: bool = False, uid: int = Depends(require_user)):
-    owned_chat(sid, uid, request)
-    return SessionFiles().list(uid, sid, space=space, path=path, flat=flat)
+               flat: bool = False):
+    owned_chat(sid, request)
+    return SessionFiles().list(sid, space=space, path=path, flat=flat)
 
 
 @router.get("/api/session-files/{sid}/file", response_model=BrowserDocument)
-def read_file(sid: SessionId, path: FilePath, request: Request, space: Space = "session",
-              uid: int = Depends(require_user)):
-    owned_chat(sid, uid, request)
-    return SessionFiles().read(uid, sid, space=space, path=path)
+def read_file(sid: SessionId, path: FilePath, request: Request, space: Space = "session"):
+    owned_chat(sid, request)
+    return SessionFiles().read(sid, space=space, path=path)
 
 
 @router.get("/api/session-files/{sid}/content")
-def read_content(sid: SessionId, path: FilePath, request: Request, space: Space = "session",
-                 uid: int = Depends(require_user)):
-    owned_chat(sid, uid, request)
+def read_content(sid: SessionId, path: FilePath, request: Request, space: Space = "session"):
+    owned_chat(sid, request)
     files = SessionFiles()
-    kind, value = files.resolve(uid, sid, space, path)
+    kind, value = files.resolve(sid, space, path)
     if kind == "history":
         raise HTTPException(415, "此文件不支持图片内联预览，请下载原文件")
     if kind == "attachment":
-        attachment = get_attachments().read(str(uid), value["id"])
+        attachment = get_attachments().read(value["id"])
         data = attachment["data"]
         filename = value["filename"]
         if len(data) > IMAGE_PREVIEW_BYTES:
             raise HTTPException(413, "文件超过安全内容预览上限")
     elif kind == "run":
-        result = files.workspace.read_file(uid, value[0], value[1], binary=True, max_bytes=IMAGE_PREVIEW_BYTES)
+        result = files.workspace.read_file(value[0], value[1], binary=True, max_bytes=IMAGE_PREVIEW_BYTES)
         data = result["data"]
         filename = value[1].split("/")[-1]
     elif kind == "project":
@@ -65,7 +62,7 @@ def read_content(sid: SessionId, path: FilePath, request: Request, space: Space 
         data = target.read_bytes()
         filename = target.name
     else:
-        with files.open_reference(uid, value) as (metadata, source):
+        with files.open_reference(value) as (metadata, source):
             if metadata["size_bytes"] > IMAGE_PREVIEW_BYTES:
                 raise HTTPException(413, "文件超过安全内容预览上限")
             data = source.read(IMAGE_PREVIEW_BYTES + 1)
@@ -83,13 +80,13 @@ def read_content(sid: SessionId, path: FilePath, request: Request, space: Space 
 
 @router.get("/api/session-files/{sid}/media")
 def stream_session_media(sid: SessionId, path: FilePath, request: Request,
-                         space: Space = "session", uid: int = Depends(require_user)):
-    owned_chat(sid, uid, request)
+                         space: Space = "session"):
+    owned_chat(sid, request)
     files = SessionFiles()
-    kind, value = files.resolve(uid, sid, space, path)
+    kind, value = files.resolve(sid, space, path)
     range_header = request.headers.get("range")
     if kind == "attachment":
-        attachment = get_attachments().read(str(uid), value["id"])
+        attachment = get_attachments().read(value["id"])
         data = attachment["data"]
         suffix = FsPath(value["filename"]).suffix.lower()
         media_type = AUDIO_MIME_BY_SUFFIX.get(suffix) or value["content_type"]
@@ -107,7 +104,7 @@ def stream_session_media(sid: SessionId, path: FilePath, request: Request,
         suffix = FsPath(filename).suffix.lower()
         if suffix not in AUDIO_MIME_BY_SUFFIX:
             raise HTTPException(415, "此文件不支持音频播放")
-        result = files.workspace.read_file(uid, value[0], value[1], binary=True, max_bytes=PreviewService.MAX_AUDIO_PREVIEW_BYTES)
+        result = files.workspace.read_file(value[0], value[1], binary=True, max_bytes=PreviewService.MAX_AUDIO_PREVIEW_BYTES)
         data = result["data"]
         return stream_media_range(
             BytesIO(data),
@@ -118,9 +115,9 @@ def stream_session_media(sid: SessionId, path: FilePath, request: Request,
         )
     if kind == "reference":
         if value.kind == "artifact":
-            meta, source = PreviewService().open_audio_artifact(uid, value.id, sha256=value.sha256)
+            meta, source = PreviewService().open_audio_artifact(value.id, sha256=value.sha256)
         else:
-            meta, source = PreviewService().open_audio_data(uid, value.id, sha256=value.sha256)
+            meta, source = PreviewService().open_audio_data(value.id, sha256=value.sha256)
         return stream_media_range(
             source,
             size_bytes=meta["size_bytes"],
@@ -153,21 +150,20 @@ def stream_session_media(sid: SessionId, path: FilePath, request: Request,
 
 
 @router.get("/api/session-files/{sid}/download")
-def download(sid: SessionId, path: FilePath, request: Request, space: Space = "session",
-             uid: int = Depends(require_user)):
-    owned_chat(sid, uid, request)
+def download(sid: SessionId, path: FilePath, request: Request, space: Space = "session"):
+    owned_chat(sid, request)
     files = SessionFiles()
-    kind, value = files.resolve(uid, sid, space, path)
+    kind, value = files.resolve(sid, space, path)
     if request.headers.get("range"):
         raise HTTPException(416, "Range download is not supported by this endpoint")
     if kind == "history":
-        return StreamingResponse(files.history(uid, sid), media_type="application/x-ndjson",
+        return StreamingResponse(files.history(sid), media_type="application/x-ndjson",
             headers={"Content-Disposition": 'attachment; filename="messages.jsonl"', "Cache-Control": "private, no-store"})
     if kind == "attachment":
-        attachment = get_attachments().read(str(uid), value["id"])
+        attachment = get_attachments().read(value["id"])
         return download_file(BytesIO(attachment["data"]), value["filename"], len(attachment["data"]), hashlib.sha256(attachment["data"]).hexdigest())
     if kind == "run":
-        result = files.workspace.read_file(uid, value[0], value[1], binary=True)
+        result = files.workspace.read_file(value[0], value[1], binary=True)
         return download_file(BytesIO(result["data"]), value[1].split("/")[-1], result["size_bytes"], result["sha256"])
     if kind == "project":
         _, _, target = value
@@ -178,11 +174,11 @@ def download(sid: SessionId, path: FilePath, request: Request, space: Space = "s
             while chunk := fh.read(65536):
                 digest.update(chunk)
         return download_file(target.open("rb"), target.name, target.stat().st_size, digest.hexdigest())
-    metadata, source = files.open_reference_file(uid, value)
+    metadata, source = files.open_reference_file(value)
     return download_file(source, metadata["filename"], metadata["size_bytes"], metadata["sha256"])
 
 
 @router.post("/api/session-files/{sid}/import/{rid}", response_model=FileImportReply)
-def import_file(sid: SessionId, rid: str, body: ImportFile, request: Request, uid: int = Depends(require_user)):
-    owned_chat(sid, uid, request)
-    return SessionFiles().import_file(uid, sid, rid, body.reference, body.path)
+def import_file(sid: SessionId, rid: str, body: ImportFile, request: Request):
+    owned_chat(sid, request)
+    return SessionFiles().import_file(sid, rid, body.reference, body.path)

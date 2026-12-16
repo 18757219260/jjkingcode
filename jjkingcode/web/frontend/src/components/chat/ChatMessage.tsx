@@ -8,16 +8,35 @@ import { MarkdownContent } from './MarkdownContent';
 import { ToolCallCard } from './ToolCallCard';
 import { Button } from '@/components/ui/button';
 
-function formatTokenUsage(usage: TurnDoneData): string {
+function TokenUsage({ usage }: { usage: TurnDoneData }) {
   const uncached = usage.input_tokens ?? 0;
-  const cacheRead = usage.cache_read_tokens ?? 0;
-  const cacheWrite = usage.cache_write_tokens ?? 0;
-  const totalInput = uncached + cacheRead + cacheWrite;
+  const read = usage.cache_read_tokens ?? 0;
+  const write = usage.cache_write_tokens ?? 0;
+  const input = uncached + read + write;
   const output = usage.output_tokens ?? 0;
-  const inputPart = cacheRead > 0
-    ? `输入 ${totalInput.toLocaleString()}（缓存命中 ${cacheRead.toLocaleString()}）`
-    : `输入 ${totalInput.toLocaleString()}`;
-  return `${inputPart} · 输出 ${output.toLocaleString()} Token`;
+  const rows: [string, number][] = [['累计输入', input], ['未缓存输入', uncached], ['缓存读取', read]];
+  if (write) rows.push(['缓存写入', write]);
+  if (usage.image_tokens) rows.push(['其中：图片输入', usage.image_tokens]);
+  if (usage.audio_tokens) rows.push(['其中：音频输入', usage.audio_tokens]);
+  rows.push(['累计输出', output]);
+  if (usage.model_responses != null) rows.push(['主模型完成响应（次）', usage.model_responses]);
+
+  return (
+    <details className="min-w-0 tabular-nums" data-message-usage>
+      <summary className="cursor-pointer leading-6 hover:text-foreground">
+        本轮 {(input + output).toLocaleString()} Token
+        {input > 0 && ` · 缓存命中 ${(100 * read / input).toFixed(2)}%`}
+      </summary>
+      <dl className="mt-2 grid grid-cols-[auto_auto] gap-x-6 gap-y-1">
+        {rows.map(([label, value]) => (
+          <div className="contents" key={label}>
+            <dt>{label}</dt><dd className="text-right">{value.toLocaleString()}</dd>
+          </div>
+        ))}
+      </dl>
+      <p className="mt-1 max-w-xs">按本轮主模型响应累计，含重复上下文。媒体明细仅展示已上报部分，已含在输入中。</p>
+    </details>
+  );
 }
 
 export const ChatMessage = memo(function ChatMessage({
@@ -77,13 +96,13 @@ export const ChatMessage = memo(function ChatMessage({
     {message.tool_calls.map((tool) => <ToolCallCard key={tool.tool_call_id} tool={tool} />)}
     {hasContent && <div className="bubble"><MarkdownContent content={message.content} /></div>}
     {!isStreaming && (hasContent || message.usage) && (
-      <div className={`flex items-center gap-2 text-xs text-muted-foreground transition-opacity duration-150 ${message.usage ? 'opacity-80 group-hover/msg:opacity-100' : 'md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100'}`}>
+      <div className={`flex items-start gap-2 text-xs text-muted-foreground transition-opacity duration-150 ${message.usage ? 'opacity-80 group-hover/msg:opacity-100' : 'md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100'}`}>
         {hasContent && (
           <Button variant="ghost" size="icon-xs" className="text-muted-foreground hover:text-foreground" aria-label="复制回复" title="复制回复" onClick={copyContent}>
             {copied ? <Check className="text-agri" /> : <Copy />}
           </Button>
         )}
-        {message.usage && <span className="tabular-nums" data-message-usage>{formatTokenUsage(message.usage)}</span>}
+        {message.usage && <TokenUsage usage={message.usage} />}
       </div>
     )}
     {isStreaming && <span aria-label="正在生成" className="inline-block size-1.5 animate-pulse rounded-full bg-seal" />}

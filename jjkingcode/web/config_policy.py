@@ -11,7 +11,6 @@ SPEECH_CONFIG_KEYS = frozenset({
 MODEL_LIMIT_CONFIG_KEYS = frozenset({
     'max_model_requests_per_run', 'model_limits',
 })
-BUDGET_CONFIG_KEYS = MODEL_LIMIT_CONFIG_KEYS
 API_KEY_CONFIG_MAP = {
     'anthropic': 'anthropic_api_key',
     'openai': 'openai_api_key',

@@ -4,11 +4,10 @@ import { useChatStore } from '@/store/useChatStore';
 
 /** A response can update only the identity, conversation and path that requested it. */
 export function useOwnedQuery<T>(path: string | null, options: { pollMs?: number; watch?: number | string; parse?: (value: unknown) => T } = {}) {
-  const uid = useChatStore((state) => state.userId);
   const sid = useChatStore((state) => state.activeSessionId);
   const identity = useChatStore((state) => state.identityVersion);
   const navigation = useChatStore((state) => state.navigationVersion);
-  const scope = `${identity}:${navigation}:${uid ?? ''}:${sid ?? ''}:${path ?? ''}`;
+  const scope = `${identity}:${navigation}:${sid ?? ''}:${path ?? ''}`;
   const [result, setResult] = useState<{ scope: string; data?: T; error?: string; loading: boolean }>({ scope: '', loading: false });
   const [revision, setRevision] = useState(0);
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
@@ -26,7 +25,7 @@ export function useOwnedQuery<T>(path: string | null, options: { pollMs?: number
     const ticket = ++epoch.current;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    if (!path || uid === null) {
+    if (!path) {
       setResult({ scope, loading: false });
       return;
     }
@@ -48,8 +47,8 @@ export function useOwnedQuery<T>(path: string | null, options: { pollMs?: number
     };
     void load();
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [path, uid, sid, scope, revision, options.watch, options.pollMs]);
+  }, [path, sid, scope, revision, options.watch, options.pollMs]);
   return result.scope === scope
     ? { ...result, refresh, accept }
-    : { scope, data: undefined, error: undefined, loading: !!path && uid !== null, refresh, accept };
+    : { scope, data: undefined, error: undefined, loading: !!path, refresh, accept };
 }

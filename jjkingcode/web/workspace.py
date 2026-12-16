@@ -72,13 +72,13 @@ def public_text(value: object, limit: int = 200) -> str:
     return " ".join(text.split())[:limit]
 
 
-def identity(config: dict) -> tuple[int, str, str]:
-    uid, sid, rid = (config.get(key) for key in ("_authenticated_user_id", "_session_id", "_web_run_id"))
-    if config.get("_command_surface") != "web" or not isinstance(uid, int) or isinstance(uid, bool) or uid != 1 \
+def identity(config: dict) -> tuple[str, str]:
+    sid, rid = (config.get(key) for key in ("_session_id", "_web_run_id"))
+    if config.get("_command_surface") != "web" \
             or not isinstance(sid, str) or not _SAFE_ID.fullmatch(sid) \
             or not isinstance(rid, str) or not _SAFE_ID.fullmatch(rid):
         raise MediaError("工件发布需要服务端绑定的当前网页任务", code="run_context_required", status=403)
-    return uid, sid, rid
+    return sid, rid
 
 
 class Workspace:
@@ -116,38 +116,38 @@ class Workspace:
             os.close(fd)
             raise
 
-    def ensure_session(self, uid: int, sid: str) -> Path:
-        if db.repo.get_session(sid, uid) is None:
+    def ensure_session(self, sid: str) -> Path:
+        if db.repo.get_session(sid) is None:
             raise MediaError("会话不存在", code="session_not_found", status=404)
         for role in ("skill_inputs", "run_files", "artifacts"):
-            _, fd = self._directory(("sessions", str(uid), sid, role), create=True)
+            _, fd = self._directory(("sessions", sid, role), create=True)
             os.close(fd)
-        return self.base / "sessions" / str(uid) / sid
+        return self.base / "sessions" / sid
 
-    def _run_parts(self, uid: int, sid: str, rid: str) -> tuple[str, ...]:
-        storage = db.repo.run_storage(uid, rid)
+    def _run_parts(self, sid: str, rid: str) -> tuple[str, ...]:
+        storage = db.repo.run_storage(rid)
         if storage is None or storage["session_id"] != sid:
             raise MediaError("任务不存在", code="run_not_found", status=404)
         if storage["layout"] == "session":
-            legacy = self.base / "sessions" / str(uid) / sid / "skill_outputs" / rid
-            current = self.base / "sessions" / str(uid) / sid / "run_files" / rid
+            legacy = self.base / "sessions" / sid / "skill_outputs" / rid
+            current = self.base / "sessions" / sid / "run_files" / rid
             if legacy.exists() and not current.exists():
-                return ("sessions", str(uid), sid, "skill_outputs", rid)
-            return ("sessions", str(uid), sid, "run_files", rid)
+                return ("sessions", sid, "skill_outputs", rid)
+            return ("sessions", sid, "run_files", rid)
         if storage["layout"] == "legacy":
-            return ("workspaces", str(uid), sid, rid)
+            return ("workspaces", sid, rid)
         raise MediaError("任务目录版本不支持", code="workspace_unavailable", status=409)
 
-    def _run_workspace_path(self, uid: int, sid: str, rid: str) -> Path:
-        storage = db.repo.run_storage(uid, rid)
+    def _run_workspace_path(self, sid: str, rid: str) -> Path:
+        storage = db.repo.run_storage(rid)
         if storage is None or storage["session_id"] != sid:
             raise MediaError("任务不存在", code="run_not_found", status=404)
         if storage["layout"] == "project":
             return Path(storage["project_path"])
-        return self.base.joinpath(*self._run_parts(uid, sid, rid))
+        return self.base.joinpath(*self._run_parts(sid, rid))
 
-    def _run_directory(self, uid: int, sid: str, rid: str, *, create=False):
-        storage = db.repo.run_storage(uid, rid)
+    def _run_directory(self, sid: str, rid: str, *, create=False):
+        storage = db.repo.run_storage(rid)
         if storage is None or storage["session_id"] != sid:
             raise MediaError("任务不存在", code="run_not_found", status=404)
         if storage["layout"] == "project":
@@ -158,14 +158,14 @@ class Workspace:
             except OSError as exc:
                 raise MediaError("项目目录不存在或无法访问", code="workspace_unavailable", status=409) from exc
             return root, fd
-        return self._directory(self._run_parts(uid, sid, rid), create=create)
+        return self._directory(self._run_parts(sid, rid), create=create)
 
-    def run_path(self, uid: int, rid: str) -> Path:
-        run = self.owned_run(uid, rid)
-        return self._run_workspace_path(uid, run["session_id"], rid)
+    def run_path(self, rid: str) -> Path:
+        run = self.owned_run(rid)
+        return self._run_workspace_path(run["session_id"], rid)
 
-    def begin(self, uid: int, sid: str, title: str, skill_name: str | None = None, **request_context) -> dict:
-        sess = db.repo.get_session(sid, uid)
+    def begin(self, sid: str, title: str, skill_name: str | None = None, **request_context) -> dict:
+        sess = db.repo.get_session(sid)
         if sess is None:
             raise MediaError("会话不存在", code="session_not_found", status=404)
         layout = request_context.get("workspace_layout") or ("session" if request_context.get("kind") == "command" else "project")
@@ -175,7 +175,7 @@ class Workspace:
         rid = uuid.uuid4().hex
         request_context.setdefault("workspace_layout", layout)
         try:
-            run = db.repo.create_run(uid, sid, rid, public_text(title), skill_name, **request_context)
+            run = db.repo.create_run(sid, rid, public_text(title), skill_name, **request_context)
         except ValueError as exc:
             raise MediaError(str(exc), code="run_request_conflict", status=409) from exc
         if run.get("_existing"):
@@ -184,17 +184,16 @@ class Workspace:
             db.repo.touch_project(sess["project_id"])
             return {**run, "workspace": str(project_path), "project_id": sess["project_id"], "workspace_layout": layout}
         try:
-            self.ensure_session(uid, sid)
-            path, fd = self._run_directory(uid, sid, rid, create=True)
+            self.ensure_session(sid)
+            path, fd = self._run_directory(sid, rid, create=True)
             os.close(fd)
         except OSError as exc:
-            db.repo.append_run_event(uid, rid, "run_status", {"state": "failed"}, status="failed")
+            db.repo.append_run_event(rid, "run_status", {"state": "failed"}, status="failed")
             raise MediaError("无法创建私有任务工作目录", code="workspace_unavailable", status=503) from exc
         return {**run, "workspace": str(path), "project_id": sess["project_id"], "workspace_layout": layout}
 
     def configure(self, config: dict, run: dict) -> None:
         config["_web_run_id"] = run["id"]
-        config["_single_user_local"] = True
         if run.get("project_id"):
             config["_project_id"] = run["project_id"]
         config["_workspace_layout"] = run.get("workspace_layout") or "project"
@@ -202,7 +201,7 @@ class Workspace:
         config["_worktree_cwd"] = run["workspace"]
         config["allowed_root"] = run["workspace"]
         from jjkingcode.skill.loader import load_skills
-        skill_inputs_dir = self.base / "sessions" / str(config.get("_authenticated_user_id", 1)) / run["session_id"] / "skill_inputs"
+        skill_inputs_dir = self.base / "sessions" / run["session_id"] / "skill_inputs"
         config["_readonly_roots"] = list(dict.fromkeys([
             *(str(Path(skill.file_path).resolve().parent)
               for skill in load_skills(project_root=run["workspace"])
@@ -317,7 +316,7 @@ class Workspace:
         return mirrored
 
     def stage_inputs(self, config: dict, attachments: list[dict]) -> list[dict]:
-        uid, sid, rid = identity(config)
+        sid, rid = identity(config)
         project_root = config.get("_project_root")
         if project_root and config.get("_workspace_layout", "project") == "project":
             inputs_root, directory_fd = self._open_project_subdir(Path(project_root), PROJECT_WORKSPACE_DIR, "inputs")
@@ -365,7 +364,7 @@ class Workspace:
                 os.close(directory_fd)
             return files
 
-        _, fd = self._run_directory(uid, sid, rid)
+        _, fd = self._run_directory(sid, rid)
         try:
             try:
                 os.mkdir("inputs", mode=0o700, dir_fd=fd)
@@ -373,7 +372,7 @@ class Workspace:
                 pass
         finally:
             os.close(fd)
-        root, directory_fd = self._directory((*self._run_parts(uid, sid, rid), "inputs"))
+        root, directory_fd = self._directory((*self._run_parts(sid, rid), "inputs"))
         manager = MediaManager(root)
         files = []
         try:
@@ -388,7 +387,7 @@ class Workspace:
             os.close(directory_fd)
         return files
 
-    def event(self, uid: int, rid: str, event_type: str, data: dict, *, status=None):
+    def event(self, rid: str, event_type: str, data: dict, *, status=None):
         fields = _EVENT_FIELDS.get(event_type)
         if fields is None:
             return None
@@ -402,28 +401,28 @@ class Workspace:
                 safe[key] = value
             elif isinstance(value, str):
                 safe[key] = public_text(value, 240)
-        return db.repo.append_run_event(uid, rid, event_type, safe, status=status)
+        return db.repo.append_run_event(rid, event_type, safe, status=status)
 
-    def owned_run(self, uid: int, rid: str) -> dict:
-        run = db.repo.get_run_info(uid, rid)
+    def owned_run(self, rid: str) -> dict:
+        run = db.repo.get_run_info(rid)
         if run is None:
             raise MediaError("任务不存在", code="run_not_found", status=404)
         return run
 
-    def get_run(self, uid: int, rid: str, *, after=0):
-        run = db.repo.get_run(uid, rid, after=after)
+    def get_run(self, rid: str, *, after=0):
+        run = db.repo.get_run(rid, after=after)
         if run is None:
             raise MediaError("任务不存在", code="run_not_found", status=404)
-        run["artifacts"] = db.repo.list_artifacts(uid, run_id=rid, limit=100)
+        run["artifacts"] = db.repo.list_artifacts(run_id=rid, limit=100)
         if run.get("kind") == "command":
-            request = db.repo.get_run_request(uid, rid) or {}
+            request = db.repo.get_run_request(rid) or {}
             run["execution"] = {key: request.get(key) for key in ("path", "runtime", "timeout")}
             run["input_manifest"] = [{key: item.get(key) for key in ("path", "kind", "size_bytes", "sha256")}
                                      for item in request.get("manifest", [])]
         return run
 
-    def _lock(self, uid: int, rid: str):
-        key = (str(self.base), uid, rid)
+    def _lock(self, rid: str):
+        key = (str(self.base), rid)
         with _lock_guard:
             lock = _locks.get(key)
             if lock is None:
@@ -431,23 +430,23 @@ class Workspace:
                 _locks[key] = lock
             return lock
 
-    def _file_path(self, uid: int, sid: str, rid: str, value: str, *, directory=False) -> str:
+    def _file_path(self, sid: str, rid: str, value: str, *, directory=False) -> str:
         relative = relative_path(value, directory=directory)
         if any(part.lower() in _CREDENTIAL_NAMES or part.lower().startswith(".env.")
                for part in Path(relative).parts):
             raise MediaError("凭据、版本库或平台内部文件不可作为工作文件访问", code="workspace_path_denied", status=403)
         from jjkingcode.tools.security import _check_path_allowed
-        root = self._run_workspace_path(uid, sid, rid)
+        root = self._run_workspace_path(sid, rid)
         if _check_path_allowed(str(root / relative), {"allowed_root": str(root)}):
             raise MediaError("工作文件路径不可访问", code="workspace_path_denied", status=403)
         return relative
 
     @contextmanager
-    def _file_parent(self, uid: int, sid: str, rid: str, relative: str, *, create=False):
-        relative = self._file_path(uid, sid, rid, relative)
+    def _file_parent(self, sid: str, rid: str, relative: str, *, create=False):
+        relative = self._file_path(sid, rid, relative)
         flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
-            _, fd = self._run_directory(uid, sid, rid)
+            _, fd = self._run_directory(sid, rid)
         except OSError as exc:
             raise MediaError("任务工作目录不可用", code="workspace_unavailable", status=410) from exc
         try:
@@ -467,8 +466,8 @@ class Workspace:
         finally:
             os.close(fd)
 
-    def _read_file(self, uid: int, sid: str, rid: str, relative: str, *, limit: int, allow_empty=True) -> bytes:
-        with self._file_parent(uid, sid, rid, relative) as (fd, name):
+    def _read_file(self, sid: str, rid: str, relative: str, *, limit: int, allow_empty=True) -> bytes:
+        with self._file_parent(sid, rid, relative) as (fd, name):
             source_fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                                 | getattr(os, "O_NONBLOCK", 0), dir_fd=fd)
             with os.fdopen(source_fd, "rb") as source:
@@ -484,21 +483,21 @@ class Workspace:
                     raise MediaError("文件仍在变化，请等待写入完成", code="artifact_changed", status=409)
                 return data
 
-    def _source(self, uid: int, sid: str, rid: str, relative: str) -> bytes:
-        return self._read_file(uid, sid, rid, relative, limit=self.max_bytes, allow_empty=False)
+    def _source(self, sid: str, rid: str, relative: str) -> bytes:
+        return self._read_file(sid, rid, relative, limit=self.max_bytes, allow_empty=False)
 
     def publish(self, config: dict, file_path: str, title: str = "", *, review_metadata=None,
                 scope_key: str | None = None, provenance: dict | None = None) -> dict:
-        uid, sid, rid = identity(config)
-        run = self.owned_run(uid, rid)
+        sid, rid = identity(config)
+        run = self.owned_run(rid)
         if run["session_id"] != sid or run["status"] not in {"running", "waiting_approval"}:
             raise MediaError("当前任务不能发布工件", code="run_not_active", status=409)
         cancel_check = config.get("_cancel_check")
         if callable(cancel_check) and cancel_check():
             raise MediaError("任务正在停止，不再发布新工件", code="run_stopping", status=409)
-        data = self._source(uid, sid, rid, file_path)
+        data = self._source(sid, rid, file_path)
         review = review_metadata(data) if review_metadata is not None else None
-        artifact, created = self._publish_bytes(uid, rid, file_path, data, title, cancelled=cancel_check,
+        artifact, created = self._publish_bytes(rid, file_path, data, title, cancelled=cancel_check,
                                                review=review, scope_key=scope_key, provenance=provenance)
         if created:
             from jjkingcode.core import runtime
@@ -507,16 +506,16 @@ class Workspace:
                 callback({**artifact, "tool_call_id": config.get("_tool_call_id", "")})
         return {"status": "published", **artifact}
 
-    def _artifact_directory(self, uid: int, sid: str, layout: str, *, create=False):
+    def _artifact_directory(self, sid: str, layout: str, *, create=False):
         if layout in {"session", "project"}:
-            parts = ("sessions", str(uid), sid, "artifacts")
+            parts = ("sessions", sid, "artifacts")
         elif layout == "legacy":
             parts = ("artifacts",)
         else:
             raise MediaError("工件存储版本不支持", code="artifact_unavailable", status=409)
         return self._directory(parts, create=create)
 
-    def _publish_bytes(self, uid: int, rid: str, file_path: str, data: bytes,
+    def _publish_bytes(self, rid: str, file_path: str, data: bytes,
                        title: str = "", *, allow_finished=False, cancelled=None, review=None,
                        scope_key=None, provenance=None):
         filename = re.sub(r"[\x00-\x1f\x7f]", "_", Path(file_path).name)[:240]
@@ -530,7 +529,7 @@ class Workspace:
         resources = []
         if kind == "viz":
             from .viz_service import VizService
-            prepared = VizService(self).prepare(uid, rid, data)
+            prepared = VizService(self).prepare(rid, data)
             resources = prepared.resources
             metadata.update(_viz_document=prepared.document, bundle_sha256=prepared.bundle_sha256,
                             resource_count=len(resources))
@@ -540,10 +539,10 @@ class Workspace:
             metadata["origin"] = "user_publish"
         artifact_id = uuid.uuid4().hex
         storage_name = artifact_id + ".bin"
-        storage = db.repo.run_storage(uid, rid)
+        storage = db.repo.run_storage(rid)
         if storage is None:
             raise MediaError("任务不存在", code="run_not_found", status=404)
-        _, storage_fd = self._artifact_directory(uid, storage["session_id"], storage["layout"], create=True)
+        _, storage_fd = self._artifact_directory(storage["session_id"], storage["layout"], create=True)
         staged, keep = [], False
         try:
             total = len(data) + sum(item["size_bytes"] for item in resources)
@@ -565,7 +564,7 @@ class Workspace:
             os.fsync(storage_fd)
             if callable(cancelled) and cancelled():
                 raise MediaError("任务正在停止，未发布工件", code="run_stopping", status=409)
-            artifact = db.repo.create_artifact(uid, rid, artifact_id=artifact_id, filename=filename,
+            artifact = db.repo.create_artifact(rid, artifact_id=artifact_id, filename=filename,
                 content_type=content_type, kind=kind, size_bytes=len(data),
                 sha256=hashlib.sha256(data).hexdigest(), storage_name=storage_name,
                 metadata=metadata, allow_finished=allow_finished, storage_layout=storage["layout"],
@@ -584,12 +583,12 @@ class Workspace:
                 os.close(storage_fd)
         return artifact, keep
 
-    def list_files(self, uid: int, rid: str, directory: str = "") -> dict:
-        run = self.owned_run(uid, rid)
-        directory = self._file_path(uid, run["session_id"], rid, directory, directory=True)
+    def list_files(self, rid: str, directory: str = "") -> dict:
+        run = self.owned_run(rid)
+        directory = self._file_path(run["session_id"], rid, directory, directory=True)
         probe = directory + "/.listing" if directory else ".listing"
         entries = []
-        with self._file_parent(uid, run["session_id"], rid, probe) as (fd, _):
+        with self._file_parent(run["session_id"], rid, probe) as (fd, _):
             with os.scandir(fd) as listing:
                 for item in listing:
                     if item.name in _NOISE_DIRS:
@@ -602,7 +601,7 @@ class Workspace:
                         info = item.stat(follow_symlinks=False)
                         kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
                         readable = stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                        self._file_path(uid, run["session_id"], rid, path, directory=kind == "directory")
+                        self._file_path(run["session_id"], rid, path, directory=kind == "directory")
                     except (OSError, MediaError):
                         info, kind, readable = None, "unavailable", False
                     entries.append({"name": item.name, "path": path, "kind": kind,
@@ -611,13 +610,13 @@ class Workspace:
         return {"path": directory, "entries": sorted(entries, key=lambda row: (row["kind"] != "directory", row["name"])),
                 "truncated": False, "editable": run["editable"]}
 
-    def read_file(self, uid: int, rid: str, path: str, *, binary=False, max_bytes: int | None = None) -> dict:
-        run = self.owned_run(uid, rid)
-        path = self._file_path(uid, run["session_id"], rid, path)
+    def read_file(self, rid: str, path: str, *, binary=False, max_bytes: int | None = None) -> dict:
+        run = self.owned_run(rid)
+        path = self._file_path(run["session_id"], rid, path)
         limit = self.max_bytes if max_bytes is None else min(self.max_bytes, max_bytes)
         if type(limit) is not int or limit < 1:
             raise ValueError('read limit must be a positive integer')
-        data = self._read_file(uid, run["session_id"], rid, path, limit=limit)
+        data = self._read_file(run["session_id"], rid, path, limit=limit)
         result = {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
         if binary:
             return {**result, "data": data}
@@ -630,7 +629,7 @@ class Workspace:
         return {**result, "text": text, "editable": run["editable"] and text is not None,
                 "reason": "" if text is not None else "仅支持1 MiB以内的UTF-8文本编辑；此文件可下载或发布。"}
 
-    def save_file(self, uid: int, rid: str, path: str, text: str, expected_sha256: str | None) -> dict:
+    def save_file(self, rid: str, path: str, text: str, expected_sha256: str | None) -> dict:
         expected_sha256 = content_hash(expected_sha256, optional=True)
         if not isinstance(text, str) or "\0" in text:
             raise MediaError("文件内容须为无NUL字符的UTF-8文本", status=400)
@@ -640,19 +639,19 @@ class Workspace:
             raise MediaError("文件内容不是有效UTF-8文本", status=400) from exc
         if len(data) > TEXT_EDIT_BYTES:
             raise MediaError("可编辑文本不能超过1 MiB", status=413)
-        with self._lock(uid, rid):
-            run = self.owned_run(uid, rid)
+        with self._lock(rid):
+            run = self.owned_run(rid)
             if not run["editable"]:
                 raise MediaError("运行中或停止未确认的工作目录只读；请在新任务副本中编辑", code="workspace_readonly", status=409)
-            path = self._file_path(uid, run["session_id"], rid, path)
-            with self._file_parent(uid, run["session_id"], rid, path, create=True) as (fd, name):
+            path = self._file_path(run["session_id"], rid, path)
+            with self._file_parent(run["session_id"], rid, path, create=True) as (fd, name):
                 try:
                     os.stat(name, dir_fd=fd, follow_symlinks=False)
                     exists = True
                 except FileNotFoundError:
                     exists = False
                 if exists:
-                    current = self._read_file(uid, run["session_id"], rid, path, limit=TEXT_EDIT_BYTES)
+                    current = self._read_file(run["session_id"], rid, path, limit=TEXT_EDIT_BYTES)
                     try:
                         current.decode("utf-8")
                     except UnicodeError as exc:
@@ -686,16 +685,16 @@ class Workspace:
                         pass
         return {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data), "saved": True}
 
-    def import_file(self, uid: int, rid: str, path: str, source, size_bytes: int, sha256: str) -> dict:
+    def import_file(self, rid: str, path: str, source, size_bytes: int, sha256: str) -> dict:
         content_hash(sha256)
         if not 0 < size_bytes <= self.max_bytes:
             raise MediaError("文件超过当前任务工作区的复制上限，请改为引用读取", status=413)
-        with self._lock(uid, rid):
-            run = self.owned_run(uid, rid)
+        with self._lock(rid):
+            run = self.owned_run(rid)
             if not run["editable"]:
                 raise MediaError("只能将文件复制到已结束且停止已确认的任务", code="workspace_readonly", status=409)
-            path = self._file_path(uid, run["session_id"], rid, path)
-            with self._file_parent(uid, run["session_id"], rid, path, create=True) as (directory, name):
+            path = self._file_path(run["session_id"], rid, path)
+            with self._file_parent(run["session_id"], rid, path, create=True) as (directory, name):
                 temporary = ".import-" + uuid.uuid4().hex
                 descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                                      | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=directory)
@@ -722,30 +721,30 @@ class Workspace:
                     os.fsync(directory)
         return {"path": path, "sha256": sha256, "size_bytes": size_bytes, "saved": True}
 
-    def publish_file(self, uid: int, rid: str, path: str, expected_sha256: str, title="") -> dict:
+    def publish_file(self, rid: str, path: str, expected_sha256: str, title="") -> dict:
         content_hash(expected_sha256)
-        with self._lock(uid, rid):
-            run = self.owned_run(uid, rid)
+        with self._lock(rid):
+            run = self.owned_run(rid)
             if not run["editable"]:
                 raise MediaError("请等待任务结束并确认进程停止后再发布", code="workspace_readonly", status=409)
-            data = self._source(uid, run["session_id"], rid, path)
+            data = self._source(run["session_id"], rid, path)
             if hashlib.sha256(data).hexdigest() != expected_sha256:
                 raise MediaError("文件版本已变化，请重新读取后发布", code="file_version_conflict", status=409)
-            artifact, _ = self._publish_bytes(uid, rid, path, data, title, allow_finished=True)
+            artifact, _ = self._publish_bytes(rid, path, data, title, allow_finished=True)
         return {"status": "published", **artifact}
 
-    def _expand_inputs(self, uid: int, sid: str, rid: str, paths: list[str]) -> list[tuple[str, str]]:
+    def _expand_inputs(self, sid: str, rid: str, paths: list[str]) -> list[tuple[str, str]]:
         found = {}
         pending = list(paths)
         visited = set()
         while pending:
-            path = self._file_path(uid, sid, rid, pending.pop())
+            path = self._file_path(sid, rid, pending.pop())
             if path in visited:
                 continue
             visited.add(path)
             if len(visited) > SNAPSHOT_FILES * 2:
                 raise MediaError("输入目录项过多，请缩小选择范围", status=413)
-            with self._file_parent(uid, sid, rid, path) as (fd, name):
+            with self._file_parent(sid, rid, path) as (fd, name):
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode):
                     found[path] = "directory"
@@ -767,28 +766,28 @@ class Workspace:
                     raise MediaError("输入快照最多1000个文件或目录", status=413)
         return sorted(found.items())
 
-    def freeze_interaction_inputs(self, uid: int, rid: str, inputs: list[dict]) -> dict | None:
+    def freeze_interaction_inputs(self, rid: str, inputs: list[dict]) -> dict | None:
         """Freeze only declared media inputs; data/map references are already versioned."""
         selected = [item for item in inputs if item.get('attachment_id')]
         if not selected:
             return None
-        with self._lock(uid, rid):
-            source = self.owned_run(uid, rid)
+        with self._lock(rid):
+            source = self.owned_run(rid)
             sid = source['session_id']
             if source['status'] != 'running' or len(selected) > SNAPSHOT_FILES:
                 raise MediaError('来源任务已停止或输入过多', code='input_snapshot_unavailable', status=409)
             contents, total = [], 0
             for item in selected:
-                path = self._file_path(uid, sid, rid, item['path'])
-                data = self._read_file(uid, sid, rid, path, limit=min(self.max_bytes, SNAPSHOT_BYTES))
+                path = self._file_path(sid, rid, item['path'])
+                data = self._read_file(sid, rid, path, limit=min(self.max_bytes, SNAPSHOT_BYTES))
                 total += len(data)
                 if total > SNAPSHOT_BYTES:
                     raise MediaError('交互原附件快照超过64 MiB', status=413)
                 contents.append((item, path, data))
             for _, path, data in contents:
-                if self._read_file(uid, sid, rid, path, limit=min(self.max_bytes, SNAPSHOT_BYTES)) != data:
+                if self._read_file(sid, rid, path, limit=min(self.max_bytes, SNAPSHOT_BYTES)) != data:
                     raise MediaError('交互输入仍在变化', code='input_snapshot_changed', status=409)
-            _, fd = self._directory(('snapshots', str(uid), sid, rid), create=True)
+            _, fd = self._directory(('snapshots', sid, rid), create=True)
             manager = MediaManager(self.base / 'snapshots', SNAPSHOT_BYTES)
             manifest, files = [], []
             try:
@@ -805,28 +804,28 @@ class Workspace:
                 os.close(fd)
             return {'source_run_id': rid, 'manifest': manifest, 'files': files}
 
-    def snapshot_inputs(self, uid: int, source_rid: str, target: dict, paths: list[str],
+    def snapshot_inputs(self, source_rid: str, target: dict, paths: list[str],
                         entry: str, expected_sha256: str) -> list[dict]:
-        with self._lock(uid, source_rid):
-            source = self.owned_run(uid, source_rid)
+        with self._lock(source_rid):
+            source = self.owned_run(source_rid)
             if source["session_id"] != target["session_id"] or source["status"] not in {"completed", "failed", "cancelled", "interrupted"}:
                 raise MediaError("只能复制同一会话中已结束或中断任务的输入", status=409)
             sid = source["session_id"]
-            selected = self._expand_inputs(uid, sid, source_rid, paths)
+            selected = self._expand_inputs(sid, source_rid, paths)
             contents, total = {}, 0
             for path, kind in selected:
-                data = self._read_file(uid, sid, source_rid, path, limit=min(self.max_bytes, SNAPSHOT_BYTES)) if kind == "file" else None
+                data = self._read_file(sid, source_rid, path, limit=min(self.max_bytes, SNAPSHOT_BYTES)) if kind == "file" else None
                 total += len(data) if data is not None else 0
                 if total > SNAPSHOT_BYTES:
                     raise MediaError("执行输入快照合计不能超过64 MiB", status=413)
                 contents[path] = data
             if not isinstance(contents.get(entry), bytes) or hashlib.sha256(contents[entry]).hexdigest() != expected_sha256:
                 raise MediaError("入口文件版本已变化，请重新读取后运行", code="file_version_conflict", status=409)
-            if selected != self._expand_inputs(uid, sid, source_rid, paths) or any(
-                    self._read_file(uid, sid, source_rid, path, limit=min(self.max_bytes, SNAPSHOT_BYTES)) != data
+            if selected != self._expand_inputs(sid, source_rid, paths) or any(
+                    self._read_file(sid, source_rid, path, limit=min(self.max_bytes, SNAPSHOT_BYTES)) != data
                     for path, data in contents.items() if data is not None):
                 raise MediaError("复制期间输入发生变化，未启动执行", code="file_version_conflict", status=409)
-            _, fd = self._directory(("snapshots", str(uid), sid, target["id"]), create=True)
+            _, fd = self._directory(("snapshots", sid, target["id"]), create=True)
             manager = MediaManager(self.base / "snapshots", SNAPSHOT_BYTES)
             manifest = []
             try:
@@ -839,16 +838,16 @@ class Workspace:
                                      "sha256": hashlib.sha256(data or b"").hexdigest(), "storage_name": name})
             finally:
                 os.close(fd)
-        self.restore_inputs(uid, target, manifest, snapshot_run_id=target["id"])
+        self.restore_inputs(target, manifest, snapshot_run_id=target["id"])
         return manifest
 
-    def read_frozen_file(self, uid, source_id, item):
+    def read_frozen_file(self, source_id, item):
         """Read a trusted manifest entry, never from its mutable working copy."""
-        source = self.owned_run(uid, source_id)
+        source = self.owned_run(source_id)
         if item.get('kind') != 'file' or not 0 <= item['size_bytes'] <= SNAPSHOT_BYTES:
             raise MediaError('冻结输入文件不可用', code='input_snapshot_unavailable', status=409)
         try:
-            _, fd = self._directory(('snapshots', str(uid), source['session_id'], source_id))
+            _, fd = self._directory(('snapshots', source['session_id'], source_id))
             try:
                 manager = MediaManager(self.base / 'snapshots', SNAPSHOT_BYTES)
                 data = manager.read(item['storage_name'], directory_fd=fd) if item['storage_name'] else b''
@@ -860,14 +859,14 @@ class Workspace:
             raise MediaError('执行输入快照校验失败', code='input_snapshot_changed', status=409)
         return data
 
-    def fork_inputs(self, uid, target, manifest, source_id, path, replace):
+    def fork_inputs(self, target, manifest, source_id, path, replace):
         """Freeze a derived input set with exactly one file rewritten."""
-        source = self.owned_run(uid, source_id)
+        source = self.owned_run(source_id)
         sid, rid = target['session_id'], target['id']
         if source['session_id'] != sid or len(manifest) > SNAPSHOT_FILES \
                 or sum(item['path'] == path and item['kind'] == 'file' for item in manifest) != 1:
             raise MediaError('无法派生所选择的输入文件', code='input_snapshot_unavailable', status=409)
-        _, fd = self._directory(('snapshots', str(uid), sid, rid), create=True)
+        _, fd = self._directory(('snapshots', sid, rid), create=True)
         manager = MediaManager(self.base / 'snapshots', SNAPSHOT_BYTES)
         derived, total = [], 0
         try:
@@ -875,7 +874,7 @@ class Workspace:
                 if item['kind'] == 'directory':
                     derived.append(item.copy())
                     continue
-                data = self.read_frozen_file(uid, source_id, item)
+                data = self.read_frozen_file(source_id, item)
                 if item['path'] == path:
                     data = replace(data)
                 total += len(data)
@@ -893,35 +892,35 @@ class Workspace:
             raise
         finally:
             os.close(fd)
-        self.restore_inputs(uid, target, derived, snapshot_run_id=rid)
+        self.restore_inputs(target, derived, snapshot_run_id=rid)
         return derived
 
-    def restore_inputs(self, uid: int, target: dict, manifest: list[dict], *, snapshot_run_id: str) -> None:
-        source = self.owned_run(uid, snapshot_run_id)
+    def restore_inputs(self, target: dict, manifest: list[dict], *, snapshot_run_id: str) -> None:
+        source = self.owned_run(snapshot_run_id)
         if source["session_id"] != target["session_id"] or not isinstance(manifest, list) or not 1 <= len(manifest) <= SNAPSHOT_FILES:
             raise MediaError("执行输入快照不可用", status=409)
         try:
-            _, fd = self._directory(("snapshots", str(uid), source["session_id"], snapshot_run_id))
+            _, fd = self._directory(("snapshots", source["session_id"], snapshot_run_id))
         except OSError as exc:
             raise MediaError("原始输入快照目录不可用，请从工作文件明确发起新运行", code="input_snapshot_unavailable", status=409) from exc
         manager = MediaManager(self.base / "snapshots", SNAPSHOT_BYTES)
-        target_storage = db.repo.run_storage(uid, target["id"]) or {}
+        target_storage = db.repo.run_storage(target["id"]) or {}
         allow_overwrite = target_storage.get("layout") == "project"
         try:
             total = 0
             for item in manifest:
                 if not isinstance(item, dict) or item.get("kind") not in {"file", "directory"}:
                     raise MediaError("执行输入清单无效", code="input_snapshot_changed", status=409)
-                path = self._file_path(uid, target["session_id"], target["id"], item["path"])
+                path = self._file_path(target["session_id"], target["id"], item["path"])
                 if item["kind"] == "directory":
-                    with self._file_parent(uid, target["session_id"], target["id"], path + "/.directory", create=True):
+                    with self._file_parent(target["session_id"], target["id"], path + "/.directory", create=True):
                         pass
                     continue
                 data = manager.read(item["storage_name"], directory_fd=fd) if item["storage_name"] else b""
                 total += len(data)
                 if total > SNAPSHOT_BYTES or len(data) != item["size_bytes"] or hashlib.sha256(data).hexdigest() != item["sha256"]:
                     raise MediaError("执行输入快照校验失败", code="input_snapshot_changed", status=409)
-                with self._file_parent(uid, target["session_id"], target["id"], path, create=True) as (target_fd, name):
+                with self._file_parent(target["session_id"], target["id"], path, create=True) as (target_fd, name):
                     try:
                         descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL
                                              | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=target_fd)
@@ -962,24 +961,24 @@ class Workspace:
         finally:
             os.close(fd)
 
-    def open_artifact(self, uid: int, artifact_id: str):
-        artifact = db.repo.get_artifact(uid, artifact_id, internal=True)
+    def open_artifact(self, artifact_id: str):
+        artifact = db.repo.get_artifact(artifact_id, internal=True)
         if artifact is None:
             raise MediaError("工件不存在", code="artifact_not_found", status=404)
-        return self._open_snapshot(uid, artifact)
+        return self._open_snapshot(artifact)
 
-    def open_resource(self, uid: int, artifact_id: str, resource_id: str):
-        resource = db.repo.get_artifact_resource(uid, artifact_id, resource_id)
+    def open_resource(self, artifact_id: str, resource_id: str):
+        resource = db.repo.get_artifact_resource(artifact_id, resource_id)
         if resource is None:
             raise MediaError("工件资源不存在", code="artifact_not_found", status=404)
-        return self._open_snapshot(uid, resource)
+        return self._open_snapshot(resource)
 
-    def _open_snapshot(self, uid: int, artifact: dict):
+    def _open_snapshot(self, artifact: dict):
         name = artifact.pop("storage_name")
         self.storage._path(name)
         source = None
         try:
-            _, directory = self._artifact_directory(uid, artifact["session_id"], artifact.pop("storage_layout", "legacy"))
+            _, directory = self._artifact_directory(artifact["session_id"], artifact.pop("storage_layout", "legacy"))
             try:
                 descriptor = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                                      | getattr(os, "O_NONBLOCK", 0), dir_fd=directory)
@@ -1006,19 +1005,19 @@ class Workspace:
                 raise MediaError("工件文件不可用", code="artifact_unavailable", status=410) from exc
             raise
 
-    def artifact(self, uid: int, artifact_id: str, *, read=False) -> dict:
+    def artifact(self, artifact_id: str, *, read=False) -> dict:
         if read:
-            artifact, source = self.open_artifact(uid, artifact_id)
+            artifact, source = self.open_artifact(artifact_id)
             with source:
                 data = source.read(self.max_bytes + 1)
             if len(data) != artifact["size_bytes"] or hashlib.sha256(data).hexdigest() != artifact["sha256"]:
                 raise MediaError("工件快照校验失败", code="artifact_changed", status=409)
             return {**artifact, "data": data}
-        artifact = db.repo.get_artifact(uid, artifact_id)
+        artifact = db.repo.get_artifact(artifact_id)
         if artifact is None:
             raise MediaError("工件不存在", code="artifact_not_found", status=404)
         return artifact
 
-    def preview(self, uid: int, artifact_id: str) -> dict:
+    def preview(self, artifact_id: str) -> dict:
         from .preview_service import PreviewService
-        return PreviewService(self).artifact(uid, artifact_id)
+        return PreviewService(self).artifact(artifact_id)

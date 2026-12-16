@@ -13,8 +13,8 @@ def base_config(connection: HTTPConnection) -> dict:
     return configured if configured is not None else load_config()
 
 
-def owned_chat(sid: str, uid: int, connection: HTTPConnection):
-    chat = get_chat_session(sid, uid, base_config(connection)) if sid else None
+def owned_chat(sid: str, connection: HTTPConnection):
+    chat = get_chat_session(sid, base_config(connection)) if sid else None
     if chat is None:
         raise HTTPException(404, "session not found")
     return chat

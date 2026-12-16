@@ -183,7 +183,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 }));
 
 const unsubscribe = useChatStore.subscribe((state, previous) => {
-  if (state.identityVersion !== previous.identityVersion || state.userId !== previous.userId) useWorkbenchStore.getState().reset();
+  if (state.identityVersion !== previous.identityVersion) useWorkbenchStore.getState().reset();
   else if (state.activeSessionId !== previous.activeSessionId) {
     useWorkbenchStore.setState({ selectedRunId: null, projectFocusPath: null, ...emptyPreviews() });
   }

@@ -26,6 +26,7 @@ def _optional_extensions(schema: dict) -> None:
                               'budget', 'status', 'error_code', 'project_other_active_sessions',
                               'thinking', 'current_thinking', 'usage',
                               'cache_read_tokens', 'cache_write_tokens', 'message_id',
+                              'image_tokens', 'audio_tokens', 'model_responses',
                           )]
 
 
@@ -55,6 +56,9 @@ class TurnDoneData(PublicModel):
     output_tokens: int = Field(default=0, ge=0)
     cache_read_tokens: int = Field(default=0, ge=0)
     cache_write_tokens: int = Field(default=0, ge=0)
+    image_tokens: int | None = Field(default=None, ge=0)
+    audio_tokens: int | None = Field(default=None, ge=0)
+    model_responses: int | None = Field(default=None, ge=0)
     message_id: str | None = None
 
 
@@ -431,13 +435,17 @@ class ClientSubscribeCmd(PublicModel):
     pending_request_keys: list[RequestKey] = Field(default_factory=list, max_length=128)
 
 
+MAX_ATTACHMENT_IDS = 10
+MAX_FILE_REFS = 20
+
+
 class ClientPromptCmd(PublicModel):
     type: Literal["prompt"]
     session_id: Identifier
     prompt: str = Field(default="", max_length=32768)
     request_key: RequestKey
-    attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
-    file_refs: list[FileReference] = Field(default_factory=list, max_length=10)
+    attachment_ids: list[Identifier] = Field(default_factory=list, max_length=MAX_ATTACHMENT_IDS)
+    file_refs: list[FileReference] = Field(default_factory=list, max_length=MAX_FILE_REFS)
     map_context: MapContextRef | None = None
     skill_name: str | None = Field(default=None, min_length=1, max_length=160)
 

@@ -91,7 +91,6 @@ def scan_memory_dir(mem_dir: Path, scope: str) -> list[MemoryHeader]:
 
 def scan_all_memories(
     scope: str = "all",
-    user_id: str | int | None = None,
     config: dict | None = None,
 ) -> list[MemoryHeader]:
     """Scan memory directories, merged freshest-first.
@@ -100,10 +99,10 @@ def scan_all_memories(
     """
     headers: list[MemoryHeader] = []
     if scope in ("all", "user"):
-        user_dir = get_memory_dir("user", user_id=user_id, config=config)
+        user_dir = get_memory_dir("user", config=config)
         headers.extend(scan_memory_dir(user_dir, "user"))
     if scope in ("all", "project"):
-        proj_dir = get_memory_dir("project", user_id=user_id, config=config)
+        proj_dir = get_memory_dir("project", config=config)
         headers.extend(scan_memory_dir(proj_dir, "project"))
 
     headers.sort(key=lambda h: verified_epoch(h.last_verified, h.created, h.mtime_s),

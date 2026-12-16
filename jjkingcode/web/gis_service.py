@@ -25,7 +25,7 @@ def _stored_map_key(provider_key: str) -> str:
         from . import db
         if db._engine is None:
             return ""
-        val = db.repo.get_credentials(1).get(provider_key, "")
+        val = db.repo.get_credentials().get(provider_key, "")
         return val.strip() if isinstance(val, str) else ""
     except Exception:
         return ""
@@ -78,7 +78,7 @@ class GisService:
         self.rate_interval = rate_interval
         self.lock = threading.RLock()
         self.grants = {}
-        self._disabled: set[tuple[int, str, str]] = set()
+        self._disabled: set[tuple[str, str]] = set()
         self.next_request, self.cooldown = {}, {}
         self.slots = threading.BoundedSemaphore(max_concurrency)
         self.key_locks = {}
@@ -91,9 +91,9 @@ class GisService:
             self.grants = {key: value for key, value in self.grants.items() if value.expires_at > now}
             self._disabled.difference_update(expired)
 
-    def _auto_grant(self, uid, sid, provider):
+    def _auto_grant(self, sid, provider):
         """Auto-create an active grant for key-free providers or when stored credentials exist."""
-        index = (uid, sid, provider)
+        index = (sid, provider)
         if index in self._disabled:
             return None
         grant = self.grants.get(index)
@@ -109,8 +109,8 @@ class GisService:
         if has_needed_credentials:
             if spec.renderer == "amap":
                 amap_other = "amap-imagery" if provider == "amap-vector" else "amap-vector"
-                if (uid, sid, amap_other) not in self._disabled:
-                    other_grant = self.grants.get((uid, sid, amap_other))
+                if (sid, amap_other) not in self._disabled:
+                    other_grant = self.grants.get((sid, amap_other))
                     if other_grant and other_grant.expires_at > self.clock():
                         self.grants[index] = other_grant
                         return other_grant
@@ -128,24 +128,24 @@ class GisService:
             self.grants[index] = grant
             if spec.renderer == "amap":
                 amap_other = "amap-imagery" if provider == "amap-vector" else "amap-vector"
-                if (uid, sid, amap_other) not in self._disabled:
-                    self.grants[(uid, sid, amap_other)] = grant
+                if (sid, amap_other) not in self._disabled:
+                    self.grants[(sid, amap_other)] = grant
             return grant
         return None
 
-    def clear(self, uid=None, sid=None):
-        self.search.clear(uid=uid, sid=sid)
+    def clear(self, sid=None):
+        self.search.clear(sid=sid)
         with self.lock:
             self.grants = {key: value for key, value in self.grants.items()
-                           if not ((uid is None or key[0] == uid) and (sid is None or key[1] == sid))}
+                           if not (sid is None or key[0] == sid)}
             self._disabled = {key for key in self._disabled
-                              if not ((uid is None or key[0] == uid) and (sid is None or key[1] == sid))}
+                              if not (sid is None or key[0] == sid)}
 
-    def configure(self, uid, sid, provider, command: GisProviderConfig):
+    def configure(self, sid, provider, command: GisProviderConfig):
         spec = provider_spec(provider)
         contact = validate_contact(command.contact)
         self.reap()
-        index = (uid, sid, provider)
+        index = (sid, provider)
         with self.lock:
             previous = self.grants.get(index)
             key = previous.key if previous else ""
@@ -209,17 +209,17 @@ class GisService:
             self.grants[index] = grant
             if spec.renderer == "amap" and command.enabled:
                 amap_other = "amap-imagery" if provider == "amap-vector" else "amap-vector"
-                self._disabled.discard((uid, sid, amap_other))
-                self.grants[(uid, sid, amap_other)] = grant
-        return self.list(uid, sid)
+                self._disabled.discard((sid, amap_other))
+                self.grants[(sid, amap_other)] = grant
+        return self.list(sid)
 
-    def list(self, uid, sid):
+    def list(self, sid):
         self.reap()
         result = []
         with self.lock:
             for provider, spec in PROVIDERS.items():
-                self._auto_grant(uid, sid, provider)
-                grant = self.grants.get((uid, sid, provider))
+                self._auto_grant(sid, provider)
+                grant = self.grants.get((sid, provider))
                 env_key, env_sec = _stored_map_credentials(provider)
                 has_key = bool(grant and grant.key) or bool(env_key)
                 has_sec = bool(grant and grant.security_key) or bool(env_sec)
@@ -247,10 +247,10 @@ class GisService:
                     public_web_key_allowed=bool(grant and grant.public_web_key_allowed)))
         return GisProviderList(session_id=sid, providers=result, cache_max_bytes=self.cache.max_bytes, tile_max_bytes=TILE_MAX_BYTES)
 
-    def _lease(self, uid, sid, provider, revision):
+    def _lease(self, sid, provider, revision):
         provider_spec(provider)
         with self.lock:
-            grant = self.grants.get((uid, sid, provider))
+            grant = self.grants.get((sid, provider))
             if not grant or not grant.enabled or not grant.network_consent or not grant.license_confirmed or grant.expires_at <= self.clock():
                 raise MediaError("当前会话尚未授权此地图来源或授权已过期", code="gis_not_enabled", status=403)
             if grant.revision != revision:
@@ -291,16 +291,16 @@ class GisService:
         if wanted > now:
             self.sleep(wanted - now)
 
-    def amap_launch(self, uid, sid, provider, revision):
-        grant = self._lease(uid, sid, provider, revision)
+    def amap_launch(self, sid, provider, revision):
+        grant = self._lease(sid, provider, revision)
         if provider_spec(provider).renderer != "amap" or not grant.public_web_key_allowed or not grant.security_key:
             raise MediaError("此授权不支持高德官方SDK公开Key入口", code="gis_amap_consent", status=403)
         return AmapLaunch(session_id=sid, provider=provider, revision=revision, public_key=grant.key,
             service_host=f"/api/map-amap/{sid}/{provider}/{revision}/_AMapService", expires_at=grant.expires_at)
 
-    def amap_proxy(self, uid, sid, provider, revision, path, pairs):
-        self.amap_launch(uid, sid, provider, revision)
-        grant = self._lease(uid, sid, provider, revision)
+    def amap_proxy(self, sid, provider, revision, path, pairs):
+        self.amap_launch(sid, provider, revision)
+        grant = self._lease(sid, provider, revision)
         job = {"kind": "amap", "path": path, "parameters": pairs, "key": grant.key, "security_key": grant.security_key}
         acquired = False
         try:
@@ -310,18 +310,18 @@ class GisService:
             if not acquired:
                 raise MediaError("高德SDK代理并发已满，请稍后手动重试", code="gis_busy", status=503)
             self._rate("amap")
-            self._lease(uid, sid, provider, revision)
+            self._lease(sid, provider, revision)
             data, mime, _ = self.amap_transport(job)
             value = validate_amap(data, mime, grant.security_key)
-            self._lease(uid, sid, provider, revision)
+            self._lease(sid, provider, revision)
             return amap_response(value, parameters.get("callback", ""))
         except MediaError as exc:
             with self.lock:
                 if exc.code == "gis_upstream_rate":
                     self.cooldown["amap"] = self.monotonic() + min(300, max(15, exc.details.get("retry_after", 30)))
-                current = self.grants.get((uid, sid, provider))
+                current = self.grants.get((sid, provider))
                 if current and current.revision == revision and exc.code in {"gis_upstream_rate", "gis_amap_auth", "gis_amap_response"}:
-                    self.grants[(uid, sid, provider)] = replace(current, error=exc.message, rate_limited=exc.status == 429)
+                    self.grants[(sid, provider)] = replace(current, error=exc.message, rate_limited=exc.status == 429)
             raise
         except Exception as exc:
             raise MediaError("高德地图请求失败，请稍后重试", code="gis_amap_error", status=502) from exc
@@ -329,16 +329,16 @@ class GisService:
             if acquired:
                 self.slots.release()
 
-    def tile(self, uid, sid, provider, revision, layer, z, x, y):
-        grant = self._lease(uid, sid, provider, revision)
+    def tile(self, sid, provider, revision, layer, z, x, y):
+        grant = self._lease(sid, provider, revision)
         job = {"provider": provider, "layer": layer, "z": z, "x": x, "y": y, "key": grant.key, "contact": grant.contact}
         tile_target(job)
-        # OSM is credential-free and can reuse this owner's cache across explicit re-enables.
-        identity = [uid, provider, layer, z, x, y, grant.contact] if provider == "osm" else [uid, sid, provider, revision, layer, z, x, y]
+        # OSM is credential-free and can reuse this cache across explicit re-enables.
+        identity = [provider, layer, z, x, y, grant.contact] if provider == "osm" else [sid, provider, revision, layer, z, x, y]
         cache_key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
         cached = self.cache.get(cache_key)
         if cached:
-            self._lease(uid, sid, provider, revision)
+            self._lease(sid, provider, revision)
             return cached[0], cached[1]
         if not self.slots.acquire(blocking=False):
             raise MediaError("地图并发请求已满，请稍后手动重试", code="gis_busy", status=503)
@@ -346,14 +346,14 @@ class GisService:
             with self._tile_lock(cache_key):
                 cached = self.cache.get(cache_key)
                 if cached:
-                    self._lease(uid, sid, provider, revision)
+                    self._lease(sid, provider, revision)
                     return cached[0], cached[1]
                 with self.cache.reserve():
                     self._rate(provider)
-                    self._lease(uid, sid, provider, revision)
+                    self._lease(sid, provider, revision)
                     data, mime, headers = self.transport(job)
                     mime = validate_tile(data, mime)
-                    self._lease(uid, sid, provider, revision)
+                    self._lease(sid, provider, revision)
                     now = self.clock()
                     lifetime = cache_lifetime(headers, provider, now)
                     if provider == "osm" and lifetime <= 0:
@@ -364,9 +364,9 @@ class GisService:
             with self.lock:
                 if exc.code == "gis_upstream_rate":
                     self.cooldown[provider] = self.monotonic() + min(300, max(15, exc.details.get("retry_after", 30)))
-                    current = self.grants.get((uid, sid, provider))
+                    current = self.grants.get((sid, provider))
                     if current and current.revision == revision:
-                        self.grants[(uid, sid, provider)] = replace(current, error=exc.message, rate_limited=True)
+                        self.grants[(sid, provider)] = replace(current, error=exc.message, rate_limited=True)
             raise
         except Exception as exc:
             raise MediaError("地图瓦片加载失败，请稍后重试", code="gis_service_error", status=503) from exc

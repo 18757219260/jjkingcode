@@ -26,7 +26,7 @@ class ChatSessionBridge:
         self.cursor = 0
 
     def assert_current(self) -> None:
-        if get_chat_session(self.session.session_id, self.session.user_id) is not self.session \
+        if get_chat_session(self.session.session_id) is not self.session \
                 or self.session._closing:
             raise MediaError("会话运行实例已变化，请重新连接。", code="session_instance_changed", status=409)
 
@@ -59,7 +59,7 @@ class ChatSessionBridge:
         )
         try:
             snapshot["acknowledged_keys"] = [key for key in pending_request_keys or []
-                if db.repo.find_run_request(self.session.user_id, self.session.session_id, key)]
+                if db.repo.find_run_request(self.session.session_id, key)]
             snapshot = {key: snapshot[key] for key in UiSnapshotData.model_fields if key in snapshot}
             validated = UiSnapshotData.model_validate(snapshot)
             with self._event_queue.mutex:
@@ -79,7 +79,7 @@ class ChatSessionBridge:
         self.assert_current()
         raw = self.session.get_ui_snapshot()
         raw["acknowledged_keys"] = [key for key in pending_request_keys or []
-            if db.repo.find_run_request(self.session.user_id, self.session.session_id, key)]
+            if db.repo.find_run_request(self.session.session_id, key)]
         data = UiSnapshotData.model_validate({key: raw[key] for key in UiSnapshotData.model_fields if key in raw})
         return self._envelope("ui_snapshot", data.model_dump(mode="json"),
             event_cursor=data.event_cursor, run_id=data.state.run_id,
@@ -153,7 +153,7 @@ class ChatSessionBridge:
     def handle_command(self, command: ClientCommand) -> dict:
         self.assert_current()
         if command.session_id != self.session.session_id or not db.repo.get_session(
-                command.session_id, self.session.user_id):
+                command.session_id):
             raise MediaError("会话不存在", status=404)
         if isinstance(command, ClientPingCmd):
             return self.watermark()
@@ -175,7 +175,7 @@ class ChatSessionBridge:
                     "run_status": state["run_status"], "run_sequence": state["run_sequence"],
                 })
             except MediaError as exc:
-                existing = db.repo.find_run_request(self.session.user_id,
+                existing = db.repo.find_run_request(
                     self.session.session_id, command.request_key)
                 return self._envelope("error", {
                     "message": public_text(exc.message, 1000), "code": exc.code,

@@ -456,7 +456,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
     # ── Chat sessions ──────────────────────────────────────────────────
 
     @staticmethod
-    def upsert_session(session_id: str, user_id: int = 1, *,
+    def upsert_session(session_id: str, *,
                        title: Optional[str] = None,
                        config: Optional[dict] = None,
                        project_id: Optional[str] = None) -> None:
@@ -482,7 +482,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 row.last_active = time.time()
 
     @staticmethod
-    def list_sessions(user_id: int = 1, *, project_id: Optional[str] = None) -> list[dict]:
+    def list_sessions(*, project_id: Optional[str] = None) -> list[dict]:
         with session_scope() as db:
             count = (select(func.count()).select_from(Message)
                      .where(Message.session_id == ChatSessionRow.id).scalar_subquery())
@@ -496,7 +496,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return [dict(row) for row in db.execute(query.order_by(desc(ChatSessionRow.last_active))).mappings()]
 
     @staticmethod
-    def get_session(session_id: str, user_id: int = 1) -> Optional[dict]:
+    def get_session(session_id: str) -> Optional[dict]:
         with session_scope() as db:
             row = db.get(ChatSessionRow, session_id)
             if not row:
@@ -509,7 +509,6 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return {
                 "id": row.id,
                 "title": row.title,
-                "user_id": 1,
                 "project_id": row.project_id,
                 "project_path": proj.root_path if proj else str(Path.cwd()),
                 "created_at": row.created_at,
@@ -518,7 +517,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             }
 
     @staticmethod
-    def existing_session_ids(session_ids: Iterable[str], user_id: int = 1) -> set[str]:
+    def existing_session_ids(session_ids: Iterable[str]) -> set[str]:
         ids = [sid for sid in dict.fromkeys(session_ids) if isinstance(sid, str) and sid]
         if not ids:
             return set()
@@ -531,7 +530,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
         return found
 
     @staticmethod
-    def rename_session(session_id: str, user_id: int = 1, title: str = "") -> bool:
+    def rename_session(session_id: str, title: str = "") -> bool:
         with session_scope() as db:
             row = db.get(ChatSessionRow, session_id)
             if not row:
@@ -540,7 +539,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return True
 
     @staticmethod
-    def delete_session(session_id: str, user_id: int = 1) -> bool:
+    def delete_session(session_id: str) -> bool:
         with session_scope() as db:
             row = db.get(ChatSessionRow, session_id)
             if not row:
@@ -556,7 +555,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 row.last_active = time.time()
 
     @staticmethod
-    def move_session_to_folder(session_id: str, user_id: int = 1,
+    def move_session_to_folder(session_id: str,
                                folder_id: Optional[int] = None) -> bool:
         """Set or clear a session's folder (must belong to the same project)."""
         with session_scope() as db:
@@ -573,7 +572,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
     # ── Folders ────────────────────────────────────────────────────────
 
     @staticmethod
-    def list_folders(user_id: int = 1, *, project_id: Optional[str] = None) -> list[dict]:
+    def list_folders(*, project_id: Optional[str] = None) -> list[dict]:
         with session_scope() as db:
             query = (
                 select(
@@ -599,7 +598,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             ]
 
     @staticmethod
-    def create_folder(user_id: int = 1, name: str = "", *, project_id: Optional[str] = None) -> Optional[dict]:
+    def create_folder(name: str = "", *, project_id: Optional[str] = None) -> Optional[dict]:
         from sqlalchemy.exc import IntegrityError
         name = (name or "").strip()[:120]
         if not name:
@@ -617,7 +616,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                     "created_at": f.created_at, "session_count": 0}
 
     @staticmethod
-    def rename_folder(folder_id: int, user_id: int = 1, name: str = "") -> bool:
+    def rename_folder(folder_id: int, name: str = "") -> bool:
         from sqlalchemy.exc import IntegrityError
         name = (name or "").strip()[:120]
         if not name:
@@ -635,7 +634,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return True
 
     @staticmethod
-    def delete_folder(folder_id: int, user_id: int = 1) -> bool:
+    def delete_folder(folder_id: int) -> bool:
         with session_scope() as db:
             f = db.get(Folder, folder_id)
             if not f:
@@ -765,7 +764,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return public
 
     @staticmethod
-    def get_model_messages(session_id: str, user_id: int = 1, *,
+    def get_model_messages(session_id: str, *,
                            after_message_id: int | None = None) -> list[dict]:
         with session_scope() as db:
             _, private = repo._message_views(db, session_id, ui=False, model=True,
@@ -833,7 +832,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             }
 
     @staticmethod
-    def clear_messages(session_id: str, user_id: int = 1) -> bool:
+    def clear_messages(session_id: str) -> bool:
         with session_scope() as db:
             row = db.get(ChatSessionRow, session_id)
             if not row:
@@ -1150,7 +1149,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return None
 
     @staticmethod
-    def set_credential(user_id: int, provider: str, api_key: str) -> None:
+    def set_credential(provider: str, api_key: str) -> None:
         encrypted = repo._encrypt_api_key(provider, api_key)
         with session_scope() as db:
             existing = db.scalar(select(ApiCredential).where(ApiCredential.provider == provider))
@@ -1160,7 +1159,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                 db.add(ApiCredential(provider=provider, api_key=encrypted))
 
     @staticmethod
-    def save_settings(user_id: int, session_id: str, config: dict, credentials: dict[str, str]) -> None:
+    def save_settings(session_id: str, config: dict, credentials: dict[str, str]) -> None:
         """Persist safe session settings and credential changes atomically."""
         with session_scope() as db:
             row = db.get(ChatSessionRow, session_id)
@@ -1180,7 +1179,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                         db.add(ApiCredential(provider=provider, api_key=encrypted))
 
     @staticmethod
-    def get_credentials(user_id: int = 1) -> dict[str, str]:
+    def get_credentials() -> dict[str, str]:
         with session_scope() as db:
             rows = db.scalars(select(ApiCredential)).all()
             result: dict[str, str] = {}
@@ -1191,7 +1190,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return result
 
     @staticmethod
-    def delete_credential(user_id: int, provider: str) -> bool:
+    def delete_credential(provider: str) -> bool:
         with session_scope() as db:
             existing = db.scalar(select(ApiCredential).where(ApiCredential.provider == provider))
             if existing is None:
@@ -1208,7 +1207,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
         return Path(_engine.url.database).resolve().parent
 
     @staticmethod
-    def _owned_run(db: Session, user_id: int, run_id: str):
+    def _owned_run(db: Session, run_id: str):
         return db.get(WebRun, run_id)
 
     @staticmethod
@@ -1234,7 +1233,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
         return result
 
     @staticmethod
-    def create_run(user_id: int, session_id: str, run_id: str, title: str,
+    def create_run(session_id: str, run_id: str, title: str,
                    skill_name: str | None = None, *, kind="agent", parent_run_id=None,
                    request: dict | None = None, request_key: str | None = None,
                    request_digest: str | None = None, workspace_layout="project",
@@ -1248,7 +1247,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             if session is None:
                 raise ValueError("session not found")
             if parent_run_id:
-                parent = repo._owned_run(db, user_id, parent_run_id)
+                parent = repo._owned_run(db, parent_run_id)
                 if parent is None or parent.session_id != session_id:
                     raise ValueError("parent run not found")
             if request_key:
@@ -1264,50 +1263,50 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
                          request_digest=request_digest, request_json=payload)
             db.add(row)
             db.flush()
-            message = (repo.accept_interaction_reply(db, user_id, session_id, run_id, parent_run_id, interaction_reply)
+            message = (repo.accept_interaction_reply(db, session_id, run_id, parent_run_id, interaction_reply)
                        if interaction_reply is not None else None)
             result = repo._run_dict(row)
             if message is not None:
                 result['_interaction_message'] = message
             else:
-                result['_superseded_interactions'] = repo.supersede_pending_interactions(db, user_id, session_id)
+                result['_superseded_interactions'] = repo.supersede_pending_interactions(db, session_id)
             return result
 
     @staticmethod
-    def find_run_request(user_id: int, session_id: str, request_key: str) -> dict | None:
+    def find_run_request(session_id: str, request_key: str) -> dict | None:
         with session_scope() as db:
             row = db.scalar(select(WebRun).where(
                 WebRun.session_id == session_id, WebRun.request_key == request_key))
             return {**repo._run_dict(row), "request_digest": row.request_digest} if row else None
 
     @staticmethod
-    def get_run_request(user_id: int, run_id: str) -> dict | None:
+    def get_run_request(run_id: str) -> dict | None:
         with session_scope() as db:
-            row = repo._owned_run(db, user_id, run_id)
+            row = repo._owned_run(db, run_id)
             return json.loads(row.request_json) if row and row.request_json else None
 
     @staticmethod
-    def set_run_request(user_id: int, run_id: str, request: dict) -> None:
+    def set_run_request(run_id: str, request: dict) -> None:
         payload = json.dumps(request, ensure_ascii=False, allow_nan=False)
         with session_scope() as db:
             db.execute(text("BEGIN IMMEDIATE"))
-            row = repo._owned_run(db, user_id, run_id)
+            row = repo._owned_run(db, run_id)
             if row is None or row.status != "queued":
                 raise ValueError("run inputs are already sealed")
             row.request_json = payload
 
     @staticmethod
-    def set_run_outcome(user_id: int, run_id: str, *, termination_confirmed: bool,
+    def set_run_outcome(run_id: str, *, termination_confirmed: bool,
                         exit_code: int | None = None) -> None:
         with session_scope() as db:
             db.execute(text("BEGIN IMMEDIATE"))
-            row = repo._owned_run(db, user_id, run_id)
+            row = repo._owned_run(db, run_id)
             if row is not None and row.status not in {"completed", "failed", "cancelled", "interrupted"}:
                 row.termination_confirmed = termination_confirmed
                 row.exit_code = exit_code
 
     @staticmethod
-    def list_runs(user_id: int = 1, session_id: str | None = None, *,
+    def list_runs(session_id: str | None = None, *,
                   project_id: str | None = None,
                   limit: int = 50, offset: int = 0) -> list[dict]:
         with session_scope() as db:
@@ -1321,9 +1320,9 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return [repo._run_dict(row) for row in rows]
 
     @staticmethod
-    def run_storage(user_id: int, run_id: str) -> dict | None:
+    def run_storage(run_id: str) -> dict | None:
         with session_scope() as db:
-            row = repo._owned_run(db, user_id, run_id)
+            row = repo._owned_run(db, run_id)
             if row is None:
                 return None
             sess = db.get(ChatSessionRow, row.session_id)
@@ -1336,7 +1335,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             }
 
     @staticmethod
-    def list_run_layouts(user_id: int, session_id: str, run_ids: list[str]) -> dict[str, str]:
+    def list_run_layouts(session_id: str, run_ids: list[str]) -> dict[str, str]:
         if not run_ids:
             return {}
         with session_scope() as db:
@@ -1350,16 +1349,16 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return {rid: layout for rid, layout in rows}
 
     @staticmethod
-    def get_run_info(user_id: int, run_id: str) -> dict | None:
+    def get_run_info(run_id: str) -> dict | None:
         with session_scope() as db:
-            row = repo._owned_run(db, user_id, run_id)
+            row = repo._owned_run(db, run_id)
             return repo._run_dict(row) if row is not None else None
 
     @staticmethod
-    def get_run(user_id: int, run_id: str, *, after: int = 0,
+    def get_run(run_id: str, *, after: int = 0,
                 limit: int = 500) -> dict | None:
         with session_scope() as db:
-            row = repo._owned_run(db, user_id, run_id)
+            row = repo._owned_run(db, run_id)
             if row is None:
                 return None
             events = db.scalars(select(RunEvent).where(
@@ -1373,7 +1372,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             ], "events_truncated": first is not None and first > after + 1}
 
     @staticmethod
-    def append_run_event(user_id: int, run_id: str, event_type: str, data: dict,
+    def append_run_event(run_id: str, event_type: str, data: dict,
                          *, status: str | None = None) -> dict | None:
         terminal = {"completed", "failed", "cancelled", "interrupted"}
         allowed = terminal | {"queued", "running", "waiting_approval", "stopping"}
@@ -1384,7 +1383,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             raise ValueError("run event is too large")
         with session_scope() as db:
             db.execute(text("BEGIN IMMEDIATE"))
-            row = repo._owned_run(db, user_id, run_id)
+            row = repo._owned_run(db, run_id)
             if row is None or row.status in terminal:
                 return None
             if row.status == "stopping" and status not in (None, "cancelled", "failed", "interrupted"):
@@ -1422,7 +1421,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
         return result
 
     @staticmethod
-    def create_artifact(user_id: int, run_id: str, *, artifact_id: str,
+    def create_artifact(run_id: str, *, artifact_id: str,
                         filename: str, content_type: str, kind: str,
                         size_bytes: int, sha256: str, storage_name: str,
                         metadata: dict, allow_finished: bool = False, storage_layout="session",
@@ -1431,7 +1430,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             raise ValueError("invalid artifact storage layout")
         with session_scope() as db:
             db.execute(text("BEGIN IMMEDIATE"))
-            run = repo._owned_run(db, user_id, run_id)
+            run = repo._owned_run(db, run_id)
             if run is None or not (run.status in {"running", "waiting_approval"}
                     if not allow_finished else repo._run_dict(run)["editable"]):
                 raise ValueError("run is not accepting artifacts")
@@ -1464,7 +1463,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return repo._artifact_dict(row, run)
 
     @staticmethod
-    def _resource_query(user_id, artifact_id):
+    def _resource_query(artifact_id):
         return select(ArtifactResource, Artifact, WebRun).join(
             Artifact, ArtifactResource.artifact_id == Artifact.id
         ).join(WebRun, Artifact.run_id == WebRun.id).where(Artifact.id == artifact_id)
@@ -1479,19 +1478,19 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
         return result
 
     @staticmethod
-    def list_artifact_resources(user_id: int, artifact_id: str) -> list[dict]:
+    def list_artifact_resources(artifact_id: str) -> list[dict]:
         with session_scope() as db:
-            rows = db.execute(repo._resource_query(user_id, artifact_id).order_by(ArtifactResource.id)).all()
+            rows = db.execute(repo._resource_query(artifact_id).order_by(ArtifactResource.id)).all()
             return [repo._resource_dict(*row) for row in rows]
 
     @staticmethod
-    def get_artifact_resource(user_id: int, artifact_id: str, resource_id: str) -> dict | None:
+    def get_artifact_resource(artifact_id: str, resource_id: str) -> dict | None:
         with session_scope() as db:
-            row = db.execute(repo._resource_query(user_id, artifact_id).where(ArtifactResource.id == resource_id)).first()
+            row = db.execute(repo._resource_query(artifact_id).where(ArtifactResource.id == resource_id)).first()
             return repo._resource_dict(*row, internal=True) if row else None
 
     @staticmethod
-    def get_viz_manifest(user_id: int, artifact_id: str) -> dict | None:
+    def get_viz_manifest(artifact_id: str) -> dict | None:
         with session_scope() as db:
             row = db.execute(select(Artifact, WebRun).join(WebRun).where(Artifact.id == artifact_id)).first()
             if row is None:
@@ -1501,7 +1500,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return {"document": document, "sha256": row[0].sha256, "bundle_sha256": metadata["bundle_sha256"]} if document is not None else None
 
     @staticmethod
-    def list_artifacts(user_id: int = 1, *, session_id: str | None = None,
+    def list_artifacts(*, session_id: str | None = None,
                        project_id: str | None = None,
                        run_id: str | None = None, scope_key: str | None = None,
                        limit: int = 50, offset: int = 0) -> list[dict]:
@@ -1522,7 +1521,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return [repo._artifact_dict(artifact, run) for artifact, run in rows]
 
     @staticmethod
-    def get_artifact(user_id: int, artifact_id: str, *, internal: bool = False) -> dict | None:
+    def get_artifact(artifact_id: str, *, internal: bool = False) -> dict | None:
         with session_scope() as db:
             row = db.execute(select(Artifact, WebRun).join(WebRun).where(Artifact.id == artifact_id)).first()
             return repo._artifact_dict(row[0], row[1], internal=internal) if row else None
@@ -1535,7 +1534,6 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             "id": row.id,
             "continuation_token": row.continuation_token,
             "session_id": row.session_id,
-            "user_id": 1,
             "run_id": row.run_id,
             "turn": row.turn,
             "step": row.step,
@@ -1561,7 +1559,6 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
         approval_id: str,
         continuation_token: str,
         session_id: str,
-        user_id: int = 1,
         run_id: str | None = None,
         turn: int = 1,
         step: int = 1,
@@ -1612,7 +1609,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return repo._approval_dict(row)
 
     @staticmethod
-    def get_pending_approval(approval_id: str, user_id: int | None = None) -> dict | None:
+    def get_pending_approval(approval_id: str) -> dict | None:
         with session_scope() as db:
             row = db.scalar(select(PendingApproval).where(PendingApproval.id == approval_id))
             return repo._approval_dict(row) if row else None
@@ -1632,7 +1629,6 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
         comment: str | None = None,
         modified_arguments: dict | None = None,
         decided_at: float | None = None,
-        user_id: int | None = None,
         session_id: str | None = None,
         run_id: str | None = None,
         continuation_token: str | None = None,
@@ -1669,7 +1665,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return result.rowcount == 1
 
     @staticmethod
-    def finish_pending_approval(user_id: int, session_id: str, run_id: str,
+    def finish_pending_approval(session_id: str, run_id: str,
                                 approval_id: str | None = None, *, status: str) -> bool:
         if status not in {"expired", "cancelled", "interrupted"}:
             raise ValueError("Invalid terminal approval status")
@@ -1683,7 +1679,7 @@ class repo(UploadRepository, MapRepository, InteractionRepository):
             return result.rowcount > 0
 
     @staticmethod
-    def list_pending_approvals(user_id: int = 1, *, session_id: str | None = None, status: str = "pending") -> list[dict]:
+    def list_pending_approvals(*, session_id: str | None = None, status: str = "pending") -> list[dict]:
         with session_scope() as db:
             query = select(PendingApproval)
             if session_id is not None:

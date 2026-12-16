@@ -12,7 +12,7 @@ import json
 import time
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import Field, JsonValue, model_validator
 
@@ -20,7 +20,6 @@ from jjkingcode.web import db
 from jjkingcode.web.protocol import Identifier, PublicModel
 from jjkingcode.web.trajectory_protocol import TrajectorySnapshot
 from jjkingcode.web.routers.context import owned_chat
-from jjkingcode.web.security import require_user
 
 router = APIRouter(tags=["trajectory"])
 
@@ -44,11 +43,10 @@ def get_session_trace_jsonl(
     after_seq: int = Query(0, ge=0),
     limit: int = Query(1000, ge=1, le=5000),
     download: bool = Query(False),
-    uid: int = Depends(require_user),
     request: Request = None,
 ):
     """Retrieve raw append-only .trace.jsonl events for a session."""
-    chat = owned_chat(session_id, uid, request)
+    chat = owned_chat(session_id, request)
     tw = getattr(chat, "_trace_writer", None)
     if tw is None:
         raise HTTPException(404, detail="Session trace log not found")
@@ -71,12 +69,11 @@ def get_session_trace_jsonl(
 @router.get("/api/session/{session_id}/trajectory", response_model=TrajectorySnapshot)
 def get_session_trajectory(
     session_id: Identifier,
-    uid: int = Depends(require_user),
     request: Request = None,
     response: Response = None,
 ):
     """Retrieve 3-lane projected trajectory model (Lane 0: Input, Lane 1: Model, Lane 2: Tools)."""
-    chat = owned_chat(session_id, uid, request)
+    chat = owned_chat(session_id, request)
     tw = getattr(chat, "_trace_writer", None)
     if tw is None:
         raise HTTPException(404, detail="Session trace log not found")
@@ -88,10 +85,9 @@ def get_session_trajectory(
 @router.get("/api/approvals/pending")
 def list_pending_approvals(
     session_id: Optional[str] = Query(None),
-    uid: int = Depends(require_user),
 ):
-    """List pending human-in-the-loop approvals for the current user."""
-    approvals = db.repo.list_pending_approvals(uid, session_id=session_id, status="pending")
+    """List pending human-in-the-loop approvals."""
+    approvals = db.repo.list_pending_approvals(session_id=session_id, status="pending")
     return {"approvals": approvals}
 
 
@@ -99,23 +95,22 @@ def list_pending_approvals(
 def post_decide_approval(
     approval_id: Identifier,
     body: ApprovalDecideReq,
-    uid: int = Depends(require_user),
     request: Request = None,
 ):
     """Consume one owned live decision; execution stays in the native Agent."""
-    record = db.repo.get_pending_approval(approval_id, user_id=uid)
+    record = db.repo.get_pending_approval(approval_id)
     if not record or record.get("continuation_token") != body.continuation_token:
         raise HTTPException(404, detail="Invalid or expired approval token")
 
     if record.get("status") != "pending" or record.get("expires_at", 0) < time.time():
         raise HTTPException(409, detail="Approval request has already been decided or has expired")
 
-    chat = owned_chat(record["session_id"], uid, request)
+    chat = owned_chat(record["session_id"], request)
     resumed = chat.resume_continuation(
         continuation_token=body.continuation_token,
         outcome=body.outcome,
         modified_arguments=body.modified_arguments,
-        decided_by=f"user_{uid}",
+        decided_by="local",
         comment=body.comment,
     )
 

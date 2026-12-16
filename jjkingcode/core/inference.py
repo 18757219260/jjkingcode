@@ -19,9 +19,8 @@ class RequestBudget:
     def __init__(self, model, system, messages, tools, config):
         self.model, self.system, self.messages, self.tools, self.config = model, system, messages, tools, config
         self.response_started = False
-        self.usage_received = False
 
-    def start(self, kwargs, *, output_key="max_tokens", options=False, cache=False):
+    def start(self, kwargs, *, output_key="max_tokens", options=False):
         cancel = self.config.get("_cancel_check")
         if callable(cancel) and cancel():
             raise InterruptedError("模型请求已取消")
@@ -43,13 +42,6 @@ class RequestBudget:
 
         source[output_key] = int(maximum)
         self.response_started = False
-        self.usage_received = False
-
-    def reject(self, error):
-        return None
-
-    def finish(self, event):
-        return None
 
 
 def accounted_adapter(provider):
@@ -100,7 +92,6 @@ def accounted_adapter(provider):
             try:
                 for event in func(*bound.args, **bound.kwargs):
                     if isinstance(event, AssistantTurn):
-                        tracker.finish(event)
                         completed = True
                     else:
                         tracker.response_started = True
@@ -108,7 +99,6 @@ def accounted_adapter(provider):
                 if not completed:
                     raise PartialResponseError("模型响应未完成，未自动重播。")
             except Exception as error:
-                tracker.reject(error)
                 if tracker.response_started and not isinstance(error, quota.QuotaExceeded):
                     from jjkingcode.tools.error_classifier import classify
 

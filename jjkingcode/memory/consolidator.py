@@ -94,11 +94,6 @@ def consolidate_session(messages: list, config: dict) -> list[str]:
         from jjkingcode.common.auxiliary import stream_auxiliary
         from .store import MemoryEntry, save_memory, check_conflict
 
-        user_id = (
-            config.get("_authenticated_user_id")
-            or config.get("user_id")
-            or config.get("openid")
-        )
         target_scope = config.get("consolidate_scope", "user")
         max_count = int(config.get("max_consolidated_memories", 3))
         system_prompt = config.get("consolidation_system_prompt", _SYSTEM)
@@ -164,11 +159,11 @@ def consolidate_session(messages: list, config: dict) -> list[str]:
             )
 
             # Don't overwrite a more confident existing memory
-            conflict = check_conflict(entry, scope=target_scope, user_id=user_id, config=config)
+            conflict = check_conflict(entry, scope=target_scope, config=config)
             if conflict and conflict["existing_confidence"] >= entry.confidence:
                 continue
 
-            save_memory(entry, scope=target_scope, user_id=user_id, config=config)
+            save_memory(entry, scope=target_scope, config=config)
             saved.append(entry.name)
 
         return saved

@@ -57,8 +57,8 @@ class PreviewService:
         if expected is not None and actual != expected:
             raise MediaError("预览文件版本已变化，请重新选择", code="input_version_conflict", status=409)
 
-    def artifact(self, uid, identifier, *, sha256=None, page=1, sheet=None, vector_tiles=None):
-        original, source = self.workspace.open_artifact(uid, identifier)
+    def artifact(self, identifier, *, sha256=None, page=1, sheet=None, vector_tiles=None):
+        original, source = self.workspace.open_artifact(identifier)
         with source:
             self._version(original["sha256"], sha256)
             kind = original["kind"]
@@ -119,7 +119,7 @@ class PreviewService:
         if too_large:
             if is_vector_download and vector_tiles is not None:
                 payload = self._try_tiled_asset(
-                    uid, source_kind="artifact", asset_id=original["id"], sha256=original["sha256"],
+                    source_kind="artifact", asset_id=original["id"], sha256=original["sha256"],
                     filename=original["filename"], fallback_reason="文件超过在线预览预算；可下载原件。",
                     vector_tiles=vector_tiles,
                 )
@@ -131,7 +131,6 @@ class PreviewService:
             payload = {"kind": "audio", "truncated": False}
         elif is_vector_download:
             payload = self._preview_vector_bytes(
-                uid,
                 filename=original["filename"],
                 data=data,
                 session_id=original.get("session_id"),
@@ -147,11 +146,11 @@ class PreviewService:
                 asset["kind"] = "vector_tiles"
                 asset["content_type"] = "application/json"
         else:
-            payload = self._payload(uid, {**asset, "source": "artifact"}, data, page=page, sheet=sheet)
+            payload = self._payload({**asset, "source": "artifact"}, data, page=page, sheet=sheet)
         return PREVIEW_RESPONSE.validate_python({**payload, "asset": {**asset, "source": "artifact"}, "artifact": record}).model_dump(mode="json")
 
-    def data(self, uid, identifier, *, sha256, page=1, sheet=None, vector_tiles=None):
-        record, source = UploadService(workspace=self.workspace).open_asset(uid, identifier)
+    def data(self, identifier, *, sha256, page=1, sheet=None, vector_tiles=None):
+        record, source = UploadService(workspace=self.workspace).open_asset(identifier)
         with source:
             self._version(record.sha256, sha256)
             suffix = Path(record.filename).suffix.lower()
@@ -198,7 +197,7 @@ class PreviewService:
             fallback_reason = f"文件超过{cap_mib}MiB在线预览预算；可下载原件。"
             if vector and vector_tiles is not None:
                 payload = self._try_tiled_asset(
-                    uid, source_kind="data", asset_id=record.id, sha256=record.sha256,
+                    source_kind="data", asset_id=record.id, sha256=record.sha256,
                     filename=record.filename, fallback_reason=fallback_reason, vector_tiles=vector_tiles,
                 )
                 kind = payload["kind"]
@@ -215,7 +214,6 @@ class PreviewService:
                 payload = {"kind": "download", "reason": metadata["reason"]}
         elif vector:
             payload = self._preview_vector_bytes(
-                uid,
                 filename=record.filename,
                 data=data,
                 session_id=record.session_id,
@@ -234,11 +232,11 @@ class PreviewService:
             asset = {"source": "data", "id": record.id, "run_id": None, "session_id": record.session_id,
                      "filename": record.filename, "content_type": content_type, "kind": kind,
                      "size_bytes": record.size_bytes, "sha256": record.sha256, "metadata": metadata}
-            payload = self._payload(uid, asset, data, page=page, sheet=sheet)
+            payload = self._payload(asset, data, page=page, sheet=sheet)
         return PREVIEW_RESPONSE.validate_python({**payload, "asset": asset}).model_dump(mode="json")
 
-    def data_pdf_page(self, uid: int, identifier: str, *, sha256: str, page: int = 1, dpi: int = 150) -> bytes:
-        record, source = UploadService(workspace=self.workspace).open_asset(uid, identifier)
+    def data_pdf_page(self, identifier: str, *, sha256: str, page: int = 1, dpi: int = 150) -> bytes:
+        record, source = UploadService(workspace=self.workspace).open_asset(identifier)
         with source:
             self._version(record.sha256, sha256)
             if Path(record.filename).suffix.lower() != ".pdf":
@@ -249,9 +247,9 @@ class PreviewService:
         from jjkingcode.tools.documents import render_pdf_page_png
         return render_pdf_page_png(record.filename, data, page=page, dpi=dpi, sha256=record.sha256)
 
-    def artifact_pdf_page(self, uid: int, identifier: str, *, sha256: str | None = None,
+    def artifact_pdf_page(self, identifier: str, *, sha256: str | None = None,
                           page: int = 1, dpi: int = 150) -> bytes:
-        original, source = self.workspace.open_artifact(uid, identifier)
+        original, source = self.workspace.open_artifact(identifier)
         with source:
             self._version(original["sha256"], sha256)
             if Path(original["filename"]).suffix.lower() != ".pdf":
@@ -262,8 +260,8 @@ class PreviewService:
         from jjkingcode.tools.documents import render_pdf_page_png
         return render_pdf_page_png(original["filename"], data, page=page, dpi=dpi, sha256=original["sha256"])
 
-    def open_audio_data(self, uid: int, identifier: str, *, sha256: str | None = None):
-        record, source = UploadService(workspace=self.workspace).open_asset(uid, identifier)
+    def open_audio_data(self, identifier: str, *, sha256: str | None = None):
+        record, source = UploadService(workspace=self.workspace).open_asset(identifier)
         try:
             self._version(record.sha256, sha256)
             suffix = Path(record.filename).suffix.lower()
@@ -279,8 +277,8 @@ class PreviewService:
             source.close()
             raise
 
-    def open_audio_artifact(self, uid: int, identifier: str, *, sha256: str | None = None):
-        original, source = self.workspace.open_artifact(uid, identifier)
+    def open_audio_artifact(self, identifier: str, *, sha256: str | None = None):
+        original, source = self.workspace.open_artifact(identifier)
         try:
             self._version(original["sha256"], sha256)
             suffix = Path(original["filename"]).suffix.lower()
@@ -298,7 +296,6 @@ class PreviewService:
 
     @staticmethod
     def _try_tiled_asset(
-        uid: int,
         *,
         source_kind: str,
         asset_id: str | None,
@@ -315,7 +312,7 @@ class PreviewService:
         if extra_refs:
             refs.extend(extra_refs)
         try:
-            tile_info = vector_tiles.import_tiled_assets(uid, refs)
+            tile_info = vector_tiles.import_tiled_assets(refs)
         except MediaError as exc:
             msg = exc.message
             if any(k in msg for k in ("坐标系", "CRS", ".prj", "编码")):
@@ -325,7 +322,6 @@ class PreviewService:
 
     def _preview_vector_bytes(
         self,
-        uid: int,
         *,
         filename: str,
         data: bytes,
@@ -350,14 +346,14 @@ class PreviewService:
                 return {"kind": "download", "reason": "此压缩包不包含可预览的矢量文件，请下载查看。", "truncated": False}
             if has_gdb or has_geoparquet:
                 return self._try_tiled_asset(
-                    uid, source_kind=source_kind, asset_id=asset_id, sha256=sha256,
+                    source_kind=source_kind, asset_id=asset_id, sha256=sha256,
                     filename=filename, fallback_reason="压缩包包含大型矢量数据集，请通过矢量瓦片引擎预览。",
                     vector_tiles=vector_tiles,
                 )
 
         if suffix in {".geoparquet", ".parquet"}:
             return self._try_tiled_asset(
-                uid, source_kind=source_kind, asset_id=asset_id, sha256=sha256,
+                source_kind=source_kind, asset_id=asset_id, sha256=sha256,
                 filename=filename, fallback_reason="GeoParquet 需通过矢量瓦片引擎解析。",
                 vector_tiles=vector_tiles,
             )
@@ -369,7 +365,7 @@ class PreviewService:
             stem_cf = Path(filename).stem.casefold()
             matched: dict[str, dict] = {}
             if source_kind == "data" and session_id:
-                candidates = db.repo.list_data_assets(uid, session_id=session_id, limit=500)
+                candidates = db.repo.list_data_assets(session_id=session_id, limit=500)
                 for cand in sorted(candidates, key=lambda item: item.get("created_at", 0), reverse=True):
                     cand_name = str(cand.get("filename") or "")
                     cand_ext = Path(cand_name).suffix.casefold()
@@ -389,7 +385,7 @@ class PreviewService:
             uploads = UploadService(workspace=self.workspace)
             for ext, cand in matched.items():
                 try:
-                    _, cand_source = uploads.open_asset(uid, cand["id"])
+                    _, cand_source = uploads.open_asset(cand["id"])
                     with cand_source:
                         cand_bytes = cand_source.read(MAX_VECTOR_BYTES + 1)
                 except MediaError:
@@ -403,7 +399,7 @@ class PreviewService:
                 total += len(cand_bytes)
                 if total > MAX_VECTOR_BYTES:
                     return self._try_tiled_asset(
-                        uid, source_kind=source_kind, asset_id=asset_id, sha256=sha256,
+                        source_kind=source_kind, asset_id=asset_id, sha256=sha256,
                         filename=filename, fallback_reason="Shapefile 套件合计超过 8 MiB 在线预览预算。",
                         vector_tiles=vector_tiles, extra_refs=extra_refs,
                     )
@@ -435,15 +431,15 @@ class PreviewService:
             msg = exc.message
             if exc.code == "vector_too_large" or any(k in msg for k in ("超过", "预算", "20000", "1000")):
                 return self._try_tiled_asset(
-                    uid, source_kind=source_kind, asset_id=asset_id, sha256=sha256,
+                    source_kind=source_kind, asset_id=asset_id, sha256=sha256,
                     filename=filename, fallback_reason=msg, vector_tiles=vector_tiles, extra_refs=extra_refs,
                 )
             if any(k in msg for k in ("坐标系", "CRS", ".prj", "编码")):
                 msg = f"{msg}{CRS_IMPORT_HINT}"
             return {"kind": "download", "reason": msg, "truncated": False}
 
-    def resource(self, uid, artifact_id, resource_id, *, sha256):
-        metadata, source = self.workspace.open_resource(uid, artifact_id, resource_id)
+    def resource(self, artifact_id, resource_id, *, sha256):
+        metadata, source = self.workspace.open_resource(artifact_id, resource_id)
         with source:
             self._version(metadata["sha256"], sha256)
             data = source.read(artifact_preview.PREVIEW_BYTES + 1) if metadata["kind"] == "geojson" else b""
@@ -455,9 +451,9 @@ class PreviewService:
                  "session_id": metadata["session_id"], "filename": metadata["filename"],
                  "content_type": metadata["content_type"], "kind": metadata["kind"],
                  "size_bytes": metadata["size_bytes"], "sha256": metadata["sha256"], "metadata": {}}
-        return PREVIEW_RESPONSE.validate_python({**self._payload(uid, asset, data, page=1, sheet=None), "asset": asset}).model_dump(mode="json")
+        return PREVIEW_RESPONSE.validate_python({**self._payload(asset, data, page=1, sheet=None), "asset": asset}).model_dump(mode="json")
 
-    def _payload(self, uid, asset, data, *, page, sheet):
+    def _payload(self, asset, data, *, page, sheet):
         kind = asset["kind"]
         if kind in {"document", "workbook"}:
             from jjkingcode.tools.documents import preview_document
@@ -469,7 +465,7 @@ class PreviewService:
             return {"kind": "raster", "truncated": False}
         if kind == "viz":
             from .viz_service import VizService
-            return VizService(self.workspace).preview(uid, asset, data)
+            return VizService(self.workspace).preview(asset, data)
         result = artifact_preview.preview(kind, asset["filename"], data)
         if result["kind"] == "download":
             result["reason"] = asset["metadata"].get("reason", "此格式仅提供下载。")

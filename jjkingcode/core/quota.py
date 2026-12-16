@@ -57,6 +57,3 @@ def validate_runtime_limits(config: dict) -> None:
                 raise ValueError(f"model_limits.{key} 数值无效")
         if values["max_output_tokens"] > values["context_window"]:
             raise ValueError("模型输出限制不能大于上下文限制")
-
-
-validate_budget_config = validate_runtime_limits

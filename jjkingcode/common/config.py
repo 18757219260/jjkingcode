@@ -14,9 +14,6 @@ SESSIONS_DIR      = CONFIG_DIR  / "sessions"
 DAILY_DIR         = SESSIONS_DIR / "daily"       # daily/YYYY-MM-DD/session_*.json
 SESSION_HIST_FILE = SESSIONS_DIR / "history.json" # master: all sessions ever
 
-# kept for backward-compat (/resume still reads from here)
-MR_SESSION_DIR = SESSIONS_DIR / "mr_sessions"
-
 
 def get_default_model(config: dict | None = None) -> str:
     """Use an explicitly selected model; a credential never selects a provider."""
@@ -142,9 +139,7 @@ DEFAULTS = {
     "log_file": None,
     # ── Prompt caching (Anthropic) ─────────────────────────────────────────
     # prompt_cache: mark cache_control breakpoints on Anthropic requests so
-    #   the provider's prompt cache activates (cache read = 0.1x input price,
-    #   cache write = 1.25x; within-turn tool loops re-send an identical
-    #   prefix 5-50 times, so this is a large input-cost/latency win).
+    #   the provider can reuse identical prefixes across tool calls.
     #   Escape hatch: set to false when a custom anthropic_endpoint proxy
     #   rejects cache_control fields (a 400 naming cache_control also
     #   auto-disables it for the rest of the process). Other providers
@@ -358,9 +353,3 @@ def has_api_key(cfg: dict) -> bool:
     pname = current_provider(cfg)
     key = get_api_key(pname, cfg)
     return bool(key)
-
-
-def calc_cost(model: str, in_tokens: int, out_tokens: int,
-              cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float:
-    from jjkingcode.core.providers import calc_cost as _cc
-    return _cc(model, in_tokens, out_tokens, cache_read_tokens, cache_write_tokens)

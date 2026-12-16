@@ -7,7 +7,7 @@ import logging
 import time
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
 from pydantic import Field, JsonValue, ValidationError
@@ -17,10 +17,11 @@ from jjkingcode.web.api import create_chat_session, get_available_models
 from jjkingcode.web.asgi_bridge import ChatSessionBridge
 from jjkingcode.web.protocol import (
     GatewayCatalogue, GatewayRefreshRequest,
-    CLIENT_COMMAND, ClientSubscribeCmd, FileReference, Identifier, MapContextRef, PublicModel, RequestKey,
+    CLIENT_COMMAND, ClientSubscribeCmd, FileReference, Identifier, MapContextRef,
+    MAX_ATTACHMENT_IDS, MAX_FILE_REFS, PublicModel, RequestKey,
 )
 from jjkingcode.web.security import (
-    LOCAL_OWNER_ID, allowed_host, allowed_origin, cookie_value, require_user, same_token,
+    allowed_host, allowed_origin, cookie_value, same_token,
 )
 from .context import base_config, owned_chat
 
@@ -32,8 +33,8 @@ class PromptReq(PublicModel):
     prompt: str = Field(default="", max_length=32768)
     session_id: str = ""
     project_id: str | None = Field(default=None, max_length=64)
-    attachment_ids: list[Identifier] = Field(default_factory=list, max_length=5)
-    file_refs: list[FileReference] = Field(default_factory=list, max_length=10)
+    attachment_ids: list[Identifier] = Field(default_factory=list, max_length=MAX_ATTACHMENT_IDS)
+    file_refs: list[FileReference] = Field(default_factory=list, max_length=MAX_FILE_REFS)
     map_context: MapContextRef | None = None
     skill_name: str | None = Field(default=None, min_length=1, max_length=160)
     request_key: RequestKey | None = None
@@ -78,8 +79,8 @@ def slash_events(bridge: ChatSessionBridge, snapshot: dict, completed_cursor: in
 
 
 @router.post("/api/prompt")
-def post_prompt(body: PromptReq, request: Request, uid: int = Depends(require_user)):
-    chat = owned_chat(body.session_id, uid, request) if body.session_id else create_chat_session(base_config(request), uid, project_id=body.project_id)
+def post_prompt(body: PromptReq, request: Request):
+    chat = owned_chat(body.session_id, request) if body.session_id else create_chat_session(base_config(request), project_id=body.project_id)
     if body.prompt.startswith("/") and body.skill_name is None:
         if body.attachment_ids or body.file_refs or body.map_context is not None:
             raise HTTPException(400, "附件、资料和地图请随普通聊天消息发送，不与斜杠命令混用")
@@ -117,14 +118,14 @@ def post_prompt(body: PromptReq, request: Request, uid: int = Depends(require_us
 
 
 @router.post("/api/stop")
-def post_stop(body: StopReq, request: Request, uid: int = Depends(require_user)):
-    session = owned_chat(body.session_id, uid, request)
+def post_stop(body: StopReq, request: Request):
+    session = owned_chat(body.session_id, request)
     return {'stopping': session.request_stop(run_id=body.run_id, match_run_id='run_id' in body.model_fields_set)}
 
 
 @router.post("/api/approve")
-def post_approve(body: ApproveReq, request: Request, uid: int = Depends(require_user)):
-    chat = owned_chat(body.session_id, uid, request)
+def post_approve(body: ApproveReq, request: Request):
+    chat = owned_chat(body.session_id, request)
     if not chat.approve_permission(body.granted, body.request_id,
             run_id=body.run_id, match_run_id='run_id' in body.model_fields_set):
         raise HTTPException(409, "approval request expired or changed")
@@ -132,44 +133,44 @@ def post_approve(body: ApproveReq, request: Request, uid: int = Depends(require_
 
 
 @router.get("/api/config")
-def get_config(request: Request, sid: str | None = None, session_id: str | None = None, uid: int = Depends(require_user)):
+def get_config(request: Request, sid: str | None = None, session_id: str | None = None):
     if sid and session_id and sid != session_id:
         raise HTTPException(400, "conflicting session identifiers")
-    return owned_chat(sid or session_id or "", uid, request).get_safe_config()
+    return owned_chat(sid or session_id or "", request).get_safe_config()
 
 
 @router.patch("/api/config")
-def patch_config(body: ConfigUpdateReq, request: Request, uid: int = Depends(require_user)):
+def patch_config(body: ConfigUpdateReq, request: Request):
     try:
-        result = owned_chat(body.session_id, uid, request).update_config(body.config)
+        result = owned_chat(body.session_id, request).update_config(body.config)
         if any(k in body.config for k in ("amap_key", "amap_security_key", "tianditu_key")):
             gis = getattr(request.app.state, "gis", None)
             if gis is not None:
-                gis.clear(uid=uid)
+                gis.clear()
         return result
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/api/models")
-def get_models(uid: int = Depends(require_user)):
-    return {"providers": get_available_models(user_id=uid)}
+def get_models():
+    return {"providers": get_available_models()}
 
 
 @router.post('/api/models/refresh')
-def refresh_models(body: GatewayRefreshRequest, request: Request, uid: int = Depends(require_user)):
+def refresh_models(body: GatewayRefreshRequest, request: Request):
     from jjkingcode.core.gateway_models import refresh
-    chat = owned_chat(body.session_id, uid, request)
+    chat = owned_chat(body.session_id, request)
     try:
-        return GatewayCatalogue.model_validate(refresh(uid, body.provider, dict(chat.config))).model_dump(mode='json')
+        return GatewayCatalogue.model_validate(refresh(body.provider, dict(chat.config))).model_dump(mode='json')
     except MediaError as exc:
         raise HTTPException(exc.status, exc.message) from None
 
 
 @router.post("/api/providers/check")
-def check_provider(body: ProviderCheckReq, request: Request, uid: int = Depends(require_user)):
+def check_provider(body: ProviderCheckReq, request: Request):
     from jjkingcode.web.provider_check import check_provider_connectivity
-    chat = owned_chat(body.session_id, uid, request)
+    chat = owned_chat(body.session_id, request)
     try:
         return check_provider_connectivity(body.provider, dict(chat.config))
     except ValueError as exc:
@@ -183,7 +184,6 @@ async def websocket_chat(websocket: WebSocket):
         await websocket.close(code=1008)
         return
     cookie = websocket.headers.get("cookie", "")
-    uid = LOCAL_OWNER_ID
     await websocket.accept()
     bridge = None
     tasks = []
@@ -206,7 +206,7 @@ async def websocket_chat(websocket: WebSocket):
         if not same_token(cookie_value(cookie, "ccsrf"), command.csrf_token):
             close_code = 1008
             return
-        chat = await asyncio.to_thread(owned_chat, command.session_id, uid, websocket)
+        chat = await asyncio.to_thread(owned_chat, command.session_id, websocket)
         loop = asyncio.get_running_loop()
         wakeup_event = asyncio.Event()
         bridge = ChatSessionBridge(chat)

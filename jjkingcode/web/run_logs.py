@@ -21,9 +21,9 @@ _ANSI = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])")
 
 
 class RunLog:
-    def __init__(self, workspace, uid: int, rid: str, config: dict | None = None):
-        self.workspace, self.uid, self.rid = workspace, uid, rid
-        self.run = workspace.owned_run(uid, rid)
+    def __init__(self, workspace, rid: str, config: dict | None = None):
+        self.workspace, self.rid = workspace, rid
+        self.run = workspace.owned_run(rid)
         self.pending = {}
         self.dropping = set()
         self.closed = False
@@ -44,7 +44,7 @@ class RunLog:
         return re.sub(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}\b", "[hidden]", text)
 
     def _directory(self, *, create=False):
-        return self.workspace._directory(("logs", str(self.uid), self.run["session_id"], self.rid), create=create)
+        return self.workspace._directory(("logs", self.run["session_id"], self.rid), create=create)
 
     @staticmethod
     def _regular(descriptor):
@@ -89,7 +89,7 @@ class RunLog:
             raise MediaError("无效的进程输出身份", status=400)
         if not isinstance(text, str) or len(text) > 65536:
             raise MediaError("进程输出分块过大", status=413)
-        with self.workspace._lock(self.uid, self.rid):
+        with self.workspace._lock(self.rid):
             if self.closed:
                 return
             key = (call_id, stream)
@@ -117,7 +117,7 @@ class RunLog:
                     self.pending[key] = line
 
     def flush(self, call_id: str | None = None):
-        with self.workspace._lock(self.uid, self.rid):
+        with self.workspace._lock(self.rid):
             for key in list(self.pending):
                 if call_id is None or key[0] == call_id:
                     self._append(key[0], key[1], self.pending.pop(key))
@@ -126,7 +126,7 @@ class RunLog:
                 self.closed = True
 
     def has_call_output(self, call_id: str) -> bool:
-        with self.workspace._lock(self.uid, self.rid):
+        with self.workspace._lock(self.rid):
             return call_id in self._call_ranges
 
     def read_for_model(self, call_id: str, cursor: int = 0) -> str:
@@ -135,7 +135,7 @@ class RunLog:
             raise MediaError("无效的工具调用编号", code="run_log_call_invalid", status=400)
         if type(cursor) is not int or not 0 <= cursor <= LOG_BYTES * _CURSOR_RADIX:
             raise MediaError("无效的日志游标", code="run_log_cursor_invalid", status=400)
-        with self.workspace._lock(self.uid, self.rid):
+        with self.workspace._lock(self.rid):
             bounds = self._call_ranges.get(call_id)
         if bounds is None:
             raise MediaError("本任务没有保留该调用的日志", code="run_log_call_unavailable", status=404)
@@ -191,8 +191,8 @@ class RunLog:
     def _read_page(self, cursor: int, *, end: int | None = None, call_id: str | None = None) -> tuple[list, dict]:
         if type(cursor) is not int or cursor < 0:
             raise MediaError("日志游标须为非负整数", status=400)
-        self.workspace.owned_run(self.uid, self.rid)
-        with self.workspace._lock(self.uid, self.rid):
+        self.workspace.owned_run(self.rid)
+        with self.workspace._lock(self.rid):
             try:
                 _, fd = self._directory()
             except FileNotFoundError:

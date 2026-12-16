@@ -633,7 +633,7 @@ def _request_key(config: dict, system, tools, state=None) -> tuple[str, bytes] |
 
 
 def _text_prefix(messages: list) -> bool:
-    return all(not m.get('images') and isinstance(m.get('content', ''), (str, type(None)))
+    return all(not m.get('images') and not m.get('audios') and isinstance(m.get('content', ''), (str, type(None)))
                for m in messages)
 
 
@@ -766,7 +766,15 @@ def maybe_compact(state, config: dict, *, system_prompt=None, tool_schemas=(), f
     input_ceiling = bounds['input_ceiling']
     threshold = bounds['threshold']
     prompt_tokens = _estimate_prompt(state, config, system, tool_schemas, state.messages, overhead)
-    if not force and (overhead >= input_ceiling or prompt_tokens <= threshold):
+    if not force and overhead >= input_ceiling:
+        return False
+    # Only change the cached prefix between tasks, and only for sizable savings.
+    early_snip = not force and prompt_tokens <= threshold
+    if early_snip and not (
+        prompt_tokens - overhead >= 32_000 and state.messages
+        and state.messages[-1].get('role') == 'user'
+        and isinstance(state.messages[-1].get('content'), str)
+    ):
         return False
 
     before = estimate_tokens(state.messages)
@@ -775,6 +783,8 @@ def maybe_compact(state, config: dict, *, system_prompt=None, tool_schemas=(), f
     snip_old_tool_results(messages, max_chars=1000 if force else 2000,
                          preserve_last_n_turns=3 if force else 6)
     snipped = estimate_tokens(messages)
+    if early_snip and (before - snipped < 8_000 or focus):
+        return False
     if not focus and snipped < before and overhead + snipped + calibration_delta <= threshold:
         _check_cancel(config)
         state.messages = messages

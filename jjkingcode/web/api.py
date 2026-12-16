@@ -124,10 +124,10 @@ def _apply_user_credentials(config: dict, creds: dict[str, str]) -> None:
     config["_speech_credentials"] = speech_creds
 
 
-def refresh_user_speech_credentials(user_id: int) -> dict[str, dict[str, str]]:
-    """Reload `speech:*` credentials for user_id and sync all live loaded sessions."""
+def refresh_speech_credentials() -> dict[str, dict[str, str]]:
+    """Reload `speech:*` credentials and sync all live loaded sessions."""
     from jjkingcode.web import db as _db
-    creds = _db.repo.get_credentials(user_id)
+    creds = _db.repo.get_credentials()
     speech_creds: dict[str, dict[str, str]] = {}
     for prov, raw in creds.items():
         if not prov.startswith("speech:"):
@@ -142,22 +142,21 @@ def refresh_user_speech_credentials(user_id: int) -> dict[str, dict[str, str]]:
                 if isinstance(k, str) and isinstance(v, str) and v
             }
     with _chat_lock:
-        sessions = [s for s in _chat_sessions.values() if s.user_id == user_id]
+        sessions = list(_chat_sessions.values())
     for sess in sessions:
         with sess._turn_lock:
             sess.config["_speech_credentials"] = copy.deepcopy(speech_creds)
     return speech_creds
 
 
-def _speech_pref_key(user_id: int) -> str:
-    return f"speech_defaults:{user_id}"
+_SPEECH_PREF_KEY = "speech_defaults"
 
 
-def _load_speech_defaults(user_id: int) -> dict:
+def _load_speech_defaults() -> dict:
     try:
         from jjkingcode.web import db as _db
         get_pref = getattr(_db.repo, "get_preference", None)
-        raw = get_pref(_speech_pref_key(user_id)) if callable(get_pref) else None
+        raw = get_pref(_SPEECH_PREF_KEY) if callable(get_pref) else None
     except Exception:
         return {}
     if not isinstance(raw, str) or not raw.strip():
@@ -171,7 +170,7 @@ def _load_speech_defaults(user_id: int) -> dict:
     return {k: v for k, v in parsed.items() if k in _SPEECH_CONFIG_KEYS}
 
 
-def _save_speech_defaults(user_id: int, updates: dict, candidate: dict) -> None:
+def _save_speech_defaults(updates: dict, candidate: dict) -> None:
     touched = updates.keys() & _SPEECH_CONFIG_KEYS
     if not touched:
         return
@@ -180,7 +179,7 @@ def _save_speech_defaults(user_id: int, updates: dict, candidate: dict) -> None:
         set_pref = getattr(_db.repo, "set_preference", None)
         if not callable(set_pref):
             return
-        saved = _load_speech_defaults(user_id)
+        saved = _load_speech_defaults()
         for k in touched:
             if k in candidate:
                 saved[k] = copy.deepcopy(candidate[k])
@@ -189,13 +188,13 @@ def _save_speech_defaults(user_id: int, updates: dict, candidate: dict) -> None:
         if "speech_backend" in updates:
             saved.pop("speech_live_backend", None)
             saved.pop("speech_recording_backend", None)
-        set_pref(_speech_pref_key(user_id), json.dumps(saved, ensure_ascii=False))
+        set_pref(_SPEECH_PREF_KEY, json.dumps(saved, ensure_ascii=False))
     except Exception:
         pass
 
 
 def clear_speech_default_for_backend(
-    user_id: int, backend_id: str, config: dict | None = None
+    backend_id: str, config: dict | None = None
 ) -> None:
     """Clear persisted cloud speech default & consent if *backend_id* is no longer configured."""
     try:
@@ -205,7 +204,7 @@ def clear_speech_default_for_backend(
         set_pref = getattr(_db.repo, "set_preference", None)
         if not callable(set_pref):
             return
-        saved = _load_speech_defaults(user_id)
+        saved = _load_speech_defaults()
         if not saved:
             return
         backend_keys = ("speech_backend", "speech_live_backend", "speech_recording_backend")
@@ -222,14 +221,14 @@ def clear_speech_default_for_backend(
                     saved[k] = LOCAL_BACKEND_ID
         if matches_consent:
             saved["speech_cloud_consent_target"] = ""
-        set_pref(_speech_pref_key(user_id), json.dumps(saved, ensure_ascii=False))
+        set_pref(_SPEECH_PREF_KEY, json.dumps(saved, ensure_ascii=False))
     except Exception:
         pass
 
 
-def _hydrate_speech_defaults(config: dict, user_id: int, *, blocked_keys: set[str]) -> None:
-    """Apply persisted user speech preferences onto a newly created session."""
-    saved = _load_speech_defaults(user_id)
+def _hydrate_speech_defaults(config: dict, *, blocked_keys: set[str]) -> None:
+    """Apply persisted speech preferences onto a newly created session."""
+    saved = _load_speech_defaults()
     if not saved:
         return
     try:
@@ -284,7 +283,7 @@ class ChatSession:
     for fast replay; event queue/buffer stay in-memory only.
     """
 
-    def __init__(self, base_config: dict, user_id: int = 1, *,
+    def __init__(self, base_config: dict, *,
                  session_id: Optional[str] = None,
                  title: Optional[str] = None,
                  project_id: Optional[str] = None):
@@ -293,7 +292,7 @@ class ChatSession:
         _db.init_db()
 
         # Hydrate-from-DB path vs new-session path
-        existing = (_db.repo.get_session(session_id, user_id)
+        existing = (_db.repo.get_session(session_id)
                     if session_id else None)
 
         if existing:
@@ -312,7 +311,6 @@ class ChatSession:
 
         self.session_id: str = (existing["id"] if existing
                                 else (session_id or uuid.uuid4().hex[:12]))
-        self.user_id: int = user_id
         self.title: str = (existing["title"] if existing
                            else (title or "New chat"))
         self.created_at: float = (existing["created_at"] if existing
@@ -329,18 +327,16 @@ class ChatSession:
             base.update(existing["config"])
         self.config: dict = base
         self.config["_command_surface"] = "web"
-        self.config["_single_user_local"] = True
         self.config["_session_id"] = self.session_id
-        self.config["_authenticated_user_id"] = self.user_id
         self.config["_project_id"] = self.project_id
         self.config["_project_root"] = self.project_path
         self.config["_worktree_cwd"] = self.project_path
         self.config["allowed_root"] = self.project_path
 
-        # Hydrate user-scoped API credentials from DB before resolving default model
+        # Hydrate API credentials from DB before resolving default model
         creds: dict[str, str] = {}
         try:
-            creds = _db.repo.get_credentials(self.user_id)
+            creds = _db.repo.get_credentials()
             _apply_user_credentials(self.config, creds)
         except Exception:
             pass
@@ -366,7 +362,6 @@ class ChatSession:
                     pass
             _hydrate_speech_defaults(
                 self.config,
-                self.user_id,
                 blocked_keys=set(base_config.keys()) | set(project_overrides.keys()),
             )
 
@@ -374,7 +369,7 @@ class ChatSession:
         from jjkingcode.web.workspace import Workspace
         self._workspace = Workspace()
         from jjkingcode.core.trace import TraceWriter, get_default_trace_dir
-        trace_path = self._workspace.base / "traces" / str(self.user_id) / self.session_id / "events.trace.jsonl"
+        trace_path = self._workspace.base / "traces" / self.session_id / "events.trace.jsonl"
         # Keep an existing owned session's legacy history readable. New sessions
         # never fall back to the shared legacy namespace; reads remain sanitized.
         if existing and not trace_path.exists():
@@ -431,7 +426,7 @@ class ChatSession:
 
         # Persist (create-or-update) metadata
         _db.repo.upsert_session(
-            self.session_id, user_id,
+            self.session_id,
             title=self.title,
             config={k: v for k, v in self.config.items()
                     if k in _SAFE_CONFIG_KEYS},
@@ -439,7 +434,7 @@ class ChatSession:
         )
 
         if existing:
-            recent = _db.repo.list_runs(self.user_id, self.session_id, limit=1)
+            recent = _db.repo.list_runs(self.session_id, limit=1)
             self._last_run_id = recent[0]["id"] if recent else None
             self._hydrate_runtime_from_db()
         else:
@@ -602,7 +597,7 @@ class ChatSession:
                 status = {"permission_request": "waiting_approval", "permission_response": "running"}.get(event.type)
                 if event.type == "permission_response" and self._cancel_event.is_set():
                     status = None
-                recorded = self._workspace.event(self.user_id, run["id"], event.type, event.data, status=status)
+                recorded = self._workspace.event(run["id"], event.type, event.data, status=status)
                 if recorded is not None:
                     event.data["run_sequence"] = recorded["sequence"]
         with self._sub_lock:
@@ -632,7 +627,7 @@ class ChatSession:
         run = getattr(self, "_active_run", None)
         if run is None:
             return
-        recorded = self._workspace.event(self.user_id, run["id"], "run_status",
+        recorded = self._workspace.event(run["id"], "run_status",
                                          {"state": status, "message": message}, status=status)
         if recorded is not None:
             run["status"] = status
@@ -706,10 +701,11 @@ class ChatSession:
         if not isinstance(prompt, str):
             raise MediaError("prompt 必须是文本", code="invalid_prompt", status=400)
         selected = selected_skill(skill_name, self.config) if skill_name is not None else None
+        from jjkingcode.web.protocol import MAX_ATTACHMENT_IDS
         identifiers = attachment_ids if attachment_ids is not None else []
-        if not isinstance(identifiers, list) or len(identifiers) > 5 or any(
+        if not isinstance(identifiers, list) or len(identifiers) > MAX_ATTACHMENT_IDS or any(
                 not isinstance(value, str) or not value for value in identifiers):
-            raise MediaError("attachment_ids 须为最多5个附件编号", code="invalid_attachments", status=400)
+            raise MediaError(f"attachment_ids 须为最多{MAX_ATTACHMENT_IDS}个附件编号", code="invalid_attachments", status=400)
         if file_refs is not None and not isinstance(file_refs, list):
             raise MediaError("file_refs 必须是资料引用数组", code="invalid_file_reference", status=400)
         if prompt.startswith("/") and (identifiers or file_refs or map_context is not None) and selected is None:
@@ -719,14 +715,14 @@ class ChatSession:
             from jjkingcode.voice.streaming_asr import MAX_TRANSCRIPT_CHARS
             from jjkingcode.web.attachments import is_audio_attachment
             store = get_attachments()
-            sources, texts = store.sources(str(self.user_id), self.session_id, identifiers)
+            sources, texts = store.sources(self.session_id, identifiers)
             if sum(len(value) for value in texts) > MAX_TRANSCRIPT_CHARS:
                 raise MediaError("引用附件文字合计超过128K字符，请拆分", code="input_too_large", status=413)
             blocks = [f"[附件 {identifier}]\n{value}" for identifier, value in zip(dict.fromkeys(identifiers), texts) if value]
             default = INPUT_PROMPT if map_context is not None else COMBINED_PROMPT if file_refs else ATTACHMENT_PROMPT
             context_suffix = (ATTACHMENT_CONTEXT + "\n\n".join(blocks)) if blocks else ""
             prompt = (prompt if prompt.strip() else default) + context_suffix
-            raw_attachments = [store.read(str(self.user_id), aid) for aid in dict.fromkeys(identifiers)]
+            raw_attachments = [store.read(aid) for aid in dict.fromkeys(identifiers)]
             if expected_attachments is not None and attachment_versions(raw_attachments) != expected_attachments:
                 raise MediaError("附件或校对版本已变化，请重新选择并发起任务", code="input_version_conflict", status=409)
             untranscribed_audio = any(
@@ -738,7 +734,7 @@ class ChatSession:
                 from jjkingcode.voice.audio_routing import resolve_file_audio_plan
                 check_cfg = dict(self.config)
                 try:
-                    check_cfg["_speech_credentials"] = refresh_user_speech_credentials(self.user_id)
+                    check_cfg["_speech_credentials"] = refresh_speech_credentials()
                 except Exception:
                     pass
                 audio_plan = resolve_file_audio_plan(check_cfg, with_tools=not check_cfg.get("no_tools"))
@@ -755,7 +751,7 @@ class ChatSession:
                 map_reference = map_context if isinstance(map_context, MapContextRef) else MapContextRef.model_validate(map_context)
             except ValidationError as exc:
                 raise MediaError("地图引用格式无效", code="invalid_map_context", status=400) from exc
-            map_info = MapPackets(self._workspace).read(self.user_id, self.session_id, map_reference).packet
+            map_info = MapPackets(self._workspace).read(self.session_id, map_reference).packet
             summary = f"{map_info.feature_count}个要素，WGS84" if map_info.feature_count else "仅视口，WGS84"
             map_summary = f"{map_info.label}（{summary}）"
             if not prompt.strip():
@@ -763,7 +759,7 @@ class ChatSession:
         selected_files, references = [], []
         if file_refs:
             from jjkingcode.web.session_files import MAX_INPUT_BYTES, SessionFiles
-            selected_files = SessionFiles(self._workspace).references(self.user_id, file_refs,
+            selected_files = SessionFiles(self._workspace).references(file_refs,
                 max_bytes=MAX_INPUT_BYTES - sum(len(item["data"]) for item in raw_attachments) - (map_info.size_bytes if map_info else 0))
             references = [reference.model_dump() for reference, _ in selected_files]
             if not original_prompt.strip() and not raw_attachments:
@@ -789,7 +785,7 @@ class ChatSession:
     def respond_interaction(self, interaction_id: str, response) -> dict:
         from jjkingcode.web.interactions import UserInteractions
         from jjkingcode.web import db
-        prepared = UserInteractions.prepare_response(self.user_id, self.session_id, interaction_id, response)
+        prepared = UserInteractions.prepare_response(self.session_id, interaction_id, response)
         if 'receipt' not in prepared:
             raw_attachments = []
             attachments_meta = prepared['request'].get('attachments') or []
@@ -799,7 +795,7 @@ class ChatSession:
                 identifiers = [item['id'] for item in attachments_meta if isinstance(item, dict) and item.get('id')]
                 for aid in dict.fromkeys(identifiers):
                     try:
-                        raw_attachments.append(store.read(str(self.user_id), aid))
+                        raw_attachments.append(store.read(aid))
                     except MediaError:
                         pass
             if not self._start_run(prepared['prompt'], request=prepared['request'], selected=prepared['selected'],
@@ -807,8 +803,8 @@ class ChatSession:
                     request_key=prepared['consume']['request_key'], parent_run_id=prepared['origin_run_id'],
                     display_prompt=prepared['display'], interaction_reply=prepared['consume']):
                 raise MediaError('会话正忙，回复未提交，填写内容已保留', code='interaction_busy', status=409)
-            prepared['receipt'] = UserInteractions.receipt(db.repo.get_interaction(self.user_id, interaction_id))
-        current = UserInteractions.read(self.user_id, interaction_id)
+            prepared['receipt'] = UserInteractions.receipt(db.repo.get_interaction(interaction_id))
+        current = UserInteractions.read(interaction_id)
         current['values'] = None
         current['form'] = None
         self._broadcast(ChatEvent('user_interaction', {'interaction': current}))
@@ -817,7 +813,7 @@ class ChatSession:
     def accepted_run_id(self, request_key: str | None = None) -> str | None:
         if request_key:
             from jjkingcode.web import db
-            row = db.repo.find_run_request(self.user_id, self.session_id, request_key)
+            row = db.repo.find_run_request(self.session_id, request_key)
             return row["id"] if row else None
         return self._last_run_id
 
@@ -842,7 +838,7 @@ class ChatSession:
             if self._closing:
                 raise MediaError("会话正在关闭，无法启动任务", status=409)
             if key:
-                existing = db.repo.find_run_request(self.user_id, self.session_id, key)
+                existing = db.repo.find_run_request(self.session_id, key)
                 if existing:
                     if existing["request_digest"] != fingerprint:
                         raise MediaError("此请求编号已用于不同输入", code="run_request_conflict", status=409)
@@ -863,7 +859,7 @@ class ChatSession:
             active = self._active_run
             if active is not None:
                 try:
-                    db.repo.finish_pending_approval(self.user_id, self.session_id, active["id"],
+                    db.repo.finish_pending_approval(self.session_id, active["id"],
                         status="cancelled" if self._cancel_event.is_set() else "interrupted")
                 except Exception:
                     from jjkingcode.web.logging_setup import get_logger
@@ -876,7 +872,7 @@ class ChatSession:
 
         try:
             stored_request = request if len(json.dumps(request, ensure_ascii=False)) <= 512 * 1024 else None
-            run = self._workspace.begin(self.user_id, self.session_id, display,
+            run = self._workspace.begin(self.session_id, display,
                 selected.name if selected else None, kind=request["kind"], parent_run_id=parent_run_id,
                 request=stored_request, request_key=key, request_digest=fingerprint,
                 **({'workspace_layout': 'session'} if request.get('review_file') else {}),
@@ -897,7 +893,7 @@ class ChatSession:
             self._execution_outcome = None
             self._run_failed = self._run_rejected = False
             self._run_log_error = False
-            log = self._run_log = RunLog(self._workspace, self.user_id, run["id"], self.config)
+            log = self._run_log = RunLog(self._workspace, run["id"], self.config)
 
             def unconfirmed():
                 if self._active_run and self._active_run["id"] == run["id"]:
@@ -930,8 +926,8 @@ class ChatSession:
                 # foreground run's authority to return log text to its model.
                 if (threading.current_thread() is not self._agent_thread or self._active_run is not run
                         or self._cancel_event.is_set() or config.get("_command_surface") != "web"
-                        or (config.get("_authenticated_user_id"), config.get("_session_id"), config.get("_web_run_id"))
-                        != (self.user_id, self.session_id, run["id"])):
+                        or (config.get("_session_id"), config.get("_web_run_id"))
+                        != (self.session_id, run["id"])):
                     return None
                 return log
 
@@ -945,13 +941,13 @@ class ChatSession:
             self.config["_input_files"] = self._workspace.stage_inputs(self.config, list(raw_attachments)) if raw_attachments else []
             input_snapshot = request.get('interaction_context', {}).get('input_snapshot')
             if input_snapshot:
-                self._workspace.restore_inputs(self.user_id, run, input_snapshot['manifest'],
+                self._workspace.restore_inputs(run, input_snapshot['manifest'],
                                                snapshot_run_id=input_snapshot['source_run_id'])
                 self.config['_input_files'].extend(copy.deepcopy(input_snapshot['files']))
             if request["kind"] == "agent" and request.get("file_refs"):
                 from jjkingcode.web.message_content import FILE_CONTEXT
                 from jjkingcode.web.session_files import SessionFiles
-                pinned = SessionFiles(self._workspace).pin_all(self.user_id, self.session_id,
+                pinned = SessionFiles(self._workspace).pin_all(self.session_id,
                     request["file_refs"], cancelled=self._cancel_event.is_set)
                 self._workspace.mirror_pinned_inputs(self.config, pinned)
                 descriptors = [{key: asset[key] for key in ("id", "filename", "path", "sha256", "size_bytes", "content_type")}
@@ -963,7 +959,7 @@ class ChatSession:
                 from jjkingcode.web.message_content import MAP_CONTEXT
                 from jjkingcode.web.protocol import MapContextRef
                 reference = MapContextRef.model_validate(request["map_context"])
-                inputs = MapPackets(self._workspace).inputs(self.user_id, self.session_id, reference,
+                inputs = MapPackets(self._workspace).inputs(self.session_id, reference,
                     cancelled=self._cancel_event.is_set)
                 paths = {item["path"]: item for item in self.config["_input_files"]}
                 for item in inputs:
@@ -983,26 +979,26 @@ class ChatSession:
                         corrected, revision['old_value'] = WorkbookReview.replace_value(data, revision)
                         return corrected
 
-                    request['manifest'] = self._workspace.fork_inputs(self.user_id, run,
+                    request['manifest'] = self._workspace.fork_inputs(run,
                         request['manifest'], request['snapshot_run_id'], revision['source']['path'], correct)
                     request['snapshot_run_id'] = run['id']
                 elif replay is not None:
-                    self._workspace.restore_inputs(self.user_id, run, request["manifest"],
+                    self._workspace.restore_inputs(run, request["manifest"],
                         snapshot_run_id=request["snapshot_run_id"])
                 else:
-                    request["manifest"] = self._workspace.snapshot_inputs(self.user_id, parent_run_id, run,
+                    request["manifest"] = self._workspace.snapshot_inputs(parent_run_id, run,
                         request["include_paths"], request["path"], request["sha256"])
                     request["snapshot_run_id"] = run["id"]
                     if request.get('review_file'):
                         from jjkingcode.web.workbook_review import WorkbookReview
-                        request['review_recipe'] = WorkbookReview(self._workspace).prepare(self.user_id, request)
-                db.repo.set_run_request(self.user_id, run["id"], request)
+                        request['review_recipe'] = WorkbookReview(self._workspace).prepare(request)
+                db.repo.set_run_request(run["id"], request)
                 self._execution_spec = request
                 self.config["_input_files"] = [{key: item[key] for key in ("path", "kind", "sha256", "size_bytes")}
                                                 for item in request["manifest"]]
             self._run_config = dict(self.config)
             try:
-                self._run_config["_speech_credentials"] = refresh_user_speech_credentials(self.user_id)
+                self._run_config["_speech_credentials"] = refresh_speech_credentials()
             except Exception:
                 pass
             if raw_attachments:
@@ -1034,7 +1030,7 @@ class ChatSession:
                 self._run_first_cursor = self._event_cursor + 1
             committed_message = run.get('_interaction_message')
             if committed_message is not None:
-                db.repo.set_interaction_message_context(self.user_id, self.session_id, committed_message['id'], prompt)
+                db.repo.set_interaction_message_context(self.session_id, committed_message['id'], prompt)
             user_msg_id = self._append_msg({'role': 'user', 'content': display,
                                             **({'created_at': committed_message['created_at']} if committed_message else {})},
                                            model_content=prompt if prompt != display else None, request_key=key,
@@ -1051,7 +1047,6 @@ class ChatSession:
                     from jjkingcode.web.rollback import begin_turn_capture
                     turn_capture = begin_turn_capture(
                         self.session_id,
-                        self.user_id,
                         user_message_id=user_msg_id,
                         run_id=run["id"],
                         prompt_text=raw_prompt_for_restore,
@@ -1075,7 +1070,7 @@ class ChatSession:
         except Exception:
             try:
                 if self._active_run:
-                    db.repo.set_run_outcome(self.user_id, self._active_run["id"], termination_confirmed=True)
+                    db.repo.set_run_outcome(self._active_run["id"], termination_confirmed=True)
                 self._set_run_status("cancelled" if self._cancel_event.is_set() else "failed",
                                      "任务已停止，未启动执行" if self._cancel_event.is_set() else "任务初始化失败，未启动执行")
             finally:
@@ -1152,7 +1147,7 @@ class ChatSession:
                                 try:
                                     asr_res = backend.transcribe(att['filename'], item['data'], dict(self._run_config))
                                     try:
-                                        store.store_auto_transcript(str(self.user_id), aid, asr_res)
+                                        store.store_auto_transcript(aid, asr_res)
                                     except Exception:
                                         pass
                                     engine_label = f"{backend.label} ({plan['local_engine']})" if plan.get('local_engine') else backend.label
@@ -1189,14 +1184,14 @@ class ChatSession:
                     status = "failed" if unconfirmed_stop else "cancelled" if cancelled else "failed" if self._run_failed else "completed"
                     try:
                         outcome = self._execution_outcome or {}
-                        db.repo.set_run_outcome(self.user_id, run["id"], termination_confirmed=not unconfirmed_stop,
+                        db.repo.set_run_outcome(run["id"], termination_confirmed=not unconfirmed_stop,
                             exit_code=outcome.get("exit_code") if self._execution_spec else None)
                         reason = ('子进程停止未确认，请检查本机执行环境。' if unconfirmed_stop else
                                   (self._run_failure_reason or '任务执行失败，请检查运行输出。') if status == 'failed' else '')
                         self._set_run_status(status, reason)
                         if status in {'failed', 'cancelled', 'interrupted'}:
                             from jjkingcode.web.interactions import UserInteractions
-                            for interaction in db.repo.invalidate_run_interactions(self.user_id, run['id']):
+                            for interaction in db.repo.invalidate_run_interactions(run['id']):
                                 self._broadcast(ChatEvent('user_interaction', {'interaction': UserInteractions.view(interaction)}))
                         if turn_done is not None:
                             self._broadcast(ChatEvent("turn_done", turn_done))
@@ -1213,7 +1208,7 @@ class ChatSession:
     def submit_file_run(self, source_run_id: str, body: dict) -> dict:
         from jjkingcode.web.run_requests import command_request, execution_command, request_key
         from jjkingcode.web.platform_routes import _active_tools
-        source = self._workspace.get_run(self.user_id, source_run_id)
+        source = self._workspace.get_run(source_run_id)
         if source["session_id"] != self.session_id:
             raise MediaError("输入任务不属于当前会话", status=404)
         spec = command_request(body)
@@ -1234,7 +1229,7 @@ class ChatSession:
         from jjkingcode.web.run_requests import execution_command
         from jjkingcode.web.workbook_review import WorkbookReview
 
-        source, key, spec = WorkbookReview(self._workspace).revision(self.user_id, self.session_id, artifact_id, body)
+        source, key, spec = WorkbookReview(self._workspace).revision(self.session_id, artifact_id, body)
         if ('Bash' not in _active_tools(self.config) or self.config.get('shell_policy') == 'deny'
                 or self.config.get('permission_mode') == 'plan'):
             raise MediaError('当前配置不允许执行脚本', code='execution_disabled', status=409)
@@ -1253,10 +1248,10 @@ class ChatSession:
         key = request_key(body["request_key"])
         if not key:
             raise MediaError("重新执行必须包含 request_key", status=400)
-        source = self._workspace.get_run(self.user_id, source_run_id)
+        source = self._workspace.get_run(source_run_id)
         if source["session_id"] != self.session_id or source["status"] not in {"completed", "failed", "cancelled", "interrupted"}:
             raise MediaError("只能重新执行当前会话已结束或中断的任务", status=409)
-        spec = db.repo.get_run_request(self.user_id, source_run_id)
+        spec = db.repo.get_run_request(source_run_id)
         if not isinstance(spec, dict) or spec.get("version") not in {1, 2, 3, 4}:
             raise MediaError("旧任务缺少完整输入描述，请手动发起新任务", code="run_not_retryable", status=409)
         if spec.get('kind') == 'agent' and spec['version'] == 4:
@@ -1272,8 +1267,8 @@ class ChatSession:
             identifiers = [item["id"] for item in references]
             if identifiers:
                 store = get_attachments()
-                store.sources(str(self.user_id), self.session_id, identifiers)
-                current = attachment_versions([store.read(str(self.user_id), aid) for aid in identifiers])
+                store.sources(self.session_id, identifiers)
+                current = attachment_versions([store.read(aid) for aid in identifiers])
                 if current != references:
                     raise MediaError("附件或校对版本已变化，请重新选择并发起任务", code="input_version_conflict", status=409)
             accepted = self.submit_prompt(spec["prompt"], identifiers, spec.get("skill_name"), key,
@@ -1335,7 +1330,7 @@ class ChatSession:
             }))
             try:
                 self._workspace.publish(self._run_config, spec['review_recipe']['output'],
-                    review_metadata=lambda data: review.output_metadata(self.user_id, spec, data))
+                    review_metadata=lambda data: review.output_metadata(spec, data))
             finally:
                 ctx.on_artifact = on_artifact
             message = '脚本执行完成，已发布可审阅工作簿。可从结果单元格追溯并修改声明的来源。'
@@ -1373,7 +1368,7 @@ class ChatSession:
                       "replay_after": replay_after,
                       "replay_truncated": bool(run and first is not None and first > self._run_first_cursor)}
         metadata = None if getattr(_transport_local, "inside_view", False) else (
-            db.repo.get_run_info(self.user_id, rid) if rid else None
+            db.repo.get_run_info(rid) if rid else None
         )
         if getattr(_transport_local, "inside_view", False):
             return result
@@ -1441,7 +1436,6 @@ class ChatSession:
                     from jjkingcode.web.rollback import begin_turn_capture
                     cap = begin_turn_capture(
                         self.session_id,
-                        self.user_id,
                         user_message_id=user_msg_id,
                         run_id=None,
                         prompt_text=display,
@@ -1498,7 +1492,7 @@ class ChatSession:
                 # audit storage. The original generator keeps the bound call.
                 db.repo.create_pending_approval(
                     approval_id=approval["id"], continuation_token=approval["token"],
-                    session_id=self.session_id, user_id=self.user_id, run_id=run["id"],
+                    session_id=self.session_id, run_id=run["id"],
                     turn=event.turn, step=event.step, call_id=approval["call_id"],
                     tool_name=event.tool_name or "operation", arguments={"payload_omitted": True},
                     reason=description, risk_level="requires_confirmation", expires_in_seconds=timeout)
@@ -1522,7 +1516,7 @@ class ChatSession:
                 event.denial_reason = ("cancelled" if cancelled else "" if event.granted
                                        else "rejected" if outcome == "rejected" else "timeout")
                 if outcome is None:
-                    db.repo.finish_pending_approval(self.user_id, self.session_id, run["id"],
+                    db.repo.finish_pending_approval(self.session_id, run["id"],
                         approval["id"], status="cancelled" if cancelled else "expired")
                 trace_outcome = outcome or ("cancelled" if cancelled else "expired")
             _trace_emit(self._trace_writer, "approval_decided", id=approval["id"],
@@ -1559,7 +1553,7 @@ class ChatSession:
             origin = {**origin, 'task_prompt': config.get('_interaction_task_prompt', ''),
                       'input_files': config.get('_input_files', []),
                       'input_snapshot': config.get('_interaction_input_snapshot')}
-            return UserInteractions.create(self.user_id, self.session_id, run["id"], spec, origin, self._workspace)
+            return UserInteractions.create(self.session_id, run["id"], spec, origin, self._workspace)
         except MediaError as exc:
             return {"status": "error", "error": exc.message, "code": exc.code}
 
@@ -1591,7 +1585,8 @@ class ChatSession:
         output_tokens = 0
         cache_read_tokens = 0
         cache_write_tokens = 0
-        has_turn_done = False
+        model_responses = 0
+        media_tokens: dict[str, int] = {}
         error = None
         event_stream = None
 
@@ -1736,7 +1731,11 @@ class ChatSession:
                 elif isinstance(event, TurnDone):
                     # run() may yield TurnDone between tool cycles. Publish one
                     # completion only after the entire generator has finished.
-                    has_turn_done = True
+                    model_responses += 1
+                    for key in ("image_tokens", "audio_tokens"):
+                        count = getattr(event, key, None)
+                        if type(count) is int and count > 0:
+                            media_tokens[key] = media_tokens.get(key, 0) + count
                     input_tokens += event.input_tokens
                     output_tokens += event.output_tokens
                     cache_read_tokens += getattr(event, "cache_read_tokens", 0) or 0
@@ -1817,8 +1816,10 @@ class ChatSession:
                 "output_tokens": output_tokens,
                 "cache_read_tokens": cache_read_tokens,
                 "cache_write_tokens": cache_write_tokens,
+                "model_responses": model_responses,
+                **media_tokens,
             }
-            if (error is None and has_turn_done and not cancelled) else None
+            if (error is None and model_responses and not cancelled) else None
         )
         usage_msg_id: str | None = None
         if trailing_text.strip() or (not saved_any_assistant and error is None and not cancelled):
@@ -1899,7 +1900,7 @@ class ChatSession:
         from jjkingcode.web.interactions import UserInteractions
         state_mem = core["state_mem"]
         rid = state_mem["run_id"]
-        metadata = db.repo.get_run_info(self.user_id, rid) if rid else None
+        metadata = db.repo.get_run_info(rid) if rid else None
         state = {
             **state_mem,
             "run_status": metadata["status"] if metadata else None,
@@ -1911,7 +1912,7 @@ class ChatSession:
                 else active_project_runs(self.project_id, exclude_session_id=self.session_id)
             ),
         }
-        user_interactions = UserInteractions.snapshot(self.user_id, self.session_id)
+        user_interactions = UserInteractions.snapshot(self.session_id)
         active_run = ({"id": state["run_id"], "status": state["run_status"],
                        "busy": state["busy"]} if state["run_id"] else None)
         return {
@@ -1997,8 +1998,8 @@ class ChatSession:
                                  code="approval_arguments_changed", status=409)
             outcome = "allowed-once" if granted else "rejected"
             if not db.repo.update_approval_decision(approval["id"], outcome=outcome,
-                    decided_by=decided_by or f"user_{self.user_id}", comment=comment,
-                    user_id=self.user_id, session_id=self.session_id, run_id=active["id"],
+                    decided_by=decided_by or "local", comment=comment,
+                    session_id=self.session_id, run_id=active["id"],
                     continuation_token=approval["token"]):
                 return None
             approval["outcome"] = outcome
@@ -2051,7 +2052,7 @@ class ChatSession:
                     usage=msg.get("usage"),
                 )
             # Keep in-memory title in sync with auto-titling in repo
-            sess = _db.repo.get_session(self.session_id, self.user_id)
+            sess = _db.repo.get_session(self.session_id)
             if sess and sess["title"] != self.title:
                 self.title = sess["title"]
         except Exception as exc:  # noqa: BLE001
@@ -2117,7 +2118,7 @@ class ChatSession:
             self._agent_state.turn_count = 0
         try:
             from jjkingcode.web import db as _db
-            _db.repo.clear_messages(self.session_id, self.user_id)
+            _db.repo.clear_messages(self.session_id)
         except Exception as exc:  # noqa: BLE001
             from jjkingcode.web.logging_setup import get_logger
             get_logger("api").exception("message clear failed",
@@ -2141,7 +2142,7 @@ class ChatSession:
         self._view_answer_index = None
         self._current_text_chunks = []
         self._turn_tool_calls = []
-        recent = _db.repo.list_runs(self.user_id, self.session_id, limit=1)
+        recent = _db.repo.list_runs(self.session_id, limit=1)
         self._last_run_id = recent[0]["id"] if recent else None
         self._hydrate_runtime_from_db()
 
@@ -2197,7 +2198,7 @@ class ChatSession:
         user_creds = {}
         try:
             from jjkingcode.web import db as _db
-            user_creds = _db.repo.get_credentials(self.user_id)
+            user_creds = _db.repo.get_credentials()
         except Exception:
             pass
         result["api_keys_configured"] = {
@@ -2247,7 +2248,7 @@ class ChatSession:
         try:
             from jjkingcode.core.thinking_capabilities import thinking_capability_payload
             result["thinking_capability"] = thinking_capability_payload(
-                {**self.config, "_authenticated_user_id": self.user_id},
+                self.config,
                 allow_local_probe=True,
             )
         except Exception:
@@ -2274,7 +2275,7 @@ class ChatSession:
                     if not has_key:
                         try:
                             from jjkingcode.web import db as _db
-                            has_key = bool(_db.repo.get_credentials(self.user_id).get(prov))
+                            has_key = bool(_db.repo.get_credentials().get(prov))
                         except Exception:
                             pass
                     if not has_key:
@@ -2403,7 +2404,7 @@ class ChatSession:
                         existing_user_creds: dict[str, str] = {}
                         try:
                             from jjkingcode.web import db as _db
-                            existing_user_creds = _db.repo.get_credentials(self.user_id)
+                            existing_user_creds = _db.repo.get_credentials()
                         except Exception:
                             existing_user_creds = {}
                         fallback_model = ""
@@ -2419,7 +2420,7 @@ class ChatSession:
                         model_auto_changed = True
             try:
                 from jjkingcode.web import db as _db
-                _db.repo.save_settings(self.user_id, self.session_id,
+                _db.repo.save_settings(self.session_id,
                     safe_session_config(candidate), secret_updates)
             except Exception:
                 raise ValueError('设置未能保存；本次变更未应用，请重试。') from None
@@ -2437,7 +2438,7 @@ class ChatSession:
             except Exception:
                 pass
         if updates.keys() & _SPEECH_CONFIG_KEYS:
-            _save_speech_defaults(self.user_id, updates, candidate)
+            _save_speech_defaults(updates, candidate)
         if secret_updates:
             if cleared_providers:
                 try:
@@ -2452,7 +2453,7 @@ class ChatSession:
                     pass
                 try:
                     from jjkingcode.voice.asr_backends import BACKENDS
-                    saved_speech = _load_speech_defaults(self.user_id)
+                    saved_speech = _load_speech_defaults()
                     saved_bid = saved_speech.get("speech_backend")
                     if (
                         isinstance(saved_bid, str)
@@ -2460,15 +2461,15 @@ class ChatSession:
                         and BACKENDS[saved_bid].cloud
                         and not BACKENDS[saved_bid].public(candidate).get("configured")
                     ):
-                        clear_speech_default_for_backend(self.user_id, saved_bid, candidate)
+                        clear_speech_default_for_backend(saved_bid, candidate)
                 except Exception:
                     pass
-            from jjkingcode.core.gateway_models import invalidate_owner
-            invalidate_owner(self.user_id)
+            from jjkingcode.core.gateway_models import invalidate
+            invalidate()
             # Existing accepted runs keep their frozen config; future runs in
-            # this owner's other loaded sessions use the new credential revision.
+            # other loaded sessions use the new credential revision.
             with _chat_lock:
-                siblings = [s for s in _chat_sessions.values() if s.user_id == self.user_id and s is not self]
+                siblings = [s for s in _chat_sessions.values() if s is not self]
             for sibling in siblings:
                 with sibling._turn_lock:
                     for provider, value in secret_updates.items():
@@ -2481,7 +2482,6 @@ class ChatSession:
                             try:
                                 from jjkingcode.web import db as _db
                                 _db.repo.save_settings(
-                                    sibling.user_id,
                                     sibling.session_id,
                                     safe_session_config(sibling.config),
                                     {},
@@ -2532,8 +2532,8 @@ def shutdown_runtime(timeout: float = 15.0) -> None:
             get_logger('api').warning('runtime stop not confirmed', extra={'session_id': session.session_id})
 
 
-def create_chat_session(base_config: dict, user_id: int = 1, *, project_id: Optional[str] = None) -> ChatSession:
-    session = ChatSession(base_config, user_id=user_id, project_id=project_id)
+def create_chat_session(base_config: dict, *, project_id: Optional[str] = None) -> ChatSession:
+    session = ChatSession(base_config, project_id=project_id)
     with _chat_lock:
         _chat_sessions[session.session_id] = session
     return session
@@ -2570,51 +2570,46 @@ def remove_project_sessions(project_id: str) -> None:
 
 
 def get_chat_session(sid: str,
-                    user_id: Optional[int] = None,
                     base_config: Optional[dict] = None) -> Optional[ChatSession]:
     """Return a live ChatSession, hydrating from DB if necessary.
 
-    If the session isn't in the in-memory cache but exists in the DB (and is
-    owned by `user_id`), it's lazily rehydrated so restarts don't lose state.
-    `user_id` is required for DB hydration; pass None to skip hydration and
-    only look in memory (used by internal callers that already validated).
+    If the session isn't in the in-memory cache but exists in the DB, it's
+    lazily rehydrated so restarts don't lose state. Pass `base_config=None` to
+    skip hydration and only look in memory.
     """
     with _chat_lock:
         sess = _chat_sessions.get(sid)
         if sess:
-            if user_id is not None and sess.user_id != user_id:
-                return None
             if base_config:
                 for key in _SECRET_KEYS:
                     if key in base_config and not sess.config.get(key):
                         sess.config[key] = base_config[key]
             return sess
-        if user_id is None or base_config is None:
+        if base_config is None:
             return None
         try:
             from jjkingcode.web import db as _db
-            row = _db.repo.get_session(sid, user_id)
+            row = _db.repo.get_session(sid)
         except Exception:
             return None
         if row is None:
             return None
         # Hydration and deletion share the registry lock: a stale DB read must
         # never recreate a conversation which another request just deleted.
-        session = ChatSession(base_config, user_id=user_id, session_id=sid)
+        session = ChatSession(base_config, session_id=sid)
         _chat_sessions[sid] = session
         return session
 
 
-def list_chat_sessions(user_id: int = 1, *, project_id: Optional[str] = None) -> list[dict]:
+def list_chat_sessions(*, project_id: Optional[str] = None) -> list[dict]:
     """List sessions for a project (or all projects if project_id is None)."""
     try:
         from jjkingcode.web import db as _db
-        rows = _db.repo.list_sessions(user_id, project_id=project_id)
+        rows = _db.repo.list_sessions(project_id=project_id)
     except Exception as exc:  # noqa: BLE001
         from jjkingcode.web.logging_setup import get_logger
         get_logger("api").exception("list_sessions failed",
-                                     extra={"user_id": user_id,
-                                            "err": str(exc)})
+                                     extra={"err": str(exc)})
         rows = []
     busy_ids = set()
     with _chat_lock:
@@ -2624,12 +2619,12 @@ def list_chat_sessions(user_id: int = 1, *, project_id: Optional[str] = None) ->
     return [{**r, "busy": r["id"] in busy_ids} for r in rows]
 
 
-def _remove_session_trace(sid: str, user_id: int) -> None:
+def _remove_session_trace(sid: str) -> None:
     """Remove only the owned managed trace, never a legacy host-path fallback."""
     import stat
     from jjkingcode.web.workspace import Workspace
     try:
-        _, directory = Workspace()._directory(("traces", str(user_id), sid))
+        _, directory = Workspace()._directory(("traces", sid))
     except FileNotFoundError:
         return
     try:
@@ -2651,36 +2646,34 @@ def _remove_session_trace(sid: str, user_id: int) -> None:
         os.close(directory)
 
 
-def remove_chat_session(sid: str, user_id: int) -> bool:
-    """Delete an owned idle conversation, never detach an active worker."""
+def remove_chat_session(sid: str) -> bool:
+    """Delete an idle conversation, never detach an active worker."""
     from contextlib import nullcontext
     from jjkingcode.web import db as _db
     with _chat_lock:
         session = _chat_sessions.get(sid)
-        if session is not None and session.user_id != user_id:
-            return False
         with (session._turn_lock if session else nullcontext()):
             if session is not None:
                 if not session.is_idle():
                     raise MediaError("任务仍在运行或等待审批，请先停止并等待结束后再删除会话", code="session_busy", status=409)
                 session._closing = True
             try:
-                deleted = _db.repo.delete_session(sid, user_id)
+                deleted = _db.repo.delete_session(sid)
             except Exception as exc:
                 from jjkingcode.web.logging_setup import get_logger
                 get_logger("api").exception("delete_session failed", extra={
-                    "session_id": sid, "user_id": user_id, "err": str(exc)})
+                    "session_id": sid, "err": str(exc)})
                 deleted = False
             if deleted:
                 _chat_sessions.pop(sid, None)
                 try:
-                    _remove_session_trace(sid, user_id)
+                    _remove_session_trace(sid)
                 except (OSError, ValueError, MediaError):
                     from jjkingcode.web.logging_setup import get_logger
                     get_logger("api").warning("owned session trace cleanup unavailable")
                 try:
                     from jjkingcode.web.uploads import UploadService
-                    UploadService().reclaim_session_assets(user_id, [sid])
+                    UploadService().reclaim_session_assets([sid])
                 except (OSError, ValueError, MediaError):
                     from jjkingcode.web.logging_setup import get_logger
                     get_logger("api").warning("owned session data-asset cleanup unavailable")
@@ -2696,40 +2689,38 @@ def remove_chat_session(sid: str, user_id: int) -> bool:
             return deleted
 
 
-def list_folders(user_id: int = 1, *, project_id: Optional[str] = None) -> list[dict]:
+def list_folders(*, project_id: Optional[str] = None) -> list[dict]:
     from jjkingcode.web import db as _db
-    return _db.repo.list_folders(user_id, project_id=project_id)
+    return _db.repo.list_folders(project_id=project_id)
 
 
-def create_folder(user_id: int = 1, name: str = "", *, project_id: Optional[str] = None) -> Optional[dict]:
+def create_folder(name: str = "", *, project_id: Optional[str] = None) -> Optional[dict]:
     from jjkingcode.web import db as _db
-    return _db.repo.create_folder(user_id, name, project_id=project_id)
+    return _db.repo.create_folder(name, project_id=project_id)
 
 
-def rename_folder(folder_id: int, user_id: int, name: str) -> bool:
+def rename_folder(folder_id: int, name: str) -> bool:
     from jjkingcode.web import db as _db
-    return _db.repo.rename_folder(folder_id, user_id, name)
+    return _db.repo.rename_folder(folder_id, name)
 
 
-def remove_folder(folder_id: int, user_id: int) -> bool:
+def remove_folder(folder_id: int) -> bool:
     from jjkingcode.web import db as _db
-    return _db.repo.delete_folder(folder_id, user_id)
+    return _db.repo.delete_folder(folder_id)
 
 
-def move_session_to_folder(sid: str, user_id: int,
-                            folder_id: Optional[int]) -> bool:
+def move_session_to_folder(sid: str, folder_id: Optional[int]) -> bool:
     from jjkingcode.web import db as _db
-    return _db.repo.move_session_to_folder(sid, user_id, folder_id)
+    return _db.repo.move_session_to_folder(sid, folder_id)
 
 
-def batch_remove_chat_sessions(sids: list, user_id: int) -> dict:
-    """Delete multiple sessions for a user. Cross-user IDs are silently
-    skipped (delete_session enforces ownership). Returns counts."""
+def batch_remove_chat_sessions(sids: list) -> dict:
+    """Delete multiple sessions. Returns counts."""
     deleted = 0
     failed: list[str] = []
     for sid in sids:
         try:
-            if remove_chat_session(sid, user_id):
+            if remove_chat_session(sid):
                 deleted += 1
             else:
                 failed.append(sid)
@@ -2738,14 +2729,13 @@ def batch_remove_chat_sessions(sids: list, user_id: int) -> dict:
     return {"deleted": deleted, "failed": failed, "requested": len(sids)}
 
 
-def batch_export_chat_sessions_markdown(sids: list,
-                                         user_id: int) -> Optional[str]:
+def batch_export_chat_sessions_markdown(sids: list) -> Optional[str]:
     """Combine multiple sessions into a single markdown document. Returns
-    None when no requested session belongs to the user."""
+    None when no requested session exists."""
     parts: list[str] = []
     rendered = 0
     for sid in sids:
-        md = export_chat_session_markdown(sid, user_id)
+        md = export_chat_session_markdown(sid)
         if md is None:
             continue
         rendered += 1
@@ -2758,16 +2748,15 @@ def batch_export_chat_sessions_markdown(sids: list,
     header = (
         f"# Chat Export — {rendered} session"
         f"{'s' if rendered != 1 else ''}\n\n"
-        f"- Exported: {_dt.datetime.now():%Y-%m-%d %H:%M}\n"
-        f"- User ID: {user_id}\n\n---\n\n"
+        f"- Exported: {_dt.datetime.now():%Y-%m-%d %H:%M}\n\n---\n\n"
     )
     return header + "".join(parts)
 
 
-def rename_chat_session(sid: str, user_id: int, title: str) -> bool:
+def rename_chat_session(sid: str, title: str) -> bool:
     try:
         from jjkingcode.web import db as _db
-        ok = _db.repo.rename_session(sid, user_id, title)
+        ok = _db.repo.rename_session(sid, title)
     except Exception:  # noqa: BLE001
         return False
     if ok:
@@ -2778,11 +2767,11 @@ def rename_chat_session(sid: str, user_id: int, title: str) -> bool:
     return ok
 
 
-def export_chat_session_markdown(sid: str, user_id: int) -> Optional[str]:
+def export_chat_session_markdown(sid: str) -> Optional[str]:
     """Render a session's messages as Markdown. Returns None if not found."""
     try:
         from jjkingcode.web import db as _db
-        meta = _db.repo.get_session(sid, user_id)
+        meta = _db.repo.get_session(sid)
         if not meta:
             return None
         msgs = _db.repo.get_messages(sid)
@@ -2828,17 +2817,17 @@ def export_chat_session_markdown(sid: str, user_id: int) -> Optional[str]:
     return "\n".join(lines)
 
 
-def get_available_models(user_id: int | None = None) -> list[dict]:
+def get_available_models() -> list[dict]:
     """Return all providers and their models for the UI model picker."""
     try:
         from jjkingcode.core.providers import PROVIDERS
     except ImportError:
         return []
     user_creds = {}
-    if user_id is not None:
-        from jjkingcode.web import db as _db
+    from jjkingcode.web import db as _db
+    if _db._engine is not None:
         try:
-            user_creds = _db.repo.get_credentials(user_id)
+            user_creds = _db.repo.get_credentials()
         except Exception:
             raise MediaError('无法读取供应商凭据配置状态', code='credential_store_unavailable', status=503) from None
     from jjkingcode.core.image_capabilities import image_input_support

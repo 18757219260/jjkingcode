@@ -22,32 +22,23 @@ _VALID_CUSTOM_AUDIO = {"unknown", "supported", "unsupported"}
 AUDIO_INPUT: dict[str, list[tuple[tuple[str, ...], bool, bool, str]]] = {
     "gemini": [
         (("imagen-", "veo-", "embedding-", "text-embedding"), False, False, "非对话多模态模型不支持音频输入"),
-        (("gemini-1.0",), False, False, "Gemini 1.0 不支持原生音频输入"),
-        (("gemini-2.", "gemini-3", "gemini-4"), True, False, "Gemini 原生支持多模态音频输入"),
-        (("gemini-1.5",), True, False, "Gemini 1.5 原生支持多模态音频输入"),
+        (("gemini-3", "gemini-4"), True, False, "Gemini 原生支持多模态音频输入"),
     ],
     "qwen": [
-        (("qwen-omni", "qwen2.5-omni", "qwen3-omni", "qwen3.8-omni"), True, True, "Qwen-Omni 原生支持多模态音频输入"),
-        (("qwen", "qwq", "qvq"), False, False, "当前千问文本/视觉模型不接收原生音频输入"),
+        (("qwen3.8-omni",), True, True, "Qwen-Omni 原生支持多模态音频输入"),
+        (("qwen",), False, False, "当前千问文本/视觉模型不接收原生音频输入"),
     ],
     "openai": [
-        (("gpt-6.3-astra", "gpt-4o-audio", "gpt-4o-mini-audio", "gpt-audio"), True, False, "OpenAI 多模态/Audio 模型支持原生音频输入"),
-        (("gpt-", "o1", "o3", "o4", "chatgpt-"), False, False, "当前 OpenAI 模型未声明原生音频输入"),
+        (("gpt-6.3-astra", "gpt-audio"), True, False, "OpenAI 多模态/Audio 模型支持原生音频输入"),
+        (("gpt-",), False, False, "当前 OpenAI 模型未声明原生音频输入"),
     ],
     "openrouter": [
         (
             (
-                "google/gemini-2.",
                 "google/gemini-3",
                 "google/gemini-4",
-                "google/gemini-1.5",
                 "openai/gpt-6.3-astra",
-                "openai/gpt-4o-audio",
-                "openai/gpt-4o-mini-audio",
                 "openai/gpt-audio",
-                "qwen/qwen-omni",
-                "qwen/qwen2.5-omni",
-                "qwen/qwen3-omni",
                 "qwen/qwen3.8-omni",
             ),
             True,
@@ -64,14 +55,11 @@ AUDIO_INPUT: dict[str, list[tuple[tuple[str, ...], bool, bool, str]]] = {
     "deepseek": [(("",), False, False, "DeepSeek 模型仅接收文本转写结果")],
     "anthropic": [(("",), False, False, "Claude 模型不接收原生音频输入")],
     "zhipu": [(("",), False, False, "GLM 模型不接收原生音频输入")],
-    "moonshot": [(("",), False, False, "Moonshot 模型不接收原生音频输入")],
     "kimi": [(("",), False, False, "Kimi 模型不接收原生音频输入")],
     "minimax": [(("",), False, False, "MiniMax 模型不接收原生音频输入")],
-    "doubao": [(("",), False, False, "Doubao 文本对话接口不接收原生音频输入")],
     "nim": [(("",), False, False, "NVIDIA NIM 对话模型未启用音频附件直传")],
     "ollama": [(("",), False, False, "Ollama 本地对话接口不支持 input_audio")],
     "lmstudio": [(("",), False, False, "LM Studio 对话接口不支持 input_audio")],
-    "bedrock": [(("",), False, False, "Bedrock 当前接入未启用原生音频附件")],
 }
 
 

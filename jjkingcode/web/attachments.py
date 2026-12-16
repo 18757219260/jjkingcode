@@ -1,4 +1,4 @@
-"""Web 附件生命周期：认证调用者、私有文件、受限解析和外发同意。"""
+"""Web 附件生命周期：会话绑定、受限解析和外发同意。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -95,7 +95,7 @@ class AttachmentStore:
         self.db_path.parent.chmod(0o700)
         with self._connect() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS attachments (
-                id TEXT PRIMARY KEY,user_id TEXT NOT NULL,session_id TEXT NOT NULL,
+                id TEXT PRIMARY KEY,session_id TEXT NOT NULL,
                 filename TEXT NOT NULL,content_type TEXT NOT NULL,size INTEGER NOT NULL,
                 storage_name TEXT NOT NULL UNIQUE,status TEXT NOT NULL,text TEXT,created_at TEXT NOT NULL,
                 metadata TEXT NOT NULL DEFAULT '{}',processing_token TEXT)""")
@@ -108,13 +108,13 @@ class AttachmentStore:
             db.commit()
         self.db_path.chmod(0o600)
 
-    def _row(self, uid, aid):
+    def _row(self, aid):
         row = None
         if self.db_path.is_file():
             with self._connect(readonly=True) as db:
                 exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone()
                 if exists:
-                    row = db.execute("SELECT * FROM attachments WHERE id=? AND user_id=?", (aid, str(uid))).fetchone()
+                    row = db.execute("SELECT * FROM attachments WHERE id=?", (aid,)).fetchone()
         if row is None:
             raise MediaError("附件不存在", code="attachment_not_found", status=404)
         result = dict(row)
@@ -126,30 +126,30 @@ class AttachmentStore:
         return {"attachment": {key: row[key] for key in (
             "id", "session_id", "filename", "content_type", "size", "status", "text", "metadata")}}
 
-    def list_files(self, uid, sid=None, *, limit=501):
+    def list_files(self, sid=None, *, limit=501):
         if not self.db_path.is_file():
             return []
         with self._connect(readonly=True) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attachments'").fetchone():
                 return []
-            query = "SELECT id,session_id,filename,content_type,size,status,created_at FROM attachments WHERE user_id=?"
-            values = [str(uid)]
+            query = "SELECT id,session_id,filename,content_type,size,status,created_at FROM attachments"
+            values = []
             if sid is not None:
-                query += " AND session_id=?"
+                query += " WHERE session_id=?"
                 values.append(sid)
             values.append(min(max(int(limit), 1), 501))
             return [dict(row) for row in db.execute(query + " ORDER BY created_at DESC LIMIT ?", values)]
 
-    def metadata(self, uid, aid):
-        return self._response(self._row(uid, aid))
+    def metadata(self, aid):
+        return self._response(self._row(aid))
 
-    def read(self, uid, aid):
-        row = self._row(uid, aid)
+    def read(self, aid):
+        row = self._row(aid)
         return {**self._response(row), "data": self.media.read(row["storage_name"])}
 
-    def save(self, uid, sid, filename: str, content_type: str, data: bytes, *, _reserved_id: str | None = None):
-        if not uid or not sid:
-            raise MediaError("缺少用户/会话身份", code="invalid_identity", status=400)
+    def save(self, sid, filename: str, content_type: str, data: bytes, *, _reserved_id: str | None = None):
+        if not sid:
+            raise MediaError("缺少会话身份", code="invalid_identity", status=400)
         suffix, mime = validate_attachment(filename, content_type, data)
         text = self.media.extract_text(filename, data)
         if text is not None and len(text) > MAX_TRANSCRIPT_CHARS:
@@ -159,7 +159,7 @@ class AttachmentStore:
             if str(uuid.UUID(_reserved_id)) != _reserved_id:
                 raise MediaError("无效的内部附件编号", status=400)
             try:
-                existing = self._row(uid, _reserved_id)
+                existing = self._row(_reserved_id)
             except MediaError as exc:
                 if exc.status != 404:
                     raise
@@ -179,36 +179,36 @@ class AttachmentStore:
         status = "text_extracted" if text is not None else "uploaded_pending"
         try:
             with self._connect() as db:
-                db.execute("""INSERT INTO attachments(id,user_id,session_id,filename,content_type,size,storage_name,status,text,created_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?)""", (aid, str(uid), sid, filename, mime, len(data), storage_name, status, text, _now()))
+                db.execute("""INSERT INTO attachments(id,session_id,filename,content_type,size,storage_name,status,text,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?)""", (aid, sid, filename, mime, len(data), storage_name, status, text, _now()))
         except Exception:
             path.unlink(missing_ok=True)
             raise
         if suffix in {".pdf", ".xlsx", ".xls", ".docx", ".pptx"}:
             try:
-                return self.extract(uid, aid)
+                return self.extract(aid)
             except MediaError:
                 pass  # Keep the original attachment and publish the processing error.
-        return self.metadata(uid, aid)
+        return self.metadata(aid)
 
-    def _finish(self, uid, aid, token, text, status, metadata):
+    def _finish(self, aid, token, text, status, metadata):
         with self._connect() as db:
             changed = db.execute("""UPDATE attachments SET text=?,status=?,metadata=?,processing_token=NULL
-                WHERE id=? AND user_id=? AND processing_token=? AND status='processing'""",
-                (text, status, _encode(metadata), aid, str(uid), token)).rowcount
+                WHERE id=? AND processing_token=? AND status='processing'""",
+                (text, status, _encode(metadata), aid, token)).rowcount
         if not changed:
             raise MediaError("附件文字已被修改，未覆盖人工校对", code="attachment_changed", status=409)
-        return self.metadata(uid, aid)
+        return self.metadata(aid)
 
-    def _process(self, uid, row, processor, process):
+    def _process(self, row, processor, process):
         if row["status"] in {"transcript_reviewed", "text_extracted", "transcribed_unreviewed", "vision_unreviewed"}:
             return self._response(row)
         self._initialize()
         token = str(uuid.uuid4())
         with self._connect() as db:
             changed = db.execute("""UPDATE attachments SET status='processing',processing_token=?
-                WHERE id=? AND user_id=? AND processing_token IS NULL AND status=?""",
-                (token, row["id"], str(uid), row["status"])).rowcount
+                WHERE id=? AND processing_token IS NULL AND status=?""",
+                (token, row["id"], row["status"])).rowcount
         if not changed:
             raise MediaError("附件正在处理或已更新，请稍后查看", code="attachment_busy", status=409)
         metadata = {"processor": processor, "review_required": processor.startswith("cloud_") or processor == "local_asr", "reviewed": False}
@@ -222,12 +222,12 @@ class AttachmentStore:
             metadata.update(error=error.message, error_code=error.code, complete=False)
             partial = error.details.get("partial_text")
             status = "recognition_partial" if partial else "not_ready" if error.code.endswith("not_ready") else "processing_failed"
-            self._finish(uid, row["id"], token, partial, status, metadata)
+            self._finish(row["id"], token, partial, status, metadata)
             raise error from (exc if error is not exc else None)
-        return self._finish(uid, row["id"], token, result["text"], result["status"], metadata)
+        return self._finish(row["id"], token, result["text"], result["status"], metadata)
 
-    def transcribe(self, uid, aid, config=None, *, cloud_consent=False, backend_id=None):
-        row = self._row(uid, aid)
+    def transcribe(self, aid, config=None, *, cloud_consent=False, backend_id=None):
+        row = self._row(aid)
         if not row["content_type"].startswith(("audio/", "video/")):
             raise MediaError("该附件没有可转写的音轨", code="unsupported_transcription", status=415)
         scoped = dict(config or {})
@@ -248,24 +248,24 @@ class AttachmentStore:
             raise MediaError("所选语音后端缺少连接配置。", code="cloud_not_configured", status=503)
         if not readiness["ready"] or backend.transcribe is None:
             raise MediaError(readiness.get("reason") or "所选语音后端未就绪。", code="asr_not_ready", status=503)
-        return self._process(uid, row, "cloud_asr" if backend.cloud else "local_asr",
+        return self._process(row, "cloud_asr" if backend.cloud else "local_asr",
                              lambda data: backend.transcribe(row["filename"], data, scoped))
 
-    def store_auto_transcript(self, uid, aid, result: dict) -> dict:
+    def store_auto_transcript(self, aid, result: dict) -> dict:
         """Persist automatic chat-turn transcription without blocking on manual pre-review."""
         text = str((result or {}).get("text") or "").strip()
         if not text:
-            return self.metadata(uid, aid)
+            return self.metadata(aid)
         if len(text) > MAX_TRANSCRIPT_CHARS:
             text = text[:MAX_TRANSCRIPT_CHARS]
         self._initialize()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT status, metadata FROM attachments WHERE id=? AND user_id=?", (aid, str(uid))).fetchone()
+            row = db.execute("SELECT status, metadata FROM attachments WHERE id=?", (aid,)).fetchone()
             if not row:
                 raise MediaError("附件不存在", code="attachment_not_found", status=404)
             if row["status"] == "transcript_reviewed":
-                return self.metadata(uid, aid)
+                return self.metadata(aid)
             metadata = json.loads(row["metadata"]) if row["metadata"] else {}
             metadata.update({k: v for k, v in result.items() if k not in {"text", "status"}})
             metadata["original_text"] = text
@@ -273,14 +273,14 @@ class AttachmentStore:
             metadata["auto_transcribed"] = True
             db.execute(
                 """UPDATE attachments SET text=?, status='text_extracted', metadata=?, processing_token=NULL
-                   WHERE id=? AND user_id=?""",
-                (text, _encode(metadata), aid, str(uid)),
+                   WHERE id=?""",
+                (text, _encode(metadata), aid),
             )
             db.commit()
-        return self.metadata(uid, aid)
+        return self.metadata(aid)
 
-    def extract(self, uid, aid, config=None, *, cloud_consent=False, vision_target=None):
-        row = self._row(uid, aid)
+    def extract(self, aid, config=None, *, cloud_consent=False, vision_target=None):
+        row = self._row(aid)
         if row["content_type"].startswith("image/"):
             scoped = dict(config or {})
             if cloud_consent is True:
@@ -289,7 +289,7 @@ class AttachmentStore:
                     raise MediaError("备用识图模型未配置或图片输入能力未确认", code="vision_not_ready", status=409)
                 if vision_target != vision["target"]:
                     raise MediaError("识图目标已变化；请重新核对并同意外发", code="vision_target_changed", status=409)
-                return self._process(uid, row, "cloud_vision", lambda data: file.understand_image(data, scoped))
+                return self._process(row, "cloud_vision", lambda data: file.understand_image(data, scoped))
 
             def local_ocr(data):
                 text = file.ocr_image_bytes(data, "chi_sim+eng")
@@ -300,7 +300,7 @@ class AttachmentStore:
                 return {"text": text, "segments": [{"raw": text}], "processor": "ocr_local",
                         "status": "text_extracted", "complete": False}
 
-            return self._process(uid, row, "ocr_local", local_ocr)
+            return self._process(row, "ocr_local", local_ocr)
         suffix = Path(row["filename"]).suffix.lower()
         doc_processors = {
             ".pdf": "pdf_local",
@@ -311,24 +311,24 @@ class AttachmentStore:
         }
         if suffix not in doc_processors:
             raise MediaError("该附件不支持文档或图片提取", code="unsupported_extraction", status=415)
-        return self._process(uid, row, doc_processors[suffix],
+        return self._process(row, doc_processors[suffix],
                              lambda data: file.extract_document(row["filename"], data))
 
-    def set_transcript(self, uid, aid, text):
+    def set_transcript(self, aid, text):
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_TRANSCRIPT_CHARS:
             raise MediaError("校对文本不能为空或超过128K字符", code="invalid_transcript", status=400)
         self._initialize()
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT metadata FROM attachments WHERE id=? AND user_id=?", (aid, str(uid))).fetchone()
+            row = db.execute("SELECT metadata FROM attachments WHERE id=?", (aid,)).fetchone()
             if not row:
                 raise MediaError("附件不存在", code="attachment_not_found", status=404)
             metadata = json.loads(row["metadata"])
             metadata["reviewed"] = True
             db.execute("""UPDATE attachments SET text=?,status='transcript_reviewed',metadata=?,processing_token=NULL
-                WHERE id=? AND user_id=?""", (text.strip(), _encode(metadata), aid, str(uid)))
+                WHERE id=?""", (text.strip(), _encode(metadata), aid))
             db.commit()
-        return self.metadata(uid, aid)
+        return self.metadata(aid)
 
     @staticmethod
     def source_version(row):
@@ -340,30 +340,30 @@ class AttachmentStore:
                        "size": row["size"], "metadata": json.loads(metadata) if isinstance(metadata, str) else metadata})
 
     @classmethod
-    def guard_sources(cls, db, uid, sid, expected):
+    def guard_sources(cls, db, sid, expected):
         for aid, version in expected.items():
-            row = db.execute("SELECT * FROM attachments WHERE id=? AND user_id=? AND session_id=?",
-                             (aid, uid, sid)).fetchone()
+            row = db.execute("SELECT * FROM attachments WHERE id=? AND session_id=?",
+                             (aid, sid)).fetchone()
             if row is None or cls.source_version(row) != version:
                 raise MediaError("附件校对版本已变化，请重新核对并生成新草稿。", code="attachment_changed",
                                  status=409, details={"attachment_id": aid})
 
-    def review_audio(self, uid, sid, aid, version):
-        row = self._row(uid, aid)
+    def review_audio(self, sid, aid, version):
+        row = self._row(aid)
         if row["session_id"] != sid or not row["content_type"].startswith(("audio/", "video/")):
             raise MediaError("此证据没有可播放的音轨", code="attachment_not_found", status=404)
         if self.source_version(row) != version:
             raise MediaError("附件校对版本已变化，请重新生成草稿。", code="attachment_changed", status=409)
         return row["content_type"], self.media.read(row["storage_name"])
 
-    def sources(self, uid, sid, identifiers):
-        sources, texts, _ = self.review_sources(uid, sid, identifiers)
+    def sources(self, sid, identifiers):
+        sources, texts, _ = self.review_sources(sid, identifiers)
         return sources, texts
 
-    def review_sources(self, uid, sid, identifiers):
+    def review_sources(self, sid, identifiers):
         sources, texts, versions = [], [], {}
         for aid in dict.fromkeys(identifiers):
-            row = self._row(uid, aid)
+            row = self._row(aid)
             if row["session_id"] != sid:
                 raise MediaError("附件不属于当前会话", code="attachment_not_found", status=404)
             versions[aid] = self.source_version(row)

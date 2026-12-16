@@ -3195,6 +3195,19 @@
     "TurnDoneData": {
       "additionalProperties": false,
       "properties": {
+        "audio_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Audio Tokens"
+        },
         "cache_read_tokens": {
           "default": 0,
           "minimum": 0,
@@ -3206,6 +3219,19 @@
           "minimum": 0,
           "title": "Cache Write Tokens",
           "type": "integer"
+        },
+        "image_tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Tokens"
         },
         "input_tokens": {
           "default": 0,
@@ -3224,6 +3250,19 @@
           ],
           "default": null,
           "title": "Message Id"
+        },
+        "model_responses": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model Responses"
         },
         "output_tokens": {
           "default": 0,

@@ -44,7 +44,6 @@ _CORE = {
     "clear": ("clear", "清空当前会话", ()),
     "reset": ("clear", "清空当前会话", ()),
     "context": ("context", "查看上下文估算", ()),
-    "cost": ("cost", "查看用量和估算费用", ()),
     "compact": ("compact", "压缩当前会话上下文", ()),
     "status": ("status", "查看当前会话状态", ()),
     "history": ("history", "查看当前Web会话历史", ()),

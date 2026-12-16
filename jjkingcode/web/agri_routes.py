@@ -17,15 +17,15 @@ from .responses import RouteResponse, json_response as _json_response, error as 
 
 
 def register_agri_tools() -> None:
-    def sources(uid, sid, identifiers):
+    def sources(sid, identifiers):
         try:
-            return get_attachments().review_sources(uid, sid, identifiers)
+            return get_attachments().review_sources(sid, identifiers)
         except MediaError as exc:
             raise RecordError(exc.message, code=exc.code, status=exc.status, details=exc.details) from exc
 
-    def guard(db, uid, sid, expected):
+    def guard(db, sid, expected):
         try:
-            AttachmentStore.guard_sources(db, uid, sid, expected)
+            AttachmentStore.guard_sources(db, sid, expected)
         except MediaError as exc:
             raise RecordError(exc.message, code=exc.code, status=exc.status, details=exc.details) from exc
 
@@ -64,13 +64,13 @@ def _mcp_connection_status() -> dict:
     return {"status": "unknown", "errors_count": count, "message": f"MCP 连接状态未知；当前记录到 {count} 项异常。"}
 
 
-def _draft(method, tail, values, body, uid, get_session_config):
+def _draft(method, tail, values, body, get_session_config):
     sid = _valid_id(tail[1])
-    config = get_session_config(uid, sid) if sid else None
+    config = get_session_config(sid) if sid else None
     if config is None:
         return _error(404, "会话不存在")
     if method == "GET" and len(tail) == 2:
-        draft = agent_tools.draft_review(str(uid), sid)
+        draft = agent_tools.draft_review(sid)
         if draft and draft["status"] == "preview":
             info = {}
             media = get_attachments()
@@ -78,7 +78,7 @@ def _draft(method, tail, values, body, uid, get_session_config):
                 aid = evidence["attachment_id"]
                 if aid not in info:
                     try:
-                        info[aid] = media.metadata(str(uid), aid)["attachment"]
+                        info[aid] = media.metadata(aid)["attachment"]
                     except MediaError:
                         info[aid] = {}
                 evidence["playable"] = (info[aid].get("session_id") == sid and
@@ -93,7 +93,7 @@ def _draft(method, tail, values, body, uid, get_session_config):
         identifier = _valid_id(tail[2])
         if not identifier:
             return _error(404, "草稿不存在")
-        updated = agent_tools.patch_draft(str(uid), sid, identifier, body)
+        updated = agent_tools.patch_draft(sid, identifier, body)
         if updated and updated["status"] == "preview":
             info = {}
             media = get_attachments()
@@ -101,7 +101,7 @@ def _draft(method, tail, values, body, uid, get_session_config):
                 aid = evidence["attachment_id"]
                 if aid not in info:
                     try:
-                        info[aid] = media.metadata(str(uid), aid)["attachment"]
+                        info[aid] = media.metadata(aid)["attachment"]
                     except MediaError:
                         info[aid] = {}
                 evidence["playable"] = (info[aid].get("session_id") == sid and
@@ -111,7 +111,7 @@ def _draft(method, tail, values, body, uid, get_session_config):
         identifier = _valid_id(tail[2])
         if not identifier:
             return _error(404, "草稿不存在")
-        return _json_response(agent_tools.discard_draft(str(uid), sid, identifier))
+        return _json_response(agent_tools.discard_draft(sid, identifier))
     if method == "POST" and len(tail) == 4 and tail[3] == "confirm":
         if not isinstance(body, dict) or set(body) != {"digest", "acknowledge_warnings", "allow_duplicate"} \
                 or not isinstance(body["digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", body["digest"]) \
@@ -123,23 +123,23 @@ def _draft(method, tail, values, body, uid, get_session_config):
         identifier = _valid_id(tail[2])
         if not identifier:
             return _error(404, "草稿不存在")
-        receipt = agent_tools.confirm_draft(str(uid), sid, identifier, **body)
+        receipt = agent_tools.confirm_draft(sid, identifier, **body)
         return _json_response(receipt)
     if method == "GET" and len(tail) == 3 and tail[2] == "evidence":
         aid, version = (values.get(key, [None])[0] for key in ("attachment_id", "version"))
-        draft = agent_tools.draft_review(str(uid), sid)
+        draft = agent_tools.draft_review(sid)
         if not draft or draft["status"] != "preview" or not any(
                 source["attachment_id"] == aid and source["attachment_version"] == version
                 for source in draft["field_evidence"]):
             return _error(404, "草稿证据不存在或已更新")
-        mime, data = get_attachments().review_audio(str(uid), sid, aid, version)
+        mime, data = get_attachments().review_audio(sid, aid, version)
         return RouteResponse(200, mime, data,
                              "Cache-Control: private, no-store\r\nX-Content-Type-Options: nosniff\r\n")
     return _error(404, "接口不存在")
 
 
-def route(method: str, path: str, query: str, body: object, uid: int, *, get_session_config) -> RouteResponse:
-    """The only write is explicit owner confirmation of an immutable draft."""
+def route(method: str, path: str, query: str, body: object, *, get_session_config) -> RouteResponse:
+    """The only write is explicit confirmation of an immutable draft."""
     parts = path.rstrip("/").split("/")
     method = method.upper()
     if parts[:3] != ["", "api", "agri"]:
@@ -148,10 +148,10 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
     values = parse_qs(query)
     try:
         if len(tail) >= 2 and tail[0] == "drafts":
-            return _draft(method, tail, values, body, uid, get_session_config)
+            return _draft(method, tail, values, body, get_session_config)
         if method == "GET" and tail == ["plots", "geometries"]:
             store = SQLiteStore()
-            return _json_response(store.list_plot_geometries(str(uid)))
+            return _json_response(store.list_plot_geometries())
         if method == "POST" and tail == ["plots"]:
             if not isinstance(body, dict):
                 return _error(400, "请求体必须是 JSON 对象")
@@ -161,7 +161,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
             store = SQLiteStore()
             return _json_response(
                 store.create_plot(
-                    str(uid),
                     name=body.get("name"),
                     area_mu=body.get("area_mu"),
                     geometry=body.get("geometry"),
@@ -188,7 +187,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                     return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
                 return _json_response(
                     store.add_plot_geometries(
-                        str(uid),
                         plot_id,
                         items=body["items"],
                         apply_area_mu=body.get("apply_area_mu", False),
@@ -202,7 +200,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                 return _error(400, f"包含不支持的字段：{', '.join(sorted(unknown))}")
             return _json_response(
                 store.add_plot_geometry(
-                    str(uid),
                     plot_id,
                     geometry=body["geometry"],
                     name=body.get("name"),
@@ -235,9 +232,9 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                     kwargs["source"] = body["source"]
                 if "approximate" in body:
                     kwargs["approximate"] = body["approximate"]
-                return _json_response(store.update_plot_geometry(str(uid), plot_id, geometry_id, **kwargs))
+                return _json_response(store.update_plot_geometry(plot_id, geometry_id, **kwargs))
             if method == "DELETE":
-                return _json_response(store.delete_plot_geometry(str(uid), plot_id, geometry_id))
+                return _json_response(store.delete_plot_geometry(plot_id, geometry_id))
             return _error(405, "不支持的请求方法")
         if len(tail) == 3 and tail[0] == "plots" and tail[2] == "geometry":
             plot_id = _valid_id(tail[1])
@@ -245,7 +242,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                 return _error(404, "地块不存在")
             store = SQLiteStore()
             if method == "GET":
-                return _json_response(store.get_plot_geometry(str(uid), plot_id))
+                return _json_response(store.get_plot_geometry(plot_id))
             if method == "PUT":
                 if not isinstance(body, dict) or "geometry" not in body:
                     return _error(400, "请求体须包含 geometry 对象")
@@ -257,7 +254,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                         return _error(400, f"{flag} 必须为布尔值")
                 return _json_response(
                     store.set_plot_geometry(
-                        str(uid),
                         plot_id,
                         geometry=body["geometry"],
                         name=body.get("name"),
@@ -268,7 +264,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                     )
                 )
             if method == "DELETE":
-                return _json_response(store.delete_plot_geometry(str(uid), plot_id))
+                return _json_response(store.delete_plot_geometry(plot_id))
             return _error(405, "不支持的请求方法")
         if method == "PATCH" and len(tail) == 2 and tail[0] == "plots":
             plot_id = _valid_id(tail[1])
@@ -285,7 +281,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                 kwargs["name"] = body["name"]
             if "area_mu" in body:
                 kwargs["area_mu"] = body["area_mu"]
-            return _json_response(store.update_plot(str(uid), plot_id, **kwargs))
+            return _json_response(store.update_plot(plot_id, **kwargs))
         if method == "POST" and tail == ["seasons"]:
             if not isinstance(body, dict):
                 return _error(400, "请求体必须是 JSON 对象")
@@ -295,7 +291,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
             store = SQLiteStore()
             return _json_response(
                 store.create_season(
-                    str(uid),
                     plot_id=body.get("plot_id"),
                     label=body.get("label"),
                     crop_type=body.get("crop_type"),
@@ -319,13 +314,13 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                 kwargs["crop_type"] = body["crop_type"]
             if "wheat_type" in body:
                 kwargs["wheat_type"] = body["wheat_type"]
-            return _json_response(store.update_season(str(uid), season_id, **kwargs))
+            return _json_response(store.update_season(season_id, **kwargs))
         if method == "DELETE" and len(tail) == 2 and tail[0] == "seasons":
             season_id = _valid_id(tail[1])
             if not season_id:
                 return _error(404, "作季不存在")
             store = SQLiteStore()
-            return _json_response(store.delete_season(str(uid), season_id))
+            return _json_response(store.delete_season(season_id))
         if method == "DELETE" and len(tail) == 2 and tail[0] == "plots":
             plot_id = _valid_id(tail[1])
             if not plot_id:
@@ -335,7 +330,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                 mode = body.get("mode")
             mode_clean = str(mode or "detach").strip()
             store = SQLiteStore()
-            return _json_response(store.delete_plot(str(uid), plot_id, mode=mode_clean))
+            return _json_response(store.delete_plot(plot_id, mode=mode_clean))
         if method == "POST" and tail == ["pending", "assign"]:
             if not isinstance(body, dict):
                 return _error(400, "请求体必须是 JSON 对象")
@@ -348,7 +343,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
             store = SQLiteStore()
             return _json_response(
                 store.assign_pending_records(
-                    str(uid),
                     record_ids=body.get("record_ids") or [],
                     plot_id=body.get("plot_id"),
                     create_plot_name=body.get("create_plot_name"),
@@ -369,7 +363,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
             store = SQLiteStore()
             return _json_response(
                 store.delete_pending_records(
-                    str(uid),
                     record_ids=body.get("record_ids") or [],
                     event_ids=body.get("event_ids"),
                 )
@@ -383,7 +376,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
             store = SQLiteStore()
             return _json_response(
                 store.upsert_event_manual(
-                    str(uid),
                     plot_id=body.get("plot_id"),
                     season_id=body.get("season_id"),
                     patch=body,
@@ -404,7 +396,6 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                     return _error(400, "expected_version 必须是非负整数")
                 return _json_response(
                     store.upsert_event_manual(
-                        str(uid),
                         record_id=rid,
                         event_id=eid,
                         patch=body,
@@ -422,12 +413,12 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
                         expected = int(values["expected_version"][0])
                     except (TypeError, ValueError):
                         return _error(400, "expected_version 必须是非负整数")
-                return _json_response(store.delete_event_manual(str(uid), rid, eid, expected_version=expected))
+                return _json_response(store.delete_event_manual(rid, eid, expected_version=expected))
         if method != "GET":
             return _error(404, "接口不存在；请在聊天中使用农事 Skill。")
         if tail == ["capabilities"]:
             sid = values.get("session_id", [None])[0]
-            config = get_session_config(uid, sid) if sid else None
+            config = get_session_config(sid) if sid else None
             if sid and config is None:
                 return _error(404, "对话不存在")
             ready = {"AgriRead", "AgriPreview", "AgriCommit"} <= get_active_tool_names()
@@ -444,16 +435,16 @@ def route(method: str, path: str, query: str, body: object, uid: int, *, get_ses
             return _error(404, "接口不存在")
         store = SQLiteStore()
         if tail == ["context"]:
-            return _json_response(store.context(str(uid)))
+            return _json_response(store.context())
         if tail == ["records"]:
-            return _json_response({"records": store.list_records(str(uid), values.get("plot_id", [None])[0], values.get("season_id", [None])[0])})
+            return _json_response({"records": store.list_records(values.get("plot_id", [None])[0], values.get("season_id", [None])[0])})
         rid = _valid_id(tail[1])
         if not rid:
             return _error(404, "记录不存在")
         if len(tail) == 2:
-            return _json_response(store.get_record(str(uid), rid))
+            return _json_response(store.get_record(rid))
         if tail[2] == "export":
-            return _json_response(store.get_record(str(uid), rid), headers=f'Content-Disposition: attachment; filename="agri-record-{rid}.json"\r\n')
+            return _json_response(store.get_record(rid), headers=f'Content-Disposition: attachment; filename="agri-record-{rid}.json"\r\n')
         return _error(404, "接口不存在")
     except Exception as exc:
         return _failure(exc)

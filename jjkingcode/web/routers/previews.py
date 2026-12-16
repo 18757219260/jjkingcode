@@ -1,7 +1,7 @@
 """Typed previews of owned immutable versions; no arbitrary filesystem/URL input."""
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from jjkingcode.web.file_responses import download_file, stream_media_range
 from jjkingcode.web.gis_constants import MAX_MAP_ZOOM, MAX_TILE_AXIS
@@ -17,7 +17,6 @@ from jjkingcode.web.raster_protocol import (
     RasterZonalResult,
 )
 from jjkingcode.web.vector_tile_protocol import VectorTileInfo
-from jjkingcode.web.security import require_user
 from jjkingcode.web.uploads import UploadService
 
 router = APIRouter(tags=["previews"])
@@ -45,18 +44,18 @@ Latitude = Annotated[float, Query(ge=-90, le=90)]
 
 @router.get("/api/artifacts/{aid}/preview", response_model=PreviewResponse)
 def artifact_preview(aid: AssetId, request: Request, sha256: Version | None = None, page: Page = 1,
-                     sheet: Sheet | None = None, uid: int = Depends(require_user)):
+                     sheet: Sheet | None = None):
     return PreviewService().artifact(
-        uid, aid, sha256=sha256, page=page, sheet=sheet,
+        aid, sha256=sha256, page=page, sheet=sheet,
         vector_tiles=getattr(request.app.state, "vector_tiles", None),
     )
 
 
 @router.get("/api/data-assets/{aid}/preview", response_model=PreviewResponse)
 def data_preview(aid: AssetId, sha256: Version, request: Request, page: Page = 1,
-                 sheet: Sheet | None = None, uid: int = Depends(require_user)):
+                 sheet: Sheet | None = None):
     return PreviewService().data(
-        uid, aid, sha256=sha256, page=page, sheet=sheet,
+        aid, sha256=sha256, page=page, sheet=sheet,
         vector_tiles=getattr(request.app.state, "vector_tiles", None),
     )
 
@@ -66,10 +65,9 @@ def artifact_vector_info(aid: AssetId, sha256: Version, request: Request,
                          layer: str | None = Query(default=None, min_length=1, max_length=200),
                          crs: str | None = Query(default=None, max_length=64),
                          override_crs: bool = False,
-                         encoding: str = Query(default="UTF-8", max_length=32),
-                         uid: int = Depends(require_user)):
+                         encoding: str = Query(default="UTF-8", max_length=32)):
     return request.app.state.vector_tiles.asset_info(
-        uid, "artifact", aid, sha256, layer=layer, crs=crs, override_crs=override_crs, encoding=encoding,
+        "artifact", aid, sha256, layer=layer, crs=crs, override_crs=override_crs, encoding=encoding,
     )
 
 
@@ -78,31 +76,29 @@ def data_vector_info(aid: AssetId, sha256: Version, request: Request,
                      layer: str | None = Query(default=None, min_length=1, max_length=200),
                      crs: str | None = Query(default=None, max_length=64),
                      override_crs: bool = False,
-                     encoding: str = Query(default="UTF-8", max_length=32),
-                     uid: int = Depends(require_user)):
+                     encoding: str = Query(default="UTF-8", max_length=32)):
     return request.app.state.vector_tiles.asset_info(
-        uid, "data", aid, sha256, layer=layer, crs=crs, override_crs=override_crs, encoding=encoding,
+        "data", aid, sha256, layer=layer, crs=crs, override_crs=override_crs, encoding=encoding,
     )
 
 
 @router.get("/api/artifacts/{aid}/pdf-page")
 def artifact_pdf_page(aid: AssetId, sha256: Version | None = None, page: Page = 1,
-                      dpi: PdfDpi = 150, uid: int = Depends(require_user)):
-    png = PreviewService().artifact_pdf_page(uid, aid, sha256=sha256, page=page, dpi=dpi)
+                      dpi: PdfDpi = 150):
+    png = PreviewService().artifact_pdf_page(aid, sha256=sha256, page=page, dpi=dpi)
     return _tile_response(png)
 
 
 @router.get("/api/data-assets/{aid}/pdf-page")
 def data_pdf_page(aid: AssetId, sha256: Version, page: Page = 1,
-                  dpi: PdfDpi = 150, uid: int = Depends(require_user)):
-    png = PreviewService().data_pdf_page(uid, aid, sha256=sha256, page=page, dpi=dpi)
+                  dpi: PdfDpi = 150):
+    png = PreviewService().data_pdf_page(aid, sha256=sha256, page=page, dpi=dpi)
     return _tile_response(png)
 
 
 @router.get("/api/artifacts/{aid}/media")
-def artifact_media(aid: AssetId, request: Request, sha256: Version | None = None,
-                   uid: int = Depends(require_user)):
-    meta, source = PreviewService().open_audio_artifact(uid, aid, sha256=sha256)
+def artifact_media(aid: AssetId, request: Request, sha256: Version | None = None):
+    meta, source = PreviewService().open_audio_artifact(aid, sha256=sha256)
     return stream_media_range(
         source,
         size_bytes=meta["size_bytes"],
@@ -113,9 +109,8 @@ def artifact_media(aid: AssetId, request: Request, sha256: Version | None = None
 
 
 @router.get("/api/data-assets/{aid}/media")
-def data_media(aid: AssetId, request: Request, sha256: Version | None = None,
-               uid: int = Depends(require_user)):
-    meta, source = PreviewService().open_audio_data(uid, aid, sha256=sha256)
+def data_media(aid: AssetId, request: Request, sha256: Version | None = None):
+    meta, source = PreviewService().open_audio_data(aid, sha256=sha256)
     return stream_media_range(
         source,
         size_bytes=meta["size_bytes"],
@@ -127,31 +122,28 @@ def data_media(aid: AssetId, request: Request, sha256: Version | None = None,
 
 @router.get("/api/artifacts/{aid}/raster-info", response_model=RasterInfo)
 def artifact_raster_info(aid: AssetId, sha256: Version, request: Request,
-                         variable: TileVariable = None, time_index: TileTimeIndex = 0,
-                         uid: int = Depends(require_user)):
-    return request.app.state.raster.artifact(uid, aid, sha256, variable=variable, time_index=time_index)
+                         variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return request.app.state.raster.artifact(aid, sha256, variable=variable, time_index=time_index)
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-info", response_model=RasterInfo)
 def resource_raster_info(aid: AssetId, resource_id: AssetId, sha256: Version, request: Request,
-                         variable: TileVariable = None, time_index: TileTimeIndex = 0,
-                         uid: int = Depends(require_user)):
-    return request.app.state.raster.resource(uid, aid, resource_id, sha256, variable=variable, time_index=time_index)
+                         variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return request.app.state.raster.resource(aid, resource_id, sha256, variable=variable, time_index=time_index)
 
 
 @router.get("/api/data-assets/{aid}/raster-info", response_model=RasterInfo)
 def data_raster_info(aid: AssetId, sha256: Version, request: Request,
-                     variable: TileVariable = None, time_index: TileTimeIndex = 0,
-                     uid: int = Depends(require_user)):
-    return request.app.state.raster.data(uid, aid, sha256, variable=variable, time_index=time_index)
+                     variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return request.app.state.raster.data(aid, sha256, variable=variable, time_index=time_index)
 
 
 def _tile_response(data: bytes):
     return Response(data, media_type="image/png", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
-def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum="wgs84", variable=None, time_index=0, stretch=None, clip=None):
-    return request.app.state.raster.tile(uid, kind, asset_id, parent_id, sha256, z, x, y,
+def _tile(request, kind, asset_id, parent_id, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum="wgs84", variable=None, time_index=0, stretch=None, clip=None):
+    return request.app.state.raster.tile(kind, asset_id, parent_id, sha256, z, x, y,
         mode=mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display, datum=datum,
         variable=variable, time_index=time_index, stretch=stretch, clip=clip)
 
@@ -159,98 +151,95 @@ def _tile(request, uid, kind, asset_id, parent_id, sha256, z, x, y, mode, band, 
 @router.get("/api/artifacts/{aid}/raster-tiles/{z}/{x}/{y}.png")
 def artifact_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
                          mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
-                         palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user),
+                         palette: TilePalette = None, bands: TileBands = None,
                          display: TileDisplay = None, datum: TileDatum = "wgs84",
                          variable: TileVariable = None, time_index: TileTimeIndex = 0,
                          stretch: TileStretch = None, clip: TileClip = None):
-    return _tile_response(_tile(request, uid, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index, stretch, clip))
+    return _tile_response(_tile(request, "artifact", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index, stretch, clip))
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-tiles/{z}/{x}/{y}.png")
 def resource_raster_tile(aid: AssetId, resource_id: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version,
                          request: Request, mode: TileMode, band: TileBand = None, vmin: TileValue = None,
                          vmax: TileValue = None, palette: TilePalette = None, bands: TileBands = None,
-                         uid: int = Depends(require_user), display: TileDisplay = None, datum: TileDatum = "wgs84",
+                         display: TileDisplay = None, datum: TileDatum = "wgs84",
                          variable: TileVariable = None, time_index: TileTimeIndex = 0,
                          stretch: TileStretch = None, clip: TileClip = None):
-    return _tile_response(_tile(request, uid, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index, stretch, clip))
+    return _tile_response(_tile(request, "resource", resource_id, aid, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index, stretch, clip))
 
 
 @router.get("/api/data-assets/{aid}/raster-tiles/{z}/{x}/{y}.png")
 def data_raster_tile(aid: AssetId, z: TileZoom, x: TileAxis, y: TileAxis, sha256: Version, request: Request,
                      mode: TileMode, band: TileBand = None, vmin: TileValue = None, vmax: TileValue = None,
-                     palette: TilePalette = None, bands: TileBands = None, uid: int = Depends(require_user),
+                     palette: TilePalette = None, bands: TileBands = None,
                      display: TileDisplay = None, datum: TileDatum = "wgs84",
                      variable: TileVariable = None, time_index: TileTimeIndex = 0,
                      stretch: TileStretch = None, clip: TileClip = None):
-    return _tile_response(_tile(request, uid, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index, stretch, clip))
+    return _tile_response(_tile(request, "data", aid, None, sha256, z, x, y, mode, band, vmin, vmax, palette, bands, display, datum, variable, time_index, stretch, clip))
 
 
 @router.get("/api/artifacts/{aid}/raster-overview-status")
-def artifact_raster_overview_status(aid: AssetId, sha256: Version, request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.overview_status(uid, "artifact", aid, None, sha256)
+def artifact_raster_overview_status(aid: AssetId, sha256: Version, request: Request):
+    return request.app.state.raster.overview_status("artifact", aid, None, sha256)
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-overview-status")
-def resource_raster_overview_status(aid: AssetId, resource_id: AssetId, sha256: Version, request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.overview_status(uid, "resource", resource_id, aid, sha256)
+def resource_raster_overview_status(aid: AssetId, resource_id: AssetId, sha256: Version, request: Request):
+    return request.app.state.raster.overview_status("resource", resource_id, aid, sha256)
 
 
 @router.get("/api/data-assets/{aid}/raster-overview-status")
-def data_raster_overview_status(aid: AssetId, sha256: Version, request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.overview_status(uid, "data", aid, None, sha256)
+def data_raster_overview_status(aid: AssetId, sha256: Version, request: Request):
+    return request.app.state.raster.overview_status("data", aid, None, sha256)
 
 
 @router.get("/api/artifacts/{aid}/raster-point", response_model=RasterPointInfo)
 def artifact_raster_point(aid: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
-                          request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0,
-                          uid: int = Depends(require_user)):
-    return request.app.state.raster.point(uid, "artifact", aid, None, sha256, longitude, latitude,
+                          request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return request.app.state.raster.point("artifact", aid, None, sha256, longitude, latitude,
                                           variable=variable, time_index=time_index)
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/raster-point", response_model=RasterPointInfo)
 def resource_raster_point(aid: AssetId, resource_id: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
-                          request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0,
-                          uid: int = Depends(require_user)):
-    return request.app.state.raster.point(uid, "resource", resource_id, aid, sha256, longitude, latitude,
+                          request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return request.app.state.raster.point("resource", resource_id, aid, sha256, longitude, latitude,
                                           variable=variable, time_index=time_index)
 
 
 @router.get("/api/data-assets/{aid}/raster-point", response_model=RasterPointInfo)
 def data_raster_point(aid: AssetId, sha256: Version, longitude: Longitude, latitude: Latitude,
-                      request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0,
-                      uid: int = Depends(require_user)):
-    return request.app.state.raster.point(uid, "data", aid, None, sha256, longitude, latitude,
+                      request: Request, variable: TileVariable = None, time_index: TileTimeIndex = 0):
+    return request.app.state.raster.point("data", aid, None, sha256, longitude, latitude,
                                           variable=variable, time_index=time_index)
 
 
 @router.post("/api/artifacts/{aid}/raster-zonal", response_model=RasterZonalResult)
 def artifact_raster_zonal(aid: AssetId, sha256: Version, body: RasterZonalRequest,
-                          request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.zonal(uid, "artifact", aid, None, sha256, body)
+                          request: Request):
+    return request.app.state.raster.zonal("artifact", aid, None, sha256, body)
 
 
 @router.post("/api/artifacts/{aid}/resources/{resource_id}/raster-zonal", response_model=RasterZonalResult)
 def resource_raster_zonal(aid: AssetId, resource_id: AssetId, sha256: Version, body: RasterZonalRequest,
-                          request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.zonal(uid, "resource", resource_id, aid, sha256, body)
+                          request: Request):
+    return request.app.state.raster.zonal("resource", resource_id, aid, sha256, body)
 
 
 @router.post("/api/data-assets/{aid}/raster-zonal", response_model=RasterZonalResult)
 def data_raster_zonal(aid: AssetId, sha256: Version, body: RasterZonalRequest,
-                      request: Request, uid: int = Depends(require_user)):
-    return request.app.state.raster.zonal(uid, "data", aid, None, sha256, body)
+                      request: Request):
+    return request.app.state.raster.zonal("data", aid, None, sha256, body)
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/preview", response_model=PreviewResponse)
-def resource_preview(aid: AssetId, resource_id: AssetId, sha256: Version, uid: int = Depends(require_user)):
-    return PreviewService().resource(uid, aid, resource_id, sha256=sha256)
+def resource_preview(aid: AssetId, resource_id: AssetId, sha256: Version):
+    return PreviewService().resource(aid, resource_id, sha256=sha256)
 
 
 @router.get("/api/artifacts/{aid}/resources/{resource_id}/download")
-def resource_download(aid: AssetId, resource_id: AssetId, sha256: Version, uid: int = Depends(require_user)):
-    metadata, source = Workspace().open_resource(uid, aid, resource_id)
+def resource_download(aid: AssetId, resource_id: AssetId, sha256: Version):
+    metadata, source = Workspace().open_resource(aid, resource_id)
     try:
         PreviewService._version(metadata["sha256"], sha256)
         return download_file(source, metadata["filename"], metadata["size_bytes"], metadata["sha256"])
@@ -260,16 +249,16 @@ def resource_download(aid: AssetId, resource_id: AssetId, sha256: Version, uid: 
 
 
 @router.get("/api/artifacts/{aid}/manifest")
-def artifact_manifest(aid: AssetId, uid: int = Depends(require_user)):
-    preview = PreviewService().artifact(uid, aid)
+def artifact_manifest(aid: AssetId):
+    preview = PreviewService().artifact(aid)
     if preview["kind"] != "viz":
         raise HTTPException(415, "仅声明式可视化提供依赖清单")
     return {key: preview[key] for key in ("asset", "data", "resources", "bundle_sha256")}
 
 
 @router.get("/api/data-assets/{aid}/content")
-def data_content(aid: AssetId, sha256: Version, uid: int = Depends(require_user)):
-    metadata, source = UploadService().open_asset(uid, aid)
+def data_content(aid: AssetId, sha256: Version):
+    metadata, source = UploadService().open_asset(aid)
     with source:
         PreviewService._version(metadata.sha256, sha256)
         if metadata.size_bytes > IMAGE_PREVIEW_BYTES:

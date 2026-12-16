@@ -281,9 +281,9 @@ def _text_diff_stats(before_bytes: bytes | None, after_bytes: bytes | None) -> t
     return True, added, removed
 
 
-def _read_current_agri_draft(user_id: int, session_id: str) -> dict | None:
+def _read_current_agri_draft(session_id: str) -> dict | None:
     try:
-        draft = DraftStore().current(str(user_id), session_id)
+        draft = DraftStore().current(session_id)
         if draft is not None and expired(draft):
             return None
         return draft
@@ -291,10 +291,10 @@ def _read_current_agri_draft(user_id: int, session_id: str) -> dict | None:
         return None
 
 
-def _list_agri_commits_since(user_id: int, session_id: str, since_ts: float) -> list[str]:
+def _list_agri_commits_since(session_id: str, since_ts: float) -> list[str]:
     try:
         rows = SQLiteStore().list_session_commits(
-            str(user_id), session_id, since_ts=since_ts,
+            session_id, since_ts=since_ts,
         )
         return [row["record_id"] for row in rows]
     except Exception:
@@ -308,14 +308,12 @@ class TurnCapture:
         self,
         checkpoint_id: int,
         session_id: str,
-        user_id: int,
         workspace_root: str,
         workspace_layout: str,
         started_at: float,
     ) -> None:
         self.checkpoint_id = checkpoint_id
         self.session_id = session_id
-        self.user_id = user_id
         self.workspace_root = workspace_root
         self.workspace_layout = workspace_layout
         self.started_at = started_at
@@ -511,7 +509,7 @@ class TurnCapture:
                 return
             self._finalized = True
         file_changes, scan_truncated = self._turn_file_changes()
-        agri_record_ids = _list_agri_commits_since(self.user_id, self.session_id, self.started_at)
+        agri_record_ids = _list_agri_commits_since(self.session_id, self.started_at)
         db.repo.finalize_turn_checkpoint(
             self.checkpoint_id,
             finished_at=time.time(),
@@ -523,7 +521,6 @@ class TurnCapture:
 
 def begin_turn_capture(
     session_id: str,
-    user_id: int,
     *,
     user_message_id: int,
     run_id: str | None,
@@ -532,7 +529,7 @@ def begin_turn_capture(
     workspace_layout: str,
     started_at: float,
 ) -> TurnCapture:
-    pre_draft = _read_current_agri_draft(user_id, session_id)
+    pre_draft = _read_current_agri_draft(session_id)
     pre_draft_json = json.dumps(pre_draft, ensure_ascii=False, allow_nan=False) if pre_draft is not None else None
     checkpoint_id = db.repo.create_turn_checkpoint(
         session_id,
@@ -547,7 +544,6 @@ def begin_turn_capture(
     return TurnCapture(
         checkpoint_id=checkpoint_id,
         session_id=session_id,
-        user_id=user_id,
         workspace_root=workspace_root,
         workspace_layout=workspace_layout,
         started_at=started_at,
@@ -723,7 +719,7 @@ def _draft_change_summary(session, target_cp: dict | None) -> dict:
     before_draft = target_cp.get("pre_draft")
     if before_draft is not None and expired(before_draft):
         before_draft = None
-    after_draft = _read_current_agri_draft(session.user_id, session.session_id)
+    after_draft = _read_current_agri_draft(session.session_id)
     before_id = before_draft.get("id") if isinstance(before_draft, dict) else None
     before_digest = before_draft.get("digest") if isinstance(before_draft, dict) else None
     after_id = after_draft.get("id") if isinstance(after_draft, dict) else None
@@ -790,7 +786,6 @@ def _collect_rollback_context(
     ]
     try:
         agri_commits = SQLiteStore().preview_undo_commits(
-            str(session.user_id),
             session.session_id,
             since_ts=cutoff_ts,
             record_ids=explicit_record_ids or None,
@@ -924,13 +919,12 @@ def _prune_unused_blobs(session_id: str) -> None:
 def _cleanup_artifacts_and_run_dirs(session, runs: list[dict], artifacts: list[dict]) -> int:
     removed_artifacts = 0
     ws = session._workspace
-    uid = session.user_id
     sid = session.session_id
 
     for art in artifacts:
         layout = art.get("storage_layout", "session")
         try:
-            _, storage_fd = ws._artifact_directory(uid, sid, layout, create=False)
+            _, storage_fd = ws._artifact_directory(sid, layout, create=False)
         except OSError:
             storage_fd = None
         if storage_fd is not None:
@@ -952,11 +946,11 @@ def _cleanup_artifacts_and_run_dirs(session, runs: list[dict], artifacts: list[d
         rid = run["id"]
         layout = run.get("workspace_layout")
         if layout == "session":
-            shutil.rmtree(ws.base / "sessions" / str(uid) / sid / "run_files" / rid, ignore_errors=True)
-            shutil.rmtree(ws.base / "sessions" / str(uid) / sid / "skill_outputs" / rid, ignore_errors=True)
+            shutil.rmtree(ws.base / "sessions" / sid / "run_files" / rid, ignore_errors=True)
+            shutil.rmtree(ws.base / "sessions" / sid / "skill_outputs" / rid, ignore_errors=True)
         elif layout == "legacy":
-            shutil.rmtree(ws.base / "workspaces" / str(uid) / sid / rid, ignore_errors=True)
-        shutil.rmtree(ws.base / "snapshots" / str(uid) / sid / rid, ignore_errors=True)
+            shutil.rmtree(ws.base / "workspaces" / sid / rid, ignore_errors=True)
+        shutil.rmtree(ws.base / "snapshots" / sid / rid, ignore_errors=True)
 
     return removed_artifacts
 
@@ -1041,7 +1035,6 @@ def execute_rollback(
             if ctx["agri_commits"] or ctx["explicit_record_ids"]:
                 try:
                     undo_res = SQLiteStore().undo_commits(
-                        str(session.user_id),
                         session.session_id,
                         since_ts=ctx["cutoff_ts"],
                         record_ids=ctx["explicit_record_ids"] or None,
@@ -1060,7 +1053,6 @@ def execute_rollback(
             if ctx["draft_change"]["changed"] and ctx["target_cp"] is not None:
                 try:
                     draft_restored = DraftStore().restore(
-                        str(session.user_id),
                         session.session_id,
                         ctx["draft_change"].get("_before_draft"),
                     )

@@ -17,10 +17,3 @@ export interface Folder {
   created_at: number;
   session_count: number;
 }
-
-export interface UserInfo {
-  id: number;
-  username: string;
-  is_admin: boolean;
-  created_at?: number;
-}

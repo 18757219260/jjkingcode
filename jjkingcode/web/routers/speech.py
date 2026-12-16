@@ -9,7 +9,7 @@ import time
 import uuid
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
 
 from jjkingcode.voice import xasr
@@ -37,7 +37,7 @@ from jjkingcode.voice.streaming_asr import (
 )
 from jjkingcode.web import api, db
 from jjkingcode.web.protocol import Identifier, PublicModel
-from jjkingcode.web.security import LOCAL_OWNER_ID, allowed_host, allowed_origin, cookie_value, require_user, same_token
+from jjkingcode.web.security import allowed_host, allowed_origin, cookie_value, same_token
 from jjkingcode.web.speech_protocol import (
     SPEECH_COMMAND,
     SpeechEnd,
@@ -84,19 +84,19 @@ class SpeechRuntime:
 
     def close(self):
         self.local_model.close()
-        for worker, (uid, speech_id) in tuple(self.workers.items()):
+        for worker, speech_id in tuple(self.workers.items()):
             try:
                 worker.close()
             except Exception:
                 logger.error("speech process termination not confirmed")
                 continue
             self.workers.pop(worker, None)
-            self.leases.release(uid, speech_id)
+            self.leases.release(speech_id)
 
 
-def _hydrate_speech_credentials(chat, uid: int) -> None:
+def _hydrate_speech_credentials(chat) -> None:
     try:
-        speech_creds = api.refresh_user_speech_credentials(uid)
+        speech_creds = api.refresh_speech_credentials()
         chat.config["_speech_credentials"] = speech_creds
     except Exception:
         pass
@@ -172,9 +172,9 @@ def _start_worker(worker, creds: dict, legacy_key: str, keyterms: list[str], con
 
 
 @router.get("/api/speech/capabilities")
-def capabilities(request: Request, session_id: str, uid: int = Depends(require_user)):
-    chat = owned_chat(session_id, uid, request)
-    _hydrate_speech_credentials(chat, uid)
+def capabilities(request: Request, session_id: str):
+    chat = owned_chat(session_id, request)
+    _hydrate_speech_credentials(chat)
     return _capabilities_payload(dict(chat.config))
 
 
@@ -183,14 +183,13 @@ def put_speech_credentials(
     backend_id: str,
     body: SpeechCredentialReq,
     request: Request,
-    uid: int = Depends(require_user),
 ):
     backend = BACKENDS.get(backend_id)
     if backend is None:
         raise HTTPException(404, "语音引擎不存在")
     if not backend.cloud:
         raise HTTPException(400, "本地引擎不需要配置云端凭据")
-    chat = owned_chat(body.session_id, uid, request)
+    chat = owned_chat(body.session_id, request)
     allowed_fields = {f.name for f in backend.credential_fields}
     if set(body.credentials) - allowed_fields:
         raise HTTPException(400, "包含未知凭据字段")
@@ -198,7 +197,7 @@ def put_speech_credentials(
         if not isinstance(val, str) or len(val) > MAX_SEGMENT_CHARS or any(c in val for c in ("\n", "\r", "\x00")):
             raise HTTPException(400, f"凭据字段 {field_name} 必须是有界的单行文本")
 
-    _hydrate_speech_credentials(chat, uid)
+    _hydrate_speech_credentials(chat)
     existing = dict(chat.config.get("_speech_credentials", {}).get(backend_id, {}))
     for field_name, val in body.credentials.items():
         stripped = val.strip()
@@ -215,11 +214,11 @@ def put_speech_credentials(
 
     provider_key = f"speech:{backend_id}"
     if existing:
-        db.repo.set_credential(uid, provider_key, json.dumps(existing, ensure_ascii=False))
+        db.repo.set_credential(provider_key, json.dumps(existing, ensure_ascii=False))
     else:
-        db.repo.delete_credential(uid, provider_key)
+        db.repo.delete_credential(provider_key)
 
-    _hydrate_speech_credentials(chat, uid)
+    _hydrate_speech_credentials(chat)
     pub = backend.public(dict(chat.config))
     cfg_updates: dict = {}
     if body.activate and pub["configured"]:
@@ -237,17 +236,16 @@ def delete_speech_credentials(
     backend_id: str,
     session_id: str,
     request: Request,
-    uid: int = Depends(require_user),
 ):
     backend = BACKENDS.get(backend_id)
     if backend is None:
         raise HTTPException(404, "语音引擎不存在")
     if not backend.cloud:
         raise HTTPException(400, "本地引擎不需要配置云端凭据")
-    chat = owned_chat(session_id, uid, request)
-    db.repo.delete_credential(uid, f"speech:{backend_id}")
-    _hydrate_speech_credentials(chat, uid)
-    api.clear_speech_default_for_backend(uid, backend_id, dict(chat.config))
+    chat = owned_chat(session_id, request)
+    db.repo.delete_credential(f"speech:{backend_id}")
+    _hydrate_speech_credentials(chat)
+    api.clear_speech_default_for_backend(backend_id, dict(chat.config))
     current = active_backend(dict(chat.config), mode="live")
     cfg_updates: dict = {}
     if current and current.id == backend_id and not backend.public(dict(chat.config))["configured"]:
@@ -266,7 +264,6 @@ async def websocket_speech(websocket: WebSocket):
         await websocket.close(code=1008)
         return
     cookie = websocket.headers.get("cookie", "")
-    uid = LOCAL_OWNER_ID
     await websocket.accept()
     runtime = websocket.app.state.speech_runtime
     speech_id = uuid.uuid4().hex
@@ -296,7 +293,7 @@ async def websocket_speech(websocket: WebSocket):
                 runtime.workers.pop(current, None)
         finally:
             if leased and cleaned:
-                runtime.leases.release(uid, speech_id)
+                runtime.leases.release(speech_id)
                 leased = False
 
     try:
@@ -309,8 +306,8 @@ async def websocket_speech(websocket: WebSocket):
         if not same_token(cookie_value(cookie, "ccsrf"), start.csrf_token):
             close_code = 1008
             raise SpeechFailure("invalid_message")
-        chat = await asyncio.to_thread(owned_chat, sid, uid, websocket)
-        await asyncio.to_thread(_hydrate_speech_credentials, chat, uid)
+        chat = await asyncio.to_thread(owned_chat, sid, websocket)
+        await asyncio.to_thread(_hydrate_speech_credentials, chat)
         config = dict(chat.config)
         backend = active_backend(config, mode="live")
         if backend is None or backend.id != start.backend:
@@ -352,10 +349,10 @@ async def websocket_speech(websocket: WebSocket):
         keyterms = (resolve_speech_keyterms(config, cloud=True, limit=backend.hotword_limit,
                                              active_skill=getattr(chat, "_selected_skill", None))
                     if backend.cloud and backend.hotword_mode != "none" else [])
-        runtime.leases.acquire(uid, speech_id)
+        runtime.leases.acquire(speech_id)
         leased = True
         worker = factory()
-        runtime.workers[worker] = (uid, speech_id)
+        runtime.workers[worker] = speech_id
         starting = asyncio.create_task(
             asyncio.to_thread(_start_worker, worker, creds, legacy_key, keyterms, config)
         )
@@ -375,7 +372,7 @@ async def websocket_speech(websocket: WebSocket):
         while True:
             now = time.monotonic()
             if now >= next_auth:
-                current_chat = await asyncio.to_thread(owned_chat, sid, uid, websocket)
+                current_chat = await asyncio.to_thread(owned_chat, sid, websocket)
                 if current_chat is not chat:
                     raise SpeechFailure("session_unavailable")
                 chat.last_active = now
@@ -515,7 +512,7 @@ async def websocket_speech(websocket: WebSocket):
                 else:
                     runtime.workers.pop(worker, None)
             if leased and cleaned:
-                runtime.leases.release(uid, speech_id)
+                runtime.leases.release(speech_id)
             try:
                 await websocket.close(code=close_code)
             except (RuntimeError, WebSocketDisconnect):

@@ -78,6 +78,8 @@ class TurnDone:
     output_tokens:      int
     cache_read_tokens:  int = 0
     cache_write_tokens: int = 0
+    image_tokens: int | None = None
+    audio_tokens: int | None = None
 
 @dataclass
 class PermissionRequest:
@@ -231,12 +233,10 @@ def _run_native(
         if sctx.pending_image not in collected_imgs:
             collected_imgs.append(sctx.pending_image)
         sctx.pending_image = None
-    if collected_imgs:
-        user_msg["images"] = collected_imgs
     state.messages.append(user_msg)
     # These images belong to this native generator, not the session queue or
     # persisted history. Compaction and auxiliary requests only see the text.
-    run_images = list(config.get("_input_images", ()))
+    run_images = list(dict.fromkeys([*collected_imgs, *config.get("_input_images", ())]))
     run_audios = list(config.get("_input_audios", ()))
     if run_images or run_audios:
         config = {
@@ -385,7 +385,9 @@ def _run_native(
                         yield event
                     elif isinstance(event, AssistantTurn):
                         assistant_turn = event
-                run_audios = []  # Attach heavy audio payloads on the initial turn only.
+                # Retries need the same media; subsequent tool steps only need newly attached files.
+                run_images = []
+                run_audios = []
                 break  # success — exit retry loop
 
             except _quota.QuotaExceeded as qe:
@@ -555,6 +557,8 @@ def _run_native(
             assistant_turn.out_tokens,
             getattr(assistant_turn, "cache_read_tokens", 0) or 0,
             getattr(assistant_turn, "cache_write_tokens", 0) or 0,
+            image_tokens=getattr(assistant_turn, "image_tokens", None),
+            audio_tokens=getattr(assistant_turn, "audio_tokens", None),
         )
 
         if not assistant_turn.tool_calls:

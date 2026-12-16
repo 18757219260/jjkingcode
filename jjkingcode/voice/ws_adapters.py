@@ -649,12 +649,8 @@ def build_deepgram_url(
     else:
         pairs.append(("smart_format", "true"))
     terms = list(keyterms or [])[:100]
-    if m.startswith("nova-2"):
-        for term in terms:
-            pairs.append(("keywords", f"{term}:2"))
-    else:
-        for term in terms:
-            pairs.append(("keyterm", term))
+    for term in terms:
+        pairs.append(("keyterm", term))
     scheme = "wss" if live else "https"
     return f"{scheme}://{DEEPGRAM_HOST}/v1/listen?" + urllib.parse.urlencode(pairs)
 

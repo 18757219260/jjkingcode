@@ -52,7 +52,8 @@ npm --prefix jjkingcode/web/frontend run build
 
 ### 1. 模型连接、网关与预算
 - 支持直连主流厂商与 Requesty / Runcrate 固定网关（格式 `requesty/<完整上游模型ID>`）。通过 `POST /api/models/refresh` 按需拉取当前凭据可见目录（上限 `2 MiB` / `5000` 模型，隔离缓存 `5` 分钟）。
-- 支持会话级 `session_token_budget`、`session_cost_budget` 与单轮 `max_model_requests_per_run`（默认 `50`，范围 `1–500`）。用量按票据幂等记入 `quota/usage.sqlite3`，用户可在配置中显式声明当前模型 ID 的单价（`model_pricing`）与上下文上限（`model_limits`）。
+- 单轮模型请求上限 `max_model_requests_per_run` 默认为 `50`（范围 `1–500`），可用 `model_limits` 声明模型上下文与输出上限。
+- 消息底部可展开主模型本轮用量。累计处理量包含未缓存输入、缓存读写和输出；图片、音频只显示接口明确返回的输入明细，不重复相加。独立识图和语音转写不计入主模型统计。
 
 ### 2. 按需表单交互（`AskUserQuestion`）
 - 模型可在信息缺失时声明 `version=1` 表单或任务内相对路径 `form_file`（最多 `32` 字段 / `200` 选项 / `64 KiB`），支持 `text`、`textarea`、`number`、`date`、`select`、`radio`、`checkbox`、`multiselect`。
@@ -103,7 +104,7 @@ npm --prefix jjkingcode/web/frontend run build
 
 ## 主要接口分组
 
-本机单用户，无登录密码或 JWT。`GET /api/auth/bootstrap` 初始化当前工作台；HTTP 校验 Host 和来源，写操作及 WebSocket 仍需 CSRF 校验。不要将此工作台直接暴露到公网。
+本机单用户工作台。`GET /api/bootstrap` 初始化当前工作台；HTTP 校验 Host 和来源，写操作及 WebSocket 仍需 CSRF 校验。不要将此工作台直接暴露到公网。
 - **会话与实时通道**：`WS /ws`、`WS /ws/speech`、`/api/sessions*`、`/api/prompt`、`/api/config`、`/api/models*`。
 - **交互、任务与工件**：`/api/interactions/{id}*`、`/api/runs*`（含 `/files`、`/file`、`/execute`、`/retry`、`/publish`、`/logs`）、`/api/artifacts*`、`/api/data-assets*`、`/api/platform/capabilities`、`/api/skills`。
 - **上传与媒体语音**：`/api/uploads*`、`/api/session-files/{sid}*`、`/api/attachments*`、`/api/speech/capabilities`、`/api/speech/credentials/{backend_id}`。

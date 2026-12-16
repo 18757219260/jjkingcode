@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
 from jjkingcode.common.config import load_config
@@ -11,7 +11,6 @@ from jjkingcode.web import agri_routes, attachment_routes, platform_routes
 from jjkingcode.web.api import get_chat_session
 from jjkingcode.web.file_responses import download_file
 from jjkingcode.web.responses import RouteResponse
-from jjkingcode.web.security import require_user
 from jjkingcode.web.workspace import Workspace
 
 router = APIRouter(tags=["platform"])
@@ -26,18 +25,18 @@ def to_fastapi_response(result: RouteResponse) -> Response:
     return response
 
 
-def dispatch(method: str, path: str, query: str, body: dict, uid: int, base_config: dict,
+def dispatch(method: str, path: str, query: str, body: dict, base_config: dict,
              *, range_header: str | None = None):
-    def owned_config(owner, sid):
-        chat = get_chat_session(sid, owner, base_config)
+    def owned_config(sid):
+        chat = get_chat_session(sid, base_config)
         return chat.config if chat else None
 
-    def cancel_owned_run(owner, sid, rid):
-        chat = get_chat_session(sid, owner, base_config)
+    def cancel_owned_run(sid, rid):
+        chat = get_chat_session(sid, base_config)
         return bool(chat and chat.request_stop(run_id=rid))
 
-    def owned_run_action(owner, sid, rid, action, payload):
-        chat = get_chat_session(sid, owner, base_config)
+    def owned_run_action(sid, rid, action, payload):
+        chat = get_chat_session(sid, base_config)
         if chat is None:
             raise MediaError("会话不存在", status=404)
         if action == 'review':
@@ -46,19 +45,19 @@ def dispatch(method: str, path: str, query: str, body: dict, uid: int, base_conf
 
     if path == "/api/skills" or any(path == prefix or path.startswith(prefix + "/")
             for prefix in ("/api/platform", "/api/runs", "/api/artifacts")):
-        return platform_routes.route(method, path, query, body, uid,
+        return platform_routes.route(method, path, query, body,
             get_session_config=owned_config, base_config=base_config,
             cancel_run=cancel_owned_run, run_action=owned_run_action)
     if path == "/api/attachments" or path.startswith("/api/attachments/"):
-        return attachment_routes.route(method, path, query, body, uid,
+        return attachment_routes.route(method, path, query, body,
                                        get_session_config=owned_config, range_header=range_header)
     if path == "/api/agri" or path.startswith("/api/agri/"):
-        return agri_routes.route(method, path, query, body, uid, get_session_config=owned_config)
+        return agri_routes.route(method, path, query, body, get_session_config=owned_config)
     from jjkingcode.web.responses import error as _error
     return _error(404, "接口不存在")
 
 
-async def endpoint(request: Request, uid: int = Depends(require_user)):
+async def endpoint(request: Request):
     body = {}
     if request.method in {"POST", "PUT", "PATCH"}:
         if "application/json" not in request.headers.get("content-type", "").lower():
@@ -73,17 +72,17 @@ async def endpoint(request: Request, uid: int = Depends(require_user)):
     if base is None:
         base = await run_in_threadpool(load_config)
     result = await run_in_threadpool(dispatch, request.method, request.url.path,
-                                    request.url.query, body, uid, base,
+                                    request.url.query, body, base,
                                     range_header=request.headers.get("range"))
     return to_fastapi_response(result)
 
 
 @router.get("/api/artifacts/{aid}/download")
-def download_artifact(aid: str, uid: int = Depends(require_user)):
+def download_artifact(aid: str):
     valid = platform_routes.valid_id(aid)
     if not valid:
         raise HTTPException(404, "工件不存在")
-    metadata, source = Workspace().open_artifact(uid, valid)
+    metadata, source = Workspace().open_artifact(valid)
     try:
         return download_file(source, metadata["filename"], metadata["size_bytes"], metadata["sha256"])
     except Exception:

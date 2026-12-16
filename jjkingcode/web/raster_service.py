@@ -37,26 +37,26 @@ class RasterService:
     def close(self):
         self.cache.close()
 
-    def _metadata(self, uid, kind, asset_id, parent_id=None):
+    def _metadata(self, kind, asset_id, parent_id=None):
         if kind == "artifact":
-            return self.workspace.artifact(uid, asset_id)
+            return self.workspace.artifact(asset_id)
         if kind == "resource":
-            self.workspace.artifact(uid, parent_id)
-            metadata = db.repo.get_artifact_resource(uid, parent_id, asset_id)
+            self.workspace.artifact(parent_id)
+            metadata = db.repo.get_artifact_resource(parent_id, asset_id)
             if metadata is None or metadata["artifact_id"] != parent_id:
                 raise MediaError("工件资源不存在", code="artifact_not_found", status=404)
             return metadata
         if kind == "data":
-            return UploadService(workspace=self.workspace).asset(uid, asset_id).model_dump()
+            return UploadService(workspace=self.workspace).asset(asset_id).model_dump()
         raise MediaError("无效的栅格资产类型", code="invalid_raster_asset", status=400)
 
-    def _open(self, uid, kind, asset_id, parent_id, expected_sha):
+    def _open(self, kind, asset_id, parent_id, expected_sha):
         if kind == "artifact":
-            metadata, source = self.workspace.open_artifact(uid, asset_id)
+            metadata, source = self.workspace.open_artifact(asset_id)
         elif kind == "resource":
-            metadata, source = self.workspace.open_resource(uid, parent_id, asset_id)
+            metadata, source = self.workspace.open_resource(parent_id, asset_id)
         else:
-            metadata, source = UploadService(workspace=self.workspace).open_asset(uid, asset_id)
+            metadata, source = UploadService(workspace=self.workspace).open_asset(asset_id)
         actual = metadata.sha256 if kind == "data" else metadata["sha256"]
         if actual != expected_sha:
             source.close()
@@ -115,18 +115,18 @@ class RasterService:
             return source_path, None, str(allowed_root) if allowed_root is not None else None
         return source_path, None, None
 
-    def _identity(self, uid, kind, asset_id, parent_id, metadata):
-        return [uid, kind, parent_id or "", asset_id, metadata["sha256"]]
+    def _identity(self, kind, asset_id, parent_id, metadata):
+        return [kind, parent_id or "", asset_id, metadata["sha256"]]
 
-    def _info(self, uid, kind, asset_id, parent_id, sha256, *, variable: str | None = None, time_index: int = 0):
-        metadata = self._metadata(uid, kind, asset_id, parent_id)
+    def _info(self, kind, asset_id, parent_id, sha256, *, variable: str | None = None, time_index: int = 0):
+        metadata = self._metadata(kind, asset_id, parent_id)
         self._version(metadata, sha256)
         self._is_raster(kind, metadata)
         self._require_rasterio()
-        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        identity = self._identity(kind, asset_id, parent_id, metadata)
         suffix = Path(metadata["filename"]).suffix.lower() or ".tif"
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
-                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
+                               opener=lambda: self._open(kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
             eff_path, temporal_meta, allowed_root_str = self._prepare_target(
                 ["asset", identity],
                 path,
@@ -154,14 +154,14 @@ class RasterService:
         except ValidationError as exc:
             raise MediaError("栅格元数据超出支持范围", code="invalid_raster", status=422) from exc
 
-    def artifact(self, uid: int, asset_id: str, sha256: str, *, variable: str | None = None, time_index: int = 0) -> dict:
-        return self._info(uid, "artifact", asset_id, None, sha256, variable=variable, time_index=time_index)
+    def artifact(self, asset_id: str, sha256: str, *, variable: str | None = None, time_index: int = 0) -> dict:
+        return self._info("artifact", asset_id, None, sha256, variable=variable, time_index=time_index)
 
-    def resource(self, uid: int, artifact_id: str, resource_id: str, sha256: str, *, variable: str | None = None, time_index: int = 0) -> dict:
-        return self._info(uid, "resource", resource_id, artifact_id, sha256, variable=variable, time_index=time_index)
+    def resource(self, artifact_id: str, resource_id: str, sha256: str, *, variable: str | None = None, time_index: int = 0) -> dict:
+        return self._info("resource", resource_id, artifact_id, sha256, variable=variable, time_index=time_index)
 
-    def data(self, uid: int, asset_id: str, sha256: str, *, variable: str | None = None, time_index: int = 0) -> dict:
-        return self._info(uid, "data", asset_id, None, sha256, variable=variable, time_index=time_index)
+    def data(self, asset_id: str, sha256: str, *, variable: str | None = None, time_index: int = 0) -> dict:
+        return self._info("data", asset_id, None, sha256, variable=variable, time_index=time_index)
 
     @staticmethod
     def _rendering(mode, *, band, vmin, vmax, palette, bands, display=None, stretch=None, clip=None):
@@ -239,16 +239,16 @@ class RasterService:
             raise MediaError("栅格瓦片响应类型或大小无效", code="invalid_raster", status=422)
         return image
 
-    def tile(self, uid, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None, datum="wgs84", variable: str | None = None, time_index: int = 0, stretch=None, clip=None):
+    def tile(self, kind, asset_id, parent_id, sha256, z, x, y, *, mode, band=None, vmin=None, vmax=None, palette=None, bands=None, display=None, datum="wgs84", variable: str | None = None, time_index: int = 0, stretch=None, clip=None):
         self._validate_tile_coords(z, x, y)
         if datum not in {"wgs84", "gcj02"}:
             raise MediaError("瓦片坐标系基准无效", code="invalid_raster_render", status=400)
         rendering = self._rendering(mode, band=band, vmin=vmin, vmax=vmax, palette=palette, bands=bands, display=display, stretch=stretch, clip=clip)
-        metadata = self._metadata(uid, kind, asset_id, parent_id)
+        metadata = self._metadata(kind, asset_id, parent_id)
         self._version(metadata, sha256)
         self._is_raster(kind, metadata)
         self._require_rasterio()
-        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        identity = self._identity(kind, asset_id, parent_id, metadata)
         suffix = Path(metadata["filename"]).suffix.lower() or ".tif"
         is_temporal = suffix in TEMPORAL_RASTER_SUFFIXES
         ovr_path = None if is_temporal else self.cache.get_overview(["asset", identity])
@@ -267,7 +267,7 @@ class RasterService:
         if ovr_path is not None:
             payload["overview_path"] = str(ovr_path)
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
-                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
+                               opener=lambda: self._open(kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
             eff_path, _tmeta, allowed_root_str = self._prepare_target(
                 ["asset", identity],
                 path,
@@ -281,15 +281,15 @@ class RasterService:
         self.cache.save_tile(tile_key, image)
         return image
 
-    def point(self, uid, kind, asset_id, parent_id, sha256, longitude, latitude, *, variable: str | None = None, time_index: int = 0):
-        metadata = self._metadata(uid, kind, asset_id, parent_id)
+    def point(self, kind, asset_id, parent_id, sha256, longitude, latitude, *, variable: str | None = None, time_index: int = 0):
+        metadata = self._metadata(kind, asset_id, parent_id)
         self._version(metadata, sha256)
         self._is_raster(kind, metadata)
         self._require_rasterio()
-        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        identity = self._identity(kind, asset_id, parent_id, metadata)
         suffix = Path(metadata["filename"]).suffix.lower() or ".tif"
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
-                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
+                               opener=lambda: self._open(kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
             eff_path, _tmeta, allowed_root_str = self._prepare_target(
                 ["asset", identity],
                 path,
@@ -308,15 +308,15 @@ class RasterService:
         except ValidationError as exc:
             raise MediaError("栅格像元响应超出支持范围", code="invalid_raster", status=422) from exc
 
-    def zonal(self, uid, kind, asset_id, parent_id, sha256, body: RasterZonalRequest) -> dict:
-        metadata = self._metadata(uid, kind, asset_id, parent_id)
+    def zonal(self, kind, asset_id, parent_id, sha256, body: RasterZonalRequest) -> dict:
+        metadata = self._metadata(kind, asset_id, parent_id)
         self._version(metadata, sha256)
         self._is_raster(kind, metadata)
         self._require_rasterio()
-        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        identity = self._identity(kind, asset_id, parent_id, metadata)
         suffix = Path(metadata["filename"]).suffix.lower() or ".tif"
         with self.cache.source(identity, size_bytes=metadata["size_bytes"], sha256=sha256,
-                               opener=lambda: self._open(uid, kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
+                               opener=lambda: self._open(kind, asset_id, parent_id, sha256), suffix=suffix, filename=metadata["filename"]) as path:
             eff_path, temporal_meta, allowed_root_str = self._prepare_target(
                 ["asset", identity],
                 path,
@@ -473,15 +473,15 @@ class RasterService:
             return {"building": False, "ready": True}
         return self.cache.overview_status(["project", list(fp)])
 
-    def overview_status(self, uid: int, kind: str, asset_id: str, parent_id: str | None, sha256: str) -> dict[str, bool]:
-        metadata = self._metadata(uid, kind, asset_id, parent_id)
+    def overview_status(self, kind: str, asset_id: str, parent_id: str | None, sha256: str) -> dict[str, bool]:
+        metadata = self._metadata(kind, asset_id, parent_id)
         self._version(metadata, sha256)
         self._is_raster(kind, metadata)
         self._require_rasterio()
         suffix = Path(metadata["filename"]).suffix.lower()
         if suffix in TEMPORAL_RASTER_SUFFIXES:
             return {"building": False, "ready": True}
-        identity = self._identity(uid, kind, asset_id, parent_id, metadata)
+        identity = self._identity(kind, asset_id, parent_id, metadata)
         return self.cache.overview_status(["asset", identity])
 
     def project_point(self, project_id: str, rel_path: str, longitude: float, latitude: float, *, variable: str | None = None, time_index: int = 0) -> dict:

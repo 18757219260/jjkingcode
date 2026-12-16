@@ -53,7 +53,6 @@ CREATE TABLE IF NOT EXISTS agent_iterations (
     summary     TEXT,
     in_tokens   INTEGER DEFAULT 0,
     out_tokens  INTEGER DEFAULT 0,
-    cost_usd    REAL DEFAULT 0,
     PRIMARY KEY (run_id, iteration)
 );
 

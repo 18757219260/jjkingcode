@@ -132,7 +132,7 @@ export const useVoiceInputStore = create<State>((set, get) => ({
   async start(sid, before, confirmedBackend, confirmedTarget) {
     if (active) throw new Error('请先停止当前语音输入。');
     const state = useChatStore.getState();
-    if (state.activeSessionId !== sid || state.userId === null) throw new Error('请先打开一个对话。');
+    if (state.activeSessionId !== sid) throw new Error('请先打开一个对话。');
     if (draft(sid) !== before.value) throw new Error('草稿已变化，请重新点击语音按钮。');
     const take: Take = { sid, identity: state.identityVersion, navigation: state.navigationVersion, before,
       expected: before.value, auto: true, speechId: null, capture: null, socket: null, captureAbort: new AbortController(),

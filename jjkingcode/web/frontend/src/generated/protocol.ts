@@ -254,7 +254,7 @@ export type TrajectoryTokens = { "input": number; "output": number; "reasoning":
 
 export type TrajectoryTurn = { "turn": number; "started_at": number; "completed_at": number; "records": Array<TrajectoryRecord> };
 
-export type TurnDoneData = { "input_tokens": number; "output_tokens": number; "cache_read_tokens"?: number; "cache_write_tokens"?: number; "message_id"?: (string | null) };
+export type TurnDoneData = { "input_tokens": number; "output_tokens": number; "cache_read_tokens"?: number; "cache_write_tokens"?: number; "image_tokens"?: (number | null); "audio_tokens"?: (number | null); "model_responses"?: (number | null); "message_id"?: (string | null) };
 
 export type TurnDoneEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "turn_done"; "data": TurnDoneData };
 

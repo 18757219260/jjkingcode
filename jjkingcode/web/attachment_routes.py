@@ -22,9 +22,9 @@ def get_attachments() -> AttachmentStore:
     return AttachmentStore(directory / "agri.sqlite3")
 
 
-def route(method: str, path: str, query: str, body: object, uid: int, *,
+def route(method: str, path: str, query: str, body: object, *,
           get_session_config, range_header: str | None = None) -> RouteResponse:
-    """Base64 JSON 上传、用户所属附件读取及明确同意后的处理。"""
+    """Base64 JSON 上传、附件读取及明确同意后的处理。"""
     parts = path.rstrip("/").split("/")
     if parts[:3] != ["", "api", "attachments"]:
         return _error(404, "接口不存在")
@@ -40,7 +40,7 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
             sid, filename, mime, encoded = (body.get(key) for key in ("session_id", "filename", "content_type", "data_base64"))
             if not isinstance(sid, str) or not sid or len(sid) > 160:
                 return _error(400, "session_id is required")
-            if get_session_config(uid, sid) is None:
+            if get_session_config(sid) is None:
                 return _error(404, "对话不存在")
             if not isinstance(encoded, str) or not encoded:
                 return _error(400, "data_base64 is required")
@@ -51,14 +51,14 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                 data = base64.b64decode(encoded, validate=True)
             except (ValueError, binascii.Error):
                 return _error(400, "data_base64 must be valid base64")
-            result = store.save(str(uid), sid, filename, mime, data)
+            result = store.save(sid, filename, mime, data)
             clear_tool_cache()
             return _json_response(result)
         if not tail or not _valid_id(tail[0]):
             return _error(404, "附件不存在")
         aid = tail[0]
         if len(tail) == 1 and method == "GET":
-            result = store.read(str(uid), aid)
+            result = store.read(aid)
             content_type = result["attachment"]["content_type"]
             try:
                 status_code, headers, chunk = slice_media_bytes(
@@ -69,19 +69,19 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                 return RouteResponse(exc.status_code, "text/plain; charset=utf-8", str(exc.detail).encode(), extra)
             return RouteResponse(status_code, content_type, chunk, headers)
         if tail[1:] == ["metadata"] and method == "GET":
-            return _json_response(store.metadata(str(uid), aid))
+            return _json_response(store.metadata(aid))
         if tail[1:] == ["image-options"] and method == "GET":
             from jjkingcode.tools.file import vision_readiness
 
-            attachment = store.metadata(str(uid), aid)["attachment"]
-            config = get_session_config(uid, attachment["session_id"])
+            attachment = store.metadata(aid)["attachment"]
+            config = get_session_config(attachment["session_id"])
             if config is None or not attachment["content_type"].startswith("image/"):
                 return _error(404, "图片不存在")
             options = vision_readiness(config)
             return _json_response({"target": options["target"] if options["available"] else None})
         if len(tail) == 2 and method == "POST":
-            attachment = store.metadata(str(uid), aid)["attachment"]
-            config = get_session_config(uid, attachment["session_id"])
+            attachment = store.metadata(aid)["attachment"]
+            config = get_session_config(attachment["session_id"])
             if config is None:
                 return _error(404, "附件所属对话不存在")
             action = tail[1]
@@ -95,11 +95,11 @@ def route(method: str, path: str, query: str, body: object, uid: int, *,
                     return _error(400, "处理参数无效")
                 options = {"vision_target": target} if action == "extract" else {"backend_id": backend}
                 process = store.transcribe if action == "transcribe" else store.extract
-                result = process(str(uid), aid, config, cloud_consent=body.get("cloud_consent", False), **options)
+                result = process(aid, config, cloud_consent=body.get("cloud_consent", False), **options)
             elif action == "transcript":
                 if set(body) != {"text"}:
                     return _error(400, "请仅提供校对文本 text")
-                result = store.set_transcript(str(uid), aid, body["text"])
+                result = store.set_transcript(aid, body["text"])
             else:
                 return _error(404, "接口不存在")
             clear_tool_cache()

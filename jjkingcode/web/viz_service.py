@@ -67,9 +67,9 @@ class VizService:
     def __init__(self, workspace):
         self.workspace = workspace
 
-    def prepare(self, uid: int, rid: str | None, data: bytes) -> PreparedViz:
+    def prepare(self, rid: str | None, data: bytes) -> PreparedViz:
         document = parse_viz(data)
-        run = self.workspace.owned_run(uid, rid) if rid else None
+        run = self.workspace.owned_run(rid) if rid else None
         remaining = self.workspace.max_bytes - len(data)
         resources, known = [], {}
         features = vertices = 0
@@ -103,10 +103,10 @@ class VizService:
                     if run is None:
                         raise MediaError("相对文件依赖须先导入任务并发布，不能从上传池直接解析", code="viz_requires_publish")
                     filename = Path(source["file_path"]).name
-                    content = self.workspace._read_file(uid, run["session_id"], rid, source["file_path"], limit=limit, allow_empty=False)
+                    content = self.workspace._read_file(run["session_id"], rid, source["file_path"], limit=limit, allow_empty=False)
                     identifier = uuid.uuid4().hex
                 else:
-                    metadata, opened = self.workspace.open_artifact(uid, source["asset_id"])
+                    metadata, opened = self.workspace.open_artifact(source["asset_id"])
                     with opened:
                         if metadata["sha256"] != source["sha256"]:
                             raise MediaError("依赖资产版本已变化", code="input_version_conflict", status=409)
@@ -142,19 +142,19 @@ class VizService:
         digest = hashlib.sha256(json.dumps(bundle, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()
         return PreparedViz(document, resources, digest)
 
-    def preview(self, uid, asset, data):
+    def preview(self, asset, data):
         if asset["source"] == "artifact":
-            manifest = db.repo.get_viz_manifest(uid, asset["id"])
+            manifest = db.repo.get_viz_manifest(asset["id"])
             if manifest is None or manifest["sha256"] != asset["sha256"]:
                 raise MediaError("可视化依赖清单不存在或版本不一致", code="invalid_viz_bundle", status=409)
             document = manifest["document"]
             # Validate stored data again, without resolving original mutable paths.
             validated = VIZ_DOCUMENT.validate_python(document).model_dump(mode="json")
-            resources = db.repo.list_artifact_resources(uid, asset["id"])
+            resources = db.repo.list_artifact_resources(asset["id"])
             public = [{key: item[key] for key in ("asset_id", "filename", "content_type", "kind", "size_bytes", "sha256")} for item in resources]
             return {"kind": "viz", "data": validated, "resources": public,
                     "bundle_sha256": manifest["bundle_sha256"], "truncated": False}
-        prepared = self.prepare(uid, None, data)
+        prepared = self.prepare(None, data)
         public = [{key: item[key] for key in ("asset_id", "filename", "content_type", "kind", "size_bytes", "sha256")} for item in prepared.resources]
         return {"kind": "viz", "data": prepared.document, "resources": public,
                 "bundle_sha256": prepared.bundle_sha256, "truncated": False}

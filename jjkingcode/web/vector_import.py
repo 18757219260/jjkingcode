@@ -10,17 +10,17 @@ from .vector_formats import MAX_SOURCE_BYTES
 from .vector_protocol import VectorImportRequest, VectorImportResult
 
 
-def import_vector_assets(uid: int, request: VectorImportRequest) -> VectorImportResult:
+def import_vector_assets(request: VectorImportRequest) -> VectorImportResult:
     service = SessionFiles()
     try:
-        selected = service.references(uid, request.sources, max_bytes=MAX_SOURCE_BYTES)
+        selected = service.references(request.sources, max_bytes=MAX_SOURCE_BYTES)
     except MediaError as exc:
         if exc.code == "input_too_large":
             raise MediaError("矢量导入原件合计超过8MiB，请拆分数据集", code="vector_too_large", status=413) from exc
         raise
     files = []
     for reference, expected in selected:
-        with service.open_reference(uid, reference) as (metadata, source):
+        with service.open_reference(reference) as (metadata, source):
             data = source.read(MAX_SOURCE_BYTES + 1)
         if len(data) != expected["size_bytes"] or hashlib.sha256(data).hexdigest() != reference.sha256:
             raise MediaError("导入原件内容或版本已变化", code="input_version_conflict", status=409)

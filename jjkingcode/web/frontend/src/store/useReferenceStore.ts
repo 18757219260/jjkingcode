@@ -5,6 +5,7 @@ import { useChatStore } from './useChatStore';
 export interface SelectedFile { reference: FileReference; filename: string; size: number; revision: number }
 export type FileSelection = Record<string, SelectedFile>;
 export const EMPTY_FILE_SELECTION: FileSelection = {};
+export const MAX_FILE_REFERENCES = 20;
 interface State {
   sessions: Record<string, FileSelection>;
   error: string | null;
@@ -22,10 +23,10 @@ export const useReferenceStore = create<State>((set, get) => ({
   sessions: {}, error: null,
   add(sid, reference, filename, size) {
     const chat = useChatStore.getState();
-    if (chat.userId === null || chat.activeSessionId !== sid) { set({ error: '对话已切换，请重新选择引用。' }); return false; }
+    if (chat.activeSessionId !== sid) { set({ error: '对话已切换，请重新选择引用。' }); return false; }
     const key = referenceKey(reference), selection = get().sessions[sid] ?? {};
-    if (!(key in selection) && Object.keys(selection).length >= 10) {
-      set({ error: '每条消息最多引用 10 个文件，请先取消部分引用。' }); return false;
+    if (!(key in selection) && Object.keys(selection).length >= MAX_FILE_REFERENCES) {
+      set({ error: `每条消息最多引用 ${MAX_FILE_REFERENCES} 个文件，请先取消部分引用。` }); return false;
     }
     set({ sessions: { ...get().sessions, [sid]: { ...selection, [key]: {
       reference: { ...reference }, filename, size, revision: ++revision,

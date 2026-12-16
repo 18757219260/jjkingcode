@@ -1,4 +1,4 @@
-"""agri structed 的四个工具；身份与附件来源由服务端绑定，交互与权限由宿主负责。"""
+"""agri structed 的四个工具；会话与附件来源由服务端绑定，交互与权限由宿主负责。"""
 from __future__ import annotations
 
 import copy
@@ -37,21 +37,21 @@ _PAYLOAD_PROPERTIES = {
 }
 
 
-def _identity(config):
-    uid, sid = config.get("_authenticated_user_id"), config.get("_session_id")
-    if config.get("_command_surface") != "web" or isinstance(uid, bool) or not isinstance(uid, (str, int)) or not str(uid) or not isinstance(sid, str) or not sid:
-        raise RecordError("缺少服务端认证的用户/会话上下文。", code="invalid_identity", status=403)
-    return str(uid), sid
+def _session_id(config):
+    sid = config.get("_session_id")
+    if config.get("_command_surface") != "web" or not isinstance(sid, str) or not sid:
+        raise RecordError("缺少服务端会话上下文。", code="invalid_identity", status=403)
+    return sid
 
 
 def _check_keys(params, allowed):
     if not isinstance(params, dict) or set(params) - allowed:
-        raise RecordError("工具参数包含未知字段；不能自行指定用户身份。", code="invalid_payload")
+        raise RecordError("工具参数包含未知字段。", code="invalid_payload")
 
 
-def _pending(uid, sid, *, current=None):
-    preview = current if current is not None else DraftStore().current(uid, sid)
-    if preview is None or expired(preview) or SQLiteStore().saved_draft(uid, sid, preview["id"]):
+def _pending(sid, *, current=None):
+    preview = current if current is not None else DraftStore().current(sid)
+    if preview is None or expired(preview) or SQLiteStore().saved_draft(sid, preview["id"]):
         return None
     return preview
 
@@ -61,16 +61,16 @@ def _receipt(row):
             "season_id": row.get("season_id"), "save_mode": row["record"]["metadata"]["assignment_state"]}
 
 
-def draft_review(uid, sid):
+def draft_review(sid):
     """Read a durable review or its receipt; never expose a continuation token."""
     store = SQLiteStore()
-    preview = DraftStore(store).current(uid, sid)
+    preview = DraftStore(store).current(sid)
     if preview is None:
         return None
-    saved = store.saved_draft(uid, sid, preview["id"], preview["digest"])
+    saved = store.saved_draft(sid, preview["id"], preview["digest"])
     if saved:
         return {"preview_id": preview["id"], **_receipt(saved)}
-    live_ctx = store.context(uid)
+    live_ctx = store.context()
     record = preview.get("record") or {}
     return {
         "preview_id": preview["id"],
@@ -91,44 +91,44 @@ def draft_review(uid, sid):
     }
 
 
-def patch_draft(uid, sid, preview_id, patch):
+def patch_draft(sid, preview_id, patch):
     """Apply editable form updates to the current session review draft."""
     if not isinstance(preview_id, str) or not preview_id:
         raise RecordError("请提供预览编号", code="preview_not_found", status=404)
     store = SQLiteStore()
     drafts = DraftStore(store)
-    with drafts.locked(uid, sid) as (db, preview):
-        if store.saved_draft(uid, sid, preview_id):
+    with drafts.locked(sid) as (db, preview):
+        if store.saved_draft(sid, preview_id):
             raise RecordError("该农事草稿已保存入库，无法修改", code="already_saved", status=409)
         if preview is None or preview["id"] != preview_id:
             raise RecordError("待核对草稿不存在或已变更", code="preview_not_found", status=404)
-        updated = store.patch_preview(uid, sid, preview, patch)
+        updated = store.patch_preview(sid, preview, patch)
         encoded = encode(updated)
         if len(encoded.encode()) > 512 * 1024:
             raise RecordError("农事草稿过大，请拆分记录", code="input_too_large", status=413)
         db.execute(
-            """INSERT INTO review_drafts(user_id,session_id,expires_at,body) VALUES(?,?,?,?)
-            ON CONFLICT(user_id,session_id) DO UPDATE SET expires_at=excluded.expires_at,body=excluded.body""",
-            (uid, sid, updated["expires_at"], encoded),
+            """INSERT INTO review_drafts(session_id,expires_at,body) VALUES(?,?,?)
+            ON CONFLICT(session_id) DO UPDATE SET expires_at=excluded.expires_at,body=excluded.body""",
+            (sid, updated["expires_at"], encoded),
         )
-    return draft_review(uid, sid)
+    return draft_review(sid)
 
 
-def discard_draft(uid, sid, preview_id):
+def discard_draft(sid, preview_id):
     """Discard an uncommitted session draft cleanly."""
     if not isinstance(preview_id, str) or not preview_id:
         raise RecordError("请提供预览编号", code="preview_not_found", status=404)
-    return DraftStore().discard(uid, sid, preview_id)
+    return DraftStore().discard(sid, preview_id)
 
 
-def confirm_draft(uid, sid, identifier, *, digest=None, acknowledge_warnings=False,
+def confirm_draft(sid, identifier, *, digest=None, acknowledge_warnings=False,
                   allow_duplicate=False):
-    """Called only by the approved tool or an explicit owner-bound UI confirmation."""
+    """Called only by the approved tool or an explicit UI confirmation."""
     if not isinstance(identifier, str) or not identifier:
         raise RecordError("请提供预览编号", code="preview_not_found", status=404)
     store = SQLiteStore()
-    with DraftStore(store).locked(uid, sid) as (_, preview):
-        saved = store.saved_draft(uid, sid, identifier, digest)
+    with DraftStore(store).locked(sid) as (_, preview):
+        saved = store.saved_draft(sid, identifier, digest)
         if saved:
             return _receipt(saved)
         if preview is None:
@@ -137,14 +137,14 @@ def confirm_draft(uid, sid, identifier, *, digest=None, acknowledge_warnings=Fal
             raise RecordError("已有更新的预览，请核对最新版本", code="preview_changed", status=409)
         if preview["attachment_versions"] and _attachment_guard is None:
             raise RecordError("附件校验尚未就绪，未保存草稿", code="attachment_not_ready", status=503)
-        return _receipt(store.commit(uid, sid, preview, confirmed=True,
+        return _receipt(store.commit(sid, preview, confirmed=True,
             acknowledge_warnings=acknowledge_warnings,
             allow_duplicate=allow_duplicate, attachment_guard=_attachment_guard))
 
 
 def _build_snapshot(params, config):
     _check_keys(params, _PAYLOAD_KEYS)
-    uid, sid = _identity(config)
+    sid = _session_id(config)
     if not isinstance(params.get("start_new", False), bool):
         raise RecordError("start_new 必须为布尔值")
     data = record_payload(copy.deepcopy(params.get("data")))
@@ -158,9 +158,9 @@ def _build_snapshot(params, config):
         value = data["record"].get(group, {}).get(key)
         if value is not None:
             requested_context.setdefault(key, value)
-    current = DraftStore().current(uid, sid)
+    current = DraftStore().current(sid)
     previous_id = current["id"] if current is not None else None
-    previous = _pending(uid, sid, current=current) if current is not None else None
+    previous = _pending(sid, current=current) if current is not None else None
     if params.get("start_new") or params.get("record_id") or previous and (
         any(key in previous["context"] and previous["context"][key] != value for key, value in requested_context.items())
         or params.get("plot_id") and previous.get("plot_id") != params["plot_id"]
@@ -189,7 +189,7 @@ def _build_snapshot(params, config):
     if ids:
         if _attachment_sources is None:
             raise RecordError("附件功能尚未就绪", code="attachment_not_ready", status=503)
-        verified, attachment_inputs, versions = _attachment_sources(uid, sid, ids)
+        verified, attachment_inputs, versions = _attachment_sources(sid, ids)
         if config.get("_attachment_sources") and [source for source in verified if source.get("attachment_id") in turn_ids] != config["_attachment_sources"]:
             raise RecordError("本轮附件文字已变化，请重新核对", code="attachment_changed", status=409)
         if previous and any(versions.get(aid) != version for aid, version in previous["attachment_versions"].items()):
@@ -201,18 +201,18 @@ def _build_snapshot(params, config):
     if len(encode(data)) > 128 * 1024:
         raise RecordError("预览输入过大，请拆分记录", code="input_too_large", status=413)
     preview = SQLiteStore().preview(
-        uid, sid, data, context=context,
+        sid, data, context=context,
         plot_id=params.get("plot_id") or (previous.get("plot_id") if previous else None),
         season_id=params.get("season_id") or (previous.get("season_id") if previous else None),
         record_id=params.get("record_id"), base_preview=previous,
         assignment_hint=params.get("assignment_hint"),
     )
-    return uid, sid, bind_evidence(preview, verified, versions), previous_id, previous is not None
+    return sid, bind_evidence(preview, verified, versions), previous_id, previous is not None
 
 
 def _prepare(params, config):
-    uid, sid, preview, previous_id, inherited = _build_snapshot(params, config)
-    DraftStore().replace(uid, sid, preview, previous_id=previous_id, inherited=inherited)
+    sid, preview, previous_id, inherited = _build_snapshot(params, config)
+    DraftStore().replace(sid, preview, previous_id=previous_id, inherited=inherited)
     result = {"preview_id": preview["id"], **{key: preview[key] for key in (
         "status", "can_save", "save_mode", "markdown", "questions", "missing_fields", "warnings",
         "unknown_fields", "possible_duplicates", "base_version", "calculated")}}
@@ -228,19 +228,19 @@ def _commit(params, config):
     for key in ("acknowledge_warnings", "allow_duplicate"):
         if key in params and type(params[key]) is not bool:
             raise RecordError("确认选项必须为布尔值")
-    uid, sid = _identity(config)
+    sid = _session_id(config)
     approval = {"name": "AgriCommit", "input": params}
     if config.get("permission_mode") == "plan" or config.get("_tool_confirmation") != approval:
         raise RecordError("请在草稿卡确认保存，或在宿主审批中确认本次保存请求。",
                           code="confirmation_required", status=403)
-    return confirm_draft(uid, sid, params["preview_id"],
+    return confirm_draft(sid, params["preview_id"],
                          acknowledge_warnings=params.get("acknowledge_warnings", False),
                          allow_duplicate=params.get("allow_duplicate", False))
 
 
 def _read(params, config):
     _check_keys(params, {"action", "record_id", "plot_id", "season_id", "fields"})
-    uid, sid = _identity(config)
+    sid = _session_id(config)
     store = SQLiteStore()
     action = params.get("action", "records")
     fields = params.get("fields")
@@ -248,17 +248,17 @@ def _read(params, config):
                                or any(not isinstance(path, str) for path in fields)):
         raise RecordError("fields仅用于单条记录读取，须为1至16个字段路径的数组")
     if action == "context":
-        return store.context(uid)
+        return store.context()
     if action == "plot_geometry":
         plot_id = params.get("plot_id")
         if not isinstance(plot_id, str) or not plot_id.strip():
             raise RecordError("查询地块边界须提供有效的 plot_id", code="invalid_payload")
-        return store.get_plot_geometry(uid, plot_id.strip())
+        return store.get_plot_geometry(plot_id.strip())
     if action in {"records", "unassigned"}:
-        rows = store.list_records(uid, params.get("plot_id"), params.get("season_id"))
+        rows = store.list_records(params.get("plot_id"), params.get("season_id"))
         return {"records": [row for row in rows if action != "unassigned" or row["record"]["metadata"]["assignment_state"] == "unassigned"]}
     if action == "record":
-        record = store.get_record(uid, params.get("record_id", ""))
+        record = store.get_record(params.get("record_id", ""))
         if fields is None:
             return record
         holder = {"result": record}
@@ -266,7 +266,7 @@ def _read(params, config):
     if action == "sources":
         return {"sources": [source for source in config.get("_attachment_sources", []) if not any(source.get(key) is not None for key in LOCATORS)]}
     if action == "pending":
-        return {"preview": _pending(uid, sid)}
+        return {"preview": _pending(sid)}
     raise RecordError("不支持的农事查询类型")
 
 
@@ -287,25 +287,24 @@ def _manage(params, config):
     action = params.get("action")
     if not isinstance(action, str) or action not in _MANAGE_ACTIONS:
         raise RecordError("不支持的农事档案管理操作", code="invalid_payload")
-    uid, _ = _identity(config)
+    _session_id(config)
     approval = {"name": "AgriManage", "input": params}
     if config.get("permission_mode") == "plan" or config.get("_tool_confirmation") != approval:
         raise RecordError("请在宿主审批弹窗中确认此农事档案变更操作。", code="confirmation_required", status=403)
     store = SQLiteStore()
     if action == "create_plot":
-        return store.create_plot(uid, name=params.get("name"), area_mu=params.get("area_mu"))
+        return store.create_plot(name=params.get("name"), area_mu=params.get("area_mu"))
     if action == "update_plot":
         kwargs = {}
         if "name" in params:
             kwargs["name"] = params["name"]
         if "area_mu" in params:
             kwargs["area_mu"] = params["area_mu"]
-        return store.update_plot(uid, params.get("plot_id"), **kwargs)
+        return store.update_plot(params.get("plot_id"), **kwargs)
     if action == "delete_plot":
-        return store.delete_plot(uid, params.get("plot_id"), mode=params.get("mode") or "detach")
+        return store.delete_plot(params.get("plot_id"), mode=params.get("mode") or "detach")
     if action == "create_season":
         return store.create_season(
-            uid,
             plot_id=params.get("plot_id"),
             label=params.get("label"),
             crop_type=params.get("crop_type"),
@@ -316,12 +315,11 @@ def _manage(params, config):
         for key in ("label", "crop_type", "wheat_type"):
             if key in params:
                 kwargs[key] = params[key]
-        return store.update_season(uid, params.get("season_id"), **kwargs)
+        return store.update_season(params.get("season_id"), **kwargs)
     if action == "delete_season":
-        return store.delete_season(uid, params.get("season_id"))
+        return store.delete_season(params.get("season_id"))
     if action == "assign_pending":
         return store.assign_pending_records(
-            uid,
             record_ids=params.get("record_ids") or [],
             plot_id=params.get("plot_id"),
             create_plot_name=params.get("create_plot_name"),
@@ -334,12 +332,10 @@ def _manage(params, config):
         )
     if action == "delete_pending":
         return store.delete_pending_records(
-            uid,
             record_ids=params.get("record_ids") or [],
             event_ids=params.get("event_ids"),
         )
     return store.delete_event_manual(
-        uid,
         params.get("record_id"),
         params.get("event_id"),
         expected_version=params.get("expected_version"),
@@ -370,7 +366,7 @@ def register(*, attachment_sources=None, attachment_guard=None):
           "acknowledge_warnings": {"type": "boolean", "description": "Set to true to acknowledge warnings after user confirmation."},
           "allow_duplicate": {"type": "boolean", "description": "Set to true if user confirms duplicate entry."}},
          ["preview_id"], _commit),
-        ("AgriRead", "Read the authenticated user's context, plot boundary geometry, records, unassigned records, pending preview or verified attachment sources. Ownership is provided by the server, never by tool arguments. For a large single record, request fields (e.g. record.extensions, field_meta) to avoid output truncation; the result maps requested paths to values.", {
+        ("AgriRead", "Read the current context, plot boundary geometry, records, unassigned records, pending preview or verified attachment sources. Session ownership is provided by the server, never by tool arguments. For a large single record, request fields (e.g. record.extensions, field_meta) to avoid output truncation; the result maps requested paths to values.", {
             "action": {"type": "string", "enum": ["context", "plot_geometry", "records", "record", "unassigned", "pending", "sources"]},
             "record_id": {"type": "string"}, "plot_id": {"type": "string"}, "season_id": {"type": "string"},
             "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16,

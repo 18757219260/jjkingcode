@@ -454,7 +454,7 @@ export const useUploadStore = create<State>((set, get) => ({
   items: [], limits: null, error: null,
   enqueue(files, sid, mode = 'auto', target = 'chat') {
     const state = useChatStore.getState();
-    if (state.userId === null || !state.sessions[sid]) { set({ error: '请先打开一个对话。' }); return; }
+    if (!state.sessions[sid]) { set({ error: '请先打开一个对话。' }); return; }
     if (target === 'map') {
       const remaining = get().items.filter((entry) => !(entry.target === 'map' && terminal.has(entry.phase)));
       if (remaining.length !== get().items.length) set({ items: remaining });

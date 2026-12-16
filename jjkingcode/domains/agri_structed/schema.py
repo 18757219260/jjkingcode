@@ -500,7 +500,6 @@ class Extensions(StrictModel):
 class Metadata(StrictModel):
     record_id: str | None = None
     schema_version: int = 3
-    user_id: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
     version: int = 0

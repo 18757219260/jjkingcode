@@ -445,7 +445,7 @@ BACKENDS: dict[str, SpeechBackend] = {
         hotword_mode="keywords",
         hotword_limit=100,
         model_field="model",
-        model_options=("nova-3", "nova-2"),
+        model_options=("nova-3",),
         credential_fields=(
             CredentialField("api_key", "Deepgram API Key", secret=True, required=True),
             CredentialField("model", "模型", secret=False, required=False, default=ws_adapters.DEFAULT_DEEPGRAM_MODEL),

@@ -22,12 +22,7 @@ day one as it will be once the real ``agent.run`` integration lands.
                           relying on signals would force users on Windows
                           to ``TerminateProcess`` (no clean cleanup).
 
-  ``system.status``    — RFC 0002 §F-9.  Returns the four budget keys
-                          (``session_token_budget`` /
-                          ``session_cost_budget`` /
-                          ``daily_token_budget`` / ``daily_cost_budget``)
-                          so ``jjkingcode daemon status`` can confirm
-                          the serve-mode defaults are in effect.  Also
+  ``system.status``    — Reports the per-run model request limit. Also
                           surfaces the running runner / bridge counts
                           for quick triage.
 """
