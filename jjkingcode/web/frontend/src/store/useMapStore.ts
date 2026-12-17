@@ -81,12 +81,13 @@ function belongsToLayer(key: string, layerId: string): boolean {
   return separator >= 0 && key.slice(0, separator) === layerId;
 }
 
-function reindexSelection(draft: MapDraft, layerId: string, index: number, delta: -1 | 1) {
+function reindexSelection(draft: MapDraft, layerId: string, index: number, delta: -1 | 1, removedKey?: string) {
   const prefix = `${layerId}:`;
   return remapSelection(draft, (key) => {
     if (!belongsToLayer(key, layerId)) return key;
+    if (removedKey && key === removedKey) return null;
     const suffix = key.slice(prefix.length), previous = Number(suffix);
-    if (!Number.isSafeInteger(previous) || previous < 0 || String(previous) !== suffix) return null;
+    if (!Number.isSafeInteger(previous) || previous < 0 || String(previous) !== suffix) return key;
     if (delta === -1 && previous === index) return null;
     return featureKey(layerId, previous >= index ? previous + delta : previous);
   });
@@ -167,6 +168,7 @@ interface State {
   removeFeature: (sid: string, key: string) => RemovedMapFeature | null;
   restoreFeature: (sid: string, item: RemovedMapFeature) => boolean;
   selectFeature: (sid: string, key: string, selected: boolean) => void;
+  selectFeaturesBatch: (sid: string, keys: string[], append?: boolean) => void;
   selectOnlyFeature: (sid: string, key: string | null) => void;
   setLayerVisible: (sid: string, id: string, visible: boolean) => void;
   quote: (sid: string) => Promise<boolean>;
@@ -427,12 +429,11 @@ export const useMapStore = create<State>((set, get) => {
       const colonIndex = key.lastIndexOf(':');
       if (colonIndex === -1) return false;
       const layerId = key.slice(0, colonIndex);
-      const suffix = key.slice(colonIndex + 1);
-      const featureIndex = Number(suffix);
-      if (!Number.isSafeInteger(featureIndex) || featureIndex < 0 || String(featureIndex) !== suffix) return false;
       const targetLayer = draft.layers.find((layer) => layer.id === layerId);
-      if (!targetLayer || !targetLayer.data.features[featureIndex]) return false;
-      if (targetLayer.data.features.length <= 1) {
+      if (!targetLayer) return false;
+      const featureIndex = targetLayer.data.features.findIndex((feat, idx) => featureKey(layerId, idx, feat) === key);
+      if (featureIndex === -1) return false;
+      if (targetLayer.data.features.length <= 1 && !isAgriLayerId(layerId)) {
         return get().renameLayer(sid, layerId, clean);
       }
       const layers = draft.layers.map((layer) => {
@@ -461,12 +462,14 @@ export const useMapStore = create<State>((set, get) => {
         ? draft.layers
         : draft.layers.map((item) => (item.id === layerId ? { ...item, visible: true } : item));
       const centerInfo = computeGeoJsonCenterAndZoom(target.data);
-      const key = featureKey(layerId, 0);
+      const allKeys = target.data.features.length > 0
+        ? target.data.features.map((f, i) => featureKey(layerId, i, f))
+        : [featureKey(layerId, 0)];
       patch(sid, {
         layers,
-        selected: [key],
+        selected: isAgriLayerId(layerId) ? allKeys : [allKeys[0]],
         selection: 'features',
-        view: { ...draft.view, selectedKey: key },
+        view: { ...draft.view, selectedKey: allKeys[0] },
         ...(centerInfo ? { focus: { revision: ++revision, center: centerInfo.center, zoom: centerInfo.zoom } } : {}),
       });
       return true;
@@ -476,12 +479,12 @@ export const useMapStore = create<State>((set, get) => {
       const colonIndex = key.lastIndexOf(':');
       if (colonIndex === -1) return null;
       const layerId = key.slice(0, colonIndex);
-      const suffix = key.slice(colonIndex + 1), featureIndex = Number(suffix);
-      if (!Number.isSafeInteger(featureIndex) || featureIndex < 0 || String(featureIndex) !== suffix) return null;
       const layerIndex = draft.layers.findIndex((l) => l.id === layerId);
       if (layerIndex === -1) return null;
 
       const targetLayer = draft.layers[layerIndex];
+      const featureIndex = targetLayer.data.features.findIndex((feat, idx) => featureKey(layerId, idx, feat) === key);
+      if (featureIndex === -1) return null;
       const feature = targetLayer.data.features[featureIndex];
       if (!feature) return null;
 
@@ -497,7 +500,7 @@ export const useMapStore = create<State>((set, get) => {
 
       patch(sid, {
         layers: newLayers,
-        ...reindexSelection(draft, layerId, featureIndex, -1),
+        ...reindexSelection(draft, layerId, featureIndex, -1, key),
       });
       const { data: _data, ...layerMetadata } = targetLayer;
       return { layerId, layerLabel: targetLayer.label, feature: structuredClone(feature), index: featureIndex,
@@ -521,7 +524,7 @@ export const useMapStore = create<State>((set, get) => {
         newLayers = draft.layers.map((l, idx) =>
           idx === existingLayerIndex ? { ...l, data: { ...l.data, features: newFeatures } } : l
         );
-        restoredKey = featureKey(item.layerId, item.index);
+        restoredKey = featureKey(item.layerId, item.index, item.feature);
       } else {
         const restoredLayer: MapLayer = {
           ...(item.layerMetadata ? structuredClone(item.layerMetadata) : { sourceRefs: [], visible: true }),
@@ -530,7 +533,7 @@ export const useMapStore = create<State>((set, get) => {
           data: { type: 'FeatureCollection', features: [structuredClone(item.feature)] },
         };
         newLayers = [...draft.layers, restoredLayer];
-        restoredKey = featureKey(item.layerId, 0);
+        restoredKey = featureKey(item.layerId, 0, item.feature);
       }
 
       patch(sid, {
@@ -548,6 +551,17 @@ export const useMapStore = create<State>((set, get) => {
         selected: selected ? [...new Set([...draft.selected, key])] : draft.selected.filter((value) => value !== key),
         selection: 'features',
         ...(selected ? { identifiedTileFeature: null, identifiedRasterPoint: null } : {}),
+      });
+    },
+    selectFeaturesBatch(sid, keys, append = false) {
+      const draft = resolveDraft(sid); if (!draft) return;
+      const merged = append ? [...new Set([...draft.selected, ...keys])] : [...new Set(keys)];
+      patch(sid, {
+        selected: merged,
+        selection: 'features',
+        identifiedTileFeature: null,
+        identifiedRasterPoint: null,
+        view: { ...draft.view, selectedKey: merged[0] ?? null },
       });
     },
     selectOnlyFeature(sid, key) {
@@ -864,83 +878,212 @@ export const useMapStore = create<State>((set, get) => {
       const existingAgriLayers = draft.layers.filter((item) => isAgriLayerId(item.id));
       const existingById = new Map(existingAgriLayers.map((item) => [item.id, item]));
       const otherLayers = draft.layers.filter((item) => !isAgriLayerId(item.id));
-      const agriLayers: MapLayer[] = [];
+
+      // Aggregate parcels into 1 MapLayer per farm (`agri_plot_${plotId}`) — zero 50-layer explosion & zero farm area broadcast!
+      const groupedByPlot = new Map<
+        string,
+        {
+          plotId: string;
+          plotName: string;
+          features: Feature[];
+          eligibleSumMu: number;
+          sliverCount: number;
+          hasApprox: boolean;
+          firstCentroid: [number, number] | null;
+        }
+      >();
+
       for (const feat of fc.features ?? []) {
-        const props = (feat.properties ?? {}) as Record<string, unknown>;
-        const plotId = typeof props.plot_id === 'string' ? props.plot_id : (typeof feat.id === 'string' ? feat.id : '');
+        const rawProps = (feat.properties ?? {}) as Record<string, unknown>;
+        const plotId = typeof rawProps.plot_id === 'string' && rawProps.plot_id.trim()
+          ? rawProps.plot_id.trim()
+          : (typeof feat.id === 'string' && !rawProps.parcel_uid ? feat.id : '');
         if (!plotId || !feat.geometry) continue;
-        const geometryId = typeof props.geometry_id === 'string' && props.geometry_id.trim()
-          ? props.geometry_id.trim()
-          : '';
-        const layerId = geometryId ? `agri_geom_${geometryId}` : `agri_plot_${plotId}`;
-        const prev = existingById.get(layerId);
-        const plotName = typeof props.plot_name === 'string' && props.plot_name.trim() ? props.plot_name.trim() : '';
-        const name = typeof props.name === 'string' && props.name.trim() ? props.name.trim() : (plotName || plotId);
-        const areaMu = typeof props.area_mu === 'number' ? props.area_mu : null;
-        const computedAreaMu = typeof props.computed_area_mu === 'number' ? props.computed_area_mu : null;
-        const centroid = Array.isArray(props.centroid) && props.centroid.length >= 2
-          ? [Number(props.centroid[0]), Number(props.centroid[1])] as [number, number]
+
+        const parcelUid =
+          (typeof rawProps.parcel_uid === 'string' && rawProps.parcel_uid.trim()) ||
+          (typeof rawProps.geometry_id === 'string' && rawProps.geometry_id.trim()) ||
+          (typeof feat.id === 'string' && feat.id.trim()) ||
+          `pcl_${plotId}_${(groupedByPlot.get(plotId)?.features.length ?? 0) + 1}`;
+
+        const plotName = typeof rawProps.plot_name === 'string' && rawProps.plot_name.trim()
+          ? rawProps.plot_name.trim()
+          : plotId;
+        const parcelName = typeof rawProps.name === 'string' && rawProps.name.trim()
+          ? rawProps.name.trim()
+          : parcelUid;
+
+        // Strip any farm-level broadcasted area fields from parcel properties!
+        const cleanProps: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(rawProps)) {
+          if (k === 'area_mu' || k === 'ledger_area_mu' || k === 'plot_area_mu' || k.toLowerCase().startsWith('ro_')) {
+            continue;
+          }
+          cleanProps[k] = v;
+        }
+        const geomAreaMu = typeof rawProps.geom_area_mu === 'number'
+          ? rawProps.geom_area_mu
+          : (typeof rawProps.computed_area_mu === 'number' ? rawProps.computed_area_mu : null);
+        const qaFlag = typeof rawProps.qa_flag === 'string' ? rawProps.qa_flag : 'ok';
+        const isApprox = rawProps.approximate === true || (typeof rawProps.coord_source_grade === 'string' && rawProps.coord_source_grade.startsWith('gcj02_'));
+        const centroid = Array.isArray(rawProps.centroid) && rawProps.centroid.length >= 2
+          ? [Number(rawProps.centroid[0]), Number(rawProps.centroid[1])] as [number, number]
           : null;
+
+        let bucket = groupedByPlot.get(plotId);
+        if (!bucket) {
+          bucket = {
+            plotId,
+            plotName,
+            features: [],
+            eligibleSumMu: 0,
+            sliverCount: 0,
+            hasApprox: false,
+            firstCentroid: centroid,
+          };
+          groupedByPlot.set(plotId, bucket);
+        }
+        if (qaFlag === 'sliver_quarantined') {
+          bucket.sliverCount += 1;
+        } else if (geomAreaMu !== null) {
+          bucket.eligibleSumMu += geomAreaMu;
+        }
+        if (isApprox) bucket.hasApprox = true;
+        if (!bucket.firstCentroid && centroid) bucket.firstCentroid = centroid;
+
+        bucket.features.push({
+          type: 'Feature',
+          id: parcelUid,
+          properties: {
+            ...cleanProps,
+            parcel_uid: parcelUid,
+            plot_id: plotId,
+            plot_name: plotName,
+            name: parcelName,
+            ...(geomAreaMu !== null ? { geom_area_mu: geomAreaMu } : {}),
+            qa_flag: qaFlag,
+            approximate: isApprox,
+            origin: 'agri_plot',
+          },
+          geometry: structuredClone(feat.geometry),
+        });
+      }
+
+      const agriLayers: MapLayer[] = [];
+      const validAgriKeys = new Set<string>();
+      for (const bucket of groupedByPlot.values()) {
+        const layerId = `agri_plot_${bucket.plotId}`;
+        const prev = existingById.get(layerId);
+        bucket.features.forEach((f, idx) => validAgriKeys.add(featureKey(layerId, idx, f)));
         agriLayers.push({
           id: layerId,
-          label: name,
-          agriPlotId: plotId,
-          agriGeometryId: geometryId || undefined,
-          agriPlotName: plotName || name,
-          agriMeta: { area_mu: areaMu, computed_area_mu: computedAreaMu, centroid },
+          label: bucket.plotName,
+          agriPlotId: bucket.plotId,
+          agriPlotName: bucket.plotName,
+          agriMeta: {
+            area_mu: null,
+            computed_area_mu: Number(bucket.eligibleSumMu.toFixed(4)),
+            parcel_count: bucket.features.length,
+            sliver_count: bucket.sliverCount,
+            centroid: bucket.firstCentroid,
+          },
           data: {
             type: 'FeatureCollection',
-            features: [{
-              type: 'Feature',
-              id: geometryId || plotId,
-              properties: { ...props, name, plot_id: plotId, plot_name: plotName || name, ...(geometryId ? { geometry_id: geometryId } : {}), origin: 'agri_plot' },
-              geometry: structuredClone(feat.geometry),
-            }],
+            features: bucket.features,
           },
           sourceRefs: [],
           visible: prev ? prev.visible : true,
-          coordinateApproximate: props.approximate === true,
+          color: prev?.color,
+          styleField: prev?.styleField,
+          coordinateApproximate: bucket.hasApprox,
         });
       }
+
       if (JSON.stringify(agriLayers) !== JSON.stringify(existingAgriLayers)) {
-        patch(sid, { layers: [...otherLayers, ...agriLayers] });
+        const cleanedSelection = remapSelection(draft, (key) => {
+          const sep = key.lastIndexOf(':');
+          if (sep >= 0 && isAgriLayerId(key.slice(0, sep))) {
+            return validAgriKeys.has(key) ? key : null;
+          }
+          return key;
+        });
+        patch(sid, { layers: [...otherLayers, ...agriLayers], ...cleanedSelection });
       }
     },
     detachAgriLayers(sid, plotId, geometryId, unboundGeometries) {
       const draft = resolveDraft(sid);
       if (!draft) return 0;
-      const matchesLayer = (l: MapLayer) =>
-        geometryId
-          ? l.id === `agri_geom_${geometryId}` || l.agriGeometryId === geometryId
-          : l.agriPlotId === plotId || l.id === `agri_plot_${plotId}`;
-      const matched = draft.layers.filter(matchesLayer);
-      const candidates =
-        unboundGeometries && unboundGeometries.length > 0
-          ? unboundGeometries.map((item) => ({
-              id: item.id,
-              name: item.name,
-              geometry: item.geometry,
-              approximate: Boolean(item.approximate),
-            }))
-          : matched.flatMap((l) =>
-              l.data.features[0]?.geometry
-                ? [
-                    {
-                      id: l.agriGeometryId,
-                      name: l.label,
-                      geometry: l.data.features[0].geometry,
-                      approximate: Boolean(l.coordinateApproximate),
-                    },
-                  ]
-                : [],
-            );
+      const targetLayerId = `agri_plot_${plotId}`;
+      const plotLayers = draft.layers.filter(
+        (l) => l.agriPlotId === plotId || l.id === targetLayerId || (geometryId && (l.id === `agri_geom_${geometryId}` || l.agriGeometryId === geometryId)),
+      );
 
-      const matchedIds = new Set(matched.map((l) => l.id));
-      const remainingLayers = draft.layers.filter((l) => !matchesLayer(l));
-      const remappedSelection = remapSelection(draft, (key) => {
-        const sep = key.lastIndexOf(':');
-        return sep >= 0 && matchedIds.has(key.slice(0, sep)) ? null : key;
-      });
+      let candidates: Array<{ id?: string; name?: string; geometry: Geometry; approximate?: boolean }> = [];
+      if (unboundGeometries && unboundGeometries.length > 0) {
+        candidates = unboundGeometries.map((item) => ({
+          id: item.id,
+          name: item.name,
+          geometry: item.geometry,
+          approximate: Boolean(item.approximate),
+        }));
+      } else if (geometryId) {
+        for (const l of plotLayers) {
+          for (const f of l.data.features) {
+            const pUid = typeof f.properties?.parcel_uid === 'string' ? f.properties.parcel_uid : (typeof f.id === 'string' ? f.id : l.agriGeometryId);
+            if (pUid === geometryId && f.geometry) {
+              candidates.push({
+                id: geometryId,
+                name: typeof f.properties?.name === 'string' ? f.properties.name : l.label,
+                geometry: f.geometry,
+                approximate: Boolean(f.properties?.approximate ?? l.coordinateApproximate),
+              });
+            }
+          }
+        }
+      } else {
+        for (const l of plotLayers) {
+          for (const f of l.data.features) {
+            if (f.geometry) {
+              candidates.push({
+                id: typeof f.id === 'string' ? f.id : undefined,
+                name: typeof f.properties?.name === 'string' ? f.properties.name : l.label,
+                geometry: f.geometry,
+                approximate: Boolean(f.properties?.approximate ?? l.coordinateApproximate),
+              });
+            }
+          }
+        }
+      }
+
+      const remainingLayers: MapLayer[] = [];
+      const removedKeys = new Set<string>();
+      for (const l of draft.layers) {
+        const isTargetPlot = l.agriPlotId === plotId || l.id === targetLayerId || (geometryId && (l.id === `agri_geom_${geometryId}` || l.agriGeometryId === geometryId));
+        if (!isTargetPlot) {
+          remainingLayers.push(l);
+          continue;
+        }
+        if (geometryId) {
+          const keptFeatures = l.data.features.filter((f, idx) => {
+            const pUid = typeof f.properties?.parcel_uid === 'string' ? f.properties.parcel_uid : (typeof f.id === 'string' ? f.id : l.agriGeometryId);
+            if (pUid === geometryId) {
+              removedKeys.add(featureKey(l.id, idx, f));
+              return false;
+            }
+            return true;
+          });
+          if (keptFeatures.length > 0) {
+            remainingLayers.push({
+              ...l,
+              data: { ...l.data, features: keptFeatures },
+            });
+          }
+        } else {
+          l.data.features.forEach((f, idx) => removedKeys.add(featureKey(l.id, idx, f)));
+        }
+      }
+
+      const remappedSelection = remapSelection(draft, (key) => (removedKeys.has(key) ? null : key));
 
       const existingNonAgriGeomJson = new Set<string>();
       for (const layer of remainingLayers) {
@@ -952,30 +1095,58 @@ export const useMapStore = create<State>((set, get) => {
         }
       }
 
-      const detachedLayers: MapLayer[] = [];
-      for (const cand of candidates) {
+      const uniqueCands = candidates.filter((cand) => {
         const geomKey = JSON.stringify(cand.geometry);
-        if (existingNonAgriGeomJson.has(geomKey)) continue;
+        if (existingNonAgriGeomJson.has(geomKey)) return false;
         existingNonAgriGeomJson.add(geomKey);
-        const label = (cand.name ?? '').trim() || '未命名图形';
-        const approx = Boolean(cand.approximate);
+        return true;
+      });
+
+      const detachedLayers: MapLayer[] = [];
+      if (uniqueCands.length > 10) {
+        // Group large detachments into 1 aggregated draw_* layer so 144 parcels never breach the 50-layer budget
+        const groupLabel = `${plotLayers[0]?.agriPlotName || '取消关联田块'}（${uniqueCands.length}块）`;
+        const anyApprox = uniqueCands.some((c) => Boolean(c.approximate));
         detachedLayers.push({
           id: `draw_${crypto.randomUUID().slice(0, 8)}`,
-          label,
+          label: groupLabel,
           visible: true,
           sourceRefs: [],
-          coordinateApproximate: approx,
+          coordinateApproximate: anyApprox,
           data: {
             type: 'FeatureCollection',
-            features: [
-              {
+            features: uniqueCands.map((cand, idx) => {
+              const nm = (cand.name ?? '').trim() || `田块_${idx + 1}`;
+              return {
                 type: 'Feature',
-                properties: drawingProperties(label, approx),
+                properties: drawingProperties(nm, Boolean(cand.approximate)),
                 geometry: structuredClone(cand.geometry),
-              },
-            ],
+              };
+            }),
           },
         });
+      } else {
+        for (const cand of uniqueCands) {
+          const label = (cand.name ?? '').trim() || '未命名图形';
+          const approx = Boolean(cand.approximate);
+          detachedLayers.push({
+            id: `draw_${crypto.randomUUID().slice(0, 8)}`,
+            label,
+            visible: true,
+            sourceRefs: [],
+            coordinateApproximate: approx,
+            data: {
+              type: 'FeatureCollection',
+              features: [
+                {
+                  type: 'Feature',
+                  properties: drawingProperties(label, approx),
+                  geometry: structuredClone(cand.geometry),
+                },
+              ],
+            },
+          });
+        }
       }
 
       const nextLayers = [...remainingLayers, ...detachedLayers];
@@ -993,51 +1164,70 @@ export const useMapStore = create<State>((set, get) => {
         ...remappedSelection,
         error: null,
       });
-      return detachedLayers.length;
+      return uniqueCands.length;
     },
     focusAgriPlot(sid, plotId, feature, geometryId) {
       const draft = resolveDraft(sid);
       if (!draft) return false;
       let layers = draft.layers;
-      let matched = geometryId
-        ? layers.filter((item) => item.agriGeometryId === geometryId || item.id === `agri_geom_${geometryId}`)
-        : layers.filter((item) => item.agriPlotId === plotId || item.id === `agri_plot_${plotId}`);
+      const targetLayerId = `agri_plot_${plotId}`;
+      let plotLayer = layers.find((item) => item.agriPlotId === plotId || item.id === targetLayerId);
 
-      if (matched.length === 0 && feature?.geometry) {
+      if (!plotLayer && feature?.geometry) {
         const props = (feature.properties ?? {}) as Record<string, unknown>;
-        const gid = geometryId || (typeof props.geometry_id === 'string' ? props.geometry_id : '');
-        const layerId = gid ? `agri_geom_${gid}` : `agri_plot_${plotId}`;
-        const plotName = typeof props.plot_name === 'string' && props.plot_name.trim() ? props.plot_name.trim() : '';
-        const name = typeof props.name === 'string' && props.name.trim() ? props.name.trim() : (plotName || plotId);
+        const pUid = geometryId || (typeof props.parcel_uid === 'string' ? props.parcel_uid : (typeof props.geometry_id === 'string' ? props.geometry_id : plotId));
+        const plotName = typeof props.plot_name === 'string' && props.plot_name.trim() ? props.plot_name.trim() : plotId;
+        const name = typeof props.name === 'string' && props.name.trim() ? props.name.trim() : plotName;
+        const createdFeat: Feature = {
+          type: 'Feature',
+          id: pUid,
+          properties: { ...props, parcel_uid: pUid, plot_id: plotId, plot_name: plotName, name, origin: 'agri_plot' },
+          geometry: structuredClone(feature.geometry),
+        };
         const created: MapLayer = {
-          id: layerId,
-          label: name,
+          id: targetLayerId,
+          label: plotName,
           agriPlotId: plotId,
-          agriGeometryId: gid || undefined,
-          agriPlotName: plotName || name,
+          agriPlotName: plotName,
           agriMeta: {
-            area_mu: typeof props.area_mu === 'number' ? props.area_mu : null,
-            computed_area_mu: typeof props.computed_area_mu === 'number' ? props.computed_area_mu : null,
+            area_mu: null,
+            computed_area_mu: typeof props.geom_area_mu === 'number' ? props.geom_area_mu : null,
+            parcel_count: 1,
             centroid: null,
           },
-          data: { type: 'FeatureCollection', features: [structuredClone(feature)] },
+          data: { type: 'FeatureCollection', features: [createdFeat] },
           sourceRefs: [],
           visible: true,
           coordinateApproximate: props.approximate === true,
         };
         layers = [...layers, created];
-        matched = [created];
-      } else if (matched.some((item) => !item.visible)) {
-        const matchedIds = new Set(matched.map((item) => item.id));
-        layers = layers.map((item) => (matchedIds.has(item.id) ? { ...item, visible: true } : item));
+        plotLayer = created;
+      } else if (plotLayer && !plotLayer.visible) {
+        layers = layers.map((item) => (item.id === plotLayer!.id ? { ...item, visible: true } : item));
+        plotLayer = layers.find((item) => item.id === plotLayer!.id);
       }
-      if (matched.length === 0) return false;
-      const combinedFc: FeatureCollection = {
+
+      if (!plotLayer || plotLayer.data.features.length === 0) return false;
+
+      let focusFeatures = plotLayer.data.features;
+      let selectedKeys = plotLayer.data.features.map((f, idx) => featureKey(plotLayer!.id, idx, f));
+
+      if (geometryId) {
+        const idx = plotLayer.data.features.findIndex((f) => {
+          const pUid = typeof f.properties?.parcel_uid === 'string' ? f.properties.parcel_uid : (typeof f.id === 'string' ? f.id : '');
+          return pUid === geometryId;
+        });
+        if (idx >= 0) {
+          const targetFeat = plotLayer.data.features[idx];
+          focusFeatures = [targetFeat];
+          selectedKeys = [featureKey(plotLayer.id, idx, targetFeat)];
+        }
+      }
+
+      const centerInfo = computeGeoJsonCenterAndZoom({
         type: 'FeatureCollection',
-        features: matched.flatMap((item) => item.data.features),
-      };
-      const centerInfo = computeGeoJsonCenterAndZoom(combinedFc);
-      const selectedKeys = matched.map((item) => featureKey(item.id, 0));
+        features: focusFeatures,
+      });
       patch(sid, {
         layers,
         selected: selectedKeys,

@@ -64,12 +64,38 @@ _EVENT_FIELDS = {
 }
 
 
+_BEARER_RE = re.compile(r"(?i)(?:bearer\s+)[A-Za-z0-9._~+/-]+=*")
+_SECRET_KV_RE = re.compile(
+    r"(?i)((?:api[-_ ]?key|password|secret|access[-_ ]?token|authorization|cookie)\s*[:=]\s*)[^\s,;]+"
+)
+_KEY_PREFIX_RE = re.compile(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}\b")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _redact_public_secrets(text: str) -> str:
+    text = _BEARER_RE.sub("Bearer [hidden]", text)
+    text = _SECRET_KV_RE.sub(r"\1[hidden]", text)
+    return _KEY_PREFIX_RE.sub("[hidden]", text)
+
+
 def public_text(value: object, limit: int = 200) -> str:
     text = str(value) if isinstance(value, (str, int, float)) else ""
-    text = re.sub(r"(?i)(?:bearer\s+)[A-Za-z0-9._~+/-]+=*", "Bearer [hidden]", text)
-    text = re.sub(r"(?i)((?:api[-_ ]?key|password|secret|access[-_ ]?token|authorization|cookie)\s*[:=]\s*)[^\s,;]+", r"\1[hidden]", text)
-    text = re.sub(r"\b(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}\b", "[hidden]", text)
-    return " ".join(text.split())[:limit]
+    return " ".join(_redact_public_secrets(text).split())[:limit]
+
+
+def public_multiline_text(value: object, limit: int = 8000) -> str:
+    """Redact secrets while preserving line breaks for structured approval prompts."""
+    if limit <= 0:
+        return ""
+    text = str(value) if isinstance(value, (str, int, float)) else ""
+    text = _redact_public_secrets(text).replace("\r\n", "\n").replace("\r", "\n")
+    text = _CTRL_CHARS_RE.sub("", text).strip()
+    if len(text) <= limit:
+        return text
+    suffix = "\n\n…（内容过长，已截断）"
+    if limit <= len(suffix):
+        return text[:limit]
+    return text[:limit - len(suffix)].rstrip() + suffix
 
 
 def identity(config: dict) -> tuple[str, str]:

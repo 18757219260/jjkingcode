@@ -51,8 +51,6 @@ export const QUANTITY_CATEGORIES = new Set([
   'irrigation',
   'protection',
   'harvest',
-  'cost',
-  'sale',
 ]);
 
 const STATE_NAMES: Record<string, string> = {
@@ -91,47 +89,98 @@ export function eventContentText(event: Record<string, JsonValue>): string {
 }
 
 export function eventQuantityValue(event: Record<string, JsonValue>): JsonValue | undefined {
-  return (
-    event.quantity ??
-    event.water_quantity ??
-    event.dosage ??
-    event.amount ??
-    event.reported_revenue ??
-    event.unit_price
-  );
+  if (event.category === 'cost') return event.amount;
+  if (event.category === 'sale') return event.reported_revenue;
+  return event.quantity ?? event.water_quantity ?? event.dosage;
 }
 
 export function eventQuantityObject(event: Record<string, JsonValue>): Record<string, JsonValue> {
   return asRecordObject(eventQuantityValue(event));
 }
 
-export function formatMeasurementParts(
-  value: JsonValue | undefined,
-): { primary: string; basis: string | null } | null {
-  if (value === undefined || value === null) return null;
-  const amount = asRecordObject(value);
-  if (!Object.keys(amount).length) {
-    const raw = display(value).trim();
-    return raw ? { primary: raw, basis: null } : null;
+export function numericText(amount: Record<string, JsonValue>): string {
+  if (Array.isArray(amount.bounds) && amount.bounds.length === 2 && amount.bounds.every(Number.isFinite)) {
+    return amount.bounds.join('–');
   }
-  const hasNumeric = amount.value !== undefined && amount.value !== null;
-  const primary =
-    typeof amount.raw === 'string' && amount.raw.trim()
-      ? amount.raw.trim()
-      : hasNumeric
-        ? `${display(amount.value)}${amount.unit ? ` ${display(amount.unit)}` : ''}`
-        : null;
-  if (!primary) return null;
-  const basis =
-    amount.basis === 'per_mu'
-      ? '每亩'
-      : amount.basis === 'total'
-        ? '总量'
-        : null;
-  return { primary, basis };
+  return asFiniteNumber(amount.value)?.toString() ?? '';
 }
 
-export function extractEventTiming(event: Record<string, JsonValue>): {
+export function formatMeasurementParts(value: JsonValue | undefined, approximate = false) {
+  if (value == null) return null;
+  const amount = asRecordObject(value);
+  const raw = asCleanString(amount.raw) ?? asCleanString(value) ?? (typeof value === 'number' ? String(value) : null);
+  const number = numericText(amount);
+  const unit = asCleanString(amount.unit) ?? '';
+  const prefix = approximate || /约|大概|左右/.test(raw ?? '') ? '约' : '';
+  let primary = number ? `${prefix}${number}${unit ? ` ${unit}` : ''}` : raw;
+  if (!primary) return null;
+  if (amount.basis === 'per_mu' && !/每亩|[/／]亩|亩用|亩产/.test(primary)) {
+    primary += number && unit ? '/亩' : '（每亩）';
+  }
+  return { primary, basis: amount.basis === 'total' && !/总量|合计|总共/.test(primary) ? '总量' : null };
+}
+
+export function measurementText(value: JsonValue | undefined, approximate = false) {
+  const parts = formatMeasurementParts(value, approximate);
+  return parts ? [parts.primary, parts.basis].filter(Boolean).join(' ') : '';
+}
+
+export function sowingFacts(sowing: Record<string, JsonValue>, meta: Record<string, JsonValue> = {}) {
+  const facts: { key: string; label: string; text: string }[] = [];
+  const scope = sowing.seed_quantity_scope === 'nursery' ? '秧田' : sowing.seed_quantity_scope === 'main_field' ? '大田' : '';
+  const labels = { planting_method: '种植方式', nursery_method: '育秧方式', nursery_sowing_date: '育秧播期',
+    field_sowing_date: '大田播期', transplanting_date: '移栽日期', seed_quantity: `${scope}播量`,
+    base_seedlings_wan_per_mu: '基本苗（万株/亩）' };
+  for (const [key, label] of Object.entries(labels)) {
+    const info = asRecordObject(meta[`sowing_info.${key}`]);
+    const approx = info.precision === 'approximate';
+    const v = sowing[key];
+    const text = key === 'seed_quantity' ? measurementText(v, approx) : v != null ? `${approx ? '约' : ''}${v}` : '';
+    const shown = text || asCleanString(info.raw);
+    if (shown) facts.push({ key, label, text: key.endsWith('_date') ? displayDateText(shown) : shown });
+  }
+  return facts;
+}
+
+// 只转换日历中的月、日记号，证据、农历和品种名保持原文。
+const dateNumbers = new Map<string, string>();
+for (let i = 1; i <= 31; i++) {
+  const digits = '零一二三四五六七八九';
+  const name = (i >= 20 ? digits[Math.floor(i / 10)] : '') + (i >= 10 ? '十' : '') + (i % 10 ? digits[i % 10] : '');
+  dateNumbers.set(name, String(i));
+}
+
+export function displayDateText(text: string) {
+  if (/农历|阴历|正月|腊月|月初[一二三四五六七八九十]/.test(text)) return text;
+  return text.replace(/[一二三四五六七八九十]+(?=[月日号])/g, token => dateNumbers.get(token) ?? token);
+}
+
+export function eventSortKey(event: Record<string, JsonValue>, context: Record<string, JsonValue>) {
+  const exact = asCleanString(event.date);
+  if (exact) return exact;
+  const raw = displayDateText(asCleanString(event.date_raw) ?? '');
+  // 月内位置只用于列表排序，不生成或写回推测的日期。
+  const match = /^(?:大约|约)?(?:(\d{4})年)?(\d{1,2})月(\d{1,2}|上旬|中旬|下旬|初|底|末)?/.exec(raw);
+  if (!match) return '9999';
+  const month = Number(match[2]);
+  const day = match[3] ?? '';
+  const position = Number(day) || ({ 初: 1, 上旬: 5, 中旬: 15, 下旬: 25, 底: 31, 末: 31 } as Record<string, number>)[day] || 0;
+  const label = String(context.season_label ?? '');
+  const years = label.match(/(?:19|20)\d{2}/g);
+  const harvestYear = Number(context.crop_year ?? years?.at(-1));
+  const winter = context.wheat_type === 'winter' || label.includes('冬小麦');
+  const year = match[1] ?? (harvestYear ? harvestYear - Number(winter && month >= 8) : 9998);
+  return `${year}-${String(month).padStart(2, '0')}-${String(position).padStart(2, '0')}`;
+}
+
+export function operationGroupLabel(events: Record<string, JsonValue>[]) {
+  const parcels = events.map(e => Array.isArray(e.parcel_uids) ? [...e.parcel_uids].sort().join(',') : '');
+  if (parcels.every(Boolean) && new Set(parcels).size > 1) return '同批次分田差异化作业';
+  if (events.every(e => e.category === 'fertilization')) return '同批次施肥';
+  return '同批次作业';
+}
+
+export function extractEventTiming(event: Record<string, JsonValue>, approximate = false): {
   primary: string;
   secondary: string | null;
   isUnknownDate: boolean;
@@ -140,15 +189,15 @@ export function extractEventTiming(event: Record<string, JsonValue>): {
   const rawDate = asCleanString(event.date_raw);
   const period = asCleanString(event.period);
   const growthStage = asCleanString(event.growth_stage);
-  const stageHint = [period, growthStage && growthStage !== period ? `${growthStage}期` : null]
+  const stageHint = [period, growthStage && growthStage !== period ? `${growthStage}${growthStage.endsWith('期') ? '' : '期'}` : null]
     .filter(Boolean)
     .join(' · ');
 
   if (exactDate) {
-    return { primary: exactDate, secondary: stageHint || null, isUnknownDate: false };
+    return { primary: approximate ? `约${exactDate}` : exactDate, secondary: stageHint || null, isUnknownDate: false };
   }
   if (rawDate) {
-    return { primary: rawDate, secondary: stageHint || null, isUnknownDate: false };
+    return { primary: displayDateText(rawDate), secondary: stageHint || null, isUnknownDate: false };
   }
   if (stageHint) {
     return { primary: stageHint, secondary: '日期待补', isUnknownDate: true };
@@ -206,17 +255,32 @@ export function extractEventDetailTags(event: Record<string, JsonValue>): string
   return tags;
 }
 
+function eventIdFromPath(path: string): string | null {
+  const match = /^events\[("(?:[^"\\]|\\.)*")\](?:\.|$)/.exec(path);
+  if (!match) return null;
+  try { return JSON.parse(match[1]); } catch { return null; }
+}
+
+export function eventQuotes(sources: Record<string, JsonValue>[] = []) {
+  const quotes = new Map<string, string[]>();
+  for (const source of sources) {
+    if (!source.attachment_id || typeof source.raw !== 'string' || typeof source.field !== 'string') continue;
+    const id = eventIdFromPath(source.field);
+    if (!id) continue;
+    const texts = quotes.get(id) ?? [];
+    const time = asFiniteNumber(source.start_seconds);
+    const quote = `${time === null ? '' : `${time.toFixed(1)} 秒 · `}${source.raw}`;
+    if (!texts.includes(quote)) texts.push(quote);
+    quotes.set(id, texts);
+  }
+  return quotes;
+}
+
 export function eventStates(meta: Record<string, JsonValue>): Map<string, string[]> {
   const states = new Map<string, Set<string>>();
   Object.entries(meta).forEach(([path, value]) => {
-    const match = /^events\[("(?:[^"\\]|\\.)*")\](?:\.|$)/.exec(path);
-    if (!match) return;
-    let id: string;
-    try {
-      id = JSON.parse(match[1]);
-    } catch {
-      return;
-    }
+    const id = eventIdFromPath(path);
+    if (!id) return;
     const labels = states.get(id) ?? new Set<string>();
     const label = STATE_NAMES[String(asRecordObject(value).state)];
     if (label) labels.add(label);
@@ -230,6 +294,7 @@ export function extractAgronomicSnapshot(records: RecordItem[]): AgronomicSnapsh
   let variety: string | null = null;
   let croppingSystem: string | null = null;
   let seasonRole: string | null = null;
+  let seedSummary: string | null = null;
   let plantingMethod: string | null = null;
   let plantingDate: string | null = null;
   let plantingDateKind = '';
@@ -259,17 +324,21 @@ export function extractAgronomicSnapshot(records: RecordItem[]): AgronomicSnapsh
     croppingSystem = asCleanString(seasonInfo.cropping_system) ?? croppingSystem;
     seasonRole = asCleanString(seasonInfo.season_role) ?? seasonRole;
 
+    const sowingMeta = item.field_meta ?? asRecordObject(asRecordObject(body.metadata).field_meta);
+    const facts = new Map(sowingFacts(sowing, sowingMeta).map(fact => [fact.key, fact]));
+    const seed = facts.get('seed_quantity');
+    if (seed) seedSummary = `${seed.label}：${seed.text}`;
     plantingMethod = asCleanString(sowing.planting_method) ?? plantingMethod;
-    const tpDate = asCleanString(sowing.transplanting_date);
-    const sowDate = asCleanString(sowing.field_sowing_date);
-    const nurseryDate = asCleanString(sowing.nursery_sowing_date);
+    const tpDate = facts.get('transplanting_date')?.text;
+    const sowDate = facts.get('field_sowing_date')?.text;
+    const nurseryDate = facts.get('nursery_sowing_date')?.text;
     if (tpDate) {
       plantingDate = tpDate;
       plantingDateKind = '移栽';
-    } else if (sowDate && !plantingDate) {
+    } else if (sowDate) {
       plantingDate = sowDate;
       plantingDateKind = '直播';
-    } else if (nurseryDate && !plantingDate) {
+    } else if (nurseryDate) {
       plantingDate = nurseryDate;
       plantingDateKind = '育秧';
     }
@@ -331,6 +400,7 @@ export function extractAgronomicSnapshot(records: RecordItem[]): AgronomicSnapsh
     croppingSystem,
     seasonRole,
     plantingSummary,
+    seedSummary,
     spacingSummary: spacingParts.length ? spacingParts.join(' · ') : null,
     tillageSummary: tillageParts.length ? tillageParts.join(' · ') : null,
     waterSummary: waterParts.length ? waterParts.join(' · ') : null,
@@ -345,11 +415,17 @@ export function buildQuantityPayload(
   qtyUnit: string,
   qtyBasis: 'per_mu' | 'total' | 'unknown',
 ): JsonValue | undefined {
-  if (!QUANTITY_CATEGORIES.has(category)) return undefined;
+  if (!QUANTITY_CATEGORIES.has(category) && category !== 'cost' && category !== 'sale') return undefined;
   const trimmedVal = qtyValue.trim();
   const trimmedUnit = qtyUnit.trim();
   if (!trimmedVal && !trimmedUnit) return null;
   if (trimmedVal) {
+    const range = /^(\d+(?:\.\d+)?)\s*[-–—~～至]\s*(\d+(?:\.\d+)?)$/.exec(trimmedVal);
+    if (range) {
+      const bounds = [Number(range[1]), Number(range[2])];
+      if (!bounds.every(Number.isFinite) || bounds[0] > bounds[1]) throw new Error('请按从小到大填写区间。');
+      return { bounds, basis: qtyBasis, unit: trimmedUnit || null, raw: `${trimmedVal} ${trimmedUnit}`.trim() };
+    }
     const num = Number(trimmedVal);
     if (!Number.isFinite(num) || num < 0) {
       throw new Error('用量/金额必须为非负数字。');
@@ -361,7 +437,7 @@ export function buildQuantityPayload(
     }
     return obj;
   }
-  return { raw: trimmedUnit, basis: qtyBasis };
+  throw new Error('请填写数值或区间，例如 20–30；清空时请同时清空单位。');
 }
 
 export function parseCropOption(value: string): { crop_type: string | null; wheat_type: string | null } {

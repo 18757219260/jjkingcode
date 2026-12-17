@@ -581,7 +581,9 @@ _FILE_ARG_COMMANDS = frozenset({
 })
 _SECRET_BASENAMES = frozenset({
     "web_secret", "web.db", "web.db-wal", "web.db-shm",
-    "agri.sqlite3", "secrets.json", "id_rsa", "id_ed25519", "id_dsa",
+    "agri.sqlite3", "agri.sqlite3-wal", "agri.sqlite3-shm",
+    "review_drafts.sqlite3", "review_drafts.sqlite3-wal", "review_drafts.sqlite3-shm",
+    "secrets.json", "id_rsa", "id_ed25519", "id_dsa",
     ".netrc", ".pgpass",
 })
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
@@ -772,6 +774,65 @@ def _is_secret_path(resolved: Path) -> bool:
     return False
 
 
+def protected_agri_dir() -> Path:
+    """Resolve the active agronomy production data directory (~/.jjkingcode/agri or JJKINGCODE_AGRI_DIR)."""
+    raw = os.environ.get("JJKINGCODE_AGRI_DIR")
+    target = Path(raw).expanduser() if raw else (Path.home() / ".jjkingcode" / "agri")
+    return target.resolve(strict=False)
+
+
+def is_inside_protected_agri_dir(path: str | Path, *, allow_attachments_read: bool = False) -> bool:
+    """Return True if path resolves inside the protected agri production directory."""
+    try:
+        resolved = Path(path).expanduser().resolve(strict=False)
+    except Exception:
+        return True
+    agri_root = protected_agri_dir()
+    if resolved != agri_root and not resolved.is_relative_to(agri_root):
+        return False
+    if allow_attachments_read:
+        rel = resolved.relative_to(agri_root)
+        if rel.parts and rel.parts[0] == "attachments" and len(rel.parts) >= 2:
+            return False
+    return True
+
+
+def check_path_access(file_path: str, config: dict | None, *, write: bool = False) -> tuple[Path | None, str | None]:
+    """Resolve file_path relative to session worktree and enforce security/agri-dir guards."""
+    cfg = config or {}
+    try:
+        base = Path(cfg.get("_worktree_cwd") or Path.cwd())
+        resolved = (base / file_path).resolve(strict=False)
+    except Exception as exc:
+        return None, f"Error: path validation failed: {exc}"
+    denied = _check_path_allowed(str(resolved), cfg, read_only=not write)
+    if denied:
+        return None, denied
+    return resolved, None
+
+
+def _check_agri_dir_guard(resolved: Path, *, read_only: bool) -> str | None:
+    agri_root = protected_agri_dir()
+    if resolved == agri_root or resolved.is_relative_to(agri_root):
+        if not read_only:
+            return (
+                "Error: direct write/edit access to the agri production directory "
+                f"('{agri_root}') is strictly forbidden. Use controlled Agri*/Parcel* tools."
+            )
+        rel = resolved.relative_to(agri_root)
+        first_part = rel.parts[0] if rel.parts else ""
+        if (
+            first_part == "backups"
+            or ".sqlite3" in resolved.name.lower()
+            or resolved == agri_root
+        ):
+            return (
+                "Error: direct file read of agri production databases or backups is forbidden. "
+                "Use AgriRead or ParcelInspect instead."
+            )
+    return None
+
+
 def _check_path_allowed(file_path: str, config: dict, *, read_only: bool = True) -> str | None:
     """Return an error string if file_path is disallowed, else None.
 
@@ -779,14 +840,18 @@ def _check_path_allowed(file_path: str, config: dict, *, read_only: bool = True)
       1. If config["allowed_root"] / config["_worktree_cwd"] is set, the
          file_path must resolve inside that root.
       2. Independent of (1), a default credential denylist refuses paths
-         like ~/.ssh/id_*, ~/.aws/credentials, /etc/shadow, etc.
-         Set JJKINGCODE_FS_NO_SANDBOX=1 to disable layer (2).
+         like ~/.ssh/id_*, ~/.aws/credentials, /etc/shadow, etc., and the
+         agronomy production directory guard protects ~/.jjkingcode/agri.
     """
     try:
         base = Path((config or {}).get("_worktree_cwd") or Path.cwd())
         resolved = (base / file_path).resolve()
     except Exception as e:
         return f"Error: path validation failed: {e}"
+
+    agri_denied = _check_agri_dir_guard(resolved, read_only=read_only)
+    if agri_denied:
+        return agri_denied
 
     allowed_root = (config or {}).get("allowed_root") or (config or {}).get("_worktree_cwd")
     if allowed_root:
@@ -829,12 +894,20 @@ FILE_PATH_FIELDS = {
     "GetDiagnostics": ("file_path", True),
 }
 
+DOMAIN_FILE_PATH_FIELDS = {
+    "ParcelInspect": ("source_path", True),
+    "ParcelImportPreview": ("source_path", True),
+    "ParcelExport": ("output_dir", False),
+}
+
+_ALL_SCOPED_PATH_FIELDS = {**FILE_PATH_FIELDS, **DOMAIN_FILE_PATH_FIELDS}
+
 
 def scoped_file_params(name: str, params: dict, config: dict) -> tuple[dict, str | None]:
-    """Resolve built-in file-tool paths without changing the process-wide cwd."""
-    if name not in FILE_PATH_FIELDS or not isinstance(params, dict):
+    """Resolve built-in and domain file-tool paths without changing the process-wide cwd."""
+    if name not in _ALL_SCOPED_PATH_FIELDS or not isinstance(params, dict):
         return params, None
-    key, read_only = FILE_PATH_FIELDS[name]
+    key, read_only = _ALL_SCOPED_PATH_FIELDS[name]
     value = params.get(key)
     if value is None or value == '':
         if name not in {'Glob', 'Grep'}:

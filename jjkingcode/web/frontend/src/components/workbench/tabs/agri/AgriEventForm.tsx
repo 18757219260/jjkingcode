@@ -1,13 +1,19 @@
+import { useState } from 'react';
+import { AgriTradeFields, type TradeFields } from './AgriTradeFields';
+import { ChevronDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import type { PlotItem, SeasonItem } from './agriTypes';
+import type { ParcelItem, PlotItem, SeasonItem } from './agriTypes';
 import { EVENT_CONTENT_PLACEHOLDERS, EVENT_NAMES, QUANTITY_CATEGORIES } from './agriHelpers';
+
+export type ParcelScopeOption = 'unknown' | 'whole_season' | 'selected_parcels' | 'partial_area';
 
 interface AgriEventFormProps {
   saving: boolean;
   existingPlots: PlotItem[];
   existingSeasons: SeasonItem[];
+  confirmedParcels?: ParcelItem[];
   lockedPlotId: string | null;
   addPlotId: string;
   addNewPlotName: string;
@@ -21,7 +27,12 @@ interface AgriEventFormProps {
   addQtyValue: string;
   addQtyUnit: string;
   addQtyBasis: 'per_mu' | 'total' | 'unknown';
+  trade: TradeFields;
+  onTradeChange: (trade: TradeFields) => void;
   addNotes: string;
+  addParcelScope?: ParcelScopeOption;
+  addCoveredAreaMu?: string;
+  addParcelUids?: string[];
   onChangePlotId: (id: string) => void;
   onSwitchToExistingPlot: () => void;
   onChangeNewPlotName: (v: string) => void;
@@ -36,6 +47,9 @@ interface AgriEventFormProps {
   onChangeQtyUnit: (v: string) => void;
   onChangeQtyBasis: (v: 'per_mu' | 'total' | 'unknown') => void;
   onChangeNotes: (v: string) => void;
+  onChangeParcelScope?: (v: ParcelScopeOption) => void;
+  onChangeCoveredAreaMu?: (v: string) => void;
+  onToggleParcelUid?: (uid: string, checked: boolean) => void;
   onSubmit: (e: React.FormEvent) => void;
   onCancel: () => void;
 }
@@ -45,6 +59,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
     saving,
     existingPlots,
     existingSeasons,
+    confirmedParcels = [],
     lockedPlotId,
     addPlotId,
     addNewPlotName,
@@ -59,6 +74,9 @@ export function AgriEventForm(props: AgriEventFormProps) {
     addQtyUnit,
     addQtyBasis,
     addNotes,
+    addParcelScope = 'unknown',
+    addCoveredAreaMu = '',
+    addParcelUids = [],
     onChangePlotId,
     onSwitchToExistingPlot,
     onChangeNewPlotName,
@@ -73,9 +91,14 @@ export function AgriEventForm(props: AgriEventFormProps) {
     onChangeQtyUnit,
     onChangeQtyBasis,
     onChangeNotes,
+    onChangeParcelScope,
+    onChangeCoveredAreaMu,
+    onToggleParcelUid,
     onSubmit,
     onCancel,
   } = props;
+
+  const [scopeOpen, setScopeOpen] = useState(false);
 
   const availableSeasons = existingSeasons.filter((s) => !addPlotId || s.plot_id === addPlotId);
   const isNewPlot = addPlotId === '__new__';
@@ -130,7 +153,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
         <SelectContent>
           {availableSeasons.map((item) => (
             <SelectItem key={item.id} value={item.id}>
-              {item.label}
+              {item.label}{item.status === 'locked' ? '（已封存）' : ''}
             </SelectItem>
           ))}
           <SelectItem value="__new__">+ 新建作季…</SelectItem>
@@ -337,17 +360,16 @@ export function AgriEventForm(props: AgriEventFormProps) {
         </>
       )}
 
+      <AgriTradeFields prefix="新增农事" category={addCategory} fields={props.trade} onChange={props.onTradeChange} />
       {QUANTITY_CATEGORIES.has(addCategory) && (
         <div className="grid gap-2 sm:grid-cols-3">
           <label className="grid gap-1">
             <span className="text-muted-foreground">用量 / 金额</span>
             <Input
-              type="number"
-              step="any"
-              min="0"
+              type="text"
               aria-label="新增农事数值"
               className="h-8 text-xs"
-              placeholder="数值"
+              placeholder="数值或区间"
               value={addQtyValue}
               onChange={(e) => onChangeQtyValue(e.target.value)}
             />
@@ -378,7 +400,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
         </div>
       )}
 
-      <label className="grid gap-1">
+      {addCategory !== 'sale' && <label className="grid gap-1">
         <span className="text-muted-foreground">补充备注（选填）</span>
         <Input
           aria-label="新增农事备注"
@@ -387,7 +409,89 @@ export function AgriEventForm(props: AgriEventFormProps) {
           value={addNotes}
           onChange={(e) => onChangeNotes(e.target.value)}
         />
-      </label>
+      </label>}
+
+      {onChangeParcelScope && (
+        <div className="rounded-lg border border-border/65 bg-background/50 px-3 py-2">
+          <button
+            type="button"
+            className="flex w-full items-center justify-between text-left text-[11px] font-medium text-muted-foreground hover:text-foreground"
+            onClick={() => setScopeOpen((prev) => !prev)}
+          >
+            <span>
+              作业范围与局部覆盖面积（选填
+              {addParcelScope !== 'unknown' || addCoveredAreaMu.trim() ? ' · 已设置' : ' · 默认不盲乘整场面积'}
+              ）
+            </span>
+            <ChevronDown className={`size-3.5 transition-transform ${scopeOpen ? 'rotate-180' : ''}`} />
+          </button>
+          {scopeOpen && (
+            <div className="mt-2.5 space-y-2.5 border-t border-border/50 pt-2.5">
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="grid gap-1">
+                  <span className="text-muted-foreground">作业空间范围</span>
+                  <Select
+                    value={addParcelScope}
+                    onValueChange={(val) => onChangeParcelScope(val as ParcelScopeOption)}
+                  >
+                    <SelectTrigger aria-label="新增农事作业范围" size="sm" className="h-8 w-full text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="unknown">未指定范围（仅记已知量）</SelectItem>
+                      <SelectItem value="whole_season">整季全部田块统一作业</SelectItem>
+                      <SelectItem value="partial_area">局部区域作业（填实际亩数）</SelectItem>
+                      <SelectItem value="selected_parcels">指定部分实种田块</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <label className="grid gap-1">
+                  <span className="text-muted-foreground">实际作业覆盖亩数（选填）</span>
+                  <Input
+                    type="number"
+                    step="any"
+                    min="0"
+                    aria-label="新增农事覆盖亩数"
+                    className="h-8 text-xs"
+                    placeholder="如局部补追 80 亩"
+                    value={addCoveredAreaMu}
+                    onChange={(e) => onChangeCoveredAreaMu?.(e.target.value)}
+                  />
+                </label>
+              </div>
+              {addParcelScope === 'selected_parcels' && (
+                <div className="space-y-1">
+                  <span className="text-[11px] text-muted-foreground">
+                    勾选关联实种田块（已选 {addParcelUids.length} 块）
+                  </span>
+                  {confirmedParcels.length > 0 ? (
+                    <div className="grid max-h-32 grid-cols-2 gap-1 overflow-y-auto rounded border border-border/60 bg-background p-2 sm:grid-cols-3">
+                      {confirmedParcels.map((p) => {
+                        const checked = addParcelUids.includes(p.parcel_uid);
+                        return (
+                          <label key={p.parcel_uid} className="flex cursor-pointer items-center gap-1.5 truncate text-[11px]">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => onToggleParcelUid?.(p.parcel_uid, e.target.checked)}
+                            />
+                            <span className="truncate">{p.name}</span>
+                            <span className="shrink-0 text-[10px] text-muted-foreground">({p.geom_area_mu}亩)</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                      当前作季尚无「实种」状态田块，请先在上方边界列表或地图中将候选田块设为实种。
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border/70 pt-2.5">
         <Button type="button" size="sm" variant="ghost" className="h-8 px-2.5 text-xs" onClick={onCancel} disabled={saving}>

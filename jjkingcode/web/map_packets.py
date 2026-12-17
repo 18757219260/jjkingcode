@@ -95,8 +95,11 @@ class MapPackets:
         except ValidationError as exc:
             raise MediaError("地图输入声明无效", code="map_packet_changed", status=409) from exc
         stats = validate_geojson(snapshot.features, max_features=MAX_MAP_FEATURES, max_vertices=MAX_MAP_VERTICES)
+        expected_fcount = stats["feature_count"] or (
+            len(snapshot.parcel_selection_ref.parcel_uids) if snapshot.parcel_selection_ref else 0
+        )
         if aoi != canonical_map_json(snapshot.features) or row["size_bytes"] != len(packet) + len(aoi) \
-                or row["feature_count"] != stats["feature_count"] or row["vertex_count"] != stats["vertex_count"]:
+                or row["feature_count"] != expected_fcount or row["vertex_count"] != stats["vertex_count"]:
             raise MediaError("地图快照与AOI不一致", code="map_packet_changed", status=409)
         return MapPacketDetail(packet=self.info(row), snapshot=snapshot)
 
@@ -139,9 +142,12 @@ class MapPackets:
             }
             aoi_filename = _aoi_filename(command.snapshot.label, existing_names=existing_names)
             stats = validate_geojson(command.snapshot.features, max_features=MAX_MAP_FEATURES, max_vertices=MAX_MAP_VERTICES)
+            eff_fcount = stats["feature_count"] or (
+                len(command.snapshot.parcel_selection_ref.parcel_uids) if command.snapshot.parcel_selection_ref else 0
+            )
             values = {"id": identifier, "request_key": command.request_key, "sha256": checksum,
                       "aoi_asset_id": aoi_id, "aoi_sha256": hashlib.sha256(aoi).hexdigest(),
-                      "label": command.snapshot.label, "feature_count": stats["feature_count"],
+                      "label": command.snapshot.label, "feature_count": eff_fcount,
                       "vertex_count": stats["vertex_count"], "size_bytes": total}
             assets = [{"id": identifier, "filename": "packet.json", "content_type": "application/json",
                        "size_bytes": len(packet), "sha256": checksum,

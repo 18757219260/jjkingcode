@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import urllib.parse
+import urllib.request
 
 from jjkingcode.common.media import MediaError
 from .pcm import SAMPLE_RATE
@@ -105,17 +107,32 @@ def _transcribe_single_pcm_chunk(pcm: bytes, config: dict | None, key: str, Reco
         return _asr_sentences(result)
 
 
+def _ensure_wss_proxy_env(target_url: str | None = None) -> None:
+    """Propagate an http:// HTTPS_PROXY to wss_proxy so aiohttp ws_connect honors it."""
+    if os.environ.get("wss_proxy") or os.environ.get("WSS_PROXY"):
+        return
+    https_proxy = (os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY") or "").strip()
+    if not https_proxy.lower().startswith("http://"):
+        return
+    host = urllib.parse.urlparse(target_url or "").hostname or "dashscope.aliyuncs.com"
+    if urllib.request.proxy_bypass(host):
+        return
+    os.environ["wss_proxy"] = https_proxy
+
+
 def transcribe_pcm(pcm: bytes, config: dict | None = None) -> tuple[str, list[dict]]:
     """Transcribe raw PCM bytes using Qwen-ASR, chunking long audio automatically."""
     key = api_key(config)
     if not key:
         raise MediaError("请配置DashScope Key后再转写录音", code="cloud_not_configured", status=503)
     try:
+        import dashscope
         from dashscope.audio.asr import Recognition
     except ImportError as exc:
         raise MediaError("缺少DashScope SDK，请安装网页媒体依赖后重试", code="asr_not_ready", status=503) from exc
     if not pcm:
         raise MediaError("音频没有可解码内容", code="invalid_audio")
+    _ensure_wss_proxy_env(getattr(dashscope, "base_websocket_api_url", None))
     try:
         chunks = split_pcm_chunks(pcm, chunk_seconds=50, min_chunk_seconds=20)
         texts: list[str] = []

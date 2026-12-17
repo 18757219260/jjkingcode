@@ -165,6 +165,22 @@ export function MapLayersPanel({
   };
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [exportSaving, setExportSaving] = useState(false);
+  const [stagedPlan, setStagedPlan] = useState<{
+    plotId: string;
+    plotName: string;
+    planId: string;
+    digest: string;
+    canCommit: boolean;
+    requiresWarningAck: boolean;
+    blockingReasons: string[];
+    operationsCount: number;
+    rawSumMu?: number;
+    sliverCount?: number;
+    overlapPairsCount?: number;
+    warningsCount: number;
+    afterCommit?: () => void;
+  } | null>(null);
+  const [extractingTileId, setExtractingTileId] = useState<string | null>(null);
 
   const collectMergedFeatures = (sourceLayers: MapLayer[]): Feature[] =>
     sourceLayers.flatMap((layer) =>
@@ -173,9 +189,6 @@ export function MapLayersPanel({
         properties: {
           ...(feat.properties ?? {}),
           name: extractFeatureDisplayName(feat, layer.label, idx, layer.data.features.length),
-          ...(layer.agriMeta?.computed_area_mu != null && feat.properties?.area_mu == null
-            ? { area_mu: layer.agriMeta.computed_area_mu }
-            : {}),
         },
       })),
     );
@@ -306,8 +319,8 @@ export function MapLayersPanel({
     onConsumeInitialLink?.();
   }, [isOpen, initialLinkTarget]);
 
-  const submitGeometryLink = async (
-    geom: Geometry,
+  const submitFeaturesLink = async (
+    features: Feature[],
     defaultLabel: string,
     source: string,
     approximate: boolean,
@@ -317,6 +330,9 @@ export function MapLayersPanel({
     setLinkError(null);
     const boundaryName = linkBoundaryName.trim() || defaultLabel;
     try {
+      let targetPlotId = linkTargetPlotId;
+      let targetPlotName = availablePlots.find((p) => p.id === linkTargetPlotId)?.name ?? boundaryName;
+
       if (linkMode === 'new') {
         const cleanName = linkPlotName.trim();
         if (!cleanName) throw new Error('请输入新地块名称。');
@@ -326,68 +342,244 @@ export function MapLayersPanel({
           if (!Number.isFinite(val) || val <= 0) throw new Error('面积须为正数。');
           parsedArea = val;
         }
-        await apiRequest('/api/agri/plots', {
+        const created = await apiRequest<{ id: string; name: string }>('/api/agri/plots', {
           method: 'POST',
           body: JSON.stringify({
             name: cleanName,
             area_mu: parsedArea,
-            geometry: geom,
-            geometry_name: boundaryName,
-            source,
-            approximate,
           }),
         });
+        targetPlotId = created.id;
+        targetPlotName = created.name;
       } else {
-        if (!linkTargetPlotId) throw new Error('请选择要关联的地块。');
-        await apiRequest(`/api/agri/plots/${encodeURIComponent(linkTargetPlotId)}/geometries`, {
+        if (!targetPlotId) throw new Error('请选择要关联的农场/地块。');
+      }
+
+      const preparedFeatures: Feature[] = features.map((f, idx) => ({
+        type: 'Feature',
+        ...(f.id !== undefined ? { id: f.id } : {}),
+        properties: {
+          ...(f.properties ?? {}),
+          name:
+            features.length === 1
+              ? boundaryName
+              : extractFeatureDisplayName(f, boundaryName, idx, features.length),
+        },
+        geometry: f.geometry,
+      }));
+
+      const plan = await apiRequest<{
+        plan_id: string;
+        digest: string;
+        can_commit: boolean;
+        requires_warning_ack?: boolean;
+        blocking_reasons?: string[];
+        operations_count?: number;
+        warnings?: Array<{ code: string; message: string }>;
+        diff_summary?: {
+          raw_sum_mu?: number;
+          sliver_quarantined_count?: number;
+          batch_overlaps?: { pairs?: unknown[] };
+        };
+      }>(`/api/agri/plots/${encodeURIComponent(targetPlotId)}/parcels/import-preview`, {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: sid,
+          features: preparedFeatures,
+          source_name: boundaryName,
+          default_status: 'candidate',
+          coord_source_grade: approximate
+            ? 'gcj02_approx_sketch'
+            : (source === 'map_draw' ? 'web_wgs84_edit' : 'survey_wgs84'),
+        }),
+      });
+
+      // Single clean feature without warnings -> commit directly; multi-feature or warnings -> show staged preview card!
+      if (preparedFeatures.length === 1 && plan.can_commit && !plan.requires_warning_ack && !(plan.warnings?.length)) {
+        await apiRequest(`/api/agri/plots/${encodeURIComponent(targetPlotId)}/parcels/commit`, {
           method: 'POST',
           body: JSON.stringify({
-            geometry: geom,
-            name: boundaryName,
-            source,
-            approximate,
-            apply_area_mu: linkApplyArea,
+            session_id: sid,
+            plan_id: plan.plan_id,
+            digest: plan.digest,
+            acknowledge_warnings: true,
           }),
         });
+        if (linkMode === 'existing' && linkApplyArea && plan.diff_summary?.raw_sum_mu) {
+          await apiRequest(`/api/agri/plots/${encodeURIComponent(targetPlotId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ area_mu: plan.diff_summary.raw_sum_mu }),
+          });
+        }
+        afterSave?.();
+        setLinkingTarget(null);
+        setStagedPlan(null);
+        useWorkbenchStore.getState().bumpAgriDataVersion();
+        onRefreshAgriPlots?.();
+      } else {
+        setStagedPlan({
+          plotId: targetPlotId,
+          plotName: targetPlotName,
+          planId: plan.plan_id,
+          digest: plan.digest,
+          canCommit: plan.can_commit,
+          requiresWarningAck: Boolean(plan.requires_warning_ack),
+          blockingReasons: plan.blocking_reasons ?? [],
+          operationsCount: plan.operations_count ?? preparedFeatures.length,
+          rawSumMu: plan.diff_summary?.raw_sum_mu,
+          sliverCount: plan.diff_summary?.sliver_quarantined_count,
+          overlapPairsCount: plan.diff_summary?.batch_overlaps?.pairs?.length ?? 0,
+          warningsCount: plan.warnings?.length ?? 0,
+          afterCommit: () => {
+            afterSave?.();
+            setLinkingTarget(null);
+            setExtractingTileId(null);
+          },
+        });
       }
-      afterSave?.();
-      setLinkingTarget(null);
-      useWorkbenchStore.getState().bumpAgriDataVersion();
-      onRefreshAgriPlots?.();
     } catch (cause) {
-      setLinkError(cause instanceof Error ? cause.message : '关联地块失败。');
+      setLinkError(cause instanceof Error ? cause.message : '关联地块预演失败。');
     } finally {
       setLinkSaving(false);
     }
   };
 
+  const confirmStagedPlanCommit = async () => {
+    if (!stagedPlan) return;
+    setLinkSaving(true);
+    setLinkError(null);
+    try {
+      await apiRequest(`/api/agri/plots/${encodeURIComponent(stagedPlan.plotId)}/parcels/commit`, {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: sid,
+          plan_id: stagedPlan.planId,
+          digest: stagedPlan.digest,
+          acknowledge_warnings: true,
+        }),
+      });
+      if (linkApplyArea && stagedPlan.rawSumMu) {
+        await apiRequest(`/api/agri/plots/${encodeURIComponent(stagedPlan.plotId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ area_mu: stagedPlan.rawSumMu }),
+        });
+      }
+      stagedPlan.afterCommit?.();
+      setStagedPlan(null);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      onRefreshAgriPlots?.();
+    } catch (cause) {
+      setLinkError(cause instanceof Error ? cause.message : '确认入库失败。');
+    } finally {
+      setLinkSaving(false);
+    }
+  };
+
+  const submitExtractVectorTileToPlan = async (tileLayer: MapVectorTileLayer) => {
+    setLinkSaving(true);
+    setLinkError(null);
+    try {
+      let targetPlotId = linkTargetPlotId;
+      let targetPlotName = availablePlots.find((p) => p.id === linkTargetPlotId)?.name ?? tileLayer.label;
+      if (linkMode === 'new') {
+        const cleanName = linkPlotName.trim() || tileLayer.filterValue || tileLayer.label;
+        const created = await apiRequest<{ id: string; name: string }>('/api/agri/plots', {
+          method: 'POST',
+          body: JSON.stringify({
+            name: cleanName,
+            area_mu: linkPlotArea.trim() ? Number(linkPlotArea.trim()) : null,
+          }),
+        });
+        targetPlotId = created.id;
+        targetPlotName = created.name;
+      } else if (!targetPlotId) {
+        throw new Error('请选择目标农场/地块。');
+      }
+
+      const plan = await apiRequest<{
+        plan_id: string;
+        digest: string;
+        can_commit: boolean;
+        requires_warning_ack?: boolean;
+        blocking_reasons?: string[];
+        operations_count?: number;
+        warnings?: Array<{ code: string; message: string }>;
+        diff_summary?: {
+          raw_sum_mu?: number;
+          sliver_quarantined_count?: number;
+          batch_overlaps?: { pairs?: unknown[] };
+        };
+      }>(`/api/vector-tiles/${encodeURIComponent(tileLayer.tileId)}/extract-to-plan`, {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: sid,
+          plot_id: targetPlotId,
+          filter_field: tileLayer.filterField ?? null,
+          filter_value: tileLayer.filterValue ?? null,
+          default_status: 'candidate',
+          coord_source_grade: 'survey_wgs84',
+        }),
+      });
+
+      setStagedPlan({
+        plotId: targetPlotId,
+        plotName: targetPlotName,
+        planId: plan.plan_id,
+        digest: plan.digest,
+        canCommit: plan.can_commit,
+        requiresWarningAck: Boolean(plan.requires_warning_ack),
+        blockingReasons: plan.blocking_reasons ?? [],
+        operationsCount: plan.operations_count ?? 0,
+        rawSumMu: plan.diff_summary?.raw_sum_mu,
+        sliverCount: plan.diff_summary?.sliver_quarantined_count,
+        overlapPairsCount: plan.diff_summary?.batch_overlaps?.pairs?.length ?? 0,
+        warningsCount: plan.warnings?.length ?? 0,
+        afterCommit: () => setExtractingTileId(null),
+      });
+    } catch (cause) {
+      setLinkError(cause instanceof Error ? cause.message : '从大底图提取图斑预演失败。');
+    } finally {
+      setLinkSaving(false);
+    }
+  };
+
+  const submitGeometryLink = async (
+    geom: Geometry,
+    defaultLabel: string,
+    source: string,
+    approximate: boolean,
+    afterSave?: () => void,
+  ) => {
+    await submitFeaturesLink(
+      [{ type: 'Feature', properties: { name: defaultLabel }, geometry: geom }],
+      defaultLabel,
+      source,
+      approximate,
+      afterSave,
+    );
+  };
+
   const submitLinkLayer = async (layer: MapLayer) => {
-    let geom: Geometry | undefined;
+    let targetFeatures: Feature[];
     if (linkingTarget?.layerId === layer.id && linkingTarget.featureIndex !== undefined) {
-      geom = layer.data.features[linkingTarget.featureIndex]?.geometry ?? undefined;
-    } else if (layer.data.features.length <= 1) {
-      geom = layer.data.features[0]?.geometry ?? undefined;
+      const f = layer.data.features[linkingTarget.featureIndex];
+      targetFeatures = f ? [f] : [];
     } else {
-      const polygons = layer.data.features
-        .map((f) => f.geometry)
-        .filter((g): g is Extract<Geometry, { type: 'Polygon' | 'MultiPolygon' }> =>
-          g?.type === 'Polygon' || g?.type === 'MultiPolygon',
-        );
-      if (polygons.length !== layer.data.features.length) {
-        setLinkError('该图层包含非多边形的多要素，请在地图上点击单个要素后再关联地块。');
+      // Full-feature preservation: NEVER stitch multiple parcels into an anonymous MultiPolygon!
+      targetFeatures = layer.data.features.filter(
+        (f) => f.geometry?.type === 'Polygon' || f.geometry?.type === 'MultiPolygon',
+      );
+      if (targetFeatures.length !== layer.data.features.length) {
+        setLinkError('该图层包含点/线等非面要素，请在地图上选中多边形后再入库。');
         return;
       }
-      geom = {
-        type: 'MultiPolygon',
-        coordinates: polygons.flatMap((g) => (g.type === 'Polygon' ? [g.coordinates] : g.coordinates)),
-      };
     }
-    if (!geom) {
-      setLinkError('该图层没有可用的几何要素。');
+    if (!targetFeatures.length) {
+      setLinkError('该图层没有可用的多边形田块要素。');
       return;
     }
-    await submitGeometryLink(
-      geom,
+    await submitFeaturesLink(
+      targetFeatures,
       layer.label,
       layer.id.startsWith('draw_') ? 'map_draw' : 'vector_import',
       Boolean(layer.coordinateApproximate),
@@ -402,30 +594,19 @@ export function MapLayersPanel({
   const handleUnbindAgriPlot = async (plotId: string, geometryId?: string) => {
     setLinkError(null);
     try {
-      const targetUrl = geometryId
-        ? `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(geometryId)}`
-        : `/api/agri/plots/${encodeURIComponent(plotId)}/geometry`;
-      const res = await apiRequest<{
-        unbound_geometries?: Array<{
-          id?: string;
-          name?: string;
-          geometry?: Geometry;
-          meta?: { approximate?: boolean };
-        }>;
-      }>(targetUrl, { method: 'DELETE' });
-      const items = (res?.unbound_geometries ?? [])
-        .filter((g): g is { id?: string; name?: string; geometry: Geometry; meta?: { approximate?: boolean } } => Boolean(g.geometry))
-        .map((g) => ({
-          id: g.id,
-          name: g.name,
-          geometry: g.geometry,
-          approximate: Boolean(g.meta?.approximate),
-        }));
-      useMapStore.getState().detachAgriLayers(sid, plotId, geometryId, items.length > 0 ? items : undefined);
+      if (geometryId) {
+        await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(geometryId)}`, {
+          method: 'DELETE',
+          body: JSON.stringify({ acknowledge_warnings: true }),
+        });
+      } else {
+        await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}?mode=archive`, { method: 'DELETE' });
+      }
+      useMapStore.getState().detachAgriLayers(sid, plotId, geometryId);
       useWorkbenchStore.getState().bumpAgriDataVersion();
       onRefreshAgriPlots?.();
     } catch (cause) {
-      setLinkError(cause instanceof Error ? cause.message : '取消关联失败，请重试。');
+      setLinkError(cause instanceof Error ? cause.message : '归档或取消关联失败，请重试。');
     }
   };
 
@@ -438,28 +619,39 @@ export function MapLayersPanel({
     const plotId = extractAgriPlotId(layer);
     try {
       const targetUrl = layer.agriGeometryId
-        ? `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(layer.agriGeometryId)}`
-        : `/api/agri/plots/${encodeURIComponent(plotId)}/geometry`;
-      await apiRequest(targetUrl, { method: 'DELETE' });
+        ? `/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(layer.agriGeometryId)}`
+        : `/api/agri/plots/${encodeURIComponent(plotId)}?mode=archive`;
+      await apiRequest(targetUrl, {
+        method: 'DELETE',
+        body: JSON.stringify({ acknowledge_warnings: true }),
+      });
       useMapStore.getState().removeLayer(sid, layer.id);
       useWorkbenchStore.getState().bumpAgriDataVersion();
       onRefreshAgriPlots?.();
     } catch (cause) {
-      setLinkError(cause instanceof Error ? cause.message : '删除失败，请重试。');
+      setLinkError(cause instanceof Error ? cause.message : '归档失败，请重试。');
     }
   };
 
   const handleRenameLayerSubmit = async (layer: MapLayer) => {
     const clean = renameDraft.trim();
     if (!clean) return;
-    if (isAgriLayerId(layer.id) && layer.agriPlotId && layer.agriGeometryId) {
+    if (isAgriLayerId(layer.id)) {
+      const plotId = extractAgriPlotId(layer);
       setLinkSaving(true);
       setLinkError(null);
       try {
-        await apiRequest(
-          `/api/agri/plots/${encodeURIComponent(layer.agriPlotId)}/geometries/${encodeURIComponent(layer.agriGeometryId)}`,
-          { method: 'PATCH', body: JSON.stringify({ name: clean }) },
-        );
+        if (layer.agriGeometryId) {
+          await apiRequest(
+            `/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(layer.agriGeometryId)}`,
+            { method: 'PATCH', body: JSON.stringify({ name: clean }) },
+          );
+        } else {
+          await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ name: clean }),
+          });
+        }
         setRenamingLayerId(null);
         useWorkbenchStore.getState().bumpAgriDataVersion();
         onRefreshAgriPlots?.();
@@ -565,29 +757,72 @@ export function MapLayersPanel({
           </div>
         )}
 
-        {linkError && <p className="text-destructive">{linkError}</p>}
-
-        <div className="flex justify-end gap-1.5">
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className="h-6 px-2 text-[11px]"
-            disabled={linkSaving}
-            onClick={() => setLinkingTarget(null)}
-          >
-            取消
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            className="h-6 px-2.5 text-[11px]"
-            disabled={linkSaving}
-            onClick={onSubmit}
-          >
-            {linkSaving ? '保存中…' : '确认关联'}
-          </Button>
-        </div>
+        {stagedPlan ? (
+          <div className="space-y-1.5 rounded border border-emerald-600/35 bg-emerald-500/10 p-2 text-[11px]">
+            <div className="font-semibold text-emerald-900 dark:text-emerald-300">
+              空间体检预演通过 · 目标：{stagedPlan.plotName}
+            </div>
+            <div className="grid grid-cols-2 gap-1 text-[10px] text-foreground/90">
+              <span>独立图斑：{stagedPlan.operationsCount} 块</span>
+              <span>WGS-84 面积：{stagedPlan.rawSumMu ?? '—'} 亩</span>
+              <span>碎面隔离 (&lt;10m²)：{stagedPlan.sliverCount ?? 0} 块</span>
+              <span>交叠提示：{stagedPlan.overlapPairsCount ?? 0} 对</span>
+            </div>
+            {stagedPlan.blockingReasons.length > 0 && (
+              <p className="text-[10px] text-destructive">{stagedPlan.blockingReasons.join('；')}</p>
+            )}
+            {linkError && <p className="text-destructive">{linkError}</p>}
+            <div className="flex justify-end gap-1.5 pt-1">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 text-[11px]"
+                disabled={linkSaving}
+                onClick={() => setStagedPlan(null)}
+              >
+                返回重选
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="h-6 px-2.5 text-[11px]"
+                disabled={linkSaving || !stagedPlan.canCommit}
+                onClick={() => void confirmStagedPlanCommit()}
+              >
+                {linkSaving ? '提交中…' : '确认提交入库'}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <>
+            {linkError && <p className="text-destructive">{linkError}</p>}
+            <div className="flex justify-end gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-6 px-2 text-[11px]"
+                disabled={linkSaving}
+                onClick={() => {
+                  setLinkingTarget(null);
+                  setExtractingTileId(null);
+                }}
+              >
+                取消
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                className="h-6 px-2.5 text-[11px]"
+                disabled={linkSaving}
+                onClick={onSubmit}
+              >
+                {linkSaving ? '体检预演中…' : '预演并入库'}
+              </Button>
+            </div>
+          </>
+        )}
       </div>
     );
   };
@@ -1140,6 +1375,42 @@ export function MapLayersPanel({
           )}
         </div>
 
+        {((tileLayer.filterField && tileLayer.filterValue) || tileLayer.featureCount <= 5000) && (
+          <div className="border-t border-border/40 px-1 pt-1.5">
+            {extractingTileId === tileLayer.id ? (
+              renderLinkSubform(
+                null,
+                () => void submitExtractVectorTileToPlan(tileLayer),
+                tileLayer.filterField && tileLayer.filterValue
+                  ? `提取筛选图斑入库（${tileLayer.filterField}=${tileLayer.filterValue}）`
+                  : `提取全部 ${tileLayer.featureCount} 块图斑入库`,
+              )
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 w-full gap-1 text-[11px] text-emerald-700 hover:text-emerald-800 dark:text-emerald-400"
+                onClick={() => {
+                  setStagedPlan(null);
+                  setLinkError(null);
+                  setExtractingTileId(tileLayer.id);
+                  const suggested = tileLayer.filterValue || tileLayer.label;
+                  setLinkBoundaryName(suggested);
+                  setLinkPlotName(suggested);
+                  setLinkPlotArea('');
+                  loadAvailablePlots();
+                }}
+              >
+                <Sprout className="h-3 w-3" />
+                {tileLayer.filterField && tileLayer.filterValue
+                  ? `提取「${tileLayer.filterValue}」原几何入库预演`
+                  : '提取图斑入库预演'}
+              </Button>
+            )}
+          </div>
+        )}
+
         {isCustomLinking && linkingTarget?.customGeometry && renderLinkSubform(
           linkingTarget.customGeometry.areaMu ?? null,
           () => void submitGeometryLink(
@@ -1327,8 +1598,9 @@ export function MapLayersPanel({
                                   {layer.label}
                                 </div>
                                 <div className="truncate text-[11px] text-muted-foreground">
-                                  {displayMu !== null && displayMu !== undefined ? `${displayMu} 亩` : '面积未记录'}
-                                  {layer.agriPlotName && layer.agriPlotName !== layer.label ? ` · ${layer.agriPlotName}` : ''}
+                                  {`${layer.agriMeta?.parcel_count ?? layer.data.features.length} 块田`}
+                                  {displayMu !== null && displayMu !== undefined ? ` · 池总计 ${displayMu} 亩` : ''}
+                                  {layer.agriMeta?.sliver_count ? ` · 隔离碎面 ${layer.agriMeta.sliver_count} 块` : ''}
                                 </div>
                               </button>
                             )}

@@ -2061,3 +2061,100 @@ class VectorTileService:
                     break
 
         return VectorSearchResult(tile_id=tile_id, query=q_clean, items=items).model_dump(mode="json")
+
+    def extract_raw_features(
+        self,
+        tile_id: str,
+        *,
+        filter_field: str | None = None,
+        filter_value: str | None = None,
+        fids: list[int] | None = None,
+        max_features: int = 5000,
+    ) -> list[dict]:
+        """
+        Extract full-precision unclipped/unsimplified WGS-84 geometries (features.wkb) for server-side parcel plans.
+        Never degrades an unindexed filter_field into an unfiltered full-table import.
+        """
+        entry = self._get_index(tile_id)
+        cap = min(max(int(max_features), 1), 5000)
+        conn = self._ro_conn(tile_id, entry["db_path"])
+
+        clean_field = filter_field.strip() if isinstance(filter_field, str) and filter_field.strip() else None
+        clean_val = filter_value.strip() if isinstance(filter_value, str) and filter_value.strip() else None
+
+        if clean_field and not clean_val and filter_value != "未分类":
+            raise MediaError("按字段提取时必须提供非空筛选值", code="invalid_filter_value", status=400)
+        if not clean_field and clean_val:
+            raise MediaError("提供筛选值时必须指定筛选字段 filter_field", code="invalid_filter_field", status=400)
+
+        known_fields = set(entry.get("fields") or [])
+        if clean_field and known_fields and clean_field not in known_fields:
+            raise MediaError(f"底图不存在属性字段 {clean_field!r}", code="invalid_filter_field", status=400)
+
+        if not clean_field and not fids and int(entry.get("feature_count") or 0) > cap:
+            raise MediaError(
+                f"当前大底图共有 {entry['feature_count']:,} 个要素（超过单批上限 {cap}），请先按属性筛选后再提取入库",
+                code="filter_required_for_large_tile",
+                status=400,
+            )
+
+        extracted: list[dict] = []
+        if fids:
+            clean_fids = sorted({int(x) for x in fids})
+            if len(clean_fids) > cap:
+                raise MediaError(f"单次最多提取 {cap} 个要素", code="extract_too_many_features", status=413)
+            ph = ",".join("?" for _ in clean_fids)
+            with closing(conn.execute(
+                f"SELECT f.fid, f.wkb, f.props_json FROM features f WHERE f.fid IN ({ph}) ORDER BY f.fid",
+                clean_fids,
+            )) as rows:
+                for fid, raw_wkb, props_json in rows:
+                    props = self._parse_props(props_json) or {}
+                    if clean_field and not self._matches_filter(props, clean_field, clean_val):
+                        continue
+                    extracted.append({
+                        "geometry": bytes(raw_wkb),
+                        "_source_fid": str(fid),
+                        **props,
+                    })
+            return extracted
+
+        if clean_field:
+            join_sql, where_sql, params, unindexed = self._build_filter_sql(entry, clean_field, clean_val)
+            if not unindexed:
+                sql = f"SELECT f.fid, f.wkb, f.props_json FROM features f {join_sql} WHERE 1=1 {where_sql} ORDER BY f.fid LIMIT ?"
+                with closing(conn.execute(sql, [*params, cap + 1])) as rows:
+                    for fid, raw_wkb, props_json in rows:
+                        if len(extracted) >= cap:
+                            raise MediaError(
+                                f"筛选命中要素超过 {cap} 个上限，请进一步缩小筛选条件",
+                                code="extract_too_many_features",
+                                status=413,
+                            )
+                        props = self._parse_props(props_json) or {}
+                        extracted.append({"geometry": bytes(raw_wkb), "_source_fid": str(fid), **props})
+                return extracted
+
+            # Unindexed field: strictly stream & exact-match in Python (NEVER fallback to full import!)
+            with closing(conn.execute("SELECT f.fid, f.wkb, f.props_json FROM features f ORDER BY f.fid")) as rows:
+                for fid, raw_wkb, props_json in rows:
+                    props = self._parse_props(props_json)
+                    if not self._matches_filter(props, clean_field, clean_val):
+                        continue
+                    if len(extracted) >= cap:
+                        raise MediaError(
+                            f"筛选命中要素超过 {cap} 个上限，请进一步缩小筛选条件",
+                            code="extract_too_many_features",
+                            status=413,
+                        )
+                    extracted.append({"geometry": bytes(raw_wkb), "_source_fid": str(fid), **(props or {})})
+            return extracted
+
+        # Unfiltered small tile dataset (<= cap)
+        with closing(conn.execute("SELECT f.fid, f.wkb, f.props_json FROM features f ORDER BY f.fid LIMIT ?", (cap + 1,))) as rows:
+            for fid, raw_wkb, props_json in rows:
+                if len(extracted) >= cap:
+                    raise MediaError(f"提取要素超过 {cap} 个上限", code="extract_too_many_features", status=413)
+                props = self._parse_props(props_json) or {}
+                extracted.append({"geometry": bytes(raw_wkb), "_source_fid": str(fid), **props})
+        return extracted

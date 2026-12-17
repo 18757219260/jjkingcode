@@ -26,6 +26,7 @@ _BASH_HARD_DENY = (
     re.compile(r"\bchmod\s+-R\s+[0-7]{3,4}\s+/\s*(?:$|\s)"),
     re.compile(r"\bchown\s+-R\s+\S+\s+/\s*(?:$|\s)"),
     re.compile(r":\(\)\s*\{\s*:\s*\|\s*:&\s*\}\s*;\s*:"),  # classic fork bomb
+    re.compile(r"(?:agri\.sqlite3|review_drafts\.sqlite3)"),
 )
 
 

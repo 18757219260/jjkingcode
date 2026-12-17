@@ -1,22 +1,54 @@
-"""agri structed 的四个工具；会话与附件来源由服务端绑定，交互与权限由宿主负责。"""
+"""Controlled agronomy & spatial parcel Agent tools for agri_structed v7."""
 from __future__ import annotations
 
 import copy
 import hmac
+import re
+import json
+import os
+from pathlib import Path
+from typing import Any
 
+from . import env_sync
+from .db import AgriStorageError
 from .drafts import DraftStore, expired
 from .evidence import LOCATORS, bind_evidence
+from .interchange import export_parcels_package
 from .storage import SQLiteStore, encode, record_payload
-from .validation import RecordError, field_value
+from .validation import SECTIONS, RecordError, field_value
 
 
 _attachment_sources = None
 _attachment_guard = None
+_vector_tile_extractor = None
 
-_PAYLOAD_KEYS = {"data", "context", "plot_id", "season_id", "record_id", "field_meta",
-                 "attachment_ids", "raw_inputs", "start_new", "assignment_hint"}
+_PREVIEW_GUIDE = (
+    '参数 {"data":{"record":{},"events":[{"category":"cost","cost_category":"机收","unit_price":{"value":90,"unit":"元/亩"}}]}}。'
+    '续录只发增量；先 AgriRead(action="pending", fields=["id","events"]) 取 event_id。更正示例 '
+    '{"data":{"events":[{"category":"cost","intent":"correct","target_event_id":"实际ID","unit_price":{"value":85,"unit":"元/亩"}}]}}。'
+)
+_PAYLOAD_KEYS = {
+    "data", "context", "plot_id", "season_id", "record_id", "field_meta",
+    "attachment_ids", "raw_inputs", "start_new", "assignment_hint",
+}
 _PAYLOAD_PROPERTIES = {
-    "data": {"type": "object"},
+    "data": {
+        "type": "object",
+        "description": "record 放档案，events 仅放本轮变化；业务字段与 category 同级。",
+        "properties": {
+            "record": {"type": "object"},
+            "events": {"type": "array", "items": {
+                "type": "object", "required": ["category"],
+                "properties": {
+                    "category": {"type": "string", "enum": list(SECTIONS)},
+                    "intent": {"type": "string", "enum": ["add", "supplement", "correct"]},
+                    "target_event_id": {"type": "string", "description": "补充、更正时取自 pending 或已保存事件"},
+                    "parcel_scope": {"type": "string", "enum": ["unknown", "whole_season", "selected_parcels", "partial_area"],
+                                     "description": "默认 unknown。地块面积不是作业范围。whole_season 须在 field_meta 的 events[序号].parcel_scope.raw 引用明确覆盖全田的原话。"},
+                },
+            }},
+        },
+    },
     "context": {"type": "object"},
     "plot_id": {"type": "string"},
     "season_id": {"type": "string"},
@@ -37,16 +69,173 @@ _PAYLOAD_PROPERTIES = {
 }
 
 
-def _session_id(config):
+def _session_id(config: dict[str, Any]) -> str:
     sid = config.get("_session_id")
     if config.get("_command_surface") != "web" or not isinstance(sid, str) or not sid:
         raise RecordError("缺少服务端会话上下文。", code="invalid_identity", status=403)
     return sid
 
 
-def _check_keys(params, allowed):
+def _check_keys(params: Any, allowed: set[str]) -> None:
     if not isinstance(params, dict) or set(params) - allowed:
         raise RecordError("工具参数包含未知字段。", code="invalid_payload")
+
+
+def _resolve_safe_read_path(raw_path: str, config: dict[str, Any]) -> Path:
+    from jjkingcode.tools.security import check_path_access, is_inside_protected_agri_dir
+    resolved, err = check_path_access(raw_path, config, write=False)
+    if err or resolved is None:
+        raise RecordError(err or "文件路径不可访问", code="path_denied", status=403)
+    if is_inside_protected_agri_dir(resolved, allow_attachments_read=True):
+        raise RecordError("禁止将农事生产数据库目录文件作为空间输入源", code="path_denied", status=403)
+    return resolved
+
+
+def _resolve_safe_export_dir(raw_dir: str | None, config: dict[str, Any]) -> Path:
+    from jjkingcode.tools.security import check_path_access, is_inside_protected_agri_dir
+    base_cwd = config.get("_worktree_cwd") or config.get("allowed_root") or os.getcwd()
+    target = raw_dir.strip() if isinstance(raw_dir, str) and raw_dir.strip() else str(Path(base_cwd) / "outputs" / "spatial_exports")
+    resolved, err = check_path_access(target, config, write=True)
+    if err or resolved is None:
+        raise RecordError(err or "导出目录不可写", code="path_denied", status=403)
+    if is_inside_protected_agri_dir(resolved, allow_attachments_read=False):
+        raise RecordError("禁止向农事生产库目录导出文件", code="path_denied", status=403)
+    return resolved
+
+
+def _extract_from_tile(tile_id: str, filter_obj: dict[str, Any] | None) -> list[dict[str, Any]]:
+    filter_field = None
+    filter_value = None
+    fids = None
+    if isinstance(filter_obj, dict):
+        filter_field = filter_obj.get("field") or filter_obj.get("filter_field")
+        raw_val = filter_obj.get("value") if "value" in filter_obj else filter_obj.get("filter_value")
+        filter_value = str(raw_val) if raw_val is not None else None
+        if isinstance(filter_obj.get("fids"), list):
+            fids = [int(x) for x in filter_obj["fids"]]
+    if callable(_vector_tile_extractor):
+        return _vector_tile_extractor(tile_id, filter_field=filter_field, filter_value=filter_value, fids=fids)
+    from jjkingcode.common.media import MediaError
+    from jjkingcode.web.vector_tiles import VectorTileService
+    try:
+        svc = VectorTileService()
+        return svc.extract_raw_features(tile_id, filter_field=filter_field, filter_value=filter_value, fids=fids)
+    except MediaError as exc:
+        raise RecordError(exc.message, code=exc.code, status=exc.status, details=exc.details) from exc
+
+
+def summarize_spatial_plan(plan: dict[str, Any], *, include_geometries: bool = True) -> dict[str, Any]:
+    """Strip bulky base64 WKB payloads from spatial plans before returning to Web/Agent."""
+    ops = plan.get("operations") or []
+    preview_limit = 30 if include_geometries else 5
+    agent_omit = {"geojson", "properties", "geom_sha256", "bbox", "source_dataset"}
+    ops_preview = []
+    for op in ops[:preview_limit]:
+        skip_keys = {"geom_wkb_b64", "children", "child"} | (set() if include_geometries else agent_omit)
+        slim = {k: v for k, v in op.items() if k not in skip_keys}
+        if "children" in op:
+            slim["children"] = [
+                {ck: cv for ck, cv in ch.items() if ck not in ({"geom_wkb_b64"} | (set() if include_geometries else agent_omit))}
+                for ch in op["children"]
+            ]
+        if "child" in op and isinstance(op["child"], dict):
+            slim["child"] = {
+                ck: cv for ck, cv in op["child"].items()
+                if ck not in ({"geom_wkb_b64"} | (set() if include_geometries else agent_omit))
+            }
+        ops_preview.append(slim)
+    summary = {k: v for k, v in plan.items() if k not in ("operations",)}
+    summary["operations_count"] = len(ops)
+    summary["operations_preview"] = ops_preview
+    if not include_geometries:
+        summary = _slim_overlaps_for_agent(summary)
+    return summary
+
+
+def _slim_overlaps_for_agent(doc: dict[str, Any]) -> dict[str, Any]:
+    """Keep overlap metrics and centroids for LLM reasoning while omitting raw intersection coordinate arrays."""
+    out = copy.deepcopy(doc)
+
+    def _strip_ov(ov: Any) -> Any:
+        if not isinstance(ov, dict) or not isinstance(ov.get("pairs"), list):
+            return ov
+        return {
+            **ov,
+            "pairs": [{k: v for k, v in p.items() if k != "overlap_geojson"} for p in ov["pairs"][:20]],
+        }
+
+    if "overlaps" in out:
+        out["overlaps"] = _strip_ov(out["overlaps"])
+    if "confirmed_overlaps" in out:
+        out["confirmed_overlaps"] = _strip_ov(out["confirmed_overlaps"])
+    if isinstance(out.get("overlap_highlights"), list):
+        out["overlap_highlights"] = [
+            {k: v for k, v in p.items() if k != "overlap_geojson"}
+            for p in out["overlap_highlights"][:20]
+        ]
+    if isinstance(out.get("diff_summary"), dict):
+        ds = dict(out["diff_summary"])
+        if "batch_overlaps" in ds:
+            ds["batch_overlaps"] = _strip_ov(ds["batch_overlaps"])
+        if "confirmed_overlaps" in ds:
+            ds["confirmed_overlaps"] = _strip_ov(ds["confirmed_overlaps"])
+        out["diff_summary"] = ds
+    if isinstance(out.get("warnings"), list) and len(out["warnings"]) > 20:
+        out["warnings_total"] = len(out["warnings"])
+        out["warnings"] = out["warnings"][:20]
+    return out
+
+
+def commit_spatial_plan(
+    sid: str | None,
+    plan_id: str,
+    *,
+    expected_digest: str,
+    acknowledge_warnings: bool = False,
+    plot_id: str | None = None,
+) -> dict[str, Any]:
+    """Shared idempotent commit gate for both ParcelCommit tool and Web /parcels/commit route."""
+    if not isinstance(plan_id, str) or not plan_id.strip():
+        raise RecordError("请提供空间预演 plan_id", code="missing_plan_id", status=400)
+    if not isinstance(expected_digest, str) or not expected_digest.strip():
+        raise RecordError("请提供空间预演 expected_digest", code="missing_plan_digest", status=400)
+
+    store = SQLiteStore()
+    clean_pid = plan_id.strip()
+    clean_digest = expected_digest.strip()
+
+    # 1. Check main DB commit_batches first so crash-recovery replay works even after draft consumption/expiry
+    with store.adb.read_tx() as rconn:
+        if rconn is not None:
+            existing = rconn.execute("SELECT * FROM commit_batches WHERE plan_id = ?", (clean_pid,)).fetchone()
+            if existing is not None:
+                if plot_id and existing["plot_id"] and existing["plot_id"] != plot_id:
+                    raise RecordError("空间计划不属于目标农场", code="plot_mismatch", status=409)
+                if existing["plan_digest"] != clean_digest:
+                    raise RecordError("相同 plan_id 的摘要不一致，拒绝重复提交", code="plan_digest_mismatch", status=409)
+                if existing["reverted_at"] is not None:
+                    raise RecordError("该空间计划已被回滚，禁止自动重放，请重新发起预演", code="plan_already_reverted", status=409)
+                return {**json.loads(existing["receipt_json"]), "idempotent_replay": True}
+
+    drafts = DraftStore(store)
+    plan = drafts.get_spatial_plan(clean_pid, sid=sid)
+    if plan is None:
+        raise RecordError("空间预演计划不存在或不属于当前会话，请重新预演", code="plan_not_found", status=404)
+    if plot_id and plan.get("plot_id") != plot_id:
+        raise RecordError("空间预演计划与目标农场不匹配", code="plot_mismatch", status=409)
+    if not hmac.compare_digest(str(plan.get("digest") or ""), clean_digest):
+        raise RecordError("空间预演摘要不匹配或已过期，请核对最新预演结果", code="plan_digest_mismatch", status=409)
+    if expired(plan):
+        raise RecordError("空间预演计划已过期，请重新执行预演", code="plan_expired", status=409)
+
+    receipt = store.spatial.commit_plan(
+        plan,
+        expected_digest=clean_digest,
+        acknowledge_warnings=acknowledge_warnings,
+        confirmation_token=f"{sid or 'web'}:{clean_pid}:{clean_digest}",
+    )
+    drafts.mark_spatial_plan_consumed(clean_pid)
+    return receipt
 
 
 def _pending(sid, *, current=None):
@@ -57,8 +246,13 @@ def _pending(sid, *, current=None):
 
 
 def _receipt(row):
-    return {"status": "saved", "record_id": row["id"], "plot_id": row.get("plot_id"),
-            "season_id": row.get("season_id"), "save_mode": row["record"]["metadata"]["assignment_state"]}
+    return {
+        "status": "saved",
+        "record_id": row["id"],
+        "plot_id": row.get("plot_id"),
+        "season_id": row.get("season_id"),
+        "save_mode": row["record"]["metadata"]["assignment_state"],
+    }
 
 
 def draft_review(sid):
@@ -81,7 +275,11 @@ def draft_review(sid):
         "context": preview.get("context") or {},
         "basic_info": record.get("basic_info") or {},
         "season_info": record.get("season_info") or {},
+        "sowing_info": record.get("sowing_info") or {},
+        "sowing_meta": {key: value for key, value in preview["field_meta"].items() if key.startswith("sowing_info.")},
         "events": preview.get("events") or [],
+        "inherited_event_ids": preview.get("inherited_event_ids", []),
+        "notices": preview.get("notices", []),
         "assignment_hint": preview.get("assignment_hint"),
         "missing_fields": preview.get("missing_fields") or [],
         "existing_plots": live_ctx.get("plots", []),
@@ -121,11 +319,13 @@ def discard_draft(sid, preview_id):
     return DraftStore().discard(sid, preview_id)
 
 
-def confirm_draft(sid, identifier, *, digest=None, acknowledge_warnings=False,
+def confirm_draft(sid, identifier, *, digest: str, acknowledge_warnings=False,
                   allow_duplicate=False):
-    """Called only by the approved tool or an explicit UI confirmation."""
+    """Save the exact version confirmed in the web draft card."""
     if not isinstance(identifier, str) or not identifier:
         raise RecordError("请提供预览编号", code="preview_not_found", status=404)
+    if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise RecordError("请确认所显示草稿的精确版本", code="invalid_payload")
     store = SQLiteStore()
     with DraftStore(store).locked(sid) as (_, preview):
         saved = store.saved_draft(sid, identifier, digest)
@@ -133,7 +333,7 @@ def confirm_draft(sid, identifier, *, digest=None, acknowledge_warnings=False,
             return _receipt(saved)
         if preview is None:
             raise RecordError("预览不存在", code="preview_not_found", status=404)
-        if preview["id"] != identifier or digest is not None and not hmac.compare_digest(preview["digest"], digest):
+        if preview["id"] != identifier or not hmac.compare_digest(preview["digest"], digest):
             raise RecordError("已有更新的预览，请核对最新版本", code="preview_changed", status=409)
         if preview["attachment_versions"] and _attachment_guard is None:
             raise RecordError("附件校验尚未就绪，未保存草稿", code="attachment_not_ready", status=503)
@@ -191,7 +391,7 @@ def _build_snapshot(params, config):
             raise RecordError("附件功能尚未就绪", code="attachment_not_ready", status=503)
         verified, attachment_inputs, versions = _attachment_sources(sid, ids)
         if config.get("_attachment_sources") and [source for source in verified if source.get("attachment_id") in turn_ids] != config["_attachment_sources"]:
-            raise RecordError("本轮附件文字已变化，请重新核对", code="attachment_changed", status=409)
+            raise RecordError("本轮附件文字已变化，请停止本轮预览并核对最新转写，勿重复提交或搜索其他文件", code="attachment_changed", status=409)
         if previous and any(versions.get(aid) != version for aid, version in previous["attachment_versions"].items()):
             raise RecordError("前轮附件校对版本已变化；请引用新版并重新生成草稿。", code="attachment_changed", status=409)
         sources.extend(verified)
@@ -205,7 +405,8 @@ def _build_snapshot(params, config):
         plot_id=params.get("plot_id") or (previous.get("plot_id") if previous else None),
         season_id=params.get("season_id") or (previous.get("season_id") if previous else None),
         record_id=params.get("record_id"), base_preview=previous,
-        assignment_hint=params.get("assignment_hint"),
+        assignment_hint=params.get("assignment_hint", previous.get("assignment_hint") if previous else None),
+        scope_sources=[*inputs, *attachment_inputs],
     )
     return sid, bind_evidence(preview, verified, versions), previous_id, previous is not None
 
@@ -221,39 +422,76 @@ def _prepare(params, config):
     return result
 
 
-def _commit(params, config):
-    _check_keys(params, {"preview_id", "acknowledge_warnings", "allow_duplicate"})
-    if not isinstance(params.get("preview_id"), str) or not params["preview_id"].strip():
-        raise RecordError("请先生成并核对农事预览", code="invalid_payload")
-    for key in ("acknowledge_warnings", "allow_duplicate"):
-        if key in params and type(params[key]) is not bool:
-            raise RecordError("确认选项必须为布尔值")
-    sid = _session_id(config)
-    approval = {"name": "AgriCommit", "input": params}
-    if config.get("permission_mode") == "plan" or config.get("_tool_confirmation") != approval:
-        raise RecordError("请在草稿卡确认保存，或在宿主审批中确认本次保存请求。",
-                          code="confirmation_required", status=403)
-    return confirm_draft(sid, params["preview_id"],
-                         acknowledge_warnings=params.get("acknowledge_warnings", False),
-                         allow_duplicate=params.get("allow_duplicate", False))
+_READ_KEYS = {
+    "action", "record_id", "plot_id", "season_id", "parcel_uid",
+    "fields", "role_filter", "include_retired", "include_geometry",
+    "include_exact_union", "include_daily", "gdd_base_c", "limit", "offset",
+}
 
 
 def _read(params, config):
-    _check_keys(params, {"action", "record_id", "plot_id", "season_id", "fields"})
+    _check_keys(params, _READ_KEYS)
     sid = _session_id(config)
     store = SQLiteStore()
     action = params.get("action", "records")
     fields = params.get("fields")
-    if "fields" in params and (action != "record" or not isinstance(fields, list) or not 1 <= len(fields) <= 16
+    if "fields" in params and (action not in ("record", "pending") or not isinstance(fields, list) or not 1 <= len(fields) <= 16
                                or any(not isinstance(path, str) for path in fields)):
-        raise RecordError("fields仅用于单条记录读取，须为1至16个字段路径的数组")
+        raise RecordError("fields仅用于单条记录或待确认草稿读取，须为1至16个字段路径的数组")
     if action == "context":
         return store.context()
+    if action == "parcels":
+        return store.spatial.query_parcels(
+            plot_id=params.get("plot_id"),
+            season_id=params.get("season_id"),
+            role_filter=params.get("role_filter"),
+            include_retired=bool(params.get("include_retired", False)),
+            include_geometry=bool(params.get("include_geometry", False)),
+            limit=int(params.get("limit", 100)),
+            offset=int(params.get("offset", 0)),
+        )
+    if action == "parcel_history":
+        p_uid = params.get("parcel_uid")
+        if not isinstance(p_uid, str) or not p_uid.strip():
+            raise RecordError("查询田块版本与血缘历史须提供 parcel_uid", code="invalid_payload")
+        return store.spatial.get_parcel_history(p_uid.strip())
+    if action == "season_reconciliation":
+        s_id = params.get("season_id")
+        if not isinstance(s_id, str) or not s_id.strip():
+            raise RecordError("查询作季四口径面积对账须提供 season_id", code="invalid_payload")
+        return store.spatial.get_season_reconciliation(
+            s_id.strip(),
+            include_exact_union=bool(params.get("include_exact_union", False)),
+        )
+    if action in {"season_weather", "season_soil", "season_environment"}:
+        s_id = params.get("season_id")
+        if not isinstance(s_id, str) or not s_id.strip():
+            raise RecordError("查询作季气象或土壤参考须提供 season_id", code="invalid_payload")
+        include_daily = bool(params.get("include_daily", False))
+        raw_base = params.get("gdd_base_c", 10.0)
+        if isinstance(raw_base, bool):
+            raise RecordError("gdd_base_c 必须是数字", code="invalid_payload")
+        gdd_base_c = float(raw_base)
+        with store.adb.read_tx() as conn:
+            env = env_sync.get_season_environment(
+                conn,
+                s_id.strip(),
+                include_daily=include_daily and action != "season_soil",
+                gdd_base_c=gdd_base_c,
+            )
+        if action == "season_weather":
+            return {"season_id": env["season_id"], "season_label": env["season_label"], **env["weather"]}
+        if action == "season_soil":
+            return {"season_id": env["season_id"], "season_label": env["season_label"], **env["soil"]}
+        return env
     if action == "plot_geometry":
         plot_id = params.get("plot_id")
         if not isinstance(plot_id, str) or not plot_id.strip():
             raise RecordError("查询地块边界须提供有效的 plot_id", code="invalid_payload")
-        return store.get_plot_geometry(plot_id.strip())
+        return store.spatial.get_parcels_feature_collection(
+            plot_id=plot_id.strip(),
+            season_id=params.get("season_id"),
+        )
     if action in {"records", "unassigned"}:
         rows = store.list_records(params.get("plot_id"), params.get("season_id"))
         return {"records": [row for row in rows if action != "unassigned" or row["record"]["metadata"]["assignment_state"] == "unassigned"]}
@@ -266,18 +504,24 @@ def _read(params, config):
     if action == "sources":
         return {"sources": [source for source in config.get("_attachment_sources", []) if not any(source.get(key) is not None for key in LOCATORS)]}
     if action == "pending":
-        return {"preview": _pending(sid)}
+        pending = _pending(sid)
+        if pending is not None and fields is not None:
+            pending = {path: field_value(pending, path) for path in fields}
+        return {"preview": pending}
     raise RecordError("不支持的农事查询类型")
 
 
 _MANAGE_KEYS = {
     "action", "plot_id", "name", "area_mu", "season_id", "label", "crop_type", "wheat_type",
-    "mode", "record_ids", "create_plot_name", "season_label", "event_ids",
+    "start_date", "end_date",
+    "ledger_area_mu", "area_basis_policy", "manual_override_mu", "manual_override_reason",
+    "reason", "mode", "record_ids", "create_plot_name", "season_label", "event_ids",
     "record_id", "event_id", "expected_version",
 }
 _MANAGE_ACTIONS = {
-    "create_plot", "update_plot", "delete_plot",
+    "create_plot", "update_plot", "delete_plot", "archive_plot",
     "create_season", "update_season", "delete_season",
+    "lock_season", "unlock_season",
     "assign_pending", "delete_pending", "delete_event",
 }
 
@@ -287,7 +531,7 @@ def _manage(params, config):
     action = params.get("action")
     if not isinstance(action, str) or action not in _MANAGE_ACTIONS:
         raise RecordError("不支持的农事档案管理操作", code="invalid_payload")
-    _session_id(config)
+    sid = _session_id(config)
     approval = {"name": "AgriManage", "input": params}
     if config.get("permission_mode") == "plan" or config.get("_tool_confirmation") != approval:
         raise RecordError("请在宿主审批弹窗中确认此农事档案变更操作。", code="confirmation_required", status=403)
@@ -301,23 +545,36 @@ def _manage(params, config):
         if "area_mu" in params:
             kwargs["area_mu"] = params["area_mu"]
         return store.update_plot(params.get("plot_id"), **kwargs)
-    if action == "delete_plot":
-        return store.delete_plot(params.get("plot_id"), mode=params.get("mode") or "detach")
+    if action in ("delete_plot", "archive_plot"):
+        return store.delete_plot(params.get("plot_id"), mode=params.get("mode") or "archive")
     if action == "create_season":
         return store.create_season(
             plot_id=params.get("plot_id"),
             label=params.get("label"),
             crop_type=params.get("crop_type"),
             wheat_type=params.get("wheat_type"),
+            ledger_area_mu=params.get("ledger_area_mu", params.get("area_mu")),
+            area_basis_policy=params.get("area_basis_policy") or "ledger_first",
+            start_date=params.get("start_date"),
+            end_date=params.get("end_date"),
         )
     if action == "update_season":
         kwargs = {}
-        for key in ("label", "crop_type", "wheat_type"):
+        for key in (
+            "label", "crop_type", "wheat_type", "start_date", "end_date",
+            "ledger_area_mu", "area_basis_policy", "manual_override_mu", "manual_override_reason",
+        ):
             if key in params:
                 kwargs[key] = params[key]
+        if "area_mu" in params and "ledger_area_mu" not in params:
+            kwargs["ledger_area_mu"] = params["area_mu"]
         return store.update_season(params.get("season_id"), **kwargs)
     if action == "delete_season":
         return store.delete_season(params.get("season_id"))
+    if action == "lock_season":
+        return store.lock_season(params.get("season_id"), reason=params.get("reason"), session_id=sid)
+    if action == "unlock_season":
+        return store.unlock_season(params.get("season_id"), reason=params.get("reason") or "", session_id=sid)
     if action == "assign_pending":
         return store.assign_pending_records(
             record_ids=params.get("record_ids") or [],
@@ -342,36 +599,224 @@ def _manage(params, config):
     )
 
 
+# ------------------------------------------------------------------
+# Controlled Spatial Parcel Tools (Inspect -> Preview -> Confirm -> Commit / Export)
+# ------------------------------------------------------------------
+
+_PARCEL_INSPECT_KEYS = {"source_path", "tile_id", "layer", "declared_crs", "filter", "plot_id"}
+_PARCEL_IMPORT_KEYS = {
+    "plot_id", "season_id", "source_path", "tile_id", "layer", "declared_crs",
+    "filter", "default_status", "coord_source_grade", "sync_mode", "checkout_token",
+}
+_PARCEL_EDIT_KEYS = {"plot_id", "season_id", "action", "targets", "payload"}
+_PARCEL_COMMIT_KEYS = {"plan_id", "expected_digest", "acknowledge_warnings"}
+_PARCEL_EXPORT_KEYS = {
+    "plot_id", "season_id", "export_mode", "format", "status_filter", "lock_no", "output_dir",
+}
+
+
+def _parcel_inspect(params, config):
+    _check_keys(params, _PARCEL_INSPECT_KEYS)
+    source_path = params.get("source_path")
+    tile_id = params.get("tile_id")
+    safe_path = _resolve_safe_read_path(str(source_path), config) if source_path is not None else None
+    _session_id(config)
+    if bool(source_path) == bool(tile_id):
+        raise RecordError("ParcelInspect 须且仅须提供 source_path 或 tile_id 之一", code="invalid_payload")
+    store = SQLiteStore()
+    if safe_path is not None:
+        return _slim_overlaps_for_agent(
+            store.spatial.inspect_source(
+                str(safe_path),
+                layer=params.get("layer"),
+                declared_crs=params.get("declared_crs"),
+                filter_expr=params.get("filter"),
+                plot_id=params.get("plot_id"),
+            )
+        )
+    raw_items = _extract_from_tile(str(tile_id), params.get("filter"))
+    return _slim_overlaps_for_agent(
+        store.spatial.inspect_source(
+            raw_features=raw_items,
+            source_name=f"vector_tile:{tile_id}",
+            plot_id=params.get("plot_id"),
+        )
+    )
+
+
+def _parcel_import_preview(params, config):
+    _check_keys(params, _PARCEL_IMPORT_KEYS)
+    source_path = params.get("source_path")
+    tile_id = params.get("tile_id")
+    safe_path = _resolve_safe_read_path(str(source_path), config) if source_path is not None else None
+    sid = _session_id(config)
+    plot_id = params.get("plot_id")
+    if not isinstance(plot_id, str) or not plot_id.strip():
+        raise RecordError("缺少有效的 plot_id", code="invalid_payload")
+    if bool(source_path) == bool(tile_id):
+        raise RecordError("ParcelImportPreview 须且仅须提供 source_path 或 tile_id 之一", code="invalid_payload")
+
+    store = SQLiteStore()
+    if safe_path is not None:
+        plan = store.spatial.build_import_plan(
+            session_id=sid,
+            plot_id=plot_id.strip(),
+            season_id=params.get("season_id"),
+            source_path=str(safe_path),
+            layer=params.get("layer"),
+            declared_crs=params.get("declared_crs"),
+            filter_expr=params.get("filter"),
+            default_status=params.get("default_status") or "candidate",
+            coord_source_grade=params.get("coord_source_grade") or "survey_wgs84",
+            sync_mode=params.get("sync_mode") or "upsert_only",
+            checkout_token=params.get("checkout_token"),
+        )
+    else:
+        raw_items = _extract_from_tile(str(tile_id), params.get("filter"))
+        plan = store.spatial.build_import_plan(
+            session_id=sid,
+            plot_id=plot_id.strip(),
+            season_id=params.get("season_id"),
+            raw_features=raw_items,
+            source_name=f"vector_tile:{tile_id}",
+            default_status=params.get("default_status") or "candidate",
+            coord_source_grade=params.get("coord_source_grade") or "survey_wgs84",
+            sync_mode=params.get("sync_mode") or "upsert_only",
+            checkout_token=params.get("checkout_token"),
+        )
+
+    saved = DraftStore(store).save_spatial_plan(sid, plan)
+    return summarize_spatial_plan(saved, include_geometries=False)
+
+
+def _parcel_edit_preview(params, config):
+    _check_keys(params, _PARCEL_EDIT_KEYS)
+    sid = _session_id(config)
+    plot_id = params.get("plot_id")
+    action = params.get("action")
+    targets = params.get("targets")
+    if not isinstance(plot_id, str) or not plot_id.strip():
+        raise RecordError("缺少有效的 plot_id", code="invalid_payload")
+    if not isinstance(action, str) or not action.strip():
+        raise RecordError("缺少有效的编辑动作 action", code="invalid_payload")
+    if not isinstance(targets, list) or not targets or any(not isinstance(u, str) for u in targets):
+        raise RecordError("targets 必须为非空 parcel_uid 字符串数组", code="invalid_payload")
+
+    store = SQLiteStore()
+    plan = store.spatial.build_edit_plan(
+        session_id=sid,
+        action=action.strip(),
+        plot_id=plot_id.strip(),
+        targets=[u.strip() for u in targets if u.strip()],
+        payload=params.get("payload") or {},
+        season_id=params.get("season_id"),
+    )
+    saved = DraftStore(store).save_spatial_plan(sid, plan)
+    return summarize_spatial_plan(saved, include_geometries=False)
+
+
+def _parcel_commit(params, config):
+    _check_keys(params, _PARCEL_COMMIT_KEYS)
+    sid = _session_id(config)
+    if "acknowledge_warnings" in params and type(params["acknowledge_warnings"]) is not bool:
+        raise RecordError("acknowledge_warnings 必须为布尔值", code="invalid_payload")
+    approval = {"name": "ParcelCommit", "input": params}
+    if config.get("permission_mode") == "plan" or config.get("_tool_confirmation") != approval:
+        raise RecordError(
+            "空间数据入库/变更需要明确确认：请在宿主审批弹窗或地图预演面板确认本次 ParcelCommit 请求。",
+            code="confirmation_required",
+            status=403,
+        )
+    return commit_spatial_plan(
+        sid,
+        params.get("plan_id", ""),
+        expected_digest=params.get("expected_digest", ""),
+        acknowledge_warnings=bool(params.get("acknowledge_warnings", False)),
+    )
+
+
+def _parcel_export(params, config):
+    _check_keys(params, _PARCEL_EXPORT_KEYS)
+    out_dir = _resolve_safe_export_dir(params.get("output_dir"), config)
+    sid = _session_id(config)
+    plot_id = params.get("plot_id")
+    if not isinstance(plot_id, str) or not plot_id.strip():
+        raise RecordError("缺少有效的 plot_id", code="invalid_payload")
+    store = SQLiteStore()
+    export_mode = params.get("export_mode") or "editable_checkout"
+    fmt = params.get("format") or ("geoparquet" if export_mode == "archive_geoparquet" else "gpkg")
+    return export_parcels_package(
+        db=store.adb,
+        output_dir=out_dir,
+        plot_id=plot_id.strip(),
+        season_id=params.get("season_id"),
+        export_mode=export_mode,
+        fmt=fmt,
+        status_filter=params.get("status_filter"),
+        lock_no=params.get("lock_no"),
+        session_id=sid,
+    )
+
+
 def _tool(function):
     def invoke(params, config):
+        from jjkingcode.tools.registry import ToolOutcome
         try:
-            return encode(function(params, config))
-        except RecordError as exc:
-            return encode({"status": "error", "error": exc.message, "code": exc.code, "details": exc.details})
+            res = function(params, config)
+            if isinstance(res, ToolOutcome):
+                return res
+            return encode(res)
+        except (RecordError, AgriStorageError) as exc:
+            msg = getattr(exc, "message", None) or str(exc)
+            details = getattr(exc, "details", {})
+            if function is _prepare and exc.code in {"invalid_payload", "invalid_events", "event_target_required"}:
+                details = {**details, "hint": _PREVIEW_GUIDE + "仅修正一次，不搜索源码。"}
+            payload = encode({"status": "error", "error": msg, "code": exc.code, "details": details})
+            if exc.code == "path_denied":
+                return ToolOutcome(payload, status="error", error_code="path_denied")
+            return payload
         except (ValueError, TypeError) as exc:
             return encode({"status": "error", "error": str(exc), "code": "invalid_payload"})
     return invoke
 
 
-def register(*, attachment_sources=None, attachment_guard=None):
+def register(*, attachment_sources=None, attachment_guard=None, vector_tile_extractor=None):
     from jjkingcode.tools.registry import ToolDef, register_tool
-    global _attachment_sources, _attachment_guard
+    global _attachment_sources, _attachment_guard, _vector_tile_extractor
     _attachment_sources = attachment_sources
     _attachment_guard = attachment_guard
+    _vector_tile_extractor = vector_tile_extractor
+
+    write_tools = {"AgriManage", "ParcelCommit"}
+    export_tools = {"ParcelExport"}
+    concurrent_ro_tools = {"AgriRead", "ParcelInspect"}
+
     definitions = [
-        ("AgriPreview", "Create a restart-safe draft without writing a business record. Return can_save/save_mode, warnings, calculated values and at most two optional questions. Preserve verbatim field_meta.raw quotes from the reviewed source for verifiable field evidence. Missing dates or amounts do not block saving. Use event_id with intent=supplement/correct for changes; start_new=true only for a separate record or a new version after attachment conflict.",
+        ("AgriPreview", "生成待核对草稿，不入库。由用户在网页草稿卡确认保存。" + _PREVIEW_GUIDE +
+         " 未明确全田时 parcel_scope=unknown，面积或亩均不代表全田。保留 field_meta.raw 逐字原述，录音只引用本轮核验材料；"
+         "采访提问未获回答就留空。可选追问不阻塞保存。格式错误仅修正一次，附件变化停止并请用户核对，不搜源码或历史文件。",
          _PAYLOAD_PROPERTIES, ["data"], _prepare),
-        ("AgriCommit", "Save a reviewed AgriPreview draft to SQLite by preview_id. Requires explicit host approval for this exact call. Warning and duplicate acknowledgments must reflect the user's decision; version checks always apply.",
-         {"preview_id": {"type": "string", "description": "The preview_id obtained from AgriPreview."},
-          "acknowledge_warnings": {"type": "boolean", "description": "Set to true to acknowledge warnings after user confirmation."},
-          "allow_duplicate": {"type": "boolean", "description": "Set to true if user confirms duplicate entry."}},
-         ["preview_id"], _commit),
-        ("AgriRead", "Read the current context, plot boundary geometry, records, unassigned records, pending preview or verified attachment sources. Session ownership is provided by the server, never by tool arguments. For a large single record, request fields (e.g. record.extensions, field_meta) to avoid output truncation; the result maps requested paths to values.", {
-            "action": {"type": "string", "enum": ["context", "plot_geometry", "records", "record", "unassigned", "pending", "sources"]},
-            "record_id": {"type": "string"}, "plot_id": {"type": "string"}, "season_id": {"type": "string"},
+        ("AgriRead", "Read plots/seasons context, paginated parcel inventories (action='parcels'), immutable parcel version & lineage history (action='parcel_history'), 4-way season area reconciliation (action='season_reconciliation'), model-agnostic season weather/soil reference tables (action='season_weather'|'season_soil'|'season_environment'), per-parcel RFC 7946 FeatureCollection (action='plot_geometry'), normalized season records, unassigned records, pending draft, or attachment sources.", {
+            "action": {"type": "string", "enum": [
+                "context", "parcels", "parcel_history", "season_reconciliation",
+                "season_weather", "season_soil", "season_environment",
+                "plot_geometry", "records", "record", "unassigned", "pending", "sources",
+            ]},
+            "record_id": {"type": "string"},
+            "plot_id": {"type": "string"},
+            "season_id": {"type": "string"},
+            "parcel_uid": {"type": "string"},
+            "role_filter": {"type": "array", "items": {"type": "string", "enum": ["candidate", "confirmed", "excluded", "sliver_quarantined"]}},
+            "include_retired": {"type": "boolean"},
+            "include_geometry": {"type": "boolean"},
+            "include_exact_union": {"type": "boolean"},
+            "include_daily": {"type": "boolean", "description": "Include full daily weather rows for season_weather/season_environment."},
+            "gdd_base_c": {"type": "number", "description": "Base temperature (°C) for GDD calculation (default 10.0)."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+            "offset": {"type": "integer", "minimum": 0},
             "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16,
-                       "description": "Optional field paths for action=record; returns only these values. Omit for the existing full response."}}, [], _read),
-        ("AgriManage", "Create, rename, or delete plots/seasons, batch-assign or delete unassigned pending records, or delete a single event. Requires explicit host confirmation for this exact call. Never mutate agri SQLite databases via Bash.", {
+                       "description": "Optional field paths for record or pending. For corrections use pending with fields=[\"id\",\"events\"]."}}, [], _read),
+        ("AgriManage", "Create, rename, or soft-archive plots/seasons, seal/lock or audited-unlock a season, batch-assign or delete unassigned pending records, or soft-void a single event. Physical cascade deletion is forbidden. Requires explicit host confirmation.", {
             "action": {"type": "string", "enum": sorted(_MANAGE_ACTIONS)},
             "plot_id": {"type": "string"},
             "name": {"type": "string"},
@@ -380,7 +825,14 @@ def register(*, attachment_sources=None, attachment_guard=None):
             "label": {"type": "string"},
             "crop_type": {"type": ["string", "null"]},
             "wheat_type": {"type": ["string", "null"]},
-            "mode": {"type": "string", "enum": ["detach", "cascade"]},
+            "start_date": {"type": ["string", "null"], "description": "Optional ISO season start date YYYY-MM-DD."},
+            "end_date": {"type": ["string", "null"], "description": "Optional ISO season end date YYYY-MM-DD."},
+            "ledger_area_mu": {"type": ["number", "null"]},
+            "area_basis_policy": {"type": "string", "enum": ["ledger_first", "confirmed_geom_first", "manual_override"]},
+            "manual_override_mu": {"type": ["number", "null"]},
+            "manual_override_reason": {"type": "string"},
+            "reason": {"type": "string", "description": "Audit reason for lock_season or unlock_season."},
+            "mode": {"type": "string", "enum": ["archive"]},
             "record_ids": {"type": "array", "items": {"type": "string"}},
             "create_plot_name": {"type": "string"},
             "season_label": {"type": "string"},
@@ -389,10 +841,71 @@ def register(*, attachment_sources=None, attachment_guard=None):
             "event_id": {"type": "string"},
             "expected_version": {"type": "integer"},
         }, ["action"], _manage),
+        ("ParcelInspect", "Read-only spatial health check on an external vector file (.gpkg/.geojson/.shp/.parquet) or loaded large basemap tile_id. Reports CRS, WGS-84 geodesic areas (raw sum vs deduplicated union vs eligible candidate vs <10 m² quarantined slivers), pairwise overlaps, datum shift warnings, and readonly sentinel checks.", {
+            "source_path": {"type": "string", "description": "Path to vector file (.gpkg, .geojson, .shp, .parquet)."},
+            "tile_id": {"type": "string", "description": "Loaded large vector tile_id (mutually exclusive with source_path)."},
+            "layer": {"type": "string"},
+            "declared_crs": {"type": "string"},
+            "filter": {"type": "object", "description": "Attribute filter e.g. {'field': 'nhxm', 'op': '=', 'value': '夏志祥家庭农场'}."},
+            "plot_id": {"type": "string", "description": "Optional target plot_id for datum shift comparison."},
+        }, [], _parcel_inspect),
+        ("ParcelImportPreview", "Stage a restart-safe spatial import or external GIS check-in diff plan without mutating agri.sqlite3. Enforces 1 parcel = 1 Simple Polygon, <10 m² sliver quarantine, parcel_uid + IoU/containment split/merge lineage alignment, OCC conflict detection, and confirmed overlap (>1.0 m²) blocking. Returns plan_id and digest for ParcelCommit.", {
+            "plot_id": {"type": "string"},
+            "season_id": {"type": "string"},
+            "source_path": {"type": "string"},
+            "tile_id": {"type": "string"},
+            "layer": {"type": "string"},
+            "declared_crs": {"type": "string"},
+            "filter": {"type": "object"},
+            "default_status": {"type": "string", "enum": ["candidate", "confirmed", "excluded"]},
+            "coord_source_grade": {"type": "string", "enum": ["survey_wgs84", "external_wgs84_edit", "web_wgs84_edit", "gcj02_approx_edit", "gcj02_approx_sketch"]},
+            "sync_mode": {"type": "string", "enum": ["upsert_only", "full_sync"]},
+            "checkout_token": {"type": "string"},
+        }, ["plot_id"], _parcel_import_preview),
+        ("ParcelEditPreview", "Stage a controlled parcel mutation plan (set_status candidate/confirmed/excluded, rename, archive, update_geometry, update_amap_vertices, clip_overlap, split, merge, revert_to_survey) without mutating agri.sqlite3. Returns plan_id and digest for ParcelCommit.", {
+            "plot_id": {"type": "string"},
+            "season_id": {"type": "string"},
+            "action": {"type": "string", "enum": [
+                "set_status", "rename", "archive", "update_geometry",
+                "update_amap_vertices", "clip_overlap", "split", "merge", "revert_to_survey",
+            ]},
+            "targets": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "payload": {"type": "object"},
+        }, ["plot_id", "action", "targets"], _parcel_edit_preview),
+        ("ParcelCommit", "Atomically commit a staged ParcelImportPreview or ParcelEditPreview plan into agri.sqlite3 by plan_id and expected_digest. Requires explicit host approval for this exact call.", {
+            "plan_id": {"type": "string"},
+            "expected_digest": {"type": "string"},
+            "acknowledge_warnings": {"type": "boolean"},
+        }, ["plan_id", "expected_digest"], _parcel_commit),
+        ("ParcelExport", "Controlled 3-track spatial exporter: 'editable_checkout' (GPKG/GeoJSON with checkout_token & parcel_uid), 'readonly_thematic' (cartographic GPKG/GeoJSON with meta_season_summary & _jjk_ro=1 anti-reimport sentinel), or 'archive_geoparquet' (locked season GeoParquet 1.1 + events Parquet + manifest.sha256). Shapefile export is forbidden.", {
+            "plot_id": {"type": "string"},
+            "season_id": {"type": "string"},
+            "export_mode": {"type": "string", "enum": ["editable_checkout", "readonly_thematic", "archive_geoparquet"]},
+            "format": {"type": "string", "enum": ["gpkg", "geojson", "geoparquet"]},
+            "status_filter": {"type": "array", "items": {"type": "string", "enum": ["candidate", "confirmed", "excluded", "sliver_quarantined"]}},
+            "lock_no": {"type": "integer"},
+            "output_dir": {"type": "string"},
+        }, ["plot_id"], _parcel_export),
     ]
     for name, description, properties, required, function in definitions:
-        register_tool(ToolDef(name=name, schema={"name": name, "description": description,
-            "input_schema": {"type": "object", "properties": properties, "required": required, "additionalProperties": False}},
-            func=_tool(function), read_only=name not in {"AgriCommit", "AgriManage"}, concurrent_safe=(name == "AgriRead"),
-            cacheable=False, invalidates_cache=name in {"AgriCommit", "AgriManage"},
-            requires_confirmation=name in {"AgriCommit", "AgriManage"}))
+        is_write = name in write_tools
+        is_export = name in export_tools
+        register_tool(ToolDef(
+            name=name,
+            schema={
+                "name": name,
+                "description": description,
+                "input_schema": {
+                    "type": "object",
+                    "properties": properties,
+                    "required": required,
+                    "additionalProperties": False,
+                },
+            },
+            func=_tool(function),
+            read_only=not (is_write or is_export),
+            concurrent_safe=(name in concurrent_ro_tools),
+            cacheable=False,
+            invalidates_cache=is_write,
+            requires_confirmation=is_write,
+        ))

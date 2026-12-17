@@ -44,6 +44,14 @@ class MapOrigin(PublicModel):
     accuracy_m: Finite | None = Field(default=None, ge=0)
 
 
+class ParcelSelectionRef(PublicModel):
+    plot_id: Identifier
+    season_id: Identifier | None = None
+    parcel_uids: list[Identifier] = Field(min_length=1, max_length=5000)
+    versions_digest: str = Field(min_length=1, max_length=1024)
+    total_area_mu: Finite = Field(ge=0)
+
+
 class MapSnapshot(PublicModel):
     kind: Literal["map-context"] = "map-context"
     version: Literal[1] = 1
@@ -54,6 +62,7 @@ class MapSnapshot(PublicModel):
     origin: MapOrigin
     features: dict[str, JsonValue]
     source_refs: list[FileReference] = Field(default_factory=list, max_length=10)
+    parcel_selection_ref: ParcelSelectionRef | None = None
 
     @field_validator("version", mode="before")
     @classmethod
@@ -69,9 +78,9 @@ class MapSnapshot(PublicModel):
         stats = validate_geojson(self.features, max_features=MAX_MAP_FEATURES, max_vertices=MAX_MAP_VERTICES)
         if stats["feature_count"] > MAX_MAP_FEATURES or stats["vertex_count"] > MAX_MAP_VERTICES:
             raise ValueError(f"地图引用合计最多{MAX_MAP_FEATURES}个要素/{MAX_MAP_VERTICES}个顶点，请减少选择")
-        if self.origin.selection == "viewport" and (stats["feature_count"] or self.source_refs):
+        if self.origin.selection == "viewport" and (stats["feature_count"] or self.source_refs or self.parcel_selection_ref):
             raise ValueError("仅视口引用不得隐式包含要素或来源文件")
-        if self.origin.selection != "viewport" and not stats["vertex_count"]:
+        if self.origin.selection != "viewport" and not stats["vertex_count"] and self.parcel_selection_ref is None:
             raise ValueError("请明确选择要素或当前绘制；没有选区时可选择仅视口")
         if len({(item.kind, item.id) for item in self.source_refs}) != len(self.source_refs):
             raise ValueError("地图来源引用不得重复")

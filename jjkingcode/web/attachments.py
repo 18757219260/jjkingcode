@@ -84,11 +84,11 @@ class AttachmentStore:
         self.media = MediaManager(self.db_path.parent / "attachments", MAX_BYTES)
 
     def _connect(self, *, readonly=False):
-        path = self.db_path.resolve().as_uri() + "?mode=ro" if readonly else str(self.db_path)
-        db = sqlite3.connect(path, uri=readonly, timeout=10, isolation_level=None, factory=_Connection)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=10000")
-        return db
+        from jjkingcode.domains.agri_structed.db import AgriStorageError, open_sqlite_connection
+        try:
+            return open_sqlite_connection(self.db_path, readonly=readonly)
+        except AgriStorageError as exc:
+            raise MediaError(str(exc), code=exc.code, status=exc.status) from exc
 
     def _initialize(self):
         self.db_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)

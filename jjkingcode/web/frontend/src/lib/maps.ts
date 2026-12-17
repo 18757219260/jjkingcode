@@ -4,6 +4,7 @@ import type { MapDraft } from '@/types/map';
 import responseSchema from '@/generated/map-packet.schema.json';
 import requestSchema from '@/generated/map-create.schema.json';
 import { compileLazy } from './ajv';
+import { extractFeatureParcelUid } from './mapConstants';
 import { drawingProperties } from './mapDrawing';
 import { extractFeatureDisplayName } from './mapCoordinates';
 
@@ -23,7 +24,10 @@ export function parseMapCapabilities(value: unknown) {
   if (!('dependencies' in result)) throw new Error('地图设置加载失败。');
   return result;
 }
-export function featureKey(layer: string, index: number) { return `${layer}:${index}`; }
+export function featureKey(layer: string, index: number, feature?: Feature | null): string {
+  const parcelUid = extractFeatureParcelUid(feature, layer);
+  return parcelUid ? `${layer}:${parcelUid}` : `${layer}:${index}`;
+}
 export function geometryVertices(geometry: Geometry | null): number {
   if (!geometry) return 0;
   if (geometry.type === 'GeometryCollection') return geometry.geometries.reduce((sum, item) => sum + geometryVertices(item), 0);
@@ -45,7 +49,12 @@ export function selectedMapFeatures(draft: MapDraft): { data: FeatureCollection;
   const features: Feature[] = [], sources = new Map<string, FileReference>();
   for (const layer of draft.layers) {
     let used = false;
-    layer.data.features.forEach((feature, index) => { if (selectedSet.has(featureKey(layer.id, index))) { features.push(feature); used = true; } });
+    layer.data.features.forEach((feature, index) => {
+      if (selectedSet.has(featureKey(layer.id, index, feature))) {
+        features.push(feature);
+        used = true;
+      }
+    });
     if (used) for (const reference of layer.sourceRefs) sources.set(`${reference.kind}:${reference.id}`, { ...reference });
   }
   if (!features.length && draft.identifiedTileFeature?.geometry) {
@@ -74,7 +83,7 @@ export function resolveSelectionLabel(draft: MapDraft, features: Feature[]): str
     const selectedSet = new Set(draft.selected);
     for (const layer of draft.layers) {
       layer.data.features.forEach((feature, index) => {
-        if (selectedSet.has(featureKey(layer.id, index))) {
+        if (selectedSet.has(featureKey(layer.id, index, feature))) {
           names.push(extractFeatureDisplayName(feature, layer.label, index, layer.data.features.length));
         }
       });
@@ -114,14 +123,67 @@ export function mapSnapshot(draft: MapDraft): MapSnapshot {
     && Math.abs(center[0] - draft.location.latitude) < 1e-6 && Math.abs(center[1] - draft.location.longitude) < 1e-6 ? draft.location : null;
   const approximateDrawing = draft.selection === 'drawing' && !!draft.view.geometryApproximate;
   const approximateFeatures = draft.selection === 'features' && (draft.layers.some((layer) => layer.coordinateApproximate
-    && layer.data.features.some((_, index) => selectedSet.has(featureKey(layer.id, index))))
-    || data.features.some((feature) => feature.properties?.origin === 'user_drawn' && feature.properties?.display_crs === 'GCJ02' && feature.properties?.approximate === true));
+    && layer.data.features.some((feat, index) => selectedSet.has(featureKey(layer.id, index, feat))))
+    || data.features.some((feature) => feature.properties?.approximate === true || (feature.properties?.origin === 'user_drawn' && feature.properties?.display_crs === 'GCJ02')));
   const gcjDisplay = draft.basemap?.renderer === 'amap' || approximateDrawing || approximateFeatures;
   const label = resolveSelectionLabel(draft, data.features);
-  const snapshot: MapSnapshot = { kind: 'map-context', version: 1, crs: 'EPSG:4326', label,
+
+  // Extract lightweight ParcelSelectionRef if all selected features are committed agri parcels of one plot
+  const parcelUids: string[] = [];
+  let parcelPlotId: string | null = null;
+  let parcelSeasonId: string | null = null;
+  let allAgriParcels = data.features.length > 0;
+  let totalParcelMu = 0;
+  const versionTokens: string[] = [];
+  for (const feat of data.features) {
+    const p = (feat.properties ?? {}) as Record<string, unknown>;
+    const pUid = typeof p.parcel_uid === 'string' && p.parcel_uid ? p.parcel_uid : null;
+    const pPlot = typeof p.plot_id === 'string' && p.plot_id ? p.plot_id : null;
+    if (!pUid || !pPlot || (parcelPlotId && parcelPlotId !== pPlot)) {
+      allAgriParcels = false;
+      break;
+    }
+    parcelPlotId = pPlot;
+    const pSeason = typeof p.season_id === 'string' && p.season_id ? p.season_id : null;
+    if (pSeason && (!parcelSeasonId || parcelSeasonId === pSeason)) {
+      parcelSeasonId = pSeason;
+    }
+    parcelUids.push(pUid);
+    if (typeof p.geom_area_mu === 'number') totalParcelMu += p.geom_area_mu;
+    versionTokens.push(`${pUid}@v${typeof p.version_no === 'number' ? p.version_no : 1}`);
+  }
+
+  const useLightweightParcelRefOnly = Boolean(allAgriParcels && parcelPlotId && data.features.length > 20);
+  const effectiveFeatures: FeatureCollection = useLightweightParcelRefOnly
+    ? { type: 'FeatureCollection', features: [] }
+    : data;
+
+  const snapshot: MapSnapshot = {
+    kind: 'map-context',
+    version: 1,
+    crs: 'EPSG:4326',
+    label,
     viewport: { center: [center[1], center[0]], zoom: draft.view.zoom ?? 2, bounds: draft.view.bounds ?? null },
-    basemap: draft.basemap?.provider ?? 'none', origin: { selection: draft.selection, display_crs: gcjDisplay ? 'GCJ02' : 'WGS84', approximate: gcjDisplay || !!location, accuracy_m: location?.accuracyM ?? null },
-    features: data as unknown as MapSnapshot['features'], source_refs: sources };
+    basemap: draft.basemap?.provider ?? 'none',
+    origin: {
+      selection: draft.selection,
+      display_crs: gcjDisplay ? 'GCJ02' : 'WGS84',
+      approximate: gcjDisplay || !!location,
+      accuracy_m: location?.accuracyM ?? null,
+    },
+    features: effectiveFeatures as unknown as MapSnapshot['features'],
+    source_refs: sources,
+    parcel_selection_ref: allAgriParcels && parcelPlotId
+      ? {
+          plot_id: parcelPlotId,
+          season_id: parcelSeasonId,
+          parcel_uids: parcelUids,
+          versions_digest: versionTokens.join(',').slice(0, 512),
+          total_area_mu: Number(totalParcelMu.toFixed(4)),
+        }
+      : null,
+  };
+
   if (new TextEncoder().encode(JSON.stringify(snapshot)).length > MAX_MAP_QUOTE_BYTES) {
     throw new Error(`选区数据超过 ${MAX_MAP_QUOTE_BYTES / (1024 * 1024)} MB，请减少选择。`);
   }
@@ -134,6 +196,16 @@ export function mapSummary(packet: MapPacketInfo): string {
   return `${packet.label}（${packet.feature_count ? `${packet.feature_count}个要素` : '仅视口'}，WGS84）`;
 }
 export function mapLayerCollection(draft: MapDraft): GeoJsonObject {
-  return { type: 'FeatureCollection', features: draft.layers.filter((layer) => layer.visible)
-    .flatMap((layer) => layer.data.features.map((feature, index) => ({ ...feature, __mapKey: featureKey(layer.id, index), __layerId: layer.id }))) } as FeatureCollection;
+  return {
+    type: 'FeatureCollection',
+    features: draft.layers
+      .filter((layer) => layer.visible)
+      .flatMap((layer) =>
+        layer.data.features.map((feature, index) => ({
+          ...feature,
+          __mapKey: featureKey(layer.id, index, feature),
+          __layerId: layer.id,
+        })),
+      ),
+  } as FeatureCollection;
 }

@@ -10,6 +10,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_valida
 
 
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+RECORD_SCHEMA_VERSION = 3
 MASS_UNITS = {"kg": 1, "公斤": 1, "千克": 1, "斤": .5, "市斤": .5,
               "两": .05, "g": .001, "克": .001, "mg": .000001, "毫克": .000001,
               "t": 1000, "吨": 1000, "担": 50, "钱": .005}
@@ -80,24 +81,23 @@ def measurement(value: Any) -> dict | None:
         result["value"] = nonnegative(result["value"])
     if raw and raw.strip().lower() not in MISSING:
         text = re.sub(r"\s+", "", raw).replace("每亩", "/亩")
-        explicit = "/亩" in text or text.startswith("亩用")
-        if explicit and basis == "total":
-            raise ValueError("原述为每亩用量，与总量基准冲突")
-        if explicit:
-            result["basis"] = "per_mu"
-        text = re.sub(r"^(?:总共|总计|一共|共计|合计|共|亩用)", "", text)
-        if re.match(r"^(?:总共|总计|一共|共计|合计|共)", raw.strip()) and not explicit:
-            if basis == "per_mu":
-                raise ValueError("原述为总量，与每亩基准冲突")
-            result["basis"] = "total"
-        text = text.removesuffix("/亩")
-        match = re.fullmatch(f"({_NUMBER})([^0-9]+)?", text)
+        # 完整口述可能同时含总量和亩均。仅对独立的计量短语做一致性核对。
+        prefix = next((word for word in ("总共", "总计", "一共", "共计", "合计", "共", "亩用", "/亩")
+                       if text.startswith(word)), "")
+        token = text.removeprefix(prefix)
+        match = re.fullmatch(f"({_NUMBER})([^0-9]+)?", token.removesuffix("/亩"))
         if match:
             unit = match[2]
-            explicit_unit = (not unit or unit_factor(unit)[0] is not None or unit in COUNT_UNITS
-                             or unit == result.get("unit") or any(unit.startswith(money + "/") for money in MONEY_UNITS))
-            if not explicit_unit:
+            if unit and not (unit_factor(unit)[0] or unit in COUNT_UNITS or unit == result.get("unit")
+                             or any(unit.startswith(money + "/") for money in MONEY_UNITS)):
                 match = None
+        if not match and result.get("value") is None and basis == "unknown" and token.endswith("/亩"):
+            result["basis"] = "per_mu"
+        if match and (prefix or token.endswith("/亩")):
+            inferred = "per_mu" if prefix in ("亩用", "/亩") or token.endswith("/亩") else "total"
+            if basis not in ("unknown", inferred):
+                raise ValueError("原述与结构化数量基准冲突")
+            result["basis"] = inferred
         if match:
             amount, unit = nonnegative(match[1]), match[2]
             if result.get("value") is None:
@@ -175,7 +175,7 @@ def date_value(value: Any, *, year: int | None = None,
         # 校验月日，但不用当前年填补未知年份。
         dt.date(2000, *map(int, partial.groups()))
         return None, raw, "partial"
-    if re.search(r"农历|阴历|正月|腊月|冬月|初|廿", raw):
+    if re.search(r"农历|阴历|正月|腊月|冬月|初[一二三四五六七八九十\d]|廿", raw):
         lunar = re.sub(r"农历|阴历", "", raw)
         match = re.fullmatch(r"(?:(\d{4})年)?([正一二三四五六七八九十冬腊\d]{1,2})月([初廿一二三四五六七八九十\d]+)[日号]?", lunar)
         if match and (match[1] or year):
@@ -200,7 +200,7 @@ def date_value(value: Any, *, year: int | None = None,
             return converted.isoformat(), raw, "lunar"
         return None, raw, "lunar"
     # 精度不足或自然语言时间保留原述，提取层可显式提供核实后的日期。
-    precision = "relative" if re.search(r"今天|昨天|前天|上周|本周|去年|今年|后", raw) else "range" if re.search(r"至|到|~|～|旬", raw) else "month"
+    precision = "relative" if re.search(r"今天|昨天|前天|上周|本周|去年|今年|后", raw) else "range" if re.search(r"至|到|~|～|旬|月初|月底|左右|前后", raw) else "month"
     return None, raw, precision
 
 
@@ -263,6 +263,15 @@ class Measurement(StrictModel):
     value: NonNegative | None = None
     unit: str | None = None
     basis: Basis = "unknown"
+    bounds: tuple[NonNegative, NonNegative] | None = Field(None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def check_bounds(self):
+        if self.bounds is not None:
+            low, high = self.bounds
+            if low is None or high is None or low > high or self.value is not None:
+                raise ValueError("区间需要有序的上下限，不能同时填单值")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -274,7 +283,10 @@ class Measurement(StrictModel):
 
 class SourceReference(StrictModel):
     id: str | None = None
-    kind: Literal["text", "attachment", "transcript", "image", "manual", "structured"]
+    kind: Literal[
+        "text", "attachment", "transcript", "image", "manual",
+        "structured", "prescription_file", "application_log",
+    ]
     raw: str
     field: str | None = None
     attachment_id: str | None = None
@@ -294,12 +306,44 @@ class SourceReference(StrictModel):
         return self
 
 
+class RateTierItem(StrictModel):
+    label: str | None = None
+    area_mu: NonNegative = Field(gt=0)
+    product: str | None = None
+    quantity: Measurement
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_flat_quantity(cls, value):
+        if isinstance(value, dict) and "quantity" not in value and any(
+            k in value for k in ("quantity_value", "quantity_unit", "quantity_basis", "quantity_raw")
+        ):
+            copied = dict(value)
+            q_obj = {}
+            if "quantity_value" in copied:
+                q_obj["value"] = copied.pop("quantity_value")
+            if "quantity_unit" in copied:
+                q_obj["unit"] = copied.pop("quantity_unit")
+            if "quantity_basis" in copied:
+                q_obj["basis"] = copied.pop("quantity_basis")
+            if "quantity_raw" in copied:
+                q_obj["raw"] = copied.pop("quantity_raw")
+            copied["quantity"] = q_obj
+            return copied
+        return value
+
+
 class EventCommon(StrictModel):
     event_id: str | None = None
     date: str | None = None
     date_raw: str | None = None
     end_date: str | None = None
     growth_stage: str | None = None
+    parcel_scope: Literal["whole_season", "selected_parcels", "partial_area", "unknown"] = "unknown"
+    parcel_uids: list[str] = Field(default_factory=list)
+    covered_area_mu: NonNegative | None = Field(None, gt=0)
+    operation_group: str | None = None
+    rate_tiers: list[RateTierItem] = Field(default_factory=list)
     notes: str | None = None
     source_ids: list[str] = Field(default_factory=list)
 
@@ -309,6 +353,18 @@ class EventCommon(StrictModel):
         if value is not None and not value.strip():
             raise ValueError("事件标识不能为空")
         return value
+
+    @field_validator("parcel_uids")
+    @classmethod
+    def clean_parcel_uids(cls, value):
+        cleaned = []
+        for item in value or []:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("田块标识 parcel_uid 必须为非空字符串")
+            uid = item.strip()
+            if uid not in cleaned:
+                cleaned.append(uid)
+        return cleaned
 
 
 class BasicInfo(StrictModel):
@@ -328,6 +384,8 @@ class SeasonInfo(StrictModel):
     cropping_system: str | None = None
     variety_name: str | None = None
     parent_season_id: str | None = None
+    start_date: str | None = None
+    end_date: str | None = None
 
     @field_validator("crop_year", mode="before")
     @classmethod
@@ -336,10 +394,26 @@ class SeasonInfo(StrictModel):
             raise ValueError("年份不能为布尔值")
         return value
 
+    @field_validator("start_date", "end_date", mode="before")
+    @classmethod
+    def check_iso_date(cls, value):
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str):
+            raise ValueError("作季起止日期必须是 YYYY-MM-DD 字符串")
+        clean = value.strip()
+        if not clean:
+            return None
+        if len(clean) != 10 or dt.date.fromisoformat(clean).isoformat() != clean:
+            raise ValueError(f"作季起止日期格式必须为 YYYY-MM-DD：{value!r}")
+        return clean
+
     @model_validator(mode="after")
     def applicable_subtype(self):
         if self.crop_type == "rice" and self.wheat_type is not None:
             raise ValueError("水稻不适用冬小麦/春小麦亚类")
+        if self.start_date and self.end_date and self.end_date < self.start_date:
+            raise ValueError("作季结束日期不能早于开始日期")
         return self
 
 
@@ -453,12 +527,13 @@ class HarvestItem(EventCommon):
 class CostItem(EventCommon):
     category: str | None = None
     amount: Measurement | None = None
+    unit_price: Measurement | None = None
     related_event_id: str | None = None
 
     @model_validator(mode="after")
     def amount_is_not_price(self):
         if self.amount and self.amount.unit and "/" in self.amount.unit:
-            raise ValueError("费用金额不能填写元/斤等销售单价")
+            raise ValueError("费用金额不能填写元/斤等单价，请将采购或服务单价填入 unit_price")
         return self
 
 
@@ -491,15 +566,22 @@ class SoilInfo(StrictModel):
     data_source: str | None = None
 
 
+class SamplingLocation(StrictModel):
+    lon: float = Field(ge=-180.0, le=180.0)
+    lat: float = Field(ge=-90.0, le=90.0)
+    crs: Literal["EPSG:4326"] = "EPSG:4326"
+    parcel_uid: str | None = None
+    source: str | None = None
+
+
 class Extensions(StrictModel):
     soil_info: SoilInfo | None = None
-    gis_ref: str | None = None
-    weather_ref: str | None = None
+    sampling_location: SamplingLocation | None = None
 
 
 class Metadata(StrictModel):
     record_id: str | None = None
-    schema_version: int = 3
+    schema_version: int = RECORD_SCHEMA_VERSION
     created_at: str | None = None
     updated_at: str | None = None
     version: int = 0

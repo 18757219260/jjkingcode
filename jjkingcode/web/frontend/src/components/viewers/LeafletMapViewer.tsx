@@ -6,7 +6,7 @@ import type { MapPreviewState } from '@/types/preview';
 import type { MapFocusRequest, MapLocation } from '@/types/map';
 import type { GisProviderInfo } from '@/generated/protocol';
 import { attachBasemap } from '@/lib/mapTiles';
-import { MAX_MAP_ZOOM } from '@/lib/mapConstants';
+import { MAX_MAP_ZOOM, resolveAgriParcelStyle } from '@/lib/mapConstants';
 import { computeFeatureLabelPoint, computeGeometryAreaMu, formatPolygonCanvasLabel } from '@/lib/mapCoordinates';
 import { createLocationLabel } from '@/lib/mapLocation';
 import { Button } from '@/components/ui/button';
@@ -32,6 +32,22 @@ export interface RasterMapLayer {
   opacity: number;
   zIndex: number;
   bounds?: [number, number, number, number] | null;
+}
+
+export interface EditingVertexEntry {
+  /** Original vertex index on the persisted WGS-84 ring, or null for newly inserted vertices */
+  origIndex: number | null;
+  /** Display coordinate [lon, lat]: WGS-84 on Leaflet, GCJ-02 on Amap */
+  coord: [number, number];
+  modified?: boolean;
+}
+
+export interface EditingParcelOverlay {
+  parcelUid: string;
+  vertices: EditingVertexEntry[];
+  onMoveVertex: (idx: number, nextCoord: [number, number]) => void;
+  onInsertVertex: (afterIdx: number, nextCoord: [number, number]) => void;
+  onDeleteVertex: (idx: number) => void;
 }
 
 export interface MapViewerProps {
@@ -65,6 +81,8 @@ export interface MapViewerProps {
   location?: MapLocation | null;
   readOnly?: boolean;
   drawingVisible?: boolean;
+  editingParcel?: EditingParcelOverlay | null;
+  overlapHighlights?: FeatureCollection | null;
   onError?: (message: string | null) => void;
 }
 
@@ -122,6 +140,8 @@ export function LeafletMapViewer({
   location,
   readOnly = false,
   drawingVisible = true,
+  editingParcel = null,
+  overlapHighlights = null,
   onError,
 }: MapViewerProps) {
   const snapshot = useRef<MapPreviewState>({ ...initialState });
@@ -247,11 +267,20 @@ export function LeafletMapViewer({
           if (item instanceof L.CircleMarker) item.setRadius(10);
         } else {
           const isAgriOrigin = feature.properties?.origin === 'agri_plot';
-          const fallbackBase: L.PathOptions = isAgriOrigin
-            ? { color: '#10b981', fillColor: '#10b981', weight: 2, fillOpacity: 0.18 }
+          const agriVisual = isAgriOrigin ? resolveAgriParcelStyle(feature) : null;
+          const fallbackBase: L.PathOptions = agriVisual
+            ? {
+                color: agriVisual.color,
+                fillColor: agriVisual.fillColor,
+                weight: agriVisual.weight,
+                fillOpacity: agriVisual.fillOpacity,
+                dashArray: agriVisual.dashArray,
+              }
             : baseStyle;
-          const defaultStyle = featureStyle
-            ? (item instanceof L.CircleMarker ? { ...fallbackBase, ...featureStyle(feature) } : featureStyle(feature))
+          const custom = featureStyle ? featureStyle(feature) : undefined;
+          const hasCustomOverride = Boolean(custom && Object.keys(custom).length > 0);
+          const defaultStyle = hasCustomOverride
+            ? (item instanceof L.CircleMarker ? { ...fallbackBase, ...custom } : { ...fallbackBase, ...custom })
             : (item instanceof L.CircleMarker ? { ...fallbackBase, fillOpacity: 0.85 } : fallbackBase);
           item.setStyle(defaultStyle);
           if (item instanceof L.CircleMarker) item.setRadius(8);
@@ -1008,18 +1037,39 @@ export function LeafletMapViewer({
     const labelMarkers: L.Marker[] = [];
     const escapeHtmlText = (value: string) =>
       value.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] ?? ch);
+    const totalFeatureCount = (geoJson as FeatureCollection)?.type === 'FeatureCollection'
+      ? ((geoJson as FeatureCollection).features?.length ?? 0)
+      : 1;
+    const supportsHtml5Canvas =
+      typeof document !== 'undefined' && Boolean(document.createElement('canvas').getContext?.('2d'));
+    const canvasRenderer = supportsHtml5Canvas ? L.canvas({ padding: 0.5 }) : undefined;
+    const shouldMountLabelsNow = () => totalFeatureCount <= 40 || map.getZoom() >= 15;
+
     const layer = L.geoJSON(geoJson, {
+      ...(canvasRenderer ? { renderer: canvasRenderer } : {}),
       style: (feature) => {
-        if (featureStyle) return featureStyle(feature);
-        if (feature?.properties?.origin === 'agri_plot') {
-          return { color: '#10b981', fillColor: '#10b981', weight: 2, fillOpacity: 0.18 };
+        const isAgriOrigin = feature?.properties?.origin === 'agri_plot';
+        const agriVisual = isAgriOrigin ? resolveAgriParcelStyle(feature) : null;
+        const custom = featureStyle ? featureStyle(feature) : undefined;
+        if (custom && Object.keys(custom).length > 0) {
+          return agriVisual ? { ...agriVisual, ...custom } : custom;
+        }
+        if (agriVisual) {
+          return {
+            color: agriVisual.color,
+            fillColor: agriVisual.fillColor,
+            weight: agriVisual.weight,
+            fillOpacity: agriVisual.fillOpacity,
+            dashArray: agriVisual.dashArray,
+          };
         }
         return baseStyle;
       },
       pointToLayer: (feature, latlng) => {
         const isAgriOrigin = feature?.properties?.origin === 'agri_plot';
-        const fallbackPoint = isAgriOrigin
-          ? { color: '#10b981', fillColor: '#10b981', weight: 2, fillOpacity: 0.85 }
+        const agriVisual = isAgriOrigin ? resolveAgriParcelStyle(feature) : null;
+        const fallbackPoint = agriVisual
+          ? { color: agriVisual.color, fillColor: agriVisual.fillColor, weight: 2, fillOpacity: 0.85 }
           : baseStyle;
         return L.circleMarker(
           latlng,
@@ -1048,7 +1098,9 @@ export function LeafletMapViewer({
             interactive: false,
             zIndexOffset: 600,
           });
-          if (initialState?.resultsVisible !== false) labelMarker.addTo(map);
+          if (initialState?.resultsVisible !== false && shouldMountLabelsNow()) {
+            labelMarker.addTo(map);
+          }
           labelMarkers.push(labelMarker);
         }
 
@@ -1308,17 +1360,117 @@ export function LeafletMapViewer({
       map.fitBounds(bounds, { padding: [24, 24], maxZoom: 17 });
     }
 
+    const syncZoomLabels = () => {
+      if (totalFeatureCount <= 40 || initialState?.resultsVisible === false) return;
+      const show = map.getZoom() >= 15;
+      labelMarkers.forEach((m) => {
+        if (show && !map.hasLayer(m)) m.addTo(map);
+        else if (!show && map.hasLayer(m)) m.remove();
+      });
+    };
+    map.on('zoomend', syncZoomLabels);
+
     return () => {
+      map.off('zoomend', syncZoomLabels);
       controls?.remove();
       hitBuffers.forEach((b) => b.remove());
       labelMarkers.forEach((m) => m.remove());
       layer.clearLayers();
       layer.remove();
+      canvasRenderer?.remove();
       setEntries([]);
       featureEntriesRef.current = [];
       if (results.current === layer) results.current = null;
     };
   }, [map, geoJson, featureStyle, popupFields, featureKey, fullCanvas]);
+
+  // Red highlight overlay for >1.0 m² confirmed parcel overlap conflicts
+  useEffect(() => {
+    if (!map || !overlapHighlights || !overlapHighlights.features?.length) return;
+    const ovLayer = L.geoJSON(overlapHighlights, {
+      style: {
+        color: '#dc2626',
+        fillColor: '#ef4444',
+        weight: 3,
+        fillOpacity: 0.48,
+        dashArray: '4 3',
+      },
+      interactive: false,
+    }).addTo(map);
+    return () => {
+      ovLayer.remove();
+    };
+  }, [map, overlapHighlights]);
+
+  // Single-parcel interactive SVG/DOM vertex editor (mounted ONLY for the 1 edited parcel)
+  useEffect(() => {
+    if (!map || !editingParcel || editingParcel.vertices.length < 3) return;
+    const group = L.layerGroup().addTo(map);
+    const verts = editingParcel.vertices;
+    const ringLatLngs: L.LatLngTuple[] = verts.map((v) => [v.coord[1], v.coord[0]]);
+    L.polygon(ringLatLngs, {
+      color: '#d97706',
+      fillColor: '#f59e0b',
+      weight: 2.5,
+      fillOpacity: 0.2,
+      dashArray: '6 4',
+      interactive: false,
+    }).addTo(group);
+
+    verts.forEach((v, idx) => {
+      const handleIcon = L.divIcon({
+        className: 'parcel-vertex-handle',
+        html: `<div title="拖拽移动顶点；右键或 Alt+点击删除顶点" style="width:12px;height:12px;border-radius:50%;background:${v.modified ? '#ea580c' : '#ffffff'};border:2.5px solid #d97706;box-shadow:0 1px 4px rgba(0,0,0,0.35);transform:translate(-50%,-50%);cursor:grab;"></div>`,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+      const marker = L.marker([v.coord[1], v.coord[0]], {
+        icon: handleIcon,
+        draggable: true,
+        zIndexOffset: 1800,
+      }).addTo(group);
+      marker.on('dragend', () => {
+        const ll = marker.getLatLng();
+        editingParcel.onMoveVertex(idx, [Number(ll.lng.toFixed(7)), Number(ll.lat.toFixed(7))]);
+      });
+      const tryDelete = (ev: L.LeafletEvent) => {
+        L.DomEvent.stopPropagation(ev as any);
+        if (verts.length > 3) {
+          editingParcel.onDeleteVertex(idx);
+        }
+      };
+      marker.on('contextmenu', tryDelete);
+      marker.on('click', (ev: L.LeafletMouseEvent) => {
+        if (ev.originalEvent?.altKey && verts.length > 3) {
+          tryDelete(ev);
+        }
+      });
+
+      // Midpoint '+' handle to insert a new vertex
+      const next = verts[(idx + 1) % verts.length];
+      const midLng = Number(((v.coord[0] + next.coord[0]) * 0.5).toFixed(7));
+      const midLat = Number(((v.coord[1] + next.coord[1]) * 0.5).toFixed(7));
+      const midIcon = L.divIcon({
+        className: 'parcel-midpoint-handle',
+        html: `<div title="点击在此处插入新顶点" style="width:9px;height:9px;border-radius:50%;background:rgba(245,158,11,0.85);border:1.5px solid #ffffff;box-shadow:0 1px 3px rgba(0,0,0,0.3);transform:translate(-50%,-50%);cursor:copy;"></div>`,
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+      });
+      const midMarker = L.marker([midLat, midLng], {
+        icon: midIcon,
+        zIndexOffset: 1700,
+      }).addTo(group);
+      midMarker.on('click', (ev: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(ev);
+        editingParcel.onInsertVertex(idx, [midLng, midLat]);
+      });
+    });
+
+    return () => {
+      group.clearLayers();
+      group.remove();
+    };
+  }, [map, editingParcel]);
 
   useEffect(() => {
     if (!map) return;

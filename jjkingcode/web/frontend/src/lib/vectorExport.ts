@@ -2,6 +2,7 @@ import type { Feature, FeatureCollection, Geometry, Position } from 'geojson';
 import { computeGeometryAreaMu } from './mapCoordinates';
 
 const INTERNAL_KEYS = new Set(['__mapKey', '__layerId', '__tileHighlight']);
+const FORBIDDEN_FARM_BROADCAST_KEYS = new Set(['ledger_area_mu', 'plot_area_mu', 'default_ledger_area_mu']);
 
 export function sanitizeExportFilename(
   stem: string,
@@ -20,18 +21,30 @@ export function buildCleanFeatureCollection(features: Feature[]): FeatureCollect
   const cleaned: Feature[] = features.map((feat, idx) => {
     const rawProps = feat.properties && typeof feat.properties === 'object' ? feat.properties : {};
     const props: Record<string, unknown> = {};
+    const isAgriParcel = typeof (rawProps as Record<string, unknown>).parcel_uid === 'string'
+      || (rawProps as Record<string, unknown>).origin === 'agri_plot';
     for (const [k, v] of Object.entries(rawProps)) {
-      if (!INTERNAL_KEYS.has(k)) {
-        props[k] = v;
+      if (INTERNAL_KEYS.has(k) || FORBIDDEN_FARM_BROADCAST_KEYS.has(k) || k.toLowerCase().startsWith('ro_')) {
+        continue;
       }
+      if (isAgriParcel && k === 'area_mu' && typeof (rawProps as Record<string, unknown>).geom_area_mu === 'number') {
+        // Never export broadcasted farm-level area_mu onto an individual parcel!
+        continue;
+      }
+      props[k] = v;
     }
     if (!props.name && !props['名称']) {
       props.name = `要素_${idx + 1}`;
     }
-    if (props.area_mu === undefined || props.area_mu === null) {
+    if (!isAgriParcel && (props.area_mu === undefined || props.area_mu === null)) {
       const est = computeGeometryAreaMu(feat.geometry);
       if (est !== null) {
         props.area_mu = est;
+      }
+    } else if (isAgriParcel && (props.geom_area_mu === undefined || props.geom_area_mu === null)) {
+      const est = computeGeometryAreaMu(feat.geometry);
+      if (est !== null) {
+        props.geom_area_mu = est;
       }
     }
     return {

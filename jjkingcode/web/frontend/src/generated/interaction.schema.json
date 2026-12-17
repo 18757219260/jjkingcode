@@ -204,6 +204,12 @@
     "InputOption": {
       "additionalProperties": false,
       "properties": {
+        "description": {
+          "default": "",
+          "maxLength": 500,
+          "title": "Description",
+          "type": "string"
+        },
         "label": {
           "maxLength": 200,
           "minLength": 1,

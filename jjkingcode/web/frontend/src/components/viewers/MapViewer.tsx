@@ -2,7 +2,13 @@ import { lazy, Suspense } from 'react';
 import { Loading } from '@/components/Feedback';
 import type { MapViewerProps } from './LeafletMapViewer';
 
-export type { MapViewerProps, MapViewerActionHandle, RasterMapLayer } from './LeafletMapViewer';
+export type {
+  EditingParcelOverlay,
+  EditingVertexEntry,
+  MapViewerActionHandle,
+  MapViewerProps,
+  RasterMapLayer,
+} from './LeafletMapViewer';
 
 // All callers share this lazy seam. Static imports of the public viewer must
 // not pull Leaflet or the AMap renderer into the chat's initial bundle.

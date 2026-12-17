@@ -56,6 +56,7 @@ export interface SessionView {
   terminalRuns: Record<string, true>;
   runSequences: Record<string, number>;
   resourceVersion: number;
+  draftVersion: number;
   usage: TurnDoneData | null;
 }
 
@@ -70,7 +71,7 @@ export function emptySession(): SessionView {
     streamingThinking: '', toolCalls: [], pendingPermission: null,
     approvalSubmitting: null, stopSubmitting: false, activeSkill: null,
     draft: '', guideVisible: false, notices: [], interactions: [], userInteractions: [], interactionReplies: {}, outbox: {}, receipts: {}, terminalRuns: {},
-    runSequences: {}, resourceVersion: 0, usage: null,
+    runSequences: {}, resourceVersion: 0, draftVersion: 0, usage: null,
   };
 }
 
@@ -170,6 +171,7 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
         ? rememberTerminal(previous.terminalRuns, rid) : previous.terminalRuns,
       runSequences: rid ? { ...previous.runSequences, [rid]: state.run_sequence } : previous.runSequences,
       resourceVersion: rolledBack ? previous.resourceVersion + 1 : previous.resourceVersion,
+      draftVersion: rolledBack ? previous.draftVersion + 1 : previous.draftVersion,
       usage: rolledBack ? null : previous.usage,
       notices: snapshot.truncated
         ? [...(rolledBack ? [] : previous.notices), '部分实时输出未保留，完整内容请看运行日志。'].slice(-20)
@@ -212,7 +214,8 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
     case 'history_reset':
       return { ...view, messages: [], streamingContent: '', streamingMessageId: null,
         streamingThinking: '', toolCalls: [], pendingPermission: null, approvalSubmitting: null,
-        interactions: [], userInteractions: [], interactionReplies: {}, notices: [], usage: null };
+        interactions: [], userInteractions: [], interactionReplies: {}, notices: [], usage: null,
+        draftVersion: view.draftVersion + 1 };
     case 'message': {
       const message = event.data.message;
       const outbox = { ...view.outbox };
@@ -260,11 +263,21 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
             : call.status === 'denied' || !call.permitted ? 'denied' as const : 'done' as const,
             result: call.result } : tool),
       };
-      if ((call.name === 'AgriCommit' || call.name === 'AgriManage') && call.permitted) {
+      if (
+        (call.name === 'AgriPreview' || call.name === 'AgriManage')
+        && call.permitted
+        && call.status !== 'error'
+        && call.status !== 'not_executed'
+        && call.status !== 'denied'
+      ) {
         try {
           const parsed = JSON.parse(call.result);
-          if (call.name === 'AgriCommit' ? parsed.status === 'saved' : parsed.status !== 'error') {
-            next = { ...next, resourceVersion: next.resourceVersion + 1 };
+          if (parsed && typeof parsed === 'object' && parsed.status !== 'error') {
+            next = {
+              ...next,
+              draftVersion: next.draftVersion + 1,
+              resourceVersion: call.name === 'AgriPreview' ? next.resourceVersion : next.resourceVersion + 1,
+            };
           }
         } catch { /* Non-JSON tool output is still shown as plain text. */ }
       }
@@ -296,6 +309,7 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
         pendingPermission: done && view.pendingPermission?.run_id === rid ? null : view.pendingPermission,
         stopSubmitting: done ? false : view.stopSubmitting,
         resourceVersion: done ? view.resourceVersion + 1 : view.resourceVersion,
+        draftVersion: done ? view.draftVersion + 1 : view.draftVersion,
       };
     }
     case 'status': {
@@ -368,7 +382,7 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
     case 'command_result': {
       const previous = view.messages.at(-1);
       const alreadyShown = previous?.role !== 'user' && previous?.content === event.data.output;
-      return { ...view, resourceVersion: view.resourceVersion + 1,
+      return { ...view, resourceVersion: view.resourceVersion + 1, draftVersion: view.draftVersion + 1,
         messages: alreadyShown ? view.messages : [...view.messages, {
           id: `command:${event.event_stream}:${event.event_cursor ?? event.ts}`,
           role: 'system', content: event.data.output, created_at: event.ts, tool_calls: [], usage: null,

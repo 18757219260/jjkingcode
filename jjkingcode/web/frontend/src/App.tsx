@@ -15,7 +15,6 @@ function WorkspaceShell() {
   const sid = useChatStore((state) => state.activeSessionId);
   const sessionVersion = useChatStore((state) => state.sessionVersion);
   const busy = useChatStore((state) => sid ? isBusy(state.sessions[sid] ?? emptySession()) : false);
-  const resourceVersion = useChatStore((state) => sid ? state.sessions[sid]?.resourceVersion ?? 0 : 0);
   const sessionIds = useSessionStore(useShallow((state) => state.sessions.map((item) => item.id)));
   const sessionLoading = useSessionStore((state) => state.loading);
   const sessionError = useSessionStore((state) => state.error);
@@ -47,7 +46,7 @@ function WorkspaceShell() {
       void useSessionStore.getState().fetchSessionsAndFolders(activeProjectId);
     }, 5000);
     return () => clearInterval(timer);
-  }, [activeProjectId, sessionVersion, resourceVersion, busy]);
+  }, [activeProjectId, sessionVersion, busy]);
 
   useEffect(() => {
     if (sid) {

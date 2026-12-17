@@ -227,52 +227,68 @@ def clear_speech_default_for_backend(
 
 
 def _hydrate_speech_defaults(config: dict, *, blocked_keys: set[str]) -> None:
-    """Apply persisted speech preferences onto a newly created session."""
+    """Apply persisted speech preferences (or ready cloud credentials) onto a new session."""
     saved = _load_speech_defaults()
-    if not saved:
-        return
     try:
         from jjkingcode.voice.asr_backends import BACKENDS, LOCAL_BACKEND_ID
+        from jjkingcode.voice.audio_routing import CLOUD_FILE_FALLBACK_ORDER
         from jjkingcode.voice.keyterms import KEYTERM_PACKS, sanitize_keyterms
     except Exception:
         return
 
-    if "speech_reuse_llm_keys" not in blocked_keys and isinstance(saved.get("speech_reuse_llm_keys"), list):
-        config["speech_reuse_llm_keys"] = list(dict.fromkeys(
-            bid for bid in saved["speech_reuse_llm_keys"]
-            if isinstance(bid, str) and bid in BACKENDS and BACKENDS[bid].reuse_llm_provider is not None
-        ))
-    if "speech_keyterm_packs" not in blocked_keys and isinstance(saved.get("speech_keyterm_packs"), list):
-        config["speech_keyterm_packs"] = list(dict.fromkeys(
-            p for p in saved["speech_keyterm_packs"]
-            if isinstance(p, str) and p in KEYTERM_PACKS
-        ))
-    if "speech_custom_keyterms" not in blocked_keys and isinstance(saved.get("speech_custom_keyterms"), list):
-        config["speech_custom_keyterms"] = sanitize_keyterms(saved["speech_custom_keyterms"], max_terms=200)
-    if (
-        "speech_send_custom_keyterms_to_cloud" not in blocked_keys
-        and isinstance(saved.get("speech_send_custom_keyterms_to_cloud"), bool)
-    ):
-        config["speech_send_custom_keyterms_to_cloud"] = saved["speech_send_custom_keyterms_to_cloud"]
+    if saved:
+        if "speech_reuse_llm_keys" not in blocked_keys and isinstance(saved.get("speech_reuse_llm_keys"), list):
+            config["speech_reuse_llm_keys"] = list(dict.fromkeys(
+                bid for bid in saved["speech_reuse_llm_keys"]
+                if isinstance(bid, str) and bid in BACKENDS and BACKENDS[bid].reuse_llm_provider is not None
+            ))
+        if "speech_keyterm_packs" not in blocked_keys and isinstance(saved.get("speech_keyterm_packs"), list):
+            config["speech_keyterm_packs"] = list(dict.fromkeys(
+                p for p in saved["speech_keyterm_packs"]
+                if isinstance(p, str) and p in KEYTERM_PACKS
+            ))
+        if "speech_custom_keyterms" not in blocked_keys and isinstance(saved.get("speech_custom_keyterms"), list):
+            config["speech_custom_keyterms"] = sanitize_keyterms(saved["speech_custom_keyterms"], max_terms=200)
+        if (
+            "speech_send_custom_keyterms_to_cloud" not in blocked_keys
+            and isinstance(saved.get("speech_send_custom_keyterms_to_cloud"), bool)
+        ):
+            config["speech_send_custom_keyterms_to_cloud"] = saved["speech_send_custom_keyterms_to_cloud"]
 
-    if "speech_backend" not in blocked_keys and "speech_backend" in saved:
-        saved_backend = saved["speech_backend"]
-        if saved_backend in ("none", LOCAL_BACKEND_ID):
-            config["speech_backend"] = saved_backend
-        elif isinstance(saved_backend, str) and saved_backend in BACKENDS:
-            backend = BACKENDS[saved_backend]
-            if not backend.cloud or backend.public(config).get("configured"):
+    if "speech_backend" not in blocked_keys:
+        if "speech_backend" in saved:
+            saved_backend = saved["speech_backend"]
+            if saved_backend in ("none", LOCAL_BACKEND_ID):
                 config["speech_backend"] = saved_backend
-                if "speech_cloud_consent_target" not in blocked_keys:
-                    saved_consent = saved.get("speech_cloud_consent_target")
-                    _, current_fp = backend.target_info(config)
-                    if (
-                        isinstance(saved_consent, str)
-                        and saved_consent
-                        and current_fp
-                        and saved_consent == current_fp
-                    ):
-                        config["speech_cloud_consent_target"] = saved_consent
+            elif isinstance(saved_backend, str) and saved_backend in BACKENDS:
+                backend = BACKENDS[saved_backend]
+                if not backend.cloud or backend.public(config).get("configured"):
+                    config["speech_backend"] = saved_backend
+                    if "speech_cloud_consent_target" not in blocked_keys:
+                        saved_consent = saved.get("speech_cloud_consent_target")
+                        _, current_fp = backend.target_info(config)
+                        if (
+                            isinstance(saved_consent, str)
+                            and saved_consent
+                            and current_fp
+                            and saved_consent == current_fp
+                        ):
+                            config["speech_cloud_consent_target"] = saved_consent
+        else:
+            stored_creds = config.get("_speech_credentials") or {}
+            for candidate_id in CLOUD_FILE_FALLBACK_ORDER:
+                cred_map = stored_creds.get(candidate_id)
+                if not isinstance(cred_map, dict) or not any(bool(v) for v in cred_map.values()):
+                    continue
+                backend = BACKENDS.get(candidate_id)
+                if backend is None or not backend.cloud:
+                    continue
+                pub = backend.public(config, mode="recording")
+                if pub.get("ready"):
+                    config["speech_backend"] = candidate_id
+                    if "speech_cloud_consent_target" not in blocked_keys and pub.get("target_fingerprint"):
+                        config["speech_cloud_consent_target"] = pub["target_fingerprint"]
+                    break
 
 
 class ChatSession:
@@ -360,6 +376,7 @@ class ChatSession:
                         self.config["model"] = saved_default.strip()
                 except Exception:
                     pass
+        if existing is None:
             _hydrate_speech_defaults(
                 self.config,
                 blocked_keys=set(base_config.keys()) | set(project_overrides.keys()),
@@ -1125,6 +1142,7 @@ class ChatSession:
                             raise MediaError(plan['reason'], code='audio_routing_unavailable', status=409)
                         input_audios: list[dict] = []
                         store = get_attachments()
+                        transcribed_any = False
                         for item in audio_items:
                             if self._cancel_event.is_set():
                                 break
@@ -1148,6 +1166,7 @@ class ChatSession:
                                     asr_res = backend.transcribe(att['filename'], item['data'], dict(self._run_config))
                                     try:
                                         store.store_auto_transcript(aid, asr_res)
+                                        transcribed_any = True
                                     except Exception:
                                         pass
                                     engine_label = f"{backend.label} ({plan['local_engine']})" if plan.get('local_engine') else backend.label
@@ -1159,6 +1178,13 @@ class ChatSession:
                                         raise
                             elif attached_raw and not att.get('text'):
                                 task_prompt += f"\n[附件 {aid}：原始音频已随本轮直接送入多模态模型，请结合原声回答。]"
+                        if transcribed_any:
+                            attachment_ids = list(self._run_config.get('_attachment_ids') or ())
+                            if attachment_ids:
+                                refreshed_sources, _ = store.sources(self.session_id, attachment_ids)
+                                self._run_config['_attachment_sources'] = list(refreshed_sources)
+                                with self._turn_lock:
+                                    self.config['_attachment_sources'] = list(refreshed_sources)
                         if input_audios:
                             self._run_config['_input_audios'] = input_audios
                 if not self._execution_spec and not str(self._run_config.get("model") or "").strip():
@@ -1457,7 +1483,7 @@ class ChatSession:
         from jjkingcode.core.agent import _trace_emit
         from jjkingcode.web import db
         from jjkingcode.web.protocol import PendingPermission
-        from jjkingcode.web.workspace import public_text
+        from jjkingcode.web.workspace import public_multiline_text
         ctx = runtime.get_session_ctx(self.session_id)
         evt = threading.Event()
         request_id = uuid.uuid4().hex
@@ -1468,7 +1494,7 @@ class ChatSession:
         log = getattr(self, "_run_log", None)
         if log is not None:
             description = log.redact(description)
-        description = public_text(description, 2000)
+        description = public_multiline_text(description, 8000)
         approval = None
         event.granted = False
         event.denial_reason = "cancelled"

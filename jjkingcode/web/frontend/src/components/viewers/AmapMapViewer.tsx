@@ -5,7 +5,7 @@ import { apiRequest } from '@/lib/api';
 import { usableBasemap } from '@/lib/gis';
 import { createLocationLabel } from '@/lib/mapLocation';
 import { loadAmap, parseAmapLaunch, type AmapEvent, type AmapInstance, type AmapOverlay, type AmapPoint, type AmapSdk } from '@/lib/amapSdk';
-import { AMAP_SATELLITE_DATA_ZOOMS, MAX_MAP_ZOOM } from '@/lib/mapConstants';
+import { AMAP_SATELLITE_DATA_ZOOMS, MAX_MAP_ZOOM, resolveAgriParcelStyle } from '@/lib/mapConstants';
 import type { LatLngBoundsExpression } from 'leaflet';
 import { computeBoundsCenterAndZoom, computeFeatureLabelPoint, computeGeoJsonCenterAndZoom, displayGeometry, formatPolygonCanvasLabel, gcjToWgs, wgsToGcj } from '@/lib/mapCoordinates';
 import { appendDrawingPoint, drawingProperties, finishDrawing, isPathSelfIntersecting, isPolygonSelfIntersecting, minimumPoints, popDrawingPoint, type MapMode } from '@/lib/mapDrawing';
@@ -189,6 +189,8 @@ export function AmapMapViewer({
   drawingVisible,
   rasterLayers,
   onRasterClick,
+  editingParcel = null,
+  overlapHighlights = null,
   onError,
 }: MapViewerProps) {
   const host = useRef<HTMLDivElement>(null), snapshot = useRef<MapPreviewState>({ ...initialState });
@@ -809,31 +811,37 @@ export function AmapMapViewer({
     const { sdk, map } = engine, entries: AmapOverlay[][] = [];
     const labelMarkers: AmapOverlay[] = [];
     const handlers: Array<[AmapOverlay, (event: AmapEvent) => void]> = [];
-    try {
-      features.forEach((feature, index) => {
+    let invalidFeatureCount = 0;
+    const allowDenseLabels = features.length <= 40 || (typeof (map as any).getZoom === 'function' && (map as any).getZoom() >= 15);
+    features.forEach((feature, index) => {
+      try {
         const key = (feature as any).__mapKey ?? (featureKey?.(feature, index) ?? String(index));
-        const style = featureStyle?.(feature), visible = style?.opacity !== 0;
+        const customStyle = featureStyle?.(feature);
+        const hasCustom = Boolean(customStyle && Object.keys(customStyle).length > 0);
+        const visible = customStyle?.opacity !== 0;
         const isAgriOrigin = feature.properties?.origin === 'agri_plot';
-        const defaultStroke = isAgriOrigin ? '#10b981' : base.strokeColor;
-        const defaultFill = isAgriOrigin ? '#10b981' : base.fillColor;
+        const agriVisual = isAgriOrigin ? resolveAgriParcelStyle(feature) : null;
+        const defaultStroke = agriVisual ? agriVisual.color : base.strokeColor;
+        const defaultFill = agriVisual ? agriVisual.fillColor : base.fillColor;
+        const effStyle = hasCustom ? customStyle : agriVisual;
         const options = {
           ...base,
-          ...(style
+          ...(effStyle
             ? {
-                strokeColor: style.color ?? defaultStroke,
-                fillColor: style.fillColor ?? style.color ?? defaultFill,
-                strokeWeight: style.weight ?? 2,
-                strokeOpacity: style.opacity ?? 1,
-                fillOpacity: style.fillOpacity ?? (isAgriOrigin ? .18 : .12),
-                ...(style.dashArray ? { strokeStyle: 'dashed' } : {}),
+                strokeColor: effStyle.color ?? defaultStroke,
+                fillColor: effStyle.fillColor ?? effStyle.color ?? defaultFill,
+                strokeWeight: effStyle.weight ?? 2,
+                strokeOpacity: (effStyle as any).opacity ?? 1,
+                fillOpacity: effStyle.fillOpacity ?? (isAgriOrigin ? .2 : .12),
+                ...(effStyle.dashArray ? { strokeStyle: 'dashed' } : {}),
               }
             : {
                 strokeColor: defaultStroke,
                 fillColor: defaultFill,
-                fillOpacity: isAgriOrigin ? .18 : .12,
+                fillOpacity: isAgriOrigin ? .2 : .12,
               }),
         };
-        if (feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint') options.fillOpacity = style?.fillOpacity ?? .8;
+        if (feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint') options.fillOpacity = customStyle?.fillOpacity ?? .8;
         const items = feature.geometry ? shapes(sdk, displayGeometry(feature.geometry), options) : [];
         if (feature.geometry?.type === 'LineString' || feature.geometry?.type === 'MultiLineString') {
           const hitItems = shapes(sdk, displayGeometry(feature.geometry), { ...options, strokeWeight: 18, strokeOpacity: 0 });
@@ -910,10 +918,10 @@ export function AmapMapViewer({
             }
           });
         });
-        if (resultsVisible && visible) map.add(items);
+        if (resultsVisible && visible && items.length) map.add(items);
 
-        // Render non-interactive polygon centroid label
-        if (resultsVisible && visible && typeof (sdk as any).Marker === 'function') {
+        // Render non-interactive polygon centroid label (zoom-gated when >40 features)
+        if (resultsVisible && visible && allowDenseLabels && typeof (sdk as any).Marker === 'function') {
           const labelText = formatPolygonCanvasLabel(feature);
           const centerWgs = labelText ? computeFeatureLabelPoint(feature.geometry) : null;
           if (labelText && centerWgs) {
@@ -934,10 +942,23 @@ export function AmapMapViewer({
             labelMarkers.push(marker);
           }
         }
-      });
-      overlays.current = entries;
-      if (!initialState?.center && !initialBounds && fitData && entries.flat().length) map.setFitView(entries.flat(), true, [24, 24, 24, 24], 17);
-    } catch { map.remove([...entries.flat(), ...labelMarkers]); entries.length = 0; labelMarkers.length = 0; overlays.current = []; reportError('当前图层坐标超出范围，无法在高德地图中显示。'); }
+      } catch {
+        // Isolate bad feature coordinates so 1 corrupt feature never wipes out the whole farm layer!
+        invalidFeatureCount += 1;
+        entries.push([]);
+      }
+    });
+    overlays.current = entries;
+    if (invalidFeatureCount > 0) {
+      reportError(
+        entries.flat().length > 0
+          ? `已自动跳过 ${invalidFeatureCount} 个坐标超限要素，其余 ${entries.filter((e) => e.length > 0).length} 个要素正常显示。`
+          : '当前图层坐标超出范围，无法在高德地图中显示。',
+      );
+    }
+    if (!initialState?.center && !initialBounds && fitData && entries.flat().length) {
+      map.setFitView(entries.flat(), true, [24, 24, 24, 24], 17);
+    }
     return () => {
       handlers.forEach(([item, handler]) => item.off('click', handler));
       const flat = [...entries.flat(), ...labelMarkers];
@@ -960,18 +981,21 @@ export function AmapMapViewer({
       const isSelected = activeSelectedKeys.length > 0
         ? activeSelectedKeys.includes(key)
         : (selectedKeys ? selectedKeys.includes(key) : selectionIndex === index);
-      const style = featureStyle?.(feature);
+      const customStyle = featureStyle?.(feature);
+      const hasCustom = Boolean(customStyle && Object.keys(customStyle).length > 0);
       const isAgriOrigin = feature.properties?.origin === 'agri_plot';
-      const defaultStroke = isAgriOrigin ? '#10b981' : base.strokeColor;
-      const defaultFill = isAgriOrigin ? '#10b981' : base.fillColor;
+      const agriVisual = isAgriOrigin ? resolveAgriParcelStyle(feature) : null;
+      const effStyle = hasCustom ? customStyle : agriVisual;
+      const defaultStroke = agriVisual ? agriVisual.color : base.strokeColor;
+      const defaultFill = agriVisual ? agriVisual.fillColor : base.fillColor;
       const items = overlays.current[index] ?? [];
       const isPoint = feature.geometry?.type === 'Point' || feature.geometry?.type === 'MultiPoint';
       const opts = {
-        strokeColor: isSelected ? '#ea6734' : (style?.color ?? defaultStroke),
-        fillColor: isSelected ? '#ea6734' : (style?.fillColor ?? style?.color ?? defaultFill),
-        strokeWeight: isSelected ? 3 : (style?.weight ?? 2),
-        strokeOpacity: isSelected ? 1 : (style?.opacity ?? 1),
-        fillOpacity: isSelected ? (isPoint ? 0.9 : 0.35) : (style?.fillOpacity ?? (isPoint ? 0.8 : (isAgriOrigin ? 0.18 : 0.12))),
+        strokeColor: isSelected ? '#ea6734' : (effStyle?.color ?? defaultStroke),
+        fillColor: isSelected ? '#ea6734' : (effStyle?.fillColor ?? effStyle?.color ?? defaultFill),
+        strokeWeight: isSelected ? 3 : (effStyle?.weight ?? 2),
+        strokeOpacity: isSelected ? 1 : ((effStyle as any)?.opacity ?? 1),
+        fillOpacity: isSelected ? (isPoint ? 0.9 : 0.35) : (effStyle?.fillOpacity ?? (isPoint ? 0.8 : (isAgriOrigin ? 0.2 : 0.12))),
         zIndex: isSelected ? 120 : 100,
         ...(isPoint ? { radius: isSelected ? 10 : 8 } : {}),
       };
@@ -1028,6 +1052,106 @@ export function AmapMapViewer({
       });
     };
   }, [engine, mode, points, geometry, annotationsVisible]);
+
+  // Red highlight overlay for >1.0 m² confirmed parcel overlap conflicts on Amap
+  useEffect(() => {
+    if (!engine || !engine.isActive() || (engine.map as any)?.destroyed) return;
+    if (!overlapHighlights?.features?.length) return;
+    const { sdk, map } = engine;
+    const ovItems: AmapOverlay[] = [];
+    for (const f of overlapHighlights.features) {
+      if (!f.geometry) continue;
+      try {
+        ovItems.push(...shapes(sdk, displayGeometry(f.geometry), {
+          strokeColor: '#dc2626',
+          fillColor: '#ef4444',
+          strokeWeight: 3,
+          strokeOpacity: 1,
+          fillOpacity: 0.48,
+          zIndex: 145,
+        }));
+      } catch { /* skip invalid */ }
+    }
+    if (ovItems.length) map.add(ovItems);
+    return () => {
+      try { if (engine.isActive() && !(map as any)?.destroyed && ovItems.length) map.remove(ovItems); } catch { /* ignore */ }
+      ovItems.forEach((it) => { try { (it as any).destroy?.(); } catch { /* ignore */ } });
+    };
+  }, [engine, overlapHighlights]);
+
+  // Single-parcel GCJ-02 incremental vertex editor handles (mounted ONLY for the 1 edited parcel)
+  useEffect(() => {
+    if (!engine || !engine.isActive() || (engine.map as any)?.destroyed) return;
+    if (!editingParcel || editingParcel.vertices.length < 3 || typeof (engine.sdk as any).Marker !== 'function') return;
+    const { sdk, map } = engine;
+    const created: AmapOverlay[] = [];
+    const verts = editingParcel.vertices;
+
+    if (typeof (sdk as any).Polygon === 'function') {
+      const poly = new (sdk as any).Polygon({
+        path: verts.map((v) => v.coord),
+        strokeColor: '#d97706',
+        fillColor: '#f59e0b',
+        strokeWeight: 2.5,
+        fillOpacity: 0.2,
+        strokeStyle: 'dashed',
+        zIndex: 150,
+        bubble: true,
+      }) as AmapOverlay;
+      created.push(poly);
+    }
+
+    verts.forEach((v, idx) => {
+      const dot = document.createElement('div');
+      dot.title = '拖拽微调顶点（高德 GCJ-02 增量编辑）；右键或 Alt+点击删除顶点';
+      dot.style.cssText = `width:12px;height:12px;border-radius:50%;background:${v.modified ? '#ea580c' : '#ffffff'};border:2.5px solid #d97706;box-shadow:0 1px 4px rgba(0,0,0,0.35);transform:translate(-50%,-50%);cursor:grab;`;
+      const m = new (sdk as any).Marker({
+        position: v.coord,
+        content: dot,
+        draggable: true,
+        zIndex: 180,
+      }) as AmapOverlay;
+      m.on('dragend', (ev: any) => {
+        const pos = ev?.lnglat ?? (m as any).getPosition?.();
+        const lng = typeof pos?.getLng === 'function' ? pos.getLng() : Number(pos?.lng ?? v.coord[0]);
+        const lat = typeof pos?.getLat === 'function' ? pos.getLat() : Number(pos?.lat ?? v.coord[1]);
+        if (Number.isFinite(lng) && Number.isFinite(lat)) {
+          editingParcel.onMoveVertex(idx, [Number(lng.toFixed(7)), Number(lat.toFixed(7))]);
+        }
+      });
+      m.on('rightclick', () => {
+        if (verts.length > 3) editingParcel.onDeleteVertex(idx);
+      });
+      m.on('click', (ev: any) => {
+        if ((ev?.originEvent?.altKey || ev?.originalEvent?.altKey) && verts.length > 3) {
+          editingParcel.onDeleteVertex(idx);
+        }
+      });
+      created.push(m);
+
+      const next = verts[(idx + 1) % verts.length];
+      const midLng = Number(((v.coord[0] + next.coord[0]) * 0.5).toFixed(7));
+      const midLat = Number(((v.coord[1] + next.coord[1]) * 0.5).toFixed(7));
+      const midDot = document.createElement('div');
+      midDot.title = '点击插入新顶点';
+      midDot.style.cssText = 'width:9px;height:9px;border-radius:50%;background:rgba(245,158,11,0.85);border:1.5px solid #ffffff;box-shadow:0 1px 3px rgba(0,0,0,0.3);transform:translate(-50%,-50%);cursor:copy;';
+      const midM = new (sdk as any).Marker({
+        position: [midLng, midLat],
+        content: midDot,
+        zIndex: 170,
+      }) as AmapOverlay;
+      midM.on('click', () => {
+        editingParcel.onInsertVertex(idx, [midLng, midLat]);
+      });
+      created.push(midM);
+    });
+
+    if (created.length) map.add(created);
+    return () => {
+      try { if (engine.isActive() && !(map as any)?.destroyed && created.length) map.remove(created); } catch { /* ignore */ }
+      created.forEach((it) => { try { (it as any).destroy?.(); } catch { /* ignore */ } });
+    };
+  }, [engine, editingParcel]);
 
   const lastFittedBoundsRef = useRef<string>('');
   useEffect(() => {

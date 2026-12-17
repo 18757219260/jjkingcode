@@ -22,7 +22,13 @@ export interface MapLayer {
   agriPlotId?: string;
   agriGeometryId?: string;
   agriPlotName?: string;
-  agriMeta?: { area_mu?: number | null; computed_area_mu?: number | null; centroid?: [number, number] | null };
+  agriMeta?: {
+    area_mu?: number | null;
+    computed_area_mu?: number | null;
+    parcel_count?: number;
+    sliver_count?: number;
+    centroid?: [number, number] | null;
+  };
   importInfo?: Pick<VectorImportResult, 'format' | 'source_crs' | 'crs_source' | 'transformed' | 'topology_checked' | 'warnings'>;
 }
 export interface MapVectorTileLayer {

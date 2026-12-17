@@ -282,23 +282,37 @@ def _text_diff_stats(before_bytes: bytes | None, after_bytes: bytes | None) -> t
 
 
 def _read_current_agri_draft(session_id: str) -> dict | None:
+    store = DraftStore()
+    if not store.path.exists():
+        return None
     try:
-        draft = DraftStore().current(session_id)
+        draft = store.current(session_id)
         if draft is not None and expired(draft):
             return None
         return draft
-    except Exception:
-        return None
+    except Exception as exc:
+        raise MediaError(
+            f"农事草稿存储不可用：{exc}",
+            code="agri_draft_unavailable",
+            status=503,
+        ) from exc
 
 
 def _list_agri_commits_since(session_id: str, since_ts: float) -> list[str]:
+    store = SQLiteStore()
+    if not store.db_path.exists():
+        return []
     try:
-        rows = SQLiteStore().list_session_commits(
+        rows = store.list_session_commits(
             session_id, since_ts=since_ts,
         )
-        return [row["record_id"] for row in rows]
-    except Exception:
-        return []
+        return [row.get("commit_id") or row.get("record_id") for row in rows]
+    except Exception as exc:
+        raise MediaError(
+            f"农事存储不可用：{exc}",
+            code="agri_storage_unavailable",
+            status=503,
+        ) from exc
 
 
 class TurnCapture:
@@ -784,14 +798,22 @@ def _collect_rollback_context(
         for rid in (cp.get("agri_record_ids") or [])
         if isinstance(rid, str) and rid
     ]
-    try:
-        agri_commits = SQLiteStore().preview_undo_commits(
-            session.session_id,
-            since_ts=cutoff_ts,
-            record_ids=explicit_record_ids or None,
-        )
-    except Exception:
+    store = SQLiteStore()
+    if not store.db_path.exists():
         agri_commits = []
+    else:
+        try:
+            agri_commits = store.preview_undo_commits(
+                session.session_id,
+                since_ts=cutoff_ts,
+                record_ids=explicit_record_ids or None,
+            )
+        except Exception as exc:
+            raise MediaError(
+                f"农事存储不可用，无法预览回滚：{exc}",
+                code="agri_storage_unavailable",
+                status=503,
+            ) from exc
 
     draft_change = _draft_change_summary(session, target_cp)
 
@@ -973,14 +995,24 @@ def execute_rollback(
             session, message_id, other_active=other_active, include_files=revert_files, line_stats=False,
         )
         workspace_root = Path(session.project_path)
+        rollback_op_id = f"rb:{session.session_id}:{message_id}"
+
+        # 1. Read-only preflight: block locked seasons (409) & stage recoverable file bytes before any mutation
+        if revert_agri:
+            for item in ctx["agri_commits"]:
+                if item.get("conflict_code") == "season_locked":
+                    raise MediaError(
+                        item.get("conflict_reason") or "目标回滚范围包含已封存作季，请先审计解封后再操作。",
+                        code="season_locked",
+                        status=409,
+                    )
 
         reverted_files: list[str] = []
         skipped_files: list[dict] = []
+        staged_file_ops: list[tuple[str, str, Path, bytes | None]] = []
 
         if ctx["files"]:
             bdir = _blobs_dir(session.session_id)
-            cache = _load_stat_cache(session.session_id)
-            cache_dirty = False
             for item in ctx["files"]:
                 rel = item["path"]
                 status = item["status"]
@@ -998,15 +1030,7 @@ def execute_rollback(
 
                 action = item["action"]
                 if action == "delete":
-                    try:
-                        if target.exists() and not target.is_symlink():
-                            target.unlink()
-                            _prune_empty_dirs(workspace_root, target)
-                        cache.pop(rel, None)
-                        cache_dirty = True
-                        reverted_files.append(rel)
-                    except OSError as exc:
-                        skipped_files.append({"path": rel, "reason": f"删除失败：{exc}"})
+                    staged_file_ops.append(("delete", rel, target, None))
                 else:
                     sha = item.get("_before_sha256")
                     blob_path = bdir / sha if sha else None
@@ -1015,50 +1039,94 @@ def execute_rollback(
                         continue
                     try:
                         data = blob_path.read_bytes()
-                        if hashlib.sha256(data).hexdigest() != sha:
-                            skipped_files.append({"path": rel, "reason": "备份校验失败，已跳过"})
-                            continue
-                        _atomic_write_bytes(target, data, mode=0o644)
-                        cache.pop(rel, None)
-                        cache_dirty = True
-                        reverted_files.append(rel)
                     except OSError as exc:
-                        skipped_files.append({"path": rel, "reason": f"恢复失败：{exc}"})
-            if cache_dirty:
-                _save_stat_cache(session.session_id, cache)
+                        raise MediaError(
+                            f"读取回滚备份文件失败（{rel}）：{exc}",
+                            code="checkpoint_read_failed",
+                            status=503,
+                        ) from exc
+                    if hashlib.sha256(data).hexdigest() != sha:
+                        skipped_files.append({"path": rel, "reason": "备份校验失败，已跳过"})
+                        continue
+                    staged_file_ops.append(("write", rel, target, data))
 
+        # 2. Agri compensation transaction first (idempotent via rollback_op_id; 409/503 aborts before file/chat edits)
         reverted_agri: list[dict] = []
         skipped_agri: list[dict] = []
         draft_restored = False
 
-        if revert_agri:
-            if ctx["agri_commits"] or ctx["explicit_record_ids"]:
+        if revert_agri and (ctx["agri_commits"] or ctx["explicit_record_ids"]):
+            store = SQLiteStore()
+            if store.db_path.exists():
+                from jjkingcode.domains.agri_structed.validation import RecordError
                 try:
-                    undo_res = SQLiteStore().undo_commits(
-                        session.session_id,
-                        since_ts=ctx["cutoff_ts"],
-                        record_ids=ctx["explicit_record_ids"] or None,
-                    )
+                    import inspect
+                    undo_kwargs: dict = {
+                        "since_ts": ctx["cutoff_ts"],
+                        "record_ids": ctx["explicit_record_ids"] or None,
+                    }
+                    if "rollback_op_id" in inspect.signature(store.undo_commits).parameters:
+                        undo_kwargs["rollback_op_id"] = rollback_op_id
+                    undo_res = store.undo_commits(session.session_id, **undo_kwargs)
                     reverted_agri = undo_res.get("reverted", [])
                     skipped_agri = undo_res.get("skipped", [])
+                except RecordError as exc:
+                    raise MediaError(
+                        str(exc),
+                        code=getattr(exc, "code", "agri_rollback_conflict"),
+                        status=getattr(exc, "status", 409),
+                    ) from exc
                 except Exception as exc:
-                    skipped_agri = [{
-                        "record_id": "",
-                        "plot_name": None,
-                        "season_label": None,
-                        "action_summary": "农事记录撤销失败",
-                        "status": "error",
-                        "conflict_reason": str(exc),
-                    }]
-            if ctx["draft_change"]["changed"] and ctx["target_cp"] is not None:
-                try:
-                    draft_restored = DraftStore().restore(
-                        session.session_id,
-                        ctx["draft_change"].get("_before_draft"),
-                    )
-                except Exception:
-                    draft_restored = False
+                    raise MediaError(
+                        f"农事记录撤销失败，已阻断回滚：{exc}",
+                        code="agri_storage_unavailable",
+                        status=503,
+                    ) from exc
 
+        # 3. Restore staged workspace files & review draft (disk error raises 503 before chat truncation)
+        if staged_file_ops:
+            cache = _load_stat_cache(session.session_id)
+            cache_dirty = False
+            try:
+                for op, rel, target, data in staged_file_ops:
+                    if op == "delete":
+                        if target.exists() and not target.is_symlink():
+                            target.unlink()
+                            _prune_empty_dirs(workspace_root, target)
+                    else:
+                        assert data is not None
+                        _atomic_write_bytes(target, data, mode=0o644)
+                    cache.pop(rel, None)
+                    cache_dirty = True
+                    reverted_files.append(rel)
+            except OSError as exc:
+                if cache_dirty:
+                    try:
+                        _save_stat_cache(session.session_id, cache)
+                    except OSError:
+                        pass
+                raise MediaError(
+                    f"工作区文件恢复失败，会话未截断，清理磁盘后可重试：{exc}",
+                    code="file_restore_failed",
+                    status=503,
+                ) from exc
+            if cache_dirty:
+                _save_stat_cache(session.session_id, cache)
+
+        if revert_agri and ctx["draft_change"]["changed"] and ctx["target_cp"] is not None:
+            try:
+                draft_restored = DraftStore().restore(
+                    session.session_id,
+                    ctx["draft_change"].get("_before_draft"),
+                )
+            except Exception as exc:
+                raise MediaError(
+                    f"农事草稿恢复失败，会话未截断：{exc}",
+                    code="agri_draft_unavailable",
+                    status=503,
+                ) from exc
+
+        # 4. Finally cleanup artifacts and truncate session messages
         removed_artifacts = _cleanup_artifacts_and_run_dirs(
             session, ctx["runs_to_delete"], ctx["artifacts_to_delete"],
         )

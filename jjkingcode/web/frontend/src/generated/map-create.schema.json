@@ -127,6 +127,17 @@
         "origin": {
           "$ref": "#/$defs/MapOrigin"
         },
+        "parcel_selection_ref": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ParcelSelectionRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "source_refs": {
           "items": {
             "$ref": "#/$defs/FileReference"
@@ -194,6 +205,64 @@
         "zoom"
       ],
       "title": "MapViewport",
+      "type": "object"
+    },
+    "ParcelSelectionRef": {
+      "additionalProperties": false,
+      "properties": {
+        "parcel_uids": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "type": "string"
+          },
+          "maxItems": 5000,
+          "minItems": 1,
+          "title": "Parcel Uids",
+          "type": "array"
+        },
+        "plot_id": {
+          "maxLength": 160,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "title": "Plot Id",
+          "type": "string"
+        },
+        "season_id": {
+          "anyOf": [
+            {
+              "maxLength": 160,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_-]+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Season Id"
+        },
+        "total_area_mu": {
+          "minimum": 0,
+          "title": "Total Area Mu",
+          "type": "number"
+        },
+        "versions_digest": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "title": "Versions Digest",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plot_id",
+        "parcel_uids",
+        "versions_digest",
+        "total_area_mu"
+      ],
+      "title": "ParcelSelectionRef",
       "type": "object"
     }
   },

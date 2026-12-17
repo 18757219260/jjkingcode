@@ -76,7 +76,7 @@ export type InlineVector = { "type": "inline"; "data": Record<string, JsonValue>
 
 export type InputField = { "name": string; "label": string; "type": "text" | "textarea" | "number" | "date" | "select" | "radio" | "checkbox" | "multiselect"; "required": boolean; "default": JsonValue; "options": Array<InputOption>; "allow_custom": boolean; "minimum": (number | number | null); "maximum": (number | number | null); "integer": boolean; "min_length": (number | null); "max_length": (number | null); "min_selected"?: (number | null); "max_selected"?: (number | null) };
 
-export type InputOption = { "label": string; "value": string };
+export type InputOption = { "label": string; "value": string; "description"?: string };
 
 export type InputRequestData = { "prompt": string; "command": string; "placeholder": string; "request_id": (string | null) };
 
@@ -116,7 +116,7 @@ export type MapSearchPlace = { "name": string; "latitude": number; "longitude": 
 
 export type MapSearchResult = { "session_id": string; "provider": "nominatim"; "service_host": string; "enabled": boolean; "attribution": string; "terms_url": string; "results": Array<MapSearchPlace>; "cached": boolean };
 
-export type MapSnapshot = { "kind": "map-context"; "version": 1; "crs": "EPSG:4326"; "label": string; "viewport": MapViewport; "basemap": "none" | "amap-vector" | "amap-imagery" | "osm" | "tianditu-vector" | "tianditu-imagery" | "mapbox-imagery" | "google-imagery" | "esri-imagery"; "origin": MapOrigin; "features": Record<string, JsonValue>; "source_refs": Array<FileReference> };
+export type MapSnapshot = { "kind": "map-context"; "version": 1; "crs": "EPSG:4326"; "label": string; "viewport": MapViewport; "basemap": "none" | "amap-vector" | "amap-imagery" | "osm" | "tianditu-vector" | "tianditu-imagery" | "mapbox-imagery" | "google-imagery" | "esri-imagery"; "origin": MapOrigin; "features": Record<string, JsonValue>; "source_refs": Array<FileReference>; "parcel_selection_ref": (ParcelSelectionRef | null) };
 
 export type MapView = { "center": (Array<number> | null); "zoom": number; "bounds": (Array<number> | null) };
 
@@ -131,6 +131,8 @@ export type MessageData = { "message": MessageView; "request_key": (string | nul
 export type MessageEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "message"; "data": MessageData };
 
 export type MessageView = { "id": string; "role": "user" | "assistant" | "system"; "content": string; "thinking"?: string; "created_at": (number | null); "tool_calls": Array<ToolCallView>; "usage"?: (TurnDoneData | null) };
+
+export type ParcelSelectionRef = { "plot_id": string; "season_id": (string | null); "parcel_uids": Array<string>; "versions_digest": string; "total_area_mu": number };
 
 export type PendingPermission = { "request_id": string; "description": string; "run_id": (string | null); "session_id": string };
 

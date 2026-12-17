@@ -6,6 +6,7 @@ import {
   Download,
   FileText,
   Locate,
+  Lock,
   MapPin,
   MessageSquarePlus,
   Pencil,
@@ -14,11 +15,13 @@ import {
   Search,
   Sprout,
   Trash2,
+  Unlock,
 } from 'lucide-react';
-import type { Geometry } from 'geojson';
+import type { Feature } from 'geojson';
 import type { JsonValue } from '@/generated/protocol';
 import { apiRequest } from '@/lib/api';
 import { isAgriLayerId } from '@/lib/mapConstants';
+import { extractFeatureDisplayName } from '@/lib/mapCoordinates';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { useMapStore } from '@/store/useMapStore';
@@ -37,22 +40,28 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { EmptyState, ErrorNotice, Loading, display } from '@/components/Feedback';
-import type { AgriContext, EventEntry, PlotItem, RecordItem } from './agri/agriTypes';
+import type { AgriContext, EventEntry, ParcelItem, PlotItem, RecordItem, SeasonEnvironment } from './agri/agriTypes';
 import {
   EVENT_NAMES,
+  QUANTITY_CATEGORIES,
   buildQuantityPayload,
   cropDisplayLabel,
   cropOptionValue,
   eventContentText,
   eventQuantityObject,
+  eventSortKey,
+  numericText,
+  asRecordObject,
   eventStates,
+  eventQuotes,
   extractAgronomicSnapshot,
   formatShortTimestamp,
   parseCropOption,
   parseOptionalAreaMu,
 } from './agri/agriHelpers';
 import { AgriBoundaryDrawer } from './agri/AgriBoundaryDrawer';
-import { AgriEventForm } from './agri/AgriEventForm';
+import { AgriEventForm, type ParcelScopeOption } from './agri/AgriEventForm';
+import { tradeFields, tradePatch } from './agri/AgriTradeFields';
 import { AgriEventsLedger } from './agri/AgriEventsLedger';
 
 export function AgriTab() {
@@ -107,9 +116,18 @@ export function AgriTab() {
   const [addingSeasonPlotId, setAddingSeasonPlotId] = useState<string | null>(null);
   const [newSeasonLabel, setNewSeasonLabel] = useState('');
   const [newSeasonCrop, setNewSeasonCrop] = useState('rice');
+  const [newSeasonStartDate, setNewSeasonStartDate] = useState('');
+  const [newSeasonEndDate, setNewSeasonEndDate] = useState('');
   const [editingSeasonId, setEditingSeasonId] = useState<string | null>(null);
   const [seasonLabelDraft, setSeasonLabelDraft] = useState('');
   const [seasonCropDraft, setSeasonCropDraft] = useState('rice');
+  const [seasonLedgerDraft, setSeasonLedgerDraft] = useState('');
+  const [seasonPolicyDraft, setSeasonPolicyDraft] = useState<'ledger_first' | 'confirmed_geom_first'>('ledger_first');
+  const [seasonStartDateDraft, setSeasonStartDateDraft] = useState('');
+  const [seasonEndDateDraft, setSeasonEndDateDraft] = useState('');
+  const [syncingEnv, setSyncingEnv] = useState(false);
+  const [unlockingSeasonId, setUnlockingSeasonId] = useState<string | null>(null);
+  const [unlockReasonDraft, setUnlockReasonDraft] = useState('');
 
   // Inline event editing state
   const [editingEventId, setEditingEventId] = useState<string | null>(null);
@@ -118,6 +136,9 @@ export function AgriTab() {
   const [editQtyValue, setEditQtyValue] = useState('');
   const [editQtyUnit, setEditQtyUnit] = useState('');
   const [editQtyBasis, setEditQtyBasis] = useState<'per_mu' | 'total' | 'unknown'>('unknown');
+  const [editTrade, setEditTrade] = useState(() => tradeFields());
+  const [addTrade, setAddTrade] = useState(() => tradeFields());
+  const [editOriginal, setEditOriginal] = useState<Record<string, JsonValue>>({});
   const [editNotes, setEditNotes] = useState('');
 
   // Add new event form state
@@ -135,6 +156,9 @@ export function AgriTab() {
   const [addQtyUnit, setAddQtyUnit] = useState('');
   const [addQtyBasis, setAddQtyBasis] = useState<'per_mu' | 'total' | 'unknown'>('total');
   const [addNotes, setAddNotes] = useState('');
+  const [addParcelScope, setAddParcelScope] = useState<ParcelScopeOption>('unknown');
+  const [addCoveredAreaMu, setAddCoveredAreaMu] = useState('');
+  const [addParcelUids, setAddParcelUids] = useState<string[]>([]);
 
   const watchKey = `${chat.resourceVersion}:${agriDataVersion}`;
   const context = useOwnedQuery<AgriContext>('/api/agri/context', { watch: watchKey });
@@ -146,8 +170,20 @@ export function AgriTab() {
   const records = useOwnedQuery<{ records: RecordItem[] }>(`/api/agri/records?${params}`, {
     watch: watchKey,
   });
+  const plotParcelsQuery = useOwnedQuery<{ total: number; items: ParcelItem[] }>(
+    selectedPlotId
+      ? `/api/agri/plots/${encodeURIComponent(selectedPlotId)}/parcels?limit=500${season !== 'all' ? `&season_id=${encodeURIComponent(season)}` : ''}`
+      : null,
+    { watch: watchKey },
+  );
   const recordDetail = useOwnedQuery<Record<string, JsonValue>>(
     detail ? `/api/agri/records/${encodeURIComponent(detail)}` : null,
+  );
+  const seasonEnvQuery = useOwnedQuery<SeasonEnvironment>(
+    selectedPlotId && season !== 'all'
+      ? `/api/agri/seasons/${encodeURIComponent(season)}/environment`
+      : null,
+    { watch: watchKey },
   );
 
   const activeSid = chat.activeSessionId;
@@ -200,6 +236,7 @@ export function AgriTab() {
     const map = new Map<string, EventEntry>();
     [...(records.data?.records ?? [])].reverse().forEach((record) => {
       const states = eventStates(record.field_meta ?? {});
+      const quotes = eventQuotes(record.sources);
       (record.events ?? []).forEach((event) => {
         if (typeof event.event_id !== 'string' || !event.event_id.trim()) return;
         const id = event.event_id;
@@ -209,7 +246,9 @@ export function AgriTab() {
         }
         map.set(id, {
           value: event,
-          context: record.context ?? {},
+          context: { ...asRecordObject(record.record?.season_info), ...record.context },
+          fieldMeta: record.field_meta,
+          quotes: quotes.get(id),
           states: states.get(id) ?? map.get(id)?.states ?? [],
           recordId: record.id,
           plotId: record.plot_id ?? null,
@@ -230,6 +269,7 @@ export function AgriTab() {
   const refreshAll = () => {
     context.refresh();
     records.refresh();
+    plotParcelsQuery.refresh();
     if (detail) recordDetail.refresh();
   };
 
@@ -257,12 +297,16 @@ export function AgriTab() {
     setAddNewSeasonLabel('');
     setAddNewSeasonCrop('rice');
     setAddCategory('fertilization');
+    setAddTrade(tradeFields());
     setAddDate('');
     setAddContent('');
     setAddQtyValue('');
     setAddQtyUnit('');
     setAddQtyBasis('total');
     setAddNotes('');
+    setAddParcelScope('unknown');
+    setAddCoveredAreaMu('');
+    setAddParcelUids([]);
     setAdding(true);
   };
 
@@ -271,6 +315,9 @@ export function AgriTab() {
     setSaving(true);
     setActionError(null);
     try {
+      const economic = tradePatch(addCategory, addTrade);
+      const qtyPayload = QUANTITY_CATEGORIES.has(addCategory)
+        ? buildQuantityPayload(addCategory, addQtyValue, addQtyUnit, addQtyBasis) : undefined;
       let targetPlotId = addPlotId;
       let targetSeasonId = addSeasonId;
       let expected: number | undefined;
@@ -318,9 +365,19 @@ export function AgriTab() {
       if (expected !== undefined) body.expected_version = expected;
       if (addDate.trim()) body.date = addDate.trim();
       if (addContent.trim()) body.content = addContent.trim();
-      if (addNotes.trim()) body.notes = addNotes.trim();
-      const qtyPayload = buildQuantityPayload(addCategory, addQtyValue, addQtyUnit, addQtyBasis);
+      if (addCategory !== 'sale' && addNotes.trim()) body.notes = addNotes.trim();
+      Object.assign(body, economic);
       if (qtyPayload !== undefined) body.quantity = qtyPayload;
+      if (addParcelScope && addParcelScope !== 'unknown') {
+        body.parcel_scope = addParcelScope;
+      }
+      if (addParcelScope === 'selected_parcels' && addParcelUids.length > 0) {
+        body.parcel_uids = addParcelUids;
+      }
+      const parsedCovered = parseOptionalAreaMu(addCoveredAreaMu);
+      if (parsedCovered !== null && parsedCovered !== undefined) {
+        body.covered_area_mu = parsedCovered;
+      }
 
       await apiRequest('/api/agri/events', {
         method: 'POST',
@@ -343,7 +400,9 @@ export function AgriTab() {
     setEditDate(typeof event.date === 'string' ? event.date : '');
     setEditContent(eventContentText(event));
     const qtyObj = eventQuantityObject(event);
-    setEditQtyValue(qtyObj.value !== undefined && qtyObj.value !== null ? String(qtyObj.value) : '');
+    setEditOriginal(event);
+    setEditTrade(tradeFields(event));
+    setEditQtyValue(numericText(qtyObj));
     setEditQtyUnit(typeof qtyObj.unit === 'string' ? qtyObj.unit : '');
     const basis = qtyObj.basis;
     setEditQtyBasis(basis === 'per_mu' || basis === 'total' ? basis : 'unknown');
@@ -359,15 +418,21 @@ export function AgriTab() {
     setSaving(true);
     setActionError(null);
     try {
-      const body: Record<string, JsonValue> = {
-        date: editDate.trim() || null,
-        content: editContent.trim() || null,
-        notes: editNotes.trim() || null,
-      };
+      const body: Record<string, JsonValue> = tradePatch(category, editTrade, tradeFields(editOriginal));
+      if (editDate !== (editOriginal.date ?? '')) body.date = editDate || null;
+      if (editContent !== eventContentText(editOriginal)) body.content = editContent.trim() || null;
+      if (category !== 'sale' && editNotes !== (editOriginal.notes ?? '')) body.notes = editNotes.trim() || null;
+      const initial = eventQuantityObject(editOriginal);
+      if (editQtyValue !== numericText(initial) || editQtyUnit !== (initial.unit ?? '') || editQtyBasis !== (initial.basis ?? 'unknown')) {
+        const quantity = buildQuantityPayload(category, editQtyValue, editQtyUnit, editQtyBasis);
+        if (quantity !== undefined) body.quantity = quantity;
+      }
+      if (!Object.keys(body).length) {
+        setEditingEventId(null);
+        return;
+      }
       const expected = seasonVersion(seasonId);
       if (expected !== undefined) body.expected_version = expected;
-      const qtyPayload = buildQuantityPayload(category, editQtyValue, editQtyUnit, editQtyBasis);
-      if (qtyPayload !== undefined) body.quantity = qtyPayload;
 
       await apiRequest(`/api/agri/records/${encodeURIComponent(recordId)}/events/${encodeURIComponent(eventId)}`, {
         method: 'PATCH',
@@ -469,11 +534,15 @@ export function AgriTab() {
         body: JSON.stringify({
           plot_id: targetPlotId,
           label: newSeasonLabel.trim(),
+          start_date: newSeasonStartDate.trim() || null,
+          end_date: newSeasonEndDate.trim() || null,
           ...parseCropOption(newSeasonCrop),
         }),
       });
       setAddingSeasonPlotId(null);
       setNewSeasonLabel('');
+      setNewSeasonStartDate('');
+      setNewSeasonEndDate('');
       bumpAgriDataVersion();
       refreshAll();
     } catch (cause) {
@@ -495,6 +564,10 @@ export function AgriTab() {
         method: 'PATCH',
         body: JSON.stringify({
           label: seasonLabelDraft.trim(),
+          ledger_area_mu: parseOptionalAreaMu(seasonLedgerDraft),
+          area_basis_policy: seasonPolicyDraft,
+          start_date: seasonStartDateDraft.trim() || null,
+          end_date: seasonEndDateDraft.trim() || null,
           ...parseCropOption(seasonCropDraft),
         }),
       });
@@ -504,6 +577,68 @@ export function AgriTab() {
       refreshAll();
     } catch (cause) {
       setActionError(cause instanceof Error ? cause.message : '保存失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSyncSeasonEnvironment = async (seasonId: string) => {
+    setSyncingEnv(true);
+    setActionError(null);
+    try {
+      const updated = await apiRequest<SeasonEnvironment>(`/api/agri/seasons/${encodeURIComponent(seasonId)}/environment/sync`, {
+        method: 'POST',
+        body: JSON.stringify({ force: false }),
+      });
+      seasonEnvQuery.accept(updated);
+      bumpAgriDataVersion();
+      seasonEnvQuery.refresh();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '同步气象/土壤参考数据失败，请重试。');
+    } finally {
+      setSyncingEnv(false);
+    }
+  };
+
+  const handleLockSeason = async (seasonId: string, label: string) => {
+    if (!window.confirm(`确定对作季「${label}」执行结季封存？封存后将冻结当前汇总、面积分母与田块边界快照（后续如需修订须填写审计解封理由）。`)) {
+      return;
+    }
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest(`/api/agri/seasons/${encodeURIComponent(seasonId)}/lock`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: '工作台显式结季封存' }),
+      });
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '结季封存失败。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUnlockSeason = async (seasonId: string) => {
+    const cleanReason = unlockReasonDraft.trim();
+    if (cleanReason.length < 2) {
+      setActionError('解封已封存作季必须输入至少 2 个字符的审计理由。');
+      return;
+    }
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest(`/api/agri/seasons/${encodeURIComponent(seasonId)}/unlock`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: cleanReason }),
+      });
+      setUnlockingSeasonId(null);
+      setUnlockReasonDraft('');
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '审计解封失败。');
     } finally {
       setSaving(false);
     }
@@ -538,56 +673,29 @@ export function AgriTab() {
     }
   };
 
-  const handleLocatePlot = async (plotId: string, geometryId?: string) => {
+  const handleLocatePlot = async (plotId: string, parcelUid?: string) => {
     setActionError(null);
     try {
       const sid = chat.activeSessionId ?? (await chat.ensureSession());
       useMapStore.getState().ensure(sid);
-      const data = await apiRequest<{
-        plot_id: string;
-        name: string;
-        area_mu: number | null;
-        geometry: Geometry | null;
-        meta: Record<string, JsonValue> | null;
-        geometries?: Array<{ id: string; name: string; geometry: Geometry; meta: Record<string, JsonValue> }>;
-      }>(`/api/agri/plots/${encodeURIComponent(plotId)}/geometry`);
-      const targetEntry = geometryId
-        ? data.geometries?.find((g) => g.id === geometryId)
-        : data.geometries?.[0];
-      if (!targetEntry && !data.geometry) {
-        setActionError('该地块尚未关联边界，请先关联或绘制。');
+      const fc = await apiRequest<{ type: 'FeatureCollection'; features: Feature[] }>(
+        `/api/agri/plots/${encodeURIComponent(plotId)}/parcels?geojson=1${season !== 'all' ? `&season_id=${encodeURIComponent(season)}` : ''}`,
+      );
+      if (!fc.features || fc.features.length === 0) {
+        setActionError('该农场尚未入库田块边界，请先导入图层或绘制。');
         return;
       }
-      if (targetEntry) {
-        useMapStore.getState().focusAgriPlot(
-          sid,
-          plotId,
-          {
-            type: 'Feature',
-            id: targetEntry.id,
-            geometry: targetEntry.geometry,
-            properties: {
-              geometry_id: targetEntry.id,
-              plot_id: plotId,
-              plot_name: data.name,
-              name: targetEntry.name,
-              area_mu: data.area_mu,
-              ...(targetEntry.meta ?? {}),
-            },
-          },
-          targetEntry.id,
-        );
-      } else if (data.geometry) {
-        useMapStore.getState().focusAgriPlot(sid, plotId, {
-          type: 'Feature',
-          id: plotId,
-          geometry: data.geometry,
-          properties: { plot_id: plotId, plot_name: data.name, name: data.name, area_mu: data.area_mu, ...(data.meta ?? {}) },
-        });
+      // Sync or focus aggregated agri_plot_${plotId} layer without breaking other plots
+      const allResp = await apiRequest<{ feature_collection: { type: 'FeatureCollection'; features: Feature[] } }>(
+        `/api/agri/parcels${season !== 'all' ? `?season_id=${encodeURIComponent(season)}` : ''}`,
+      );
+      if (allResp?.feature_collection) {
+        useMapStore.getState().syncAgriPlotLayers(sid, allResp.feature_collection);
       }
+      useMapStore.getState().focusAgriPlot(sid, plotId, undefined, parcelUid);
       useWorkbenchStore.getState().setActiveTab('map');
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : '加载边界失败。');
+      setActionError(cause instanceof Error ? cause.message : '加载田块边界失败。');
     }
   };
 
@@ -614,27 +722,76 @@ export function AgriTab() {
 
   const handleBindSelectedLayers = async (plotId: string) => {
     const layers = bindableMapLayers.filter(
-      (item) => selectedBindLayerIds.includes(item.id) && item.data.features[0]?.geometry,
+      (item) => selectedBindLayerIds.includes(item.id) && item.data.features.length > 0,
     );
     if (layers.length === 0) {
       setActionError('请至少选择一个图层。');
       return;
     }
+    // Full-feature preservation: extract ALL polygon features across selected layers (NEVER truncate to features[0]!)
+    const allFeatures: Feature[] = [];
+    let anyApprox = false;
+    let allHandDrawn = true;
+    for (const layer of layers) {
+      if (layer.coordinateApproximate) anyApprox = true;
+      if (!layer.id.startsWith('draw_')) allHandDrawn = false;
+      layer.data.features.forEach((feat, idx) => {
+        if (feat.geometry?.type === 'Polygon' || feat.geometry?.type === 'MultiPolygon') {
+          allFeatures.push({
+            type: 'Feature',
+            ...(feat.id !== undefined ? { id: feat.id } : {}),
+            properties: {
+              ...(feat.properties ?? {}),
+              name: extractFeatureDisplayName(feat, layer.label, idx, layer.data.features.length),
+            },
+            geometry: feat.geometry,
+          });
+        }
+      });
+    }
+    if (allFeatures.length === 0) {
+      setActionError('所选图层不包含有效的多边形田块要素。');
+      return;
+    }
+
     setSaving(true);
     setActionError(null);
     try {
-      await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}/geometries`, {
+      const plan = await apiRequest<{
+        plan_id: string;
+        digest: string;
+        can_commit: boolean;
+        blocking_reasons?: string[];
+        diff_summary?: { raw_sum_mu?: number };
+      }>(`/api/agri/plots/${encodeURIComponent(plotId)}/parcels/import-preview`, {
         method: 'POST',
         body: JSON.stringify({
-          items: layers.map((layer) => ({
-            geometry: layer.data.features[0].geometry,
-            name: layer.label,
-            source: layer.id.startsWith('draw_') ? 'map_draw' : 'vector_import',
-            approximate: Boolean(layer.coordinateApproximate),
-          })),
-          apply_area_mu: bindApplyArea,
+          session_id: activeSid ?? 'web_workbench',
+          season_id: season !== 'all' ? season : undefined,
+          features: allFeatures,
+          source_name: layers.map((l) => l.label).join('+').slice(0, 80),
+          default_status: 'candidate',
+          coord_source_grade: anyApprox ? 'gcj02_approx_sketch' : (allHandDrawn ? 'web_wgs84_edit' : 'survey_wgs84'),
         }),
       });
+      if (!plan.can_commit) {
+        throw new Error((plan.blocking_reasons ?? ['存在阻断性空间冲突']).join('；'));
+      }
+      await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}/parcels/commit`, {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: activeSid ?? 'web_workbench',
+          plan_id: plan.plan_id,
+          digest: plan.digest,
+          acknowledge_warnings: true,
+        }),
+      });
+      if (bindApplyArea && plan.diff_summary?.raw_sum_mu) {
+        await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ area_mu: plan.diff_summary.raw_sum_mu }),
+        });
+      }
       if (activeSid) {
         layers.forEach((layer) => {
           if (layer.id.startsWith('draw_')) {
@@ -647,23 +804,55 @@ export function AgriTab() {
       bumpAgriDataVersion();
       refreshAll();
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : '关联失败，请重试。');
+      setActionError(cause instanceof Error ? cause.message : '导入田块图层失败，请重试。');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleSaveBoundGeomName = async (plotId: string, geometryId: string) => {
+  const handleSwitchParcelRole = async (
+    plotId: string,
+    parcelUids: string[],
+    nextRole: 'candidate' | 'confirmed' | 'excluded',
+  ) => {
+    setSaving(true);
+    setActionError(null);
+    try {
+      const res = await apiRequest<{
+        mode: 'committed' | 'preview';
+        plan?: { blocking_reasons?: string[] };
+      }>(`/api/agri/plots/${encodeURIComponent(plotId)}/parcels/status`, {
+        method: 'POST',
+        body: JSON.stringify({
+          targets: parcelUids,
+          membership_role: nextRole,
+          season_id: season !== 'all' ? season : undefined,
+          acknowledge_warnings: true,
+        }),
+      });
+      if (res.mode === 'preview' && res.plan?.blocking_reasons?.length) {
+        throw new Error(res.plan.blocking_reasons.join('；'));
+      }
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '切换田块状态失败。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveBoundGeomName = async (plotId: string, parcelUid: string) => {
     const clean = geomNameDraft.trim();
     if (!clean) {
-      setActionError('边界名称不能为空。');
+      setActionError('田块名称不能为空。');
       return;
     }
     setSaving(true);
     setActionError(null);
     try {
       await apiRequest(
-        `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(geometryId)}`,
+        `/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(parcelUid)}`,
         {
           method: 'PATCH',
           body: JSON.stringify({ name: clean }),
@@ -679,38 +868,27 @@ export function AgriTab() {
     }
   };
 
-  const handleUnbindGeometry = async (plotId: string, geometryId?: string) => {
-    if (!window.confirm('确定取消关联？取消后图形仍保留在地图上，农事记录不受影响。')) return;
+  const handleUnbindGeometry = async (plotId: string, parcelUid?: string) => {
+    if (!parcelUid) return;
+    if (!window.confirm('确定归档移除该田块？图形将作为草稿保留在地图上，历史版本与已提交农事记录不受影响。')) return;
     setSaving(true);
     setActionError(null);
     try {
-      const targetUrl = geometryId
-        ? `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(geometryId)}`
-        : `/api/agri/plots/${encodeURIComponent(plotId)}/geometry`;
-      const res = await apiRequest<{
-        unbound_geometries?: Array<{
-          id?: string;
-          name?: string;
-          geometry?: Geometry;
-          meta?: { approximate?: boolean };
-        }>;
-      }>(targetUrl, { method: 'DELETE' });
-      const items = (res?.unbound_geometries ?? [])
-        .filter((g): g is { id?: string; name?: string; geometry: Geometry; meta?: { approximate?: boolean } } => Boolean(g.geometry))
-        .map((g) => ({
-          id: g.id,
-          name: g.name,
-          geometry: g.geometry,
-          approximate: Boolean(g.meta?.approximate),
-        }));
+      await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(parcelUid)}`, {
+        method: 'DELETE',
+        body: JSON.stringify({
+          season_id: season !== 'all' ? season : undefined,
+          acknowledge_warnings: true,
+        }),
+      });
       const sid = chat.activeSessionId;
       if (sid && useMapStore.getState().ensure(sid)) {
-        useMapStore.getState().detachAgriLayers(sid, plotId, geometryId, items.length > 0 ? items : undefined);
+        useMapStore.getState().detachAgriLayers(sid, plotId, parcelUid);
       }
       bumpAgriDataVersion();
       refreshAll();
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : '取消关联失败，请重试。');
+      setActionError(cause instanceof Error ? cause.message : '归档田块失败，请重试。');
     } finally {
       setSaving(false);
     }
@@ -725,8 +903,8 @@ export function AgriTab() {
     }
   };
 
-  const existingPlots = context.data?.plots ?? [];
-  const existingSeasons = context.data?.seasons ?? [];
+  const existingPlots = (context.data?.plots ?? []).filter((p) => p.status !== 'archived' && p.status !== 'voided');
+  const existingSeasons = (context.data?.seasons ?? []).filter((s) => s.status !== 'archived' && s.status !== 'voided');
   const allRecords = records.data?.records ?? [];
 
   const switchToExistingPlot = () => {
@@ -782,7 +960,7 @@ export function AgriTab() {
 
   const sortEventEntries = (list: Array<[string, EventEntry]>) =>
     list.sort(([, left], [, right]) =>
-      String(left.value.date ?? '9999').localeCompare(String(right.value.date ?? '9999')),
+      eventSortKey(left.value, left.context).localeCompare(eventSortKey(right.value, right.context)),
     );
 
   const orphanEventEntries = sortEventEntries(
@@ -847,7 +1025,7 @@ export function AgriTab() {
     });
   };
 
-  const handleDeletePlot = async (mode: 'detach' | 'cascade') => {
+  const handleDeletePlot = async (mode: 'archive' = 'archive') => {
     if (!deletePlotTarget) return;
     const targetId = deletePlotTarget.id;
     setSaving(true);
@@ -866,7 +1044,7 @@ export function AgriTab() {
       bumpAgriDataVersion();
       refreshAll();
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : '删除地块失败，请重试。');
+      setActionError(cause instanceof Error ? cause.message : '归档地块失败，请重试。');
     } finally {
       setSaving(false);
     }
@@ -942,58 +1120,23 @@ export function AgriTab() {
       <AlertDialog open={deletePlotTarget !== null} onOpenChange={(open) => { if (!open && !saving) setDeletePlotTarget(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              {deletePlotTarget && (deletePlotTarget.seasonCount > 0 || deletePlotTarget.eventCount > 0 || deletePlotTarget.geomCount > 0)
-                ? `删除地块「${deletePlotTarget.name}」`
-                : `确认删除空地块「${deletePlotTarget?.name ?? ''}」？`}
-            </AlertDialogTitle>
+            <AlertDialogTitle>归档地块「{deletePlotTarget?.name ?? ''}」</AlertDialogTitle>
             <AlertDialogDescription>
-              {deletePlotTarget && (deletePlotTarget.seasonCount > 0 || deletePlotTarget.eventCount > 0 || deletePlotTarget.geomCount > 0) ? (
-                <>
-                  该地块包含 {deletePlotTarget.seasonCount} 个作季、{deletePlotTarget.eventCount} 条农事记录与 {deletePlotTarget.geomCount} 块地图边界。
-                  推荐“保留农事至待归属记录”，会移除地块档案与边界关联，并将已有农事完整迁入下方「待归属记录」。
-                </>
-              ) : (
-                '该地块下暂无作季、农事记录和地图边界，删除后不可恢复。'
-              )}
+              该农场包含 {deletePlotTarget?.seasonCount ?? 0} 个作季、{deletePlotTarget?.eventCount ?? 0} 条农事记录与 {deletePlotTarget?.geomCount ?? 0} 块不可变田块边界。
+              系统已永久禁用物理级联删库（cascade），确认后将执行安全软归档，完整保护所有历史空间与农事档案。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="flex-wrap gap-2">
             <AlertDialogCancel disabled={saving}>取消</AlertDialogCancel>
-            {deletePlotTarget && (deletePlotTarget.seasonCount > 0 || deletePlotTarget.eventCount > 0 || deletePlotTarget.geomCount > 0) ? (
-              <>
-                <AlertDialogAction
-                  disabled={saving}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    void handleDeletePlot('detach');
-                  }}
-                >
-                  {saving ? '处理中…' : '删除地块，保留农事至待归属'}
-                </AlertDialogAction>
-                <AlertDialogAction
-                  variant="destructive"
-                  disabled={saving}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    void handleDeletePlot('cascade');
-                  }}
-                >
-                  {saving ? '删除中…' : '连同农事记录永久删除'}
-                </AlertDialogAction>
-              </>
-            ) : (
-              <AlertDialogAction
-                variant="destructive"
-                disabled={saving}
-                onClick={(e) => {
-                  e.preventDefault();
-                  void handleDeletePlot('cascade');
-                }}
-              >
-                {saving ? '删除中…' : '确认删除'}
-              </AlertDialogAction>
-            )}
+            <AlertDialogAction
+              disabled={saving}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleDeletePlot('archive');
+              }}
+            >
+              {saving ? '归档中…' : '确认软归档'}
+            </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
@@ -1051,11 +1194,18 @@ export function AgriTab() {
     [detailRecords],
   );
 
+  const activePlotParcels = plotParcelsQuery.data?.items ?? [];
+  const confirmedParcels = useMemo(
+    () => activePlotParcels.filter((p) => p.membership_role === 'confirmed'),
+    [activePlotParcels],
+  );
+
   const addEventFormElement = adding && (
     <AgriEventForm
       saving={saving}
       existingPlots={existingPlots}
       existingSeasons={existingSeasons}
+      confirmedParcels={confirmedParcels}
       lockedPlotId={activePlot?.id ?? null}
       addPlotId={addPlotId}
       addNewPlotName={addNewPlotName}
@@ -1070,6 +1220,9 @@ export function AgriTab() {
       addQtyUnit={addQtyUnit}
       addQtyBasis={addQtyBasis}
       addNotes={addNotes}
+      addParcelScope={addParcelScope}
+      addCoveredAreaMu={addCoveredAreaMu}
+      addParcelUids={addParcelUids}
       onChangePlotId={handleAddPlotChange}
       onSwitchToExistingPlot={switchToExistingPlot}
       onChangeNewPlotName={setAddNewPlotName}
@@ -1077,13 +1230,25 @@ export function AgriTab() {
       onChangeSeasonId={setAddSeasonId}
       onChangeNewSeasonLabel={setAddNewSeasonLabel}
       onChangeNewSeasonCrop={setAddNewSeasonCrop}
-      onChangeCategory={setAddCategory}
+      trade={addTrade}
+      onTradeChange={setAddTrade}
+      onChangeCategory={value => {
+        setAddCategory(value);
+        setAddTrade(tradeFields());
+        setAddQtyValue('');
+        setAddQtyUnit('');
+      }}
       onChangeDate={setAddDate}
       onChangeContent={setAddContent}
       onChangeQtyValue={setAddQtyValue}
       onChangeQtyUnit={setAddQtyUnit}
       onChangeQtyBasis={setAddQtyBasis}
       onChangeNotes={setAddNotes}
+      onChangeParcelScope={setAddParcelScope}
+      onChangeCoveredAreaMu={setAddCoveredAreaMu}
+      onToggleParcelUid={(uid, checked) =>
+        setAddParcelUids((prev) => (checked ? [...new Set([...prev, uid])] : prev.filter((u) => u !== uid)))
+      }
       onSubmit={(e) => void handleCreateEvent(e)}
       onCancel={() => setAdding(false)}
     />
@@ -1091,9 +1256,10 @@ export function AgriTab() {
 
   // ==================== LEVEL 2: PLOT DETAIL VIEW ====================
   if (activePlot) {
-    const plotGeoms = activePlot.geometries ?? [];
-    const geomCount = activePlot.geometry_count ?? (plotGeoms.length || (activePlot.has_geometry ? 1 : 0));
+    const geomCount = activePlot.parcel_count ?? activePlot.geometry_count ?? (activePlotParcels.length || (activePlot.has_geometry ? 1 : 0));
     const plotSeasons = existingSeasons.filter((s) => s.plot_id === activePlot.id);
+    const activeSeasonObj = season !== 'all' ? (plotSeasons.find((s) => s.id === season) ?? null) : null;
+    const isSeasonLocked = activeSeasonObj?.status === 'locked';
     const isBinding = bindingPlotId === activePlot.id;
     const isAddingSeason = addingSeasonPlotId === activePlot.id;
 
@@ -1117,6 +1283,7 @@ export function AgriTab() {
           }
         : null,
       detailSnapshot.plantingSummary ? { label: '建植方式', value: detailSnapshot.plantingSummary } : null,
+      detailSnapshot.seedSummary ? { label: '播种用量', value: detailSnapshot.seedSummary } : null,
       detailSnapshot.spacingSummary ? { label: '栽插密度', value: detailSnapshot.spacingSummary } : null,
       detailSnapshot.tillageSummary ? { label: '整地 / 前茬', value: detailSnapshot.tillageSummary } : null,
       detailSnapshot.waterSummary ? { label: '水浆管理', value: detailSnapshot.waterSummary } : null,
@@ -1242,6 +1409,8 @@ export function AgriTab() {
 
           <AgriBoundaryDrawer
             plot={activePlot}
+            parcels={activePlotParcels}
+            seasonLocked={isSeasonLocked}
             saving={saving}
             bindableMapLayers={bindableMapLayers}
             isBinding={isBinding}
@@ -1283,6 +1452,7 @@ export function AgriTab() {
             onSaveGeomName={(gid) => void handleSaveBoundGeomName(activePlot.id, gid)}
             onCancelEditGeom={() => setEditingGeomId(null)}
             onUnbindGeometry={(gid) => void handleUnbindGeometry(activePlot.id, gid)}
+            onSwitchParcelRole={(uids, role) => void handleSwitchParcelRole(activePlot.id, uids, role)}
           />
         </div>
 
@@ -1318,33 +1488,52 @@ export function AgriTab() {
                     setSeason(s.id);
                     setCategoryFilter('all');
                   }}
-                  className="rounded-l-lg px-2.5 py-1 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                  className="inline-flex items-center gap-1 rounded-l-lg px-2.5 py-1 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
                 >
-                  {s.label} · {cropDisplayLabel(s.crop_type, s.wheat_type)}
+                  <span>{s.label} · {cropDisplayLabel(s.crop_type, s.wheat_type)}</span>
+                  <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
+                    v{s.version}
+                  </span>
+                  {s.status === 'locked' && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                      <Lock className="size-2.5" />
+                      已封存
+                    </span>
+                  )}
                 </button>
-                <button
-                  type="button"
-                  aria-label={`编辑作季 ${s.label}`}
-                  onClick={() => {
-                    setActionError(null);
-                    setEditingSeasonId(s.id);
-                    setSeasonLabelDraft(s.label);
-                    setSeasonCropDraft(cropOptionValue(s.crop_type, s.wheat_type));
-                  }}
-                  className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-                >
-                  <Pencil className="size-3" />
-                </button>
-                <button
-                  type="button"
-                  aria-label={`删除作季 ${s.label}`}
-                  title="删除作季"
-                  disabled={saving}
-                  onClick={() => void handleDeleteSeason(s.id, s.label)}
-                  className="mr-0.5 rounded-md p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
-                >
-                  <Trash2 className="size-3" />
-                </button>
+                {s.status !== 'locked' && (
+                  <>
+                    <button
+                      type="button"
+                      aria-label={`编辑作季 ${s.label}`}
+                      onClick={() => {
+                        setActionError(null);
+                        setEditingSeasonId(s.id);
+                        setSeasonLabelDraft(s.label);
+                        setSeasonCropDraft(cropOptionValue(s.crop_type, s.wheat_type));
+                        setSeasonLedgerDraft(s.ledger_area_mu != null ? String(s.ledger_area_mu) : '');
+                        setSeasonPolicyDraft(
+                          s.area_basis_policy === 'confirmed_geom_first' ? 'confirmed_geom_first' : 'ledger_first',
+                        );
+                        setSeasonStartDateDraft(s.start_date ?? '');
+                        setSeasonEndDateDraft(s.end_date ?? '');
+                      }}
+                      className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                    >
+                      <Pencil className="size-3" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`删除作季 ${s.label}`}
+                      title="软归档作季"
+                      disabled={saving}
+                      onClick={() => void handleDeleteSeason(s.id, s.label)}
+                      className="mr-0.5 rounded-md p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
+                    >
+                      <Trash2 className="size-3" />
+                    </button>
+                  </>
+                )}
               </div>
             ))}
             <Button
@@ -1359,6 +1548,8 @@ export function AgriTab() {
                 setAddingSeasonPlotId(isAddingSeason ? null : activePlot.id);
                 setNewSeasonLabel('');
                 setNewSeasonCrop('rice');
+                setNewSeasonStartDate('');
+                setNewSeasonEndDate('');
               }}
             >
               <Plus className="mr-0.5 size-3" />
@@ -1366,11 +1557,173 @@ export function AgriTab() {
             </Button>
           </div>
 
+          {/* 4-Way Season Area Reconciliation Bar + Explicit Season Seal/Unlock */}
+          {activeSeasonObj && (
+            <div className="space-y-2 rounded-xl border border-border/80 bg-background/70 p-3 text-xs" aria-label="作季四口径面积对账条">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-foreground">
+                    四口径面积对账（当前折算分母：
+                    {activeSeasonObj.effective_area_mu != null ? `${activeSeasonObj.effective_area_mu} 亩` : '待补充'}
+                    ）
+                  </span>
+                  <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                    策略：{activeSeasonObj.area_basis_policy === 'confirmed_geom_first' ? '实种测地优先' : '台账优先 (ledger_first)'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {activeSeasonObj.status === 'locked' ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1 px-2.5 text-xs text-amber-800 dark:text-amber-300"
+                      disabled={saving}
+                      onClick={() => {
+                        setUnlockingSeasonId(unlockingSeasonId === activeSeasonObj.id ? null : activeSeasonObj.id);
+                        setUnlockReasonDraft('');
+                      }}
+                    >
+                      <Unlock className="size-3" />
+                      审计解封
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1 px-2.5 text-xs"
+                      disabled={saving}
+                      onClick={() => void handleLockSeason(activeSeasonObj.id, activeSeasonObj.label)}
+                    >
+                      <Lock className="size-3" />
+                      结季封存
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                <div className="rounded-lg border border-border/60 bg-card px-2.5 py-1.5">
+                  <div className="text-[11px] text-muted-foreground">合同 / 上报台账面积</div>
+                  <div className="mt-0.5 font-semibold tabular-nums text-foreground">
+                    {activeSeasonObj.ledger_area_mu != null ? `${activeSeasonObj.ledger_area_mu} 亩` : '未录入'}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-emerald-600/25 bg-emerald-500/5 px-2.5 py-1.5">
+                  <div className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                    本季实种测地 ({activeSeasonObj.confirmed_parcel_cnt ?? 0} 块)
+                  </div>
+                  <div className="mt-0.5 font-semibold tabular-nums text-emerald-900 dark:text-emerald-200">
+                    {activeSeasonObj.confirmed_geom_area_mu ?? 0} 亩
+                  </div>
+                </div>
+                <div className="rounded-lg border border-sky-600/25 bg-sky-500/5 px-2.5 py-1.5">
+                  <div className="text-[11px] text-sky-800 dark:text-sky-300">
+                    候选池未确认 ({activeSeasonObj.candidate_parcel_cnt ?? 0} 块)
+                  </div>
+                  <div className="mt-0.5 font-semibold tabular-nums text-sky-900 dark:text-sky-200">
+                    {activeSeasonObj.candidate_pool_area_mu ?? 0} 亩
+                    <span className="ml-1 text-[10px] font-normal opacity-80">不参与折算</span>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-border/60 bg-card px-2.5 py-1.5">
+                  <div className="text-[11px] text-muted-foreground">
+                    碎面隔离 / GCJ近似
+                  </div>
+                  <div className="mt-0.5 font-semibold tabular-nums text-foreground">
+                    {activeSeasonObj.quarantined_parcel_cnt ?? 0} 块 / {activeSeasonObj.amap_approx_cnt ?? 0} 块
+                  </div>
+                </div>
+              </div>
+
+              {activeSeasonObj.area_gap_warning && (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200">
+                  台账面积与已确认实种测地面积偏差 {activeSeasonObj.area_gap_pct}%（超过 5% 阈值），请核对实种田块勾选范围或修订本季台账面积。
+                </div>
+              )}
+
+              {seasonEnvQuery.data && (
+                <div
+                  aria-label="作季气象与土壤参考状态"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-card/80 px-2.5 py-2 text-[11px]"
+                >
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="text-muted-foreground">
+                      气象：
+                      {seasonEnvQuery.data.weather.sync.status === 'pending_window' ? (
+                        <span className="font-medium text-amber-700 dark:text-amber-300">待补日期</span>
+                      ) : seasonEnvQuery.data.weather.sync.status === 'pending_location' ? (
+                        <span className="font-medium text-amber-700 dark:text-amber-300">待绑田块</span>
+                      ) : seasonEnvQuery.data.weather.sync.status === 'failed' ? (
+                        <span className="font-medium text-destructive" title={seasonEnvQuery.data.weather.sync.last_error ?? undefined}>
+                          同步失败
+                        </span>
+                      ) : (
+                        <span className="font-medium text-foreground tabular-nums">
+                          已同步 {seasonEnvQuery.data.weather.summary.days_count} 天 · 积温 {seasonEnvQuery.data.weather.summary.gdd_c_days}°C·d · 降水 {seasonEnvQuery.data.weather.summary.total_precip_mm} mm
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-muted-foreground">
+                      土壤：
+                      {seasonEnvQuery.data.soil.sync.status === 'pending_location' ? (
+                        <span className="font-medium text-amber-700 dark:text-amber-300">待绑田块</span>
+                      ) : seasonEnvQuery.data.soil.sync.status === 'failed' ? (
+                        <span className="font-medium text-destructive" title={seasonEnvQuery.data.soil.sync.last_error ?? undefined}>
+                          同步失败
+                        </span>
+                      ) : (
+                        <span className="font-medium text-foreground tabular-nums">
+                          {seasonEnvQuery.data.soil.sync.layer_count} 层剖面
+                          {seasonEnvQuery.data.soil.layers[0]?.texture_cn ? ` · ${seasonEnvQuery.data.soil.layers[0].texture_cn}` : ''}
+                          {seasonEnvQuery.data.soil.layers[0]?.ph != null ? ` · pH ${seasonEnvQuery.data.soil.layers[0].ph}` : ''}
+                          {seasonEnvQuery.data.soil.layers[0]?.om_g_kg != null ? ` · 有机质 ${seasonEnvQuery.data.soil.layers[0].om_g_kg} g/kg` : ''}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                  {activeSeasonObj.status !== 'locked' && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 gap-1 px-2 text-[11px]"
+                      disabled={syncingEnv || saving}
+                      onClick={() => void handleSyncSeasonEnvironment(activeSeasonObj.id)}
+                    >
+                      <RefreshCw className={`size-3 ${syncingEnv ? 'animate-spin' : ''}`} />
+                      刷新环境数据
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              {unlockingSeasonId === activeSeasonObj.id && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2">
+                  <Input
+                    aria-label="解封审计理由"
+                    className="h-7 min-w-48 flex-1 text-xs"
+                    placeholder="必填：请输入解封修订原因（留存不可篡改审计日志）"
+                    value={unlockReasonDraft}
+                    onChange={(e) => setUnlockReasonDraft(e.target.value)}
+                  />
+                  <Button size="sm" className="h-7 px-2.5 text-xs" disabled={saving} onClick={() => void handleUnlockSeason(activeSeasonObj.id)}>
+                    确认解封
+                  </Button>
+                  <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setUnlockingSeasonId(null)}>
+                    取消
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
           {editingSeasonId && plotSeasons.some((s) => s.id === editingSeasonId) && (
             <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/25 p-2.5 text-xs">
               <Input
                 aria-label="编辑作季名称"
-                className="h-7 w-40 text-xs"
+                className="h-7 w-36 text-xs"
                 value={seasonLabelDraft}
                 onChange={(e) => setSeasonLabelDraft(e.target.value)}
               />
@@ -1378,7 +1731,7 @@ export function AgriTab() {
                 value={seasonCropDraft || '__unspecified__'}
                 onValueChange={(value) => setSeasonCropDraft(value === '__unspecified__' ? '' : value)}
               >
-                <SelectTrigger aria-label="编辑作季作物" size="sm" className="h-7 min-w-28 text-xs">
+                <SelectTrigger aria-label="编辑作季作物" size="sm" className="h-7 min-w-24 text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -1389,6 +1742,44 @@ export function AgriTab() {
                   <SelectItem value="spring_wheat">春小麦</SelectItem>
                 </SelectContent>
               </Select>
+              <Input
+                type="number"
+                step="any"
+                min="0"
+                aria-label="编辑作季台账面积"
+                placeholder="台账面积(亩)"
+                className="h-7 w-28 text-xs"
+                value={seasonLedgerDraft}
+                onChange={(e) => setSeasonLedgerDraft(e.target.value)}
+              />
+              <Select
+                value={seasonPolicyDraft}
+                onValueChange={(val) => setSeasonPolicyDraft(val as 'ledger_first' | 'confirmed_geom_first')}
+              >
+                <SelectTrigger aria-label="面积折算策略" size="sm" className="h-7 min-w-32 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="ledger_first">台账面积优先</SelectItem>
+                  <SelectItem value="confirmed_geom_first">实种测地面积优先</SelectItem>
+                </SelectContent>
+              </Select>
+              <Input
+                type="date"
+                aria-label="编辑作季开始日期"
+                title="作季开始日期（可选，用于气象同步）"
+                className="h-7 w-32 text-xs"
+                value={seasonStartDateDraft}
+                onChange={(e) => setSeasonStartDateDraft(e.target.value)}
+              />
+              <Input
+                type="date"
+                aria-label="编辑作季结束日期"
+                title="作季结束日期（可选，用于气象同步）"
+                className="h-7 w-32 text-xs"
+                value={seasonEndDateDraft}
+                onChange={(e) => setSeasonEndDateDraft(e.target.value)}
+              />
               <Button size="sm" className="h-7 px-2.5 text-xs" disabled={saving} onClick={() => void handleSaveSeason(editingSeasonId)}>
                 保存
               </Button>
@@ -1427,6 +1818,26 @@ export function AgriTab() {
                   </SelectContent>
                 </Select>
               </div>
+              <label className="grid gap-1">
+                <span className="text-muted-foreground">开始日期（可选）</span>
+                <Input
+                  type="date"
+                  aria-label="独立新建作季开始日期"
+                  className="h-7 w-32 text-xs"
+                  value={newSeasonStartDate}
+                  onChange={(e) => setNewSeasonStartDate(e.target.value)}
+                />
+              </label>
+              <label className="grid gap-1">
+                <span className="text-muted-foreground">结束日期（可选）</span>
+                <Input
+                  type="date"
+                  aria-label="独立新建作季结束日期"
+                  className="h-7 w-32 text-xs"
+                  value={newSeasonEndDate}
+                  onChange={(e) => setNewSeasonEndDate(e.target.value)}
+                />
+              </label>
               <Button type="submit" size="sm" className="h-7 px-2.5 text-xs" disabled={saving}>保存作季</Button>
               <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setAddingSeasonPlotId(null)}>取消</Button>
             </form>
@@ -1504,7 +1915,8 @@ export function AgriTab() {
                 variant="outline"
                 className="h-7.5 gap-1 px-2.5 text-xs shadow-none"
                 onClick={openAddForm}
-                disabled={saving}
+                disabled={saving || isSeasonLocked}
+                title={isSeasonLocked ? '当前作季已结季封存，请先审计解封后再新增农事' : undefined}
               >
                 <Plus className="size-3.5" />
                 手动新增农事
@@ -1552,6 +1964,7 @@ export function AgriTab() {
               entries={filteredEvents}
               showPlotName={false}
               showSeasonSublabel={showSeasonSublabel}
+              seasonLocked={isSeasonLocked}
               saving={saving}
               editingEventId={editingEventId}
               editDate={editDate}
@@ -1559,6 +1972,7 @@ export function AgriTab() {
               editQtyValue={editQtyValue}
               editQtyUnit={editQtyUnit}
               editQtyBasis={editQtyBasis}
+              trade={editTrade} onTradeChange={setEditTrade}
               editNotes={editNotes}
               onChangeEditDate={setEditDate}
               onChangeEditContent={setEditContent}
@@ -2112,6 +2526,7 @@ export function AgriTab() {
                       editQtyValue={editQtyValue}
                       editQtyUnit={editQtyUnit}
                       editQtyBasis={editQtyBasis}
+                      trade={editTrade} onTradeChange={setEditTrade}
                       editNotes={editNotes}
                       onChangeEditDate={setEditDate}
                       onChangeEditContent={setEditContent}

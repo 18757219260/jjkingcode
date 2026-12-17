@@ -15,8 +15,12 @@ import {
   cropOptionValue,
   eventContentText,
   eventQuantityObject,
+  numericText,
+  displayDateText,
+  sowingFacts,
   parseCropOption,
 } from '@/components/workbench/tabs/agri/agriHelpers';
+import { AgriTradeFields, tradeFields, tradePatch, type TradeFields } from '@/components/workbench/tabs/agri/AgriTradeFields';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { MarkdownContent } from './MarkdownContent';
@@ -63,6 +67,8 @@ type Pending = {
   digest: string;
   markdown: string;
   warnings: { message: string }[];
+  notices?: { message: string }[];
+  inherited_event_ids?: string[];
   possible_duplicates: unknown[];
   field_evidence: FieldEvidence[];
   save_mode?: 'assigned' | 'unassigned';
@@ -70,6 +76,8 @@ type Pending = {
   season_id?: string | null;
   context?: DraftContext;
   season_info?: { variety_name?: string; crop_type?: string; wheat_type?: string; season_label?: string };
+  sowing_info?: Record<string, JsonValue>;
+  sowing_meta?: Record<string, JsonValue>;
   events?: Record<string, JsonValue>[];
   assignment_hint?: AssignmentHint | null;
   existing_plots?: PlotItem[];
@@ -86,6 +94,8 @@ type EditableEventRow = {
   date: string;
   date_raw: string;
   content: string;
+  trade: TradeFields;
+  qtyRaw: string;
   qtyValue: string;
   qtyUnit: string;
   qtyBasis: 'per_mu' | 'total' | 'unknown';
@@ -111,13 +121,10 @@ function toEditableRows(events: Record<string, JsonValue>[] | undefined): Editab
       date: typeof ev.date === 'string' ? ev.date : '',
       date_raw: typeof ev.date_raw === 'string' ? ev.date_raw : '',
       content: eventContentText(ev),
-      qtyValue: qtyObj.value !== undefined && qtyObj.value !== null ? String(qtyObj.value) : '',
-      qtyUnit:
-        typeof qtyObj.unit === 'string'
-          ? qtyObj.unit
-          : typeof qtyObj.raw === 'string' && (qtyObj.value === undefined || qtyObj.value === null)
-            ? qtyObj.raw
-            : '',
+      trade: tradeFields(ev),
+      qtyValue: numericText(qtyObj),
+      qtyUnit: typeof qtyObj.unit === 'string' ? qtyObj.unit : '',
+      qtyRaw: typeof qtyObj.raw === 'string' ? qtyObj.raw : '',
       qtyBasis,
       notes: typeof ev.notes === 'string' ? ev.notes : '',
     };
@@ -136,6 +143,7 @@ export function AgriDraftCard({ sessionId, watch, busy }: { sessionId: string; w
   const query = useOwnedQuery<{ draft: Draft | null }>(path, { watch });
   const [dismissedReceiptId, setDismissedReceiptId] = useState<string | null>(null);
   const [discardingExpired, setDiscardingExpired] = useState(false);
+  const [failure, setFailure] = useState<{ id: string; message: string } | null>(null);
 
   const draft = query.data?.draft;
   if (!draft) return null;
@@ -211,8 +219,10 @@ export function AgriDraftCard({ sessionId, watch, busy }: { sessionId: string; w
 
   return (
     <DraftReview
-      key={draft.preview_id}
+      key={`${draft.preview_id}:${draft.digest}`}
       path={path}
+      error={failure?.id === draft.preview_id ? failure.message : ''}
+      setError={(message) => setFailure(message ? { id: draft.preview_id, message } : null)}
       draft={draft}
       busy={busy}
       onSaved={(receipt) => {
@@ -231,6 +241,8 @@ export function AgriDraftCard({ sessionId, watch, busy }: { sessionId: string; w
 }
 
 function DraftReview({
+  error,
+  setError,
   path,
   draft,
   busy,
@@ -240,6 +252,8 @@ function DraftReview({
   refresh,
 }: {
   path: string;
+  error: string;
+  setError: (message: string) => void;
   draft: Pending & { preview_id: string };
   busy: boolean;
   onSaved: (value: Saved) => void;
@@ -247,10 +261,12 @@ function DraftReview({
   onDiscarded: () => void;
   refresh: () => void;
 }) {
+  const planting = sowingFacts(draft.sowing_info ?? {}, draft.sowing_meta);
   const existingPlots = draft.existing_plots ?? [];
   const existingSeasons = draft.existing_seasons ?? [];
   const initialMode = deriveInitialAssignmentMode(draft);
 
+  const [showPrevious, setShowPrevious] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [assignmentMode, setAssignmentMode] = useState<AssignmentMode>(initialMode);
   const [plotId, setPlotId] = useState<string>(draft.plot_id ?? existingPlots[0]?.id ?? '');
@@ -265,13 +281,15 @@ function DraftReview({
   );
   const [varietyName, setVarietyName] = useState<string>(draft.season_info?.variety_name ?? '');
   const [eventRows, setEventRows] = useState<EditableEventRow[]>(() => toEditableRows(draft.events));
+  const inherited = new Set(draft.inherited_event_ids);
+  const intents = new Map(draft.events?.map(event => [event.event_id, event.intent]));
+  const previousCount = eventRows.filter((row) => inherited.has(row.event_id)).length;
   const [dirty, setDirty] = useState(false);
 
   const [warnings, setWarnings] = useState(false);
   const [duplicates, setDuplicates] = useState(false);
   const [sending, setSending] = useState(false);
   const [discarding, setDiscarding] = useState(false);
-  const [error, setError] = useState('');
   const [playing, setPlaying] = useState<string | null>(null);
 
   const candidatePlots = useMemo(() => {
@@ -298,6 +316,8 @@ function DraftReview({
 
   const markDirty = () => {
     setDirty(true);
+    setWarnings(false);
+    setDuplicates(false);
     if (error) setError('');
   };
 
@@ -343,6 +363,8 @@ function DraftReview({
         date: '',
         date_raw: '',
         content: '',
+        trade: tradeFields(),
+        qtyRaw: '',
         qtyValue: '',
         qtyUnit: '',
         qtyBasis: 'per_mu',
@@ -361,6 +383,7 @@ function DraftReview({
   const buildPatchPayload = () => {
     const { crop_type, wheat_type } = parseCropOption(cropOption);
     const payload: Record<string, JsonValue> = {
+      expected_digest: draft.digest,
       assignment_mode: assignmentMode,
       crop_type,
       wheat_type,
@@ -392,20 +415,20 @@ function DraftReview({
     }
 
     if (eventRows.length > 0) {
+      const originals = new Map(toEditableRows(draft.events).map((row) => [row.event_id, row]));
       payload.events = eventRows.map((row) => {
-        const cleanDate = row.date.trim();
-        const cleanDateRaw = row.date_raw.trim();
-        const ev: Record<string, JsonValue> = {
-          event_id: row.event_id,
-          category: row.category,
-          ...(cleanDate ? { date: cleanDate } : cleanDateRaw ? { date_raw: cleanDateRaw } : { date: null }),
-          content: row.content.trim() || null,
-          notes: row.notes.trim() || null,
-        };
-        if (QUANTITY_CATEGORIES.has(row.category)) {
+        const prev = originals.get(row.event_id);
+        const original = prev?.category === row.category ? prev : undefined;
+        const ev: Record<string, JsonValue> = { event_id: row.event_id, category: row.category };
+        if (row.date !== prev?.date) ev.date = row.date || null;
+        if (row.content !== original?.content) ev.content = row.content.trim() || null;
+        if (row.notes !== original?.notes) ev.notes = row.notes.trim() || null;
+        if (QUANTITY_CATEGORIES.has(row.category) && (row.qtyValue !== original?.qtyValue ||
+            row.qtyUnit !== original?.qtyUnit || row.qtyBasis !== original?.qtyBasis)) {
           const qty = buildQuantityPayload(row.category, row.qtyValue, row.qtyUnit, row.qtyBasis);
           if (qty !== undefined) ev.quantity = qty;
         }
+        Object.assign(ev, tradePatch(row.category, row.trade, original?.trade));
         return ev;
       });
     }
@@ -439,8 +462,14 @@ function DraftReview({
           onSaved(patched.draft);
           return;
         }
-        onUpdated(patched.draft);
         setDirty(false);
+        if (patched.draft.status !== 'preview' || patched.draft.warnings.length || patched.draft.possible_duplicates.length) {
+          onUpdated(patched.draft);
+          setWarnings(false);
+          setDuplicates(false);
+          setCollapsed(false);
+          return;
+        }
         targetPreviewId = patched.draft.preview_id;
         targetDigest = patched.draft.digest;
       }
@@ -456,7 +485,7 @@ function DraftReview({
     } catch (cause) {
       if (isStillCurrent(snap)) {
         setError(cause instanceof Error ? cause.message : '保存未确认，请刷新页面查看。');
-        if (!dirty) refresh();
+        refresh();
       }
     } finally {
       if (isStillCurrent(snap)) setSending(false);
@@ -478,6 +507,10 @@ function DraftReview({
       if (isStillCurrent(snap)) setDiscarding(false);
     }
   };
+
+  const blocked = busy ? '对话正在处理，结束后即可保存。'
+    : !dirty && draft.warnings.length && !warnings ? '请展开草稿，核对并勾选提醒。'
+    : !dirty && draft.possible_duplicates.length && !duplicates ? '请核对疑似重复记录是否为另一次作业。' : '';
 
   const modeBadgeLabel =
     assignmentMode === 'existing_plot'
@@ -516,7 +549,7 @@ function DraftReview({
       </div>
 
       {!collapsed && (
-        <div className="max-h-[48dvh] space-y-3 overflow-y-auto px-3 py-2.5">
+        <fieldset disabled={sending || discarding} className="max-h-[48dvh] min-w-0 space-y-3 overflow-y-auto px-3 py-2.5">
           {draft.assignment_hint && (draft.assignment_hint.reason || candidatePlots.length > 0) && (
             <div className="rounded-lg border border-agri/25 bg-agri/8 px-2.5 py-2 text-[11px] text-foreground">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -791,6 +824,18 @@ function DraftReview({
             </div>
           </section>
 
+          {planting.length > 0 && (
+            <section aria-label="播种与移栽" className="space-y-1 rounded-lg border px-2.5 py-2">
+              <h3 className="font-semibold">播种与移栽</h3>
+              <dl className="grid gap-1 sm:grid-cols-2">
+                {planting.map(({ key, label, text }) => <div key={key} className="flex flex-wrap gap-2">
+                  <dt className="text-muted-foreground">{label}</dt><dd className="tabular-nums">{text}</dd>
+                </div>)}
+              </dl>
+              <p className="text-[11px] text-muted-foreground">如需更正播期或播量，请在对话中说明。</p>
+            </section>
+          )}
+
           {/* Section 2: Editable event rows */}
           {eventRows.length > 0 && (
             <section className="space-y-1.5" aria-label="农事事件明细">
@@ -801,15 +846,24 @@ function DraftReview({
                   新增农事
                 </Button>
               </div>
+              {previousCount > 0 && (
+                <button type="button" className="text-agri" aria-expanded={showPrevious} onClick={() => setShowPrevious(!showPrevious)}>
+                  {showPrevious ? '收起' : '展开'}上轮待保存 {previousCount} 条 · 将与本轮一起保存
+                </button>
+              )}
               <div className="space-y-1.5">
-                {eventRows.map((row, idx) => (
+                {eventRows.map((row, idx) => (!inherited.has(row.event_id) || showPrevious) && (
                   <div
                     key={row.event_id}
                     className="grid items-center gap-1.5 rounded-lg border border-border/70 bg-background p-2 sm:grid-cols-[90px_118px_1fr_auto]"
                   >
+                    <span className="text-[11px] text-muted-foreground sm:col-span-4">
+                      {inherited.has(row.event_id) ? '上轮待保存' : intents.get(row.event_id) === 'correct' ? '本轮更正' : intents.get(row.event_id) === 'supplement' ? '本轮补充' : '本轮新增'}
+                      {!row.date && row.date_raw && ` · ${displayDateText(row.date_raw)}`}
+                    </span>
                     <Select
                       value={row.category}
-                      onValueChange={(value) => updateEventRow(idx, { category: value })}
+                      onValueChange={(value) => updateEventRow(idx, { category: value, trade: tradeFields(), qtyRaw: '', qtyValue: '', qtyUnit: '', qtyBasis: 'unknown' })}
                     >
                       <SelectTrigger aria-label={`事件 ${idx + 1} 类别`} size="sm" className="h-7 w-full px-2 text-xs">
                         <SelectValue />
@@ -848,17 +902,21 @@ function DraftReview({
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
 
+                    <AgriTradeFields category={row.category} prefix={`事件 ${idx + 1}`} fields={row.trade}
+                      onChange={(trade) => updateEventRow(idx, { trade })} />
+                    {row.category === 'cost' && <input aria-label={`事件 ${idx + 1} 备注`} value={row.notes}
+                      placeholder="备注（选填）" className="h-7 rounded border bg-card px-2 sm:col-span-full"
+                      onChange={e => updateEventRow(idx, { notes: e.target.value })} />}
                     {QUANTITY_CATEGORIES.has(row.category) && (
                       <div className="flex flex-wrap items-center gap-1.5 sm:col-span-4">
-                        <span className="text-[11px] text-muted-foreground">用量/金额：</span>
+                        {row.qtyRaw && !row.qtyValue && <span className="w-full text-muted-foreground">原述：{row.qtyRaw}</span>}
+                        <span className="text-[11px] text-muted-foreground">用量：</span>
                         <input
-                          type="number"
-                          step="0.01"
-                          min="0"
+                          type="text"
                           aria-label={`事件 ${idx + 1} 用量`}
                           value={row.qtyValue}
                           onChange={(e) => updateEventRow(idx, { qtyValue: e.target.value })}
-                          placeholder="数值"
+                          placeholder="值或区间"
                           className="h-6 w-20 rounded border border-input bg-background px-1.5 text-xs"
                         />
                         <input
@@ -903,10 +961,9 @@ function DraftReview({
           {/* Section 3: Collapsible Original Markdown & Evidence */}
           <details className="rounded-lg border border-border/70 px-2.5 py-1.5">
             <summary className="cursor-pointer text-[11px] font-medium text-muted-foreground">
-              原文依据（{draft.field_evidence.length}）与完整结构预览
+              {draft.field_evidence.length ? `原文依据（${draft.field_evidence.length}）与完整结构预览` : '完整结构预览'}
             </summary>
             <div className="mt-2 space-y-2 border-t pt-2">
-              <MarkdownContent content={draft.markdown} compact />
               <section className="space-y-1.5 border-t pt-2" aria-label="原文依据">
                 <h3 className="font-semibold">原文依据</h3>
                 {draft.field_evidence.length === 0 && <p className="text-muted-foreground">暂无可对照的原文片段。</p>}
@@ -946,10 +1003,12 @@ function DraftReview({
                   </div>
                 ))}
               </section>
+              <MarkdownContent content={draft.markdown} compact />
             </div>
           </details>
 
-          {!!draft.warnings.length && (
+          {draft.notices?.map((notice, idx) => <p key={idx} className="text-muted-foreground">{notice.message}</p>)}
+          {!dirty && !!draft.warnings.length && (
             <div className="space-y-1 rounded border border-amber-500/30 bg-amber-500/8 px-2.5 py-2">
               {draft.warnings.map((w, idx) => (
                 <p key={idx} className="text-[11px] text-amber-800 dark:text-amber-300">
@@ -967,7 +1026,7 @@ function DraftReview({
             </div>
           )}
 
-          {!!draft.possible_duplicates.length && (
+          {!dirty && !!draft.possible_duplicates.length && (
             <label className="flex items-center gap-2 rounded border border-amber-500/30 bg-amber-500/8 px-2.5 py-2 font-medium">
               <input
                 type="checkbox"
@@ -977,7 +1036,7 @@ function DraftReview({
               确认非重复记录
             </label>
           )}
-        </div>
+        </fieldset>
       )}
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 px-3 py-2">
@@ -986,13 +1045,7 @@ function DraftReview({
             type="button"
             size="sm"
             className="ink-primary-btn"
-            disabled={
-              busy ||
-              sending ||
-              discarding ||
-              (!!draft.warnings.length && !warnings) ||
-              (!!draft.possible_duplicates.length && !duplicates)
-            }
+            disabled={!!blocked || sending || discarding}
             onClick={() => void confirm()}
           >
             {sending ? '保存中…' : '确认保存'}
@@ -1007,7 +1060,7 @@ function DraftReview({
             {discarding ? '放弃中…' : '不保存 / 放弃草稿'}
           </Button>
         </div>
-        <span className="text-[11px] text-muted-foreground">可直接修改后保存，或在对话中补充说明</span>
+        <span role="status" className="text-[11px] text-muted-foreground">{blocked || '可直接修改后保存，或在对话中补充说明'}</span>
       </div>
       {error && (
         <p role="alert" className="border-t border-destructive/20 px-3 py-1.5 text-destructive">
@@ -1053,6 +1106,10 @@ function EvidenceAudio({ source, path, version }: { source: FieldEvidence; path:
       src={audio}
       onLoadedMetadata={(event) => {
         if (source.start_seconds != null) event.currentTarget.currentTime = source.start_seconds;
+      }}
+      onPlay={(event) => {
+        const player = event.currentTarget;
+        if (source.end_seconds != null && player.currentTime >= source.end_seconds) player.currentTime = source.start_seconds ?? 0;
       }}
       onTimeUpdate={(event) => {
         if (source.end_seconds != null && event.currentTarget.currentTime >= source.end_seconds) {

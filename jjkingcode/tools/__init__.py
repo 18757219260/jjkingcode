@@ -277,10 +277,11 @@ TOOL_SCHEMAS = [
             "Use verified facts for defaults and choose whether to ask based on user intent and available context. "
             "In an authenticated Web run, creates an owned interaction and ends this turn without blocking. "
             "Returns an interaction receipt; a validated user submission starts a linked follow-up turn. "
-            "Use question/options for simple clarification, or version-1 form fields for structured input. "
-            "A multiselect field returns an array of declared option values, bounded by min_selected/max_selected. "
-            "The form may set submit_label; confirmation intent can use a summary in description and a radio decision. "
-            "Large declarations may use form_file, a JSON file relative to this run's workspace. "
+            "Always pass top-level `question` (never a `questions` array) and choose at most ONE of `options`, `form`, or `form_file`: "
+            "for a single question pass `question` + `options` ([{label, description?}]) + optional `allow_freetext`; "
+            "for multiple questions or typed inputs pass `question` + `form` ({version: 1, title, description?, submit_label?, fields: [...]}) "
+            "where `allow_custom` is only for `select`/`radio` fields, and `multiselect` returns declared option values bounded by `min_selected`/`max_selected`. "
+            "Large declarations may use `form_file`, a JSON file relative to this run's workspace. "
             "Tool execution follows the host's permission policy."
         ),
         "input_schema": QuestionRequest.model_json_schema(),
@@ -403,6 +404,11 @@ def _read_with_overflow_check(p: dict, c: dict = None) -> str:
     return result
 
 
+def _is_auxiliary_agri_query_cmd(command: str) -> bool:
+    """Check if command invokes the read-only reference tools (weather.py, geo_soil.py, variety.py)."""
+    return any(tok in command for tok in ("tools/weather.py", "tools/geo_soil.py", "tools/variety.py"))
+
+
 def _bash_with_config(p: dict, c: dict = None) -> str:
     cfg = c or {}
     command = p.get("command")
@@ -412,15 +418,45 @@ def _bash_with_config(p: dict, c: dict = None) -> str:
     mode = settings.get("mode", "trusted")
     if mode == "invalid":
         return ToolOutcome("Error: execution mode configuration is invalid; no command was started.", 'error', 'invalid_execution_mode')
+
+    is_aux_agri = _is_auxiliary_agri_query_cmd(command)
+    allow_net = bool(cfg.get("allow_research_network", True if mode == "trusted" else False) or is_aux_agri)
+
     prepare_bash = cfg.get("_prepare_bash_checkpoint")
     process_factory = terminate_process = None
     if mode == "bwrap":
         if not settings.get("configured"):
             return ToolOutcome("Error: Bubblewrap mode is selected but bwrap/prlimit/user namespaces are not configured; no host fallback occurred.", 'error', 'execution_unavailable')
         runner = {}
+        mem_cap = int(cfg.get("bwrap_address_space_bytes") or (4 * 1024 * 1024 * 1024 if cfg.get("research_task") else 1_073_741_824))
         def spawn(command, **options):
             from jjkingcode.tools.bwrap import BwrapRunner
-            runner["instance"] = BwrapRunner(settings, cfg.get("_worktree_cwd"), cfg.get("_readonly_roots", []))
+            runner["instance"] = BwrapRunner(
+                settings,
+                cfg.get("_worktree_cwd"),
+                cfg.get("_readonly_roots", []),
+                allow_network=allow_net,
+                address_space_bytes=mem_cap,
+            )
+            return runner["instance"].popen(command, **options)
+        def terminate(proc):
+            instance = runner.get("instance")
+            return bool(instance and instance.terminate(proc))
+        process_factory, terminate_process = spawn, terminate
+    elif cfg.get("_command_surface") == "web" or cfg.get("_protect_agri_dir"):
+        from jjkingcode.tools.bwrap import AgriDirShieldRunner, agri_shield_available
+        from jjkingcode.tools.security import protected_agri_dir
+        bwrap_bin = agri_shield_available()
+        if not bwrap_bin:
+            return ToolOutcome(
+                "Error: agri production directory isolation (bwrap) is unavailable; refusing unshielded Bash execution.",
+                'error',
+                'execution_unavailable',
+            )
+        runner = {}
+        agri_root = protected_agri_dir()
+        def spawn(command, **options):
+            runner["instance"] = AgriDirShieldRunner(bwrap_bin, agri_root, allow_network=allow_net)
             return runner["instance"].popen(command, **options)
         def terminate(proc):
             instance = runner.get("instance")

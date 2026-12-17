@@ -28,9 +28,16 @@ class InteractionModel(BaseModel):
         return value
 
 
+def _optional_option_fields(schema):
+    if 'required' in schema:
+        schema['required'] = [key for key in schema['required'] if key != 'description']
+
+
 class InputOption(InteractionModel):
+    model_config = ConfigDict(json_schema_extra=_optional_option_fields)
     label: str = Field(min_length=1, max_length=200)
     value: str = Field(min_length=1, max_length=200)
+    description: str = Field(default='', max_length=500)
 
 
 def _optional_extensions(schema):
@@ -60,8 +67,13 @@ class InputField(InteractionModel):
         if self.type in {'select', 'radio', 'multiselect'}:
             if not self.options or len({option.value for option in self.options}) != len(self.options):
                 raise ValueError('选择字段须有不重复的选项值')
-        elif self.options or self.allow_custom:
-            raise ValueError('只有选择字段可定义选项或自由文本')
+        elif self.options:
+            raise ValueError('只有选择字段可定义选项')
+        elif self.allow_custom:
+            if self.type in {'text', 'textarea'}:
+                self.allow_custom = False
+            else:
+                raise ValueError('只有选择字段可定义选项或自由文本')
         if self.type == 'multiselect':
             if self.allow_custom:
                 raise ValueError('多选字段须使用声明的选项')
@@ -143,13 +155,19 @@ class QuestionRequest(InteractionModel):
             return self.form
         if self.form_file is not None:
             raise ValueError('文件声明须通过当前任务安全读取')
-        field = {'name': 'answer', 'label': self.question[:200], 'required': True}
+        field: dict = {'name': 'answer', 'label': '你的回复', 'required': True}
         if self.options:
-            field.update(type='radio', options=[{'label': item.label, 'value': item.label} for item in self.options],
-                         allow_custom=self.allow_freetext)
+            field.update(
+                type='radio',
+                options=[
+                    {'label': item.label, 'value': item.label, 'description': item.description}
+                    for item in self.options
+                ],
+                allow_custom=self.allow_freetext,
+            )
         else:
             field.update(type='text', max_length=4096)
-        return InteractionForm.model_validate({'version': 1, 'title': self.question[:200], 'fields': [field]})
+        return InteractionForm.model_validate({'version': 1, 'title': '需要你确认', 'fields': [field]})
 
 
 class InteractionResponse(InteractionModel):

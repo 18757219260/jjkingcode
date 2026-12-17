@@ -1,8 +1,8 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Feature, FeatureCollection, Geometry } from 'geojson';
 import { apiRequest } from '@/lib/api';
-import { DEFAULT_CHINA_VIEW, extractAgriPlotId, isAgriLayerId } from '@/lib/mapConstants';
-import { computeGeoJsonCenterAndZoom, computeGeometryAreaMu, extractFeatureDisplayName } from '@/lib/mapCoordinates';
+import { DEFAULT_CHINA_VIEW, extractAgriPlotId, extractFeatureParcelUid, isAgriLayerId } from '@/lib/mapConstants';
+import { computeGeoJsonCenterAndZoom, computeGeometryAreaMu, extractFeatureDisplayName, wgsToGcj } from '@/lib/mapCoordinates';
 import { finishDrawing } from '@/lib/mapDrawing';
 import { parseRasterPoint, parseRasterZonalResult, parseVectorPoint } from '@/lib/previews';
 import {
@@ -28,8 +28,9 @@ import { ErrorNotice, Loading, display } from '@/components/Feedback';
 import { MapFloatingToolbar } from '../MapFloatingToolbar';
 import { MapSearchBar } from '../MapSearchBar';
 import { MapLayersPanel, type InitialLinkTarget } from '../MapLayersPanel';
+import { ParcelInterchangeModal } from './ParcelInterchangeModal';
 import { VectorImportPanel } from './VectorImportPanel';
-import { BarChart3, Check, ChevronDown, Download, Link2, Loader2, Locate, LocateFixed, Minus, Pencil, Plus, Scan, Send, Sprout, Trash2, X } from 'lucide-react';
+import { BarChart3, Check, ChevronDown, Crop, Download, FileDiff, GitMerge, History, Link2, Loader2, Locate, LocateFixed, Minus, Pencil, Plus, RotateCcw, Scan, Scissors, Send, Sprout, SquareDashedMousePointer, Trash2, X } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -37,7 +38,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import type { MapDraft, MapLocation, RemovedMapFeature } from '@/types/map';
 import type { GisProviderInfo, RasterZonalResult, VectorFieldInfo } from '@/generated/protocol';
-import { MapViewer, type MapViewerActionHandle } from '@/components/viewers/MapViewer';
+import { MapViewer, type EditingParcelOverlay, type EditingVertexEntry, type MapViewerActionHandle } from '@/components/viewers/MapViewer';
 
 function polygon(geometry: Geometry | null): boolean {
   return !!geometry && (geometry.type === 'Polygon' || geometry.type === 'MultiPolygon'
@@ -66,9 +67,33 @@ function MapSession({ sid }: { sid: string }) {
   const mapConfigVersion = useMapStore((state) => state.configVersion);
   const storeError = useMapStore((state) => state.error);
   const capabilities = useOwnedQuery(`/api/map-capabilities/${encodeURIComponent(sid)}`, { parse: parseMapCapabilities, watch: mapConfigVersion });
-  const agriGeometries = useOwnedQuery<FeatureCollection>('/api/agri/plots/geometries', {
+  const agriGeometries = useOwnedQuery<
+    | FeatureCollection
+    | {
+        feature_collection: FeatureCollection;
+        plots?: Array<{ id: string; name: string; parcel_count?: number }>;
+        seasons?: Array<{ id: string; plot_id: string; label: string; status?: string }>;
+      }
+  >('/api/agri/parcels', {
     watch: `${identity}:${navigation}:${chatResourceVersion}:${agriDataVersion}`,
   });
+
+  const agriParcelsFc = useMemo<FeatureCollection | null>(() => {
+    const raw = agriGeometries.data;
+    if (!raw) return null;
+    if ('feature_collection' in raw && raw.feature_collection) return raw.feature_collection;
+    if ('features' in raw && Array.isArray(raw.features)) return raw;
+    return null;
+  }, [agriGeometries.data]);
+
+  const agriPlotsMeta = useMemo(
+    () => (agriGeometries.data && 'plots' in agriGeometries.data ? (agriGeometries.data.plots ?? []) : []),
+    [agriGeometries.data],
+  );
+  const agriSeasonsMeta = useMemo(
+    () => (agriGeometries.data && 'seasons' in agriGeometries.data ? (agriGeometries.data.seasons ?? []) : []),
+    [agriGeometries.data],
+  );
 
   const [bindError, setBindError] = useState<string | null>(null);
   const [viewerError, setViewerError] = useState<string | null>(null);
@@ -80,6 +105,57 @@ function MapSession({ sid }: { sid: string }) {
   const [zonalError, setZonalError] = useState<string | null>(null);
   const [zonalResults, setZonalResults] = useState<Array<{ layerId: string; layerLabel: string; result: RasterZonalResult }>>([]);
   const [advancedImportOpen, setAdvancedImportOpen] = useState(false);
+  const [boxSelectPending, setBoxSelectPending] = useState(false);
+  const [parcelSaving, setParcelSaving] = useState(false);
+  const [interchangeModal, setInterchangeModal] = useState<{
+    open: boolean;
+    tab: 'export' | 'checkin' | 'history';
+    plotId: string;
+    parcelUid?: string | null;
+    parcelName?: string | null;
+  }>({ open: false, tab: 'export', plotId: '' });
+
+  // Dual-map Single-Parcel Editor & 6 Amap Guardrails state
+  const [amapRiskConfirmPending, setAmapRiskConfirmPending] = useState<{
+    action: 'vertex_edit' | 'split';
+    plotId: string;
+    parcelUid: string;
+    parcelName: string;
+    versionNo: number;
+    feature: Feature;
+  } | null>(null);
+  const [vertexEditor, setVertexEditor] = useState<{
+    plotId: string;
+    parcelUid: string;
+    parcelName: string;
+    expectedVersionNo: number;
+    editorCrs: 'WGS84' | 'GCJ02';
+    amapRiskConfirmed: boolean;
+    vertices: EditingVertexEntry[];
+    deletedOrigIndices: number[];
+  } | null>(null);
+  const [splitTarget, setSplitTarget] = useState<{
+    plotId: string;
+    parcelUid: string;
+    parcelName: string;
+    expectedVersionNo: number;
+    editorCrs: 'WGS84' | 'GCJ02';
+    amapRiskConfirmed: boolean;
+  } | null>(null);
+  const [overlapConflict, setOverlapConflict] = useState<{
+    plotId: string;
+    parcelUid?: string;
+    message: string;
+    highlightsFc: FeatureCollection | null;
+    pendingGeometry?: Geometry;
+    editorCrs?: 'WGS84' | 'GCJ02';
+  } | null>(null);
+  const [driftWarningPending, setDriftWarningPending] = useState<{
+    plotId: string;
+    planId: string;
+    digest: string;
+    message: string;
+  } | null>(null);
   const activeMapUploads = useUploadStore((state) =>
     state.items.filter((item) => item.sid === sid && item.target === 'map' && uploadIsActive(item)).length,
   );
@@ -128,10 +204,23 @@ function MapSession({ sid }: { sid: string }) {
   const isDrawing = (draft.view.mode ?? 'pan') !== 'pan';
 
   useEffect(() => {
-    if (ready && agriGeometries.data && Array.isArray(agriGeometries.data.features)) {
-      useMapStore.getState().syncAgriPlotLayers(sid, agriGeometries.data);
+    if (ready && agriParcelsFc && Array.isArray(agriParcelsFc.features)) {
+      useMapStore.getState().syncAgriPlotLayers(sid, agriParcelsFc);
     }
-  }, [ready, sid, agriGeometries.data]);
+  }, [ready, sid, agriParcelsFc]);
+
+  // Amap Guardrail ②: Switching basemap renderer (Leaflet WGS-84 <-> Amap GCJ-02) immediately clears uncommitted edit drafts!
+  const prevRendererRef = useRef<string | undefined>(draft.basemap?.renderer);
+  useEffect(() => {
+    const curRenderer = draft.basemap?.renderer;
+    if (prevRendererRef.current !== undefined && prevRendererRef.current !== curRenderer) {
+      setVertexEditor(null);
+      setSplitTarget(null);
+      setOverlapConflict(null);
+      setDriftWarningPending(null);
+    }
+    prevRendererRef.current = curRenderer;
+  }, [draft.basemap?.renderer]);
 
   useEffect(() => {
     if (draft.pendingPlotBind) {
@@ -154,21 +243,121 @@ function MapSession({ sid }: { sid: string }) {
     const pendingBind = current?.pendingPlotBind;
     const isApprox = Boolean(approximate ?? current?.view.geometryApproximate ?? (current?.basemap?.renderer === 'amap'));
     const estMu = computeGeometryAreaMu(geom);
+
+    // 1. Box-selection mode: rectangle selects all intersecting parcels across visible agri_plot_* layers
+    if (boxSelectPending && geom.type === 'Polygon' && geom.coordinates[0]?.length >= 4) {
+      const xs = geom.coordinates[0].map((c) => c[0]);
+      const ys = geom.coordinates[0].map((c) => c[1]);
+      const [minX, maxX, minY, maxY] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+      const hits: string[] = [];
+      for (const layer of (current?.layers ?? draft.layers)) {
+        if (!layer.visible || !isAgriLayerId(layer.id)) continue;
+        layer.data.features.forEach((f, idx) => {
+          const bbox = Array.isArray(f.properties?.bbox) && f.properties.bbox.length === 4
+            ? (f.properties.bbox as [number, number, number, number])
+            : null;
+          if (bbox) {
+            if (bbox[2] >= minX && bbox[0] <= maxX && bbox[3] >= minY && bbox[1] <= maxY) {
+              hits.push(featureKey(layer.id, idx, f));
+            }
+          } else if (f.geometry?.type === 'Polygon' && f.geometry.coordinates[0]) {
+            const inside = f.geometry.coordinates[0].some((pt) => pt[0] >= minX && pt[0] <= maxX && pt[1] >= minY && pt[1] <= maxY);
+            if (inside) hits.push(featureKey(layer.id, idx, f));
+          }
+        });
+      }
+      setBoxSelectPending(false);
+      mapActionRef.current?.setMode('pan');
+      mapActionRef.current?.clear();
+      useMapStore.getState().updateView(sid, { mode: 'pan', points: [], geometry: null });
+      useMapStore.getState().selectFeaturesBatch(sid, hits, false);
+      return;
+    }
+
+    // 2. Cut-line Split mode: drawn LineString cuts target parcel via backend GEOS split_polygon_by_line
+    if (splitTarget && geom.type === 'LineString' && geom.coordinates.length >= 2) {
+      const target = splitTarget;
+      setSplitTarget(null);
+      mapActionRef.current?.setMode('pan');
+      mapActionRef.current?.clear();
+      useMapStore.getState().updateView(sid, { mode: 'pan', points: [], geometry: null });
+      setParcelSaving(true);
+      setBindError(null);
+      const cutLineCoords = target.editorCrs === 'GCJ02'
+        ? geom.coordinates.map((pt) => wgsToGcj([pt[0], pt[1]]))
+        : geom.coordinates;
+      void apiRequest<{ mode: string; plan?: { blocking_reasons?: string[] } }>(
+        `/api/agri/plots/${encodeURIComponent(target.plotId)}/parcels/split`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: sid,
+            parcel_uid: target.parcelUid,
+            cut_line: cutLineCoords,
+            editor_crs: target.editorCrs,
+            amap_risk_confirmed: target.amapRiskConfirmed,
+            expected_version_no: target.expectedVersionNo,
+            acknowledge_warnings: true,
+          }),
+        },
+      )
+        .then((res) => {
+          if (!alive.current) return;
+          if (res.mode === 'preview' && res.plan?.blocking_reasons?.length) {
+            setBindError(res.plan.blocking_reasons.join('；'));
+            return;
+          }
+          useWorkbenchStore.getState().bumpAgriDataVersion();
+          agriGeometries.refresh();
+        })
+        .catch((cause) => {
+          if (!alive.current) return;
+          setBindError(cause instanceof Error ? cause.message : '拆分田块失败。');
+        })
+        .finally(() => {
+          if (alive.current) setParcelSaving(false);
+        });
+      return;
+    }
+
+    // 3. Pending plot boundary draw -> controlled import-preview + commit
     if (pendingBind) {
       setBindError(null);
-      const existingCount = (current?.layers ?? []).filter((l) => l.agriPlotId === pendingBind.plotId).length;
-      const defaultBoundName = existingCount === 0 ? pendingBind.plotName : `${pendingBind.plotName}-${existingCount + 1}`;
-      void apiRequest<{ id?: string; name?: string }>(`/api/agri/plots/${encodeURIComponent(pendingBind.plotId)}/geometries`, {
-        method: 'POST',
-        body: JSON.stringify({
-          geometry: geom,
-          name: defaultBoundName,
-          source: 'map_draw',
-          approximate: isApprox,
-          fill_empty_area: true,
-        }),
-      })
-        .then((res) => {
+      const plotLayer = (current?.layers ?? []).find((l) => l.agriPlotId === pendingBind.plotId);
+      const existingCount = plotLayer?.data.features.length ?? 0;
+      const defaultBoundName = existingCount === 0 ? `${pendingBind.plotName}-01` : `${pendingBind.plotName}-${existingCount + 1}`;
+      void (async () => {
+        try {
+          const plan = await apiRequest<{
+            plan_id: string;
+            digest: string;
+            can_commit: boolean;
+            blocking_reasons?: string[];
+          }>(`/api/agri/plots/${encodeURIComponent(pendingBind.plotId)}/parcels/import-preview`, {
+            method: 'POST',
+            body: JSON.stringify({
+              session_id: sid,
+              features: [{ type: 'Feature', properties: { name: defaultBoundName }, geometry: geom }],
+              source_name: 'map_draw',
+              default_status: 'candidate',
+              coord_source_grade: isApprox ? 'gcj02_approx_sketch' : 'web_wgs84_edit',
+            }),
+          });
+          if (!plan.can_commit) {
+            throw new Error((plan.blocking_reasons ?? ['几何校验未通过']).join('；'));
+          }
+          const commitRes = await apiRequest<{ affected_parcel_uids?: string[] }>(
+            `/api/agri/plots/${encodeURIComponent(pendingBind.plotId)}/parcels/commit`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                session_id: sid,
+                plan_id: plan.plan_id,
+                digest: plan.digest,
+                acknowledge_warnings: true,
+              }),
+            },
+          );
           if (!alive.current) return;
           useMapStore.getState().setPendingPlotBind(sid, null);
           mapActionRef.current?.setMode('pan');
@@ -176,13 +365,14 @@ function MapSession({ sid }: { sid: string }) {
           useMapStore.getState().updateView(sid, { mode: 'pan', points: [], geometry: null });
           useWorkbenchStore.getState().bumpAgriDataVersion();
           agriGeometries.refresh();
-          if (res?.id) {
+          const newParcelUid = commitRes?.affected_parcel_uids?.[0];
+          if (newParcelUid) {
             setNamingBar({
               kind: 'bound',
               boundPlotId: pendingBind.plotId,
               boundPlotName: pendingBind.plotName,
-              boundGeometryId: res.id,
-              nameDraft: res.name || defaultBoundName,
+              boundGeometryId: newParcelUid,
+              nameDraft: defaultBoundName,
               estMu,
               geom,
               approximate: isApprox,
@@ -195,11 +385,11 @@ function MapSession({ sid }: { sid: string }) {
               error: null,
             });
           }
-        })
-        .catch((cause) => {
+        } catch (cause) {
           if (!alive.current) return;
-          setBindError(cause instanceof Error ? cause.message : '保存地块边界关联失败。');
-        });
+          setBindError(cause instanceof Error ? cause.message : '保存田块边界失败。');
+        }
+      })();
       return;
     }
     const success = useMapStore.getState().addDrawing(sid, geom, approximate);
@@ -232,7 +422,7 @@ function MapSession({ sid }: { sid: string }) {
         });
       }
     }
-  }, [sid, agriGeometries]);
+  }, [sid, agriGeometries, boxSelectPending, splitTarget, draft.layers]);
 
   const submitNamingBarSave = async () => {
     if (!namingBar) return;
@@ -250,7 +440,7 @@ function MapSession({ sid }: { sid: string }) {
       setNamingBar((prev) => (prev ? { ...prev, saving: true, error: null } : null));
       try {
         await apiRequest(
-          `/api/agri/plots/${encodeURIComponent(namingBar.boundPlotId)}/geometries/${encodeURIComponent(namingBar.boundGeometryId)}`,
+          `/api/agri/plots/${encodeURIComponent(namingBar.boundPlotId)}/parcels/${encodeURIComponent(namingBar.boundGeometryId)}`,
           {
             method: 'PATCH',
             body: JSON.stringify({ name: clean }),
@@ -311,14 +501,29 @@ function MapSession({ sid }: { sid: string }) {
         });
       } else {
         if (!namingBar.targetPlotId) throw new Error('请选择要关联的地块。');
-        await apiRequest(`/api/agri/plots/${encodeURIComponent(namingBar.targetPlotId)}/geometries`, {
+        const plan = await apiRequest<{ plan_id: string; digest: string; can_commit: boolean; blocking_reasons?: string[] }>(
+          `/api/agri/plots/${encodeURIComponent(namingBar.targetPlotId)}/parcels/import-preview`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              session_id: sid,
+              features: [{ type: 'Feature', properties: { name: boundaryName }, geometry: namingBar.geom }],
+              source_name: 'map_draw',
+              default_status: 'candidate',
+              coord_source_grade: namingBar.approximate ? 'gcj02_approx_sketch' : 'web_wgs84_edit',
+            }),
+          },
+        );
+        if (!plan.can_commit) {
+          throw new Error((plan.blocking_reasons ?? ['几何校验未通过']).join('；'));
+        }
+        await apiRequest(`/api/agri/plots/${encodeURIComponent(namingBar.targetPlotId)}/parcels/commit`, {
           method: 'POST',
           body: JSON.stringify({
-            geometry: namingBar.geom,
-            name: boundaryName,
-            source: 'map_draw',
-            approximate: namingBar.approximate,
-            fill_empty_area: true,
+            session_id: sid,
+            plan_id: plan.plan_id,
+            digest: plan.digest,
+            acknowledge_warnings: true,
           }),
         });
       }
@@ -335,38 +540,32 @@ function MapSession({ sid }: { sid: string }) {
     }
   };
 
-  const handleDeleteAgriLayer = useCallback(async (layerId: string) => {
-    const current = useMapStore.getState().sessions[sid];
+  const handleDeleteAgriLayer = useCallback(async (layerId: string, parcelUid?: string) => {
+    const current = useMapStore.getState().sessions[sid] ?? useMapStore.getState().canvas;
     const layer = current?.layers.find((l) => l.id === layerId);
     if (!layer) return;
     const plotId = extractAgriPlotId(layer);
-    const geometryId = layer.agriGeometryId;
-    const geom = layer.data.features[0]?.geometry ?? null;
-    const targetUrl = geometryId
-      ? `/api/agri/plots/${encodeURIComponent(plotId)}/geometries/${encodeURIComponent(geometryId)}`
-      : `/api/agri/plots/${encodeURIComponent(plotId)}/geometry`;
+    const targetParcelUid = parcelUid || layer.agriGeometryId;
+    const targetUrl = targetParcelUid
+      ? `/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(targetParcelUid)}`
+      : `/api/agri/plots/${encodeURIComponent(plotId)}?mode=archive`;
     setBindError(null);
     try {
-      await apiRequest(targetUrl, { method: 'DELETE' });
+      await apiRequest(targetUrl, {
+        method: 'DELETE',
+        body: JSON.stringify({ acknowledge_warnings: true }),
+      });
       if (!alive.current) return;
-      useMapStore.getState().removeLayer(sid, layer.id);
-      if (geom) {
-        setHistory((prev) => [
-          ...prev,
-          {
-            type: 'delete_agri',
-            plotId,
-            name: layer.label,
-            geometry: structuredClone(geom),
-            approximate: Boolean(layer.coordinateApproximate),
-          },
-        ]);
+      if (targetParcelUid) {
+        useMapStore.getState().detachAgriLayers(sid, plotId, targetParcelUid);
+      } else {
+        useMapStore.getState().removeLayer(sid, layer.id);
       }
       useWorkbenchStore.getState().bumpAgriDataVersion();
       agriGeometries.refresh();
     } catch (cause) {
       if (!alive.current) return;
-      setBindError(cause instanceof Error ? cause.message : '删除失败，请重试。');
+      setBindError(cause instanceof Error ? cause.message : '归档失败，请重试。');
     }
   }, [sid, agriGeometries]);
 
@@ -374,8 +573,13 @@ function MapSession({ sid }: { sid: string }) {
     const colonIndex = key.lastIndexOf(':');
     if (colonIndex !== -1) {
       const layerId = key.slice(0, colonIndex);
+      const suffix = key.slice(colonIndex + 1);
       if (isAgriLayerId(layerId)) {
-        void handleDeleteAgriLayer(layerId);
+        const current = useMapStore.getState().sessions[sid] ?? useMapStore.getState().canvas;
+        const layer = current?.layers.find((l) => l.id === layerId);
+        const matchedFeat = layer?.data.features.find((f, idx) => featureKey(layerId, idx, f) === key);
+        const resolvedUid = (matchedFeat ? extractFeatureParcelUid(matchedFeat, layerId) : null) || (suffix && !/^\d+$/.test(suffix) ? suffix : undefined);
+        void handleDeleteAgriLayer(layerId, resolvedUid ?? undefined);
         return;
       }
     }
@@ -386,6 +590,8 @@ function MapSession({ sid }: { sid: string }) {
   }, [sid, handleDeleteAgriLayer]);
 
   const handleCancelDraw = useCallback(() => {
+    setBoxSelectPending(false);
+    setSplitTarget(null);
     mapActionRef.current?.setMode('pan');
     mapActionRef.current?.clear();
     useMapStore.getState().updateView(sid, { mode: 'pan', points: [] });
@@ -404,28 +610,9 @@ function MapSession({ sid }: { sid: string }) {
         useMapStore.getState().removeFeature(sid, last.key);
       } else if (last.type === 'delete') {
         useMapStore.getState().restoreFeature(sid, last.item);
-      } else if (last.type === 'delete_agri') {
-        void apiRequest(`/api/agri/plots/${encodeURIComponent(last.plotId)}/geometries`, {
-          method: 'POST',
-          body: JSON.stringify({
-            geometry: last.geometry,
-            name: last.name,
-            source: 'map_draw',
-            approximate: last.approximate,
-          }),
-        })
-          .then(() => {
-            if (!alive.current) return;
-            useWorkbenchStore.getState().bumpAgriDataVersion();
-            agriGeometries.refresh();
-          })
-          .catch((cause) => {
-            if (!alive.current) return;
-            setBindError(cause instanceof Error ? cause.message : '恢复失败，请重试。');
-          });
       }
     }
-  }, [sid, draft.view.points, history, agriGeometries]);
+  }, [sid, draft.view.points, history]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -558,8 +745,8 @@ function MapSession({ sid }: { sid: string }) {
       return;
     }
 
-    if (agriGeometries.data?.features?.length) {
-      const target = computeGeoJsonCenterAndZoom(agriGeometries.data);
+    if (agriParcelsFc?.features?.length) {
+      const target = computeGeoJsonCenterAndZoom(agriParcelsFc);
       if (target) {
         initialFocusApplied.current = true;
         useMapStore.getState().focus(sid, target.center[0], target.center[1], target.zoom);
@@ -583,7 +770,7 @@ function MapSession({ sid }: { sid: string }) {
 
     initialFocusApplied.current = true;
     useMapStore.getState().focus(sid, DEFAULT_CHINA_VIEW.lat, DEFAULT_CHINA_VIEW.lng, DEFAULT_CHINA_VIEW.zoom);
-  }, [ready, sid, draft.view, draft.focus, draft.location, agriGeometries.data, agriGeometries.loading]);
+  }, [ready, sid, draft.view, draft.focus, draft.location, agriParcelsFc, agriGeometries.loading]);
 
   const collection = useMemo(() => {
     const base = mapLayerCollection(draft) as FeatureCollection;
@@ -897,6 +1084,12 @@ function MapSession({ sid }: { sid: string }) {
       areaMu: number | null;
       agriPlotId?: string;
       agriGeometryId?: string;
+      parcelUid?: string;
+      membershipRole?: string;
+      qaFlag?: string;
+      coordSourceGrade?: string;
+      versionNo?: number;
+      hasSurveyBase?: boolean;
       agriPlotName?: string;
       isAgri: boolean;
       feature: Feature;
@@ -904,18 +1097,29 @@ function MapSession({ sid }: { sid: string }) {
     for (const layer of draft.layers) {
       const isAgri = isAgriLayerId(layer.id);
       layer.data.features.forEach((feat, idx) => {
-        const key = featureKey(layer.id, idx);
+        const key = featureKey(layer.id, idx, feat);
         if (selectedSet.has(key)) {
+          const props = (feat.properties ?? {}) as Record<string, unknown>;
           const propName = extractFeatureDisplayName(feat, layer.label, idx, layer.data.features.length);
-          const areaMu = layer.agriMeta?.computed_area_mu ?? computeGeometryAreaMu(feat.geometry);
+          const parcelUid = extractFeatureParcelUid(feat, layer.id) ?? undefined;
+          // Use per-parcel geodesic area_mu (NEVER whole-farm computed_area_mu!)
+          const areaMu = typeof props.geom_area_mu === 'number'
+            ? props.geom_area_mu
+            : computeGeometryAreaMu(feat.geometry);
           matched.push({
             key,
             layerId: layer.id,
             label: propName,
             areaMu,
-            agriPlotId: layer.agriPlotId,
-            agriGeometryId: layer.agriGeometryId,
-            agriPlotName: layer.agriPlotName,
+            agriPlotId: layer.agriPlotId ?? (typeof props.plot_id === 'string' ? props.plot_id : undefined),
+            agriGeometryId: parcelUid ?? layer.agriGeometryId,
+            parcelUid,
+            membershipRole: typeof props.membership_role === 'string' ? props.membership_role : undefined,
+            qaFlag: typeof props.qa_flag === 'string' ? props.qa_flag : undefined,
+            coordSourceGrade: typeof props.coord_source_grade === 'string' ? props.coord_source_grade : undefined,
+            versionNo: typeof props.version_no === 'number' ? props.version_no : undefined,
+            hasSurveyBase: props.has_survey_base === true,
+            agriPlotName: layer.agriPlotName ?? (typeof props.plot_name === 'string' ? props.plot_name : undefined),
             isAgri,
             feature: feat,
           });
@@ -926,8 +1130,13 @@ function MapSession({ sid }: { sid: string }) {
     const areas = matched.map((m) => m.areaMu).filter((a): a is number => a !== null);
     const totalAreaMu = areas.length > 0 ? Number(areas.reduce((s, a) => s + a, 0).toFixed(2)) : null;
     const single = matched.length === 1 ? matched[0] : null;
+    const agriItems = matched.filter((m) => m.isAgri && m.parcelUid && m.agriPlotId);
+    const uniquePlotIds = [...new Set(agriItems.map((m) => m.agriPlotId!))];
+    const sharedAgriPlotId = agriItems.length === matched.length && uniquePlotIds.length === 1 ? uniquePlotIds[0] : null;
     return {
       items: matched,
+      agriItems,
+      sharedAgriPlotId,
       features: matched.map((m) => m.feature),
       count: matched.length,
       single,
@@ -1062,7 +1271,7 @@ function MapSession({ sid }: { sid: string }) {
       setBarRenaming((prev) => (prev ? { ...prev, saving: true, error: null } : null));
       try {
         await apiRequest(
-          `/api/agri/plots/${encodeURIComponent(single.agriPlotId)}/geometries/${encodeURIComponent(single.agriGeometryId)}`,
+          `/api/agri/plots/${encodeURIComponent(single.agriPlotId)}/parcels/${encodeURIComponent(single.agriGeometryId)}`,
           { method: 'PATCH', body: JSON.stringify({ name: clean }) },
         );
         if (!alive.current) return;
@@ -1080,6 +1289,354 @@ function MapSession({ sid }: { sid: string }) {
   };
 
   const needsTopology = selection.polygon && !capabilities.data?.dependencies.topology;
+
+  // Dual-map parcel editor actions (batch status, vertex edit, split, merge, clip overlap, revert survey)
+  const buildOverlapHighlightFc = (highlights?: Array<{ overlap_geojson?: Geometry }>) => {
+    const feats: Feature[] = (highlights ?? [])
+      .filter((h) => Boolean(h.overlap_geojson))
+      .map((h, i) => ({ type: 'Feature', id: `ov_${i}`, properties: {}, geometry: h.overlap_geojson! }));
+    return feats.length > 0 ? ({ type: 'FeatureCollection', features: feats } as FeatureCollection) : null;
+  };
+
+  const handleBatchSwitchRole = async (nextRole: 'confirmed' | 'candidate' | 'excluded') => {
+    if (!selectedContext?.sharedAgriPlotId) return;
+    const targets = selectedContext.agriItems
+      .filter((it) => nextRole !== 'confirmed' || it.qaFlag !== 'sliver_quarantined')
+      .map((it) => it.parcelUid!);
+    if (!targets.length) {
+      setBindError('所选田块均为 <10 m² 碎面隔离状态，禁止设为实种。');
+      return;
+    }
+    setParcelSaving(true);
+    setBindError(null);
+    setOverlapConflict(null);
+    try {
+      const res = await apiRequest<{
+        mode: 'committed' | 'preview';
+        plan?: { blocking_reasons?: string[]; overlap_highlights?: Array<{ overlap_geojson?: Geometry }> };
+      }>(`/api/agri/plots/${encodeURIComponent(selectedContext.sharedAgriPlotId)}/parcels/status`, {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: sid,
+          targets,
+          membership_role: nextRole,
+          acknowledge_warnings: true,
+        }),
+      });
+      if (res.mode === 'preview' && res.plan?.blocking_reasons?.length) {
+        setOverlapConflict({
+          plotId: selectedContext.sharedAgriPlotId,
+          parcelUid: targets.length === 1 ? targets[0] : undefined,
+          message: res.plan.blocking_reasons.join('；'),
+          highlightsFc: buildOverlapHighlightFc(res.plan.overlap_highlights),
+        });
+        return;
+      }
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      agriGeometries.refresh();
+    } catch (cause) {
+      setBindError(cause instanceof Error ? cause.message : '切换田块角色失败。');
+    } finally {
+      setParcelSaving(false);
+    }
+  };
+
+  const launchVertexEditor = (
+    plotId: string,
+    parcelUid: string,
+    parcelName: string,
+    versionNo: number,
+    feature: Feature,
+    amapConfirmed: boolean,
+  ) => {
+    const geom = feature.geometry;
+    const ring =
+      geom?.type === 'Polygon'
+        ? geom.coordinates[0]
+        : geom?.type === 'MultiPolygon' && geom.coordinates.length === 1
+        ? geom.coordinates[0][0]
+        : null;
+    if (!ring || ring.length < 4) {
+      setBindError('仅支持单外环简单多边形进入交互顶点编辑。');
+      return;
+    }
+    const isAmap = draft.basemap?.renderer === 'amap';
+    if (isAmap && !amapConfirmed) {
+      setAmapRiskConfirmPending({
+        action: 'vertex_edit',
+        plotId,
+        parcelUid,
+        parcelName,
+        versionNo,
+        feature,
+      });
+      return;
+    }
+    const openCoords = ring.slice(0, -1);
+    const vertices: EditingVertexEntry[] = openCoords.map((pt, idx) => ({
+      origIndex: idx,
+      coord: (isAmap ? wgsToGcj([pt[0], pt[1]]) : [pt[0], pt[1]]) as [number, number],
+      modified: false,
+    }));
+    setOverlapConflict(null);
+    setVertexEditor({
+      plotId,
+      parcelUid,
+      parcelName,
+      expectedVersionNo: versionNo,
+      editorCrs: isAmap ? 'GCJ02' : 'WGS84',
+      amapRiskConfirmed: amapConfirmed,
+      vertices,
+      deletedOrigIndices: [],
+    });
+  };
+
+  const launchSplitMode = (
+    plotId: string,
+    parcelUid: string,
+    parcelName: string,
+    versionNo: number,
+    feature: Feature,
+    amapConfirmed: boolean,
+  ) => {
+    const isAmap = draft.basemap?.renderer === 'amap';
+    if (isAmap && !amapConfirmed) {
+      setAmapRiskConfirmPending({
+        action: 'split',
+        plotId,
+        parcelUid,
+        parcelName,
+        versionNo,
+        feature,
+      });
+      return;
+    }
+    setVertexEditor(null);
+    setSplitTarget({
+      plotId,
+      parcelUid,
+      parcelName,
+      expectedVersionNo: versionNo,
+      editorCrs: isAmap ? 'GCJ02' : 'WGS84',
+      amapRiskConfirmed: amapConfirmed,
+    });
+    useMapStore.getState().updateView(sid, { mode: 'path', points: [], geometry: null });
+    mapActionRef.current?.setMode('path');
+  };
+
+  const saveVertexEdit = async () => {
+    if (!vertexEditor) return;
+    setParcelSaving(true);
+    setBindError(null);
+    setOverlapConflict(null);
+    try {
+      let patchBody: Record<string, unknown>;
+      let candidateWgsGeom: Geometry | undefined;
+      if (vertexEditor.editorCrs === 'GCJ02') {
+        // Guardrail ③: Build incremental vertex_deltas so untouched WGS-84 coordinates stay bit-for-bit identical!
+        const deltas: Array<Record<string, unknown>> = [];
+        for (const delIdx of vertexEditor.deletedOrigIndices) {
+          deltas.push({ op: 'delete', index: delIdx });
+        }
+        let lastKnownOrigIdx = 0;
+        for (const v of vertexEditor.vertices) {
+          if (v.origIndex !== null) {
+            lastKnownOrigIdx = v.origIndex;
+            if (v.modified) {
+              deltas.push({ op: 'move', index: v.origIndex, gcj_coord: v.coord });
+            }
+          } else {
+            deltas.push({ op: 'insert', after_index: lastKnownOrigIdx, gcj_coord: v.coord });
+          }
+        }
+        if (deltas.length === 0) {
+          setVertexEditor(null);
+          return;
+        }
+        patchBody = {
+          session_id: sid,
+          vertex_deltas: deltas,
+          editor_crs: 'GCJ02',
+          amap_risk_confirmed: true,
+          expected_version_no: vertexEditor.expectedVersionNo,
+          acknowledge_warnings: false,
+        };
+      } else {
+        const ring = [...vertexEditor.vertices.map((v) => v.coord), vertexEditor.vertices[0].coord];
+        candidateWgsGeom = { type: 'Polygon', coordinates: [ring] };
+        patchBody = {
+          session_id: sid,
+          geometry: candidateWgsGeom,
+          editor_crs: 'WGS84',
+          expected_version_no: vertexEditor.expectedVersionNo,
+          acknowledge_warnings: false,
+        };
+      }
+
+      const res = await apiRequest<{
+        mode: 'committed' | 'preview';
+        plan?: {
+          plan_id: string;
+          digest: string;
+          can_commit: boolean;
+          requires_warning_ack?: boolean;
+          blocking_reasons?: string[];
+          warnings?: Array<{ code: string; message: string }>;
+          overlap_highlights?: Array<{ overlap_geojson?: Geometry }>;
+        };
+      }>(`/api/agri/plots/${encodeURIComponent(vertexEditor.plotId)}/parcels/${encodeURIComponent(vertexEditor.parcelUid)}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patchBody),
+      });
+
+      if (res.mode === 'preview' && res.plan) {
+        if (!res.plan.can_commit) {
+          // Guardrail ⑥: >1.0 m² confirmed neighbor overlap -> highlight red & offer single-sided clip!
+          setOverlapConflict({
+            plotId: vertexEditor.plotId,
+            parcelUid: vertexEditor.parcelUid,
+            message: (res.plan.blocking_reasons ?? ['与相邻实种田块重叠 >1.0 m²']).join('；'),
+            highlightsFc: buildOverlapHighlightFc(res.plan.overlap_highlights),
+            pendingGeometry: candidateWgsGeom,
+            editorCrs: vertexEditor.editorCrs,
+          });
+          return;
+        }
+        if (res.plan.requires_warning_ack) {
+          // Guardrail ⑤: Hausdorff >15m or area drift >10% strong warning modal
+          const driftMsg = res.plan.warnings?.map((w) => w.message).join('；') ?? '相对原始实测边界偏移超限，请确认是否继续保存近似版本';
+          setDriftWarningPending({
+            plotId: vertexEditor.plotId,
+            planId: res.plan.plan_id,
+            digest: res.plan.digest,
+            message: driftMsg,
+          });
+          return;
+        }
+      }
+
+      setVertexEditor(null);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      agriGeometries.refresh();
+    } catch (cause) {
+      setBindError(cause instanceof Error ? cause.message : '保存田块顶点编辑失败。');
+    } finally {
+      setParcelSaving(false);
+    }
+  };
+
+  const handleClipOverlapAndCommit = async () => {
+    if (!overlapConflict?.parcelUid) return;
+    setParcelSaving(true);
+    setBindError(null);
+    try {
+      const res = await apiRequest<{
+        mode: 'committed' | 'preview';
+        plan?: { plan_id: string; digest: string; can_commit: boolean; blocking_reasons?: string[] };
+      }>(`/api/agri/plots/${encodeURIComponent(overlapConflict.plotId)}/parcels/${encodeURIComponent(overlapConflict.parcelUid)}/clip`, {
+        method: 'POST',
+        body: JSON.stringify({
+          session_id: sid,
+          ...(overlapConflict.pendingGeometry ? { geometry: overlapConflict.pendingGeometry } : {}),
+          editor_crs: overlapConflict.editorCrs ?? 'WGS84',
+          amap_risk_confirmed: true,
+          acknowledge_warnings: true,
+        }),
+      });
+      if (res.mode === 'preview' && res.plan && !res.plan.can_commit) {
+        throw new Error((res.plan.blocking_reasons ?? ['裁剪后仍存在冲突']).join('；'));
+      }
+      setOverlapConflict(null);
+      setVertexEditor(null);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      agriGeometries.refresh();
+    } catch (cause) {
+      setBindError(cause instanceof Error ? cause.message : '单向沿邻块边界裁剪失败。');
+    } finally {
+      setParcelSaving(false);
+    }
+  };
+
+  const handleRevertToSurvey = async (plotId: string, parcelUid: string) => {
+    setParcelSaving(true);
+    setBindError(null);
+    try {
+      await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(parcelUid)}/revert-survey`, {
+        method: 'POST',
+        body: JSON.stringify({ session_id: sid, acknowledge_warnings: true }),
+      });
+      setVertexEditor(null);
+      setOverlapConflict(null);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      agriGeometries.refresh();
+    } catch (cause) {
+      setBindError(cause instanceof Error ? cause.message : '回退原始实测边界失败。');
+    } finally {
+      setParcelSaving(false);
+    }
+  };
+
+  const handleMergeSelectedParcels = async () => {
+    if (!selectedContext?.sharedAgriPlotId || selectedContext.agriItems.length < 2) return;
+    const targets = selectedContext.agriItems.map((it) => it.parcelUid!);
+    setParcelSaving(true);
+    setBindError(null);
+    try {
+      const res = await apiRequest<{ mode: string; plan?: { blocking_reasons?: string[] } }>(
+        `/api/agri/plots/${encodeURIComponent(selectedContext.sharedAgriPlotId)}/parcels/merge`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            session_id: sid,
+            targets,
+            acknowledge_warnings: true,
+          }),
+        },
+      );
+      if (res.mode === 'preview' && res.plan?.blocking_reasons?.length) {
+        throw new Error(res.plan.blocking_reasons.join('；'));
+      }
+      useMapStore.getState().selectOnlyFeature(sid, null);
+      useWorkbenchStore.getState().bumpAgriDataVersion();
+      agriGeometries.refresh();
+    } catch (cause) {
+      setBindError(cause instanceof Error ? cause.message : '合并相邻田块失败（请确认所选田块相邻或相交成单一多边形）。');
+    } finally {
+      setParcelSaving(false);
+    }
+  };
+
+  const editingParcelOverlay = useMemo<EditingParcelOverlay | null>(() => {
+    if (!vertexEditor) return null;
+    return {
+      parcelUid: vertexEditor.parcelUid,
+      vertices: vertexEditor.vertices,
+      onMoveVertex: (idx, nextCoord) => {
+        setVertexEditor((prev) => {
+          if (!prev) return null;
+          const nextVerts = prev.vertices.map((v, i) => (i === idx ? { ...v, coord: nextCoord, modified: true } : v));
+          return { ...prev, vertices: nextVerts };
+        });
+      },
+      onInsertVertex: (afterIdx, nextCoord) => {
+        setVertexEditor((prev) => {
+          if (!prev) return null;
+          const nextVerts = [...prev.vertices];
+          nextVerts.splice(afterIdx + 1, 0, { origIndex: null, coord: nextCoord, modified: true });
+          return { ...prev, vertices: nextVerts };
+        });
+      },
+      onDeleteVertex: (idx) => {
+        setVertexEditor((prev) => {
+          if (!prev || prev.vertices.length <= 3) return prev;
+          const target = prev.vertices[idx];
+          const deleted = target.origIndex !== null ? [...prev.deletedOrigIndices, target.origIndex] : prev.deletedOrigIndices;
+          const nextVerts = prev.vertices.filter((_, i) => i !== idx);
+          return { ...prev, vertices: nextVerts, deletedOrigIndices: deleted };
+        });
+      },
+    };
+  }, [vertexEditor]);
 
   const quote = async () => {
     const ticket = useChatStore.getState().navigationVersion;
@@ -1296,15 +1853,144 @@ function MapSession({ sid }: { sid: string }) {
                 featureStyle={featureStyle}
                 onRasterClick={visibleVectorTileLayers.length > 0 || visibleQueryableRasters.length > 0 ? (lng, lat) => { void handleMapOverlayClick(lng, lat); } : undefined}
                 drawingVisible={draft.drawingVisible !== false}
+                editingParcel={editingParcelOverlay}
+                overlapHighlights={overlapConflict?.highlightsFc ?? null}
                 onError={setViewerError}
               />
             </Suspense>
 
             {/* Top-Left Zone: Clean Search Bar + Pending Plot Bind Banner */}
             <div className="pointer-events-none absolute top-3 left-3 z-[1000] flex max-w-[calc(100%-5rem)] flex-col items-start gap-2">
-              <div className="pointer-events-auto">
+              <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
                 <MapSearchBar sid={sid} onLocate={locate} isOpen={true} />
+                {agriPlotsMeta.length > 0 && (
+                  <>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={boxSelectPending ? 'default' : 'outline'}
+                      className="h-8 gap-1 rounded-lg bg-card/95 px-2.5 text-xs shadow-sm backdrop-blur"
+                      onClick={() => {
+                        if (boxSelectPending) {
+                          handleCancelDraw();
+                        } else {
+                          setVertexEditor(null);
+                          setSplitTarget(null);
+                          setBoxSelectPending(true);
+                          useMapStore.getState().updateView(sid, { mode: 'rectangle', points: [], geometry: null });
+                          mapActionRef.current?.setMode('rectangle');
+                        }
+                      }}
+                    >
+                      <SquareDashedMousePointer className="h-3.5 w-3.5" />
+                      {boxSelectPending ? '取消框选' : '框选田块'}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-8 gap-1 rounded-lg bg-card/95 px-2.5 text-xs shadow-sm backdrop-blur"
+                      onClick={() =>
+                        setInterchangeModal({
+                          open: true,
+                          tab: 'export',
+                          plotId: selectedContext?.sharedAgriPlotId ?? agriPlotsMeta[0]?.id ?? '',
+                          parcelUid: selectedContext?.single?.parcelUid ?? null,
+                          parcelName: selectedContext?.single?.label ?? null,
+                        })
+                      }
+                    >
+                      <FileDiff className="h-3.5 w-3.5" />
+                      三轨交换
+                    </Button>
+                  </>
+                )}
               </div>
+
+              {splitTarget && (
+                <div
+                  role="status"
+                  className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/45 bg-card/95 px-3 py-1.5 text-xs shadow-md backdrop-blur"
+                >
+                  <Scissors className="h-3.5 w-3.5 text-amber-700" />
+                  <span>
+                    正在画线拆分「<strong>{splitTarget.parcelName}</strong>」：请穿过田块边界点击两端后完成折线
+                  </span>
+                  <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={handleCancelDraw}>
+                    取消拆分
+                  </Button>
+                </div>
+              )}
+
+              {vertexEditor && (
+                <div
+                  role="region"
+                  aria-label="田块顶点编辑操作条"
+                  className="pointer-events-auto flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/50 bg-card/95 px-3 py-1.5 text-xs shadow-md backdrop-blur"
+                >
+                  <Pencil className="h-3.5 w-3.5 text-amber-700" />
+                  <span>
+                    编辑「<strong>{vertexEditor.parcelName}</strong>」({vertexEditor.vertices.length} 顶点 ·{' '}
+                    {vertexEditor.editorCrs === 'GCJ02' ? '高德 GCJ-02 增量降级模式' : 'Leaflet WGS-84 无损模式'})
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-6 px-2.5 text-xs"
+                    disabled={parcelSaving}
+                    onClick={() => void saveVertexEdit()}
+                  >
+                    {parcelSaving ? '校验保存中…' : '预演并保存边界'}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-2 text-xs"
+                    disabled={parcelSaving}
+                    onClick={() => {
+                      setVertexEditor(null);
+                      setOverlapConflict(null);
+                    }}
+                  >
+                    放弃草稿
+                  </Button>
+                </div>
+              )}
+
+              {overlapConflict && (
+                <div
+                  role="alert"
+                  className="pointer-events-auto max-w-md space-y-1.5 rounded-lg border border-destructive/50 bg-card/95 p-2.5 text-xs shadow-lg backdrop-blur"
+                >
+                  <div className="font-semibold text-destructive">实种田块重叠阻断 (&gt; 1.0 m²)</div>
+                  <p className="text-[11px] text-foreground/90">{overlapConflict.message}</p>
+                  <div className="flex flex-wrap justify-end gap-1.5">
+                    {overlapConflict.parcelUid && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-6 gap-1 px-2 text-[11px] text-emerald-700"
+                        disabled={parcelSaving}
+                        onClick={() => void handleClipOverlapAndCommit()}
+                      >
+                        <Crop className="h-3 w-3" />
+                        沿实种邻块边界单向裁剪并提交
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-[11px]"
+                      onClick={() => setOverlapConflict(null)}
+                    >
+                      关闭高亮
+                    </Button>
+                  </div>
+                </div>
+              )}
 
               {activeMapUploads > 0 && (
                 <div
@@ -1713,22 +2399,183 @@ function MapSession({ sid }: { sid: string }) {
                         )}
                       {selectedContext.totalAreaMu !== null && (
                         <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
-                          约 {selectedContext.totalAreaMu} 亩
+                          {selectedContext.single?.isAgri ? `${selectedContext.totalAreaMu} 亩` : `约 ${selectedContext.totalAreaMu} 亩`}
+                        </span>
+                      )}
+                      {selectedContext.single?.membershipRole && (
+                        <span className="shrink-0 rounded border border-emerald-600/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:text-emerald-300">
+                          {selectedContext.single.qaFlag === 'sliver_quarantined'
+                            ? '碎面隔离'
+                            : selectedContext.single.membershipRole === 'confirmed'
+                            ? '实种'
+                            : selectedContext.single.membershipRole === 'excluded'
+                            ? '排除'
+                            : '候选'}
+                          {selectedContext.single.versionNo ? ` · v${selectedContext.single.versionNo}` : ''}
+                          {selectedContext.single.coordSourceGrade?.startsWith('gcj02_') ? ' · GCJ近似' : ''}
                         </span>
                       )}
                     </div>
 
-                    <Button
-                      type="button"
-                      size="sm"
-                      className="seal-btn h-7 gap-1 px-2.5 text-xs"
-                      disabled={!canQuote}
-                      aria-label="从地图发送到对话"
-                      onClick={() => { void quote(); }}
-                    >
-                      <Send className="h-3 w-3" />
-                      引用到对话
-                    </Button>
+                    {selectedContext.sharedAgriPlotId && (
+                      <div className="flex items-center gap-1 border-r border-border/60 pr-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2 text-[11px] text-emerald-700 hover:bg-emerald-500/10"
+                          disabled={parcelSaving}
+                          onClick={() => void handleBatchSwitchRole('confirmed')}
+                        >
+                          设为实种
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-1.5 text-[11px] text-sky-700 hover:bg-sky-500/10"
+                          disabled={parcelSaving}
+                          onClick={() => void handleBatchSwitchRole('candidate')}
+                        >
+                          候选
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          className="h-7 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                          disabled={parcelSaving}
+                          onClick={() => void handleBatchSwitchRole('excluded')}
+                        >
+                          排除
+                        </Button>
+                        {selectedContext.agriItems.length >= 2 && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="h-7 gap-1 px-2 text-[11px]"
+                            disabled={parcelSaving}
+                            onClick={() => void handleMergeSelectedParcels()}
+                          >
+                            <GitMerge className="h-3 w-3" />
+                            合并 ({selectedContext.agriItems.length})
+                          </Button>
+                        )}
+                      </div>
+                    )}
+
+                    {selectedContext.single?.isAgri && selectedContext.single.parcelUid && selectedContext.single.agriPlotId && (
+                      <div className="flex items-center gap-1">
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 gap-1 px-2 text-[11px]"
+                          disabled={parcelSaving}
+                          onClick={() =>
+                            launchVertexEditor(
+                              selectedContext.single!.agriPlotId!,
+                              selectedContext.single!.parcelUid!,
+                              selectedContext.single!.label,
+                              selectedContext.single!.versionNo ?? 1,
+                              selectedContext.single!.feature,
+                              false,
+                            )
+                          }
+                        >
+                          <Pencil className="h-3 w-3" />
+                          编辑顶点
+                        </Button>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-7 gap-1 px-2 text-[11px]"
+                          disabled={parcelSaving}
+                          onClick={() =>
+                            launchSplitMode(
+                              selectedContext.single!.agriPlotId!,
+                              selectedContext.single!.parcelUid!,
+                              selectedContext.single!.label,
+                              selectedContext.single!.versionNo ?? 1,
+                              selectedContext.single!.feature,
+                              false,
+                            )
+                          }
+                        >
+                          <Scissors className="h-3 w-3" />
+                          拆分
+                        </Button>
+                        {selectedContext.single.hasSurveyBase &&
+                          selectedContext.single.coordSourceGrade?.startsWith('gcj02_') && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-7 gap-1 px-2 text-[11px] text-amber-800"
+                              disabled={parcelSaving}
+                              onClick={() =>
+                                void handleRevertToSurvey(
+                                  selectedContext.single!.agriPlotId!,
+                                  selectedContext.single!.parcelUid!,
+                                )
+                              }
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              回退实测
+                            </Button>
+                          )}
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              type="button"
+                              size="icon"
+                              variant="ghost"
+                              className="h-7 w-7 rounded-lg text-muted-foreground hover:text-foreground"
+                              aria-label="查看田块版本与血缘历史"
+                              onClick={() =>
+                                setInterchangeModal({
+                                  open: true,
+                                  tab: 'history',
+                                  plotId: selectedContext.single!.agriPlotId!,
+                                  parcelUid: selectedContext.single!.parcelUid!,
+                                  parcelName: selectedContext.single!.label,
+                                })
+                              }
+                            >
+                              <History className="h-3.5 w-3.5" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent side="top">版本与血缘历史</TooltipContent>
+                        </Tooltip>
+                      </div>
+                    )}
+
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span className="inline-flex">
+                          <Button
+                            type="button"
+                            size="sm"
+                            className="seal-btn h-7 gap-1 px-2.5 text-xs"
+                            disabled={!canQuote}
+                            aria-label="从地图发送到对话"
+                            onClick={() => { void quote(); }}
+                          >
+                            <Send className="h-3 w-3" />
+                            引用到对话
+                          </Button>
+                        </span>
+                      </TooltipTrigger>
+                      {(needsTopology || selection.error) && (
+                        <TooltipContent side="top">
+                          {needsTopology
+                            ? '后端缺少空间拓扑校验依赖（shapely），暂不可发送多边形选区'
+                            : selection.error}
+                        </TooltipContent>
+                      )}
+                    </Tooltip>
 
                     {activePropEntries.length > 0 && (
                       <Button
@@ -2318,6 +3165,102 @@ function MapSession({ sid }: { sid: string }) {
             <VectorImportPanel sid={sid} dependencies={capabilities.data?.dependencies} />
           </DialogContent>
         </Dialog>
+
+        {/* Amap Guardrail ①: Mandatory GCJ-02 Offset Risk Confirmation Modal */}
+        <Dialog open={amapRiskConfirmPending !== null} onOpenChange={(open) => { if (!open) setAmapRiskConfirmPending(null); }}>
+          <DialogContent className="max-w-md text-xs">
+            <DialogHeader>
+              <DialogTitle>高德底图 (GCJ-02) 降级空间编辑确认</DialogTitle>
+              <DialogDescription className="text-xs leading-relaxed">
+                高德底图使用 GCJ-02 非线性加密偏移坐标系，仅适合小幅边界微调。系统将只反算您实际拖动的顶点（未改动顶点保持原始 WGS-84 实测坐标比特级无损），并将新版本标记为
+                <code className="mx-1 rounded bg-muted px-1">gcj02_approx_edit</code>，随时可一键回退原始实测版本。
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" size="sm" variant="ghost" onClick={() => setAmapRiskConfirmPending(null)}>
+                取消（推荐切换天地图/OSM WGS-84 编辑）
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() => {
+                  const target = amapRiskConfirmPending;
+                  setAmapRiskConfirmPending(null);
+                  if (!target) return;
+                  if (target.action === 'vertex_edit') {
+                    launchVertexEditor(target.plotId, target.parcelUid, target.parcelName, target.versionNo, target.feature, true);
+                  } else {
+                    launchSplitMode(target.plotId, target.parcelUid, target.parcelName, target.versionNo, target.feature, true);
+                  }
+                }}
+              >
+                已知悉风险，继续降级编辑
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        {/* Amap Guardrail ⑤: Metric Hausdorff >15m or Area Drift >10% Strong Warning Modal */}
+        <Dialog open={driftWarningPending !== null} onOpenChange={(open) => { if (!open) setDriftWarningPending(null); }}>
+          <DialogContent className="max-w-md text-xs">
+            <DialogHeader>
+              <DialogTitle className="text-amber-700">边界累积漂移超限告警 (&gt;15m / &gt;10%)</DialogTitle>
+              <DialogDescription className="text-xs leading-relaxed">
+                {driftWarningPending?.message}
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button type="button" size="sm" variant="ghost" onClick={() => setDriftWarningPending(null)}>
+                返回重新调整
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={parcelSaving}
+                onClick={() => {
+                  const pending = driftWarningPending;
+                  if (!pending) return;
+                  setParcelSaving(true);
+                  void apiRequest(`/api/agri/plots/${encodeURIComponent(pending.plotId)}/parcels/commit`, {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      session_id: sid,
+                      plan_id: pending.planId,
+                      digest: pending.digest,
+                      acknowledge_warnings: true,
+                    }),
+                  })
+                    .then(() => {
+                      setDriftWarningPending(null);
+                      setVertexEditor(null);
+                      useWorkbenchStore.getState().bumpAgriDataVersion();
+                      agriGeometries.refresh();
+                    })
+                    .catch((cause) => setBindError(cause instanceof Error ? cause.message : '提交失败'))
+                    .finally(() => setParcelSaving(false));
+                }}
+              >
+                确认保存为近似版本
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+
+        <ParcelInterchangeModal
+          open={interchangeModal.open}
+          onOpenChange={(open) => setInterchangeModal((prev) => ({ ...prev, open }))}
+          sid={sid}
+          initialTab={interchangeModal.tab}
+          plotId={interchangeModal.plotId}
+          parcelUid={interchangeModal.parcelUid}
+          parcelName={interchangeModal.parcelName}
+          plots={agriPlotsMeta}
+          seasons={agriSeasonsMeta}
+          onCommitted={() => {
+            useWorkbenchStore.getState().bumpAgriDataVersion();
+            agriGeometries.refresh();
+          }}
+        />
       </section>
     </TooltipProvider>
   );

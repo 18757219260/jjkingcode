@@ -8,14 +8,47 @@ from .validation import events_from_record, field_value, is_measurement, iter_fi
 LOCATORS = ("page", "sheet", "cell_range", "start_seconds", "end_seconds")
 
 
-def _matches(source, quote):
-    return isinstance(source.get("raw"), str) and quote in source["raw"]
+_PAUSES = frozenset(" ，,、。；;：:！？!?\n\t\r　“”‘’")
+_NUMERIC = frozenset("0123456789零〇一二三四五六七八九十百千万两点.负-－")
+
+
+def _compact(text):
+    # 保留小数点、负号和数字间停顿，不能把“二、三斤”改成“二三斤”。
+    chars, positions = [], []
+    for i, char in enumerate(text):
+        if char in _PAUSES:
+            continue
+        if chars and chars[-1] in _NUMERIC and char in _NUMERIC and i > positions[-1] + 1:
+            chars.append(" ")
+            positions.append(i - 1)
+        chars.append(char)
+        positions.append(i)
+    return "".join(chars), positions
+
+
+def _quote_match(index, needle):
+    text, positions = index
+    start = text.find(needle)
+    while start >= 0:
+        end = start + len(needle)
+        if not ((start and needle[0] in _NUMERIC and text[start - 1] in _NUMERIC)
+                or (end < len(text) and needle[-1] in _NUMERIC and text[end] in _NUMERIC)):
+            return positions[start], positions[end - 1] + 1
+        start = text.find(needle, start + 1)
+    return None
 
 
 def bind_evidence(preview, verified, versions):
-    full = [source for source in verified if not any(source.get(key) is not None for key in LOCATORS)]
-    segments = [source for source in verified if source not in full]
-    holder = {**preview["record"], "events": events_from_record(preview["record"])}
+    full = []
+    indexes = {id(source): _compact(source["raw"]) for source in verified}
+    segments_by_attachment: dict[str, list[dict]] = {}
+    for source in verified:
+        if any(source.get(key) is not None for key in LOCATORS):
+            segments_by_attachment.setdefault(source["attachment_id"], []).append(source)
+        else:
+            full.append(source)
+    event_index = {ev["event_id"]: ev for ev in events_from_record(preview["record"])}
+    holder = {**preview["record"], "events": event_index}
     field_meta = preview["field_meta"]
     paths = dict.fromkeys(field_meta)
     hidden = {"metadata", "event_id", "source_ids", "plot_id", "season_id", "parent_season_id", "related_event_id"}
@@ -36,18 +69,18 @@ def bind_evidence(preview, verified, versions):
             value.get("raw") if isinstance(value, dict) else value)
         if not isinstance(quote, str) or not 2 <= len(quote := quote.strip()) <= 240:
             continue
-        candidates = [source for source in full if _matches(source, quote)]
+        needle, _ = _compact(quote)
+        if len(needle) < 2:
+            continue
+        candidates = [(source, span) for source in full if (span := _quote_match(indexes[id(source)], needle))]
         if len(candidates) != 1:
             continue
-        parent = candidates[0]
-        spans = [source for source in segments if source["attachment_id"] == parent["attachment_id"] and _matches(source, quote)]
-        # ASR segment offsets refer to the recognizer output, not arbitrary edits
-        # made to the transcript. A unique quote must occur in both to use it.
-        if len(spans) == 1:
-            source = spans[0]
-        else:
-            source = parent
-        links.append({**source, "raw": quote, "field": path, "attachment_version": versions[source["attachment_id"]]})
+        parent, span = candidates[0]
+        spans = [source for source in segments_by_attachment.get(parent["attachment_id"], ())
+                 if _quote_match(indexes[id(source)], needle)]
+        source = spans[0] if len(spans) == 1 and indexes[id(parent)][0].count(needle) == 1 else parent
+        links.append({**source, "raw": parent["raw"][slice(*span)], "field": path,
+                      "attachment_version": versions[source["attachment_id"]]})
     links = _sources(links)
     preview["sources"] = _sources([*preview["sources"], *links])
     preview["record"]["metadata"]["sources"] = preview["sources"]

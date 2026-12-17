@@ -52,15 +52,36 @@ function StatusBanner({ tone, children }: { tone: 'muted' | 'warn'; children: st
   );
 }
 
+function OptionText({ label, description, labelClassName }: {
+  label: string;
+  description?: string;
+  labelClassName?: string;
+}) {
+  const desc = description?.trim();
+  return (
+    <span className="min-w-0 flex-1 space-y-0.5">
+      <span className={`block break-words leading-snug ${labelClassName ?? ''}`}>{label}</span>
+      {desc && (
+        <span className="block break-words text-xs leading-relaxed text-muted-foreground">
+          {desc}
+        </span>
+      )}
+    </span>
+  );
+}
+
 function formatSubmittedEntries(interaction: InteractionView): Array<{ label: string; display: string }> {
   const values = interaction.values;
   if (!values || typeof values !== 'object') return [];
   const formatVal = (raw: unknown, options?: Array<{ label: string; value: string }>) => {
     if (typeof raw === 'boolean') return raw ? '是' : '否';
     if (Array.isArray(raw)) {
-      return raw.length ? raw.map((v) => options?.find((o) => o.value === v)?.label ?? String(v)).join('、') : '无';
+      if (!raw.length) return '无';
+      const byValue = options?.length ? new Map(options.map((o) => [o.value, o.label])) : null;
+      return raw.map((v) => byValue?.get(String(v)) ?? String(v)).join('、');
     }
-    return options?.find((o) => o.value === String(raw))?.label ?? String(raw);
+    const key = String(raw);
+    return options?.find((o) => o.value === key)?.label ?? key;
   };
   if (interaction.form?.fields?.length) {
     return interaction.form.fields
@@ -84,7 +105,8 @@ function typedValues(form: NonNullable<InteractionView['form']>, draft: InputDra
     if (field.type === 'multiselect') {
       const minimum = Math.max(field.min_selected ?? 0, field.required ? 1 : 0);
       const maximum = field.max_selected ?? field.options.length;
-      if (!Array.isArray(raw) || raw.some((value) => typeof value !== 'string' || !field.options.some((option) => option.value === value))
+      const validValues = new Set(field.options.map((option) => option.value));
+      if (!Array.isArray(raw) || raw.some((value) => typeof value !== 'string' || !validValues.has(value))
           || new Set(raw).size !== raw.length || raw.length < minimum || raw.length > maximum) {
         throw new Error(`${field.label}：请选择 ${minimum}–${maximum} 项。`);
       }
@@ -154,6 +176,14 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
     ? deadline.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     : deadline.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
   const HeaderIcon = interaction.status === 'submitted' ? Check : MessageSquare;
+  const trimmedTitle = interaction.title.trim();
+  const trimmedQuestion = interaction.question.trim();
+  const showQuestion = Boolean(trimmedQuestion && trimmedQuestion !== trimmedTitle);
+  const formDescription = form?.description?.trim() ?? '';
+  const showFormDescription = Boolean(
+    formDescription && formDescription !== trimmedQuestion && formDescription !== trimmedTitle,
+  );
+  const isSingleInline = Boolean(form && form.fields.length === 1 && form.fields[0].name === 'answer');
 
   return (
     <section
@@ -196,9 +226,11 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
               </span>
             )}
           </div>
-          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">
-            {interaction.question}
-          </p>
+          {showQuestion && (
+            <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-muted-foreground">
+              {interaction.question}
+            </p>
+          )}
         </div>
       </header>
 
@@ -226,7 +258,7 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
           }}
         >
           <div className="space-y-4 px-4 py-4">
-            {form.description && (
+            {showFormDescription && (
               <p className="whitespace-pre-wrap break-words rounded-lg bg-secondary/45 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
                 {form.description}
               </p>
@@ -241,10 +273,12 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
 
                 if (field.type === 'multiselect') {
                   const selected = Array.isArray(value) ? value : [];
+                  const selectedSet = new Set(selected);
                   const minimum = Math.max(field.min_selected ?? 0, field.required ? 1 : 0);
                   const maximum = field.max_selected ?? field.options.length;
                   const validCount = selected.length >= minimum && selected.length <= maximum;
-                  const compact = field.options.every((option) => option.label.length <= 16);
+                  const hasMultiDesc = field.options.some((option) => Boolean(option.description?.trim()));
+                  const compact = !hasMultiDesc && field.options.every((option) => option.label.length <= 16);
                   return (
                     <fieldset key={field.name} className="min-w-0 space-y-2.5" aria-label={field.label}>
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -270,26 +304,29 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
                         </span>
                       </div>
                       <div className={`grid gap-2 ${compact && field.options.length > 1 ? 'sm:grid-cols-2' : ''}`}>
-                        {field.options.map((option, index) => (
-                          <label key={option.value} htmlFor={`${id}-${index}`} className={tile}>
-                            <input
-                              id={`${id}-${index}`}
-                              type="checkbox"
-                              className="mt-0.5 shrink-0"
-                              checked={selected.includes(option.value)}
-                              disabled={!selected.includes(option.value) && selected.length >= maximum}
-                              onChange={(event) =>
-                                onChange(
-                                  field.name,
-                                  event.target.checked
-                                    ? [...selected, option.value]
-                                    : selected.filter((item) => item !== option.value),
-                                )
-                              }
-                            />
-                            <span className="min-w-0 flex-1 break-words leading-snug">{option.label}</span>
-                          </label>
-                        ))}
+                        {field.options.map((option, index) => {
+                          const checked = selectedSet.has(option.value);
+                          return (
+                            <label key={option.value} htmlFor={`${id}-${index}`} className={tile}>
+                              <input
+                                id={`${id}-${index}`}
+                                type="checkbox"
+                                className="mt-0.5 shrink-0"
+                                checked={checked}
+                                disabled={!checked && selected.length >= maximum}
+                                onChange={(event) =>
+                                  onChange(
+                                    field.name,
+                                    event.target.checked
+                                      ? [...selected, option.value]
+                                      : selected.filter((item) => item !== option.value),
+                                  )
+                                }
+                              />
+                              <OptionText label={option.label} description={option.description} />
+                            </label>
+                          );
+                        })}
                       </div>
                     </fieldset>
                   );
@@ -310,8 +347,10 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
                 }
 
                 const choices = field.options.filter((option) => option.value !== '');
-                const compact = choices.every((option) => option.label.length <= 14);
-                const heading = (
+                const hasDescriptions = choices.some((option) => Boolean(option.description?.trim()));
+                const compact = !hasDescriptions && choices.every((option) => option.label.length <= 14);
+                const hideHeading = isSingleInline || (form.fields.length === 1 && field.label.trim() === trimmedQuestion);
+                const heading = hideHeading ? null : (
                   <div className="flex items-baseline justify-between gap-3">
                     {field.type === 'radio' && !field.allow_custom ? (
                       <span className="text-sm font-medium text-foreground">{field.label}</span>
@@ -345,25 +384,37 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
                     />
                   );
                 } else if (field.type === 'select' && !field.allow_custom) {
+                  const selectedOption = choices.find((option) => option.value === text);
                   control = (
-                    <Select
-                      value={choices.some((option) => option.value === text) ? text : ''}
-                      disabled={disabled}
-                      required={field.required}
-                      name={field.name}
-                      onValueChange={(next) => onChange(field.name, next)}
-                    >
-                      <SelectTrigger id={id} aria-label={field.label} className="h-10 w-full min-w-0 bg-background/70">
-                        <SelectValue placeholder="请选择…" />
-                      </SelectTrigger>
-                      <SelectContent position="popper" sideOffset={6}>
-                        {choices.map((option) => (
-                          <SelectItem key={option.value} value={option.value}>
-                            {option.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
+                    <>
+                      <Select
+                        value={selectedOption ? text : ''}
+                        disabled={disabled}
+                        required={field.required}
+                        name={field.name}
+                        onValueChange={(next) => onChange(field.name, next)}
+                      >
+                        <SelectTrigger id={id} aria-label={field.label} className="h-10 w-full min-w-0 bg-background/70">
+                          <SelectValue placeholder="请选择…" />
+                        </SelectTrigger>
+                        <SelectContent position="popper" sideOffset={6}>
+                          {choices.map((option) => (
+                            <SelectItem
+                              key={option.value}
+                              value={option.value}
+                              title={option.description?.trim() || undefined}
+                            >
+                              {option.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      {selectedOption?.description?.trim() && (
+                        <p className="text-xs leading-relaxed text-muted-foreground">
+                          {selectedOption.description}
+                        </p>
+                      )}
+                    </>
                   );
                 } else if (field.type === 'radio' && !field.allow_custom) {
                   control = (
@@ -373,23 +424,63 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
                       className={`grid gap-2 ${compact && choices.length > 1 ? 'sm:grid-cols-2' : ''}`}
                     >
                       {choices.map((option) => (
-                        <label key={option.value} className={`${tile} items-center`}>
+                        <label key={option.value} className={`${tile} ${hasDescriptions ? 'items-start' : 'items-center'}`}>
                           <input
                             type="radio"
                             name={id}
                             value={option.value}
+                            className={hasDescriptions ? 'mt-0.5 shrink-0' : 'shrink-0'}
                             checked={text === option.value}
                             required={field.required}
                             onChange={() => onChange(field.name, option.value)}
                           />
-                          <span className="min-w-0 flex-1 break-words leading-snug">{option.label}</span>
+                          <OptionText
+                            label={option.label}
+                            description={option.description}
+                            labelClassName={hasDescriptions ? 'font-medium text-foreground' : undefined}
+                          />
                         </label>
                       ))}
                     </div>
                   );
                 } else {
+                  const optionCards = field.allow_custom && choices.length > 0 && hasDescriptions ? (
+                    <div className="grid gap-2" aria-label={`${field.label}建议`}>
+                      {choices.map((option) => {
+                        const chosen = text === option.value;
+                        return (
+                          <button
+                            key={option.value}
+                            type="button"
+                            aria-pressed={chosen}
+                            onClick={() => onChange(field.name, option.value)}
+                            className={`flex w-full items-start justify-between gap-3 rounded-lg border px-3 py-2.5 text-left transition-colors duration-150 cursor-pointer disabled:cursor-not-allowed disabled:opacity-55 ${
+                              chosen
+                                ? 'border-seal/70 bg-seal/[0.06] text-foreground'
+                                : 'border-border/80 bg-background/70 text-foreground hover:border-foreground/30 hover:bg-secondary/45'
+                            }`}
+                          >
+                            <OptionText
+                              label={option.label}
+                              description={option.description}
+                              labelClassName={`text-sm font-medium ${chosen ? 'text-seal' : 'text-foreground'}`}
+                            />
+                            <span
+                              aria-hidden="true"
+                              className={`mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border ${
+                                chosen ? 'border-seal bg-seal text-primary-foreground' : 'border-border'
+                              }`}
+                            >
+                              {chosen && <Check className="size-3" />}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null;
                   control = (
                     <>
+                      {optionCards}
                       <Input
                         {...common}
                         className="h-10 bg-background/70"
@@ -400,10 +491,14 @@ export function InteractionCard({ interaction, reply, busy, onChange, onRespond,
                         step={field.type === 'number' ? (field.integer ? 1 : 'any') : undefined}
                         minLength={field.min_length ?? undefined}
                         maxLength={field.max_length ?? undefined}
-                        placeholder={field.allow_custom && choices.length ? '可直接输入，或点选下方建议' : undefined}
+                        placeholder={
+                          field.allow_custom && choices.length
+                            ? (hasDescriptions ? '或直接输入其他回答…' : '可直接输入，或点选下方建议')
+                            : undefined
+                        }
                         onChange={(event) => onChange(field.name, event.target.value)}
                       />
-                      {field.allow_custom && choices.length > 0 && (
+                      {field.allow_custom && choices.length > 0 && !hasDescriptions && (
                         <div className="flex flex-wrap gap-1.5 pt-0.5" aria-label={`${field.label}建议`}>
                           {choices.map((option) => {
                             const chosen = text === option.value;

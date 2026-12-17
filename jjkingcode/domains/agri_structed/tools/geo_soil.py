@@ -19,10 +19,10 @@ except ImportError:
     fcntl = None
 
 if __package__:
-    from ._common import atomic_json, finite_number, http_json, reference_data, validate_coordinates as _validate_coordinates
+    from ._common import atomic_json, finite_number, http_json, query_url, reference_data, validate_coordinates as _validate_coordinates
 else:
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from _common import atomic_json, finite_number, http_json, reference_data, validate_coordinates as _validate_coordinates
+    from _common import atomic_json, finite_number, http_json, query_url, reference_data, validate_coordinates as _validate_coordinates
 
 SG_URL = "https://rest.isric.org/soilgrids/v2.0/properties/query"
 OM_URL = "https://api.open-meteo.com/v1/forecast"
@@ -32,6 +32,22 @@ CACHE_PATH = os.fspath(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".
 LOCAL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "districts_local.json")
 CACHE_TTL = 30 * 86400
 _CACHE_THREAD_LOCK = threading.RLock()
+
+SOIL_DEPTH_BOUNDS = (
+    ("0-5cm", 0, 5),
+    ("5-15cm", 5, 15),
+    ("15-30cm", 15, 30),
+    ("30-60cm", 30, 60),
+    ("60-100cm", 60, 100),
+)
+SOIL_PROFILE_PROPS = (
+    "clay", "sand", "silt", "soc", "phh2o", "bdod",
+    "nitrogen", "cec", "wv0010", "wv0033", "wv1500",
+)
+
+
+def _soilgrids_url() -> str:
+    return os.environ.get("JJKINGCODE_AGRI_SOILGRIDS_URL") or SG_URL
 
 
 def http_get(url, params, timeout=20):
@@ -55,9 +71,10 @@ def get_soil_texture(sand_pct, clay_pct):
 def query_soilgrids(lon, lat):
     """查询 SoilGrids 属性：若遇到掩膜空数据自动探测邻近网格；遇到网络故障直接跳过不空耗。"""
     offsets = [(0.0, 0.0), (0.05, 0.05), (-0.05, -0.05)]
+    base_url = _soilgrids_url()
     for dlon, dlat in offsets:
         try:
-            data = http_get(SG_URL, {
+            data = http_get(base_url, {
                 "lon": lon + dlon, "lat": lat + dlat,
                 "property": ["clay", "sand", "soc", "phh2o", "bdod"],
                 "depth": ["0-5cm"], "value": ["mean"],
@@ -107,6 +124,106 @@ def query_soilgrids(lon, lat):
             "sample_coordinates": {"lon": lon + dlon, "lat": lat + dlat},
             "offset": {"dlon": dlon, "dlat": dlat} if (dlon or dlat) else None
         }
+    return None
+
+
+def query_soil_profile(lon, lat):
+    """查询 SoilGrids v2.0 多层（0–100cm 共 5 层）标准 SI 物理/水力/化学剖面。"""
+    lon, lat = _validate_coordinates(lon, lat)
+    base_url = _soilgrids_url()
+    depth_labels = [label for label, _, _ in SOIL_DEPTH_BOUNDS]
+    offsets = [(0.0, 0.0), (0.05, 0.05), (-0.05, -0.05)]
+
+    for dlon, dlat in offsets:
+        params = {
+            "lon": round(lon + dlon, 6),
+            "lat": round(lat + dlat, 6),
+            "property": list(SOIL_PROFILE_PROPS),
+            "depth": depth_labels,
+            "value": ["mean"],
+        }
+        try:
+            data = http_get(base_url, params, timeout=25)
+        except (RuntimeError, ValueError, OSError):
+            if (dlon, dlat) == (0.0, 0.0):
+                raise
+            continue
+
+        properties = data.get("properties") if isinstance(data, dict) else None
+        layers = properties.get("layers") if isinstance(properties, dict) else None
+        if not isinstance(layers, list):
+            raise ValueError("SoilGrids响应缺少属性层")
+
+        by_depth: dict[str, dict[str, float]] = {label: {} for label in depth_labels}
+        for layer in layers:
+            if not isinstance(layer, dict) or not isinstance(layer.get("name"), str):
+                raise ValueError("SoilGrids属性层格式无效")
+            pname = layer["name"]
+            depths = layer.get("depths") or []
+            if not isinstance(depths, list):
+                raise ValueError("SoilGrids深度格式无效")
+            for dp in depths:
+                if not isinstance(dp, dict):
+                    raise ValueError("SoilGrids深度项格式无效")
+                dlabel = dp.get("label")
+                if dlabel not in by_depth:
+                    continue
+                values = dp.get("values") or {}
+                if not isinstance(values, dict):
+                    raise ValueError("SoilGrids属性值格式无效")
+                val = values.get("mean")
+                if val is not None:
+                    num = finite_number(val)
+                    if num < 0:
+                        raise ValueError(f"SoilGrids属性出现负值：{pname}@{dlabel}={num}")
+                    by_depth[dlabel][pname] = num
+
+        if not any(by_depth.values()):
+            continue
+
+        converted_layers = []
+        for label, top_cm, bottom_cm in SOIL_DEPTH_BOUNDS:
+            vals = by_depth[label]
+            if not vals:
+                continue
+            for pname, limit in (("phh2o", 140), ("sand", 1000), ("silt", 1000), ("clay", 1000),
+                                 ("wv0010", 1000), ("wv0033", 1000), ("wv1500", 1000)):
+                if pname in vals and vals[pname] > limit:
+                    raise ValueError(f"SoilGrids数值越界：{pname}@{label}={vals[pname]}")
+
+            sand_pct = round(vals["sand"] / 10.0, 1) if "sand" in vals else None
+            silt_pct = round(vals["silt"] / 10.0, 1) if "silt" in vals else None
+            clay_pct = round(vals["clay"] / 10.0, 1) if "clay" in vals else None
+            soc_g_kg = round(vals["soc"] / 10.0, 2) if "soc" in vals else None
+            om_g_kg = round(soc_g_kg * 1.724, 2) if soc_g_kg is not None else None
+            converted_layers.append({
+                "depth_top_cm": top_cm,
+                "depth_bottom_cm": bottom_cm,
+                "depth_label": label,
+                "texture_cn": get_soil_texture(sand_pct, clay_pct) if (sand_pct is not None and clay_pct is not None) else None,
+                "sand_pct": sand_pct,
+                "silt_pct": silt_pct,
+                "clay_pct": clay_pct,
+                "bd_g_cm3": round(vals["bdod"] / 100.0, 3) if "bdod" in vals else None,
+                "soc_g_kg": soc_g_kg,
+                "om_g_kg": om_g_kg,
+                "ph": round(vals["phh2o"] / 10.0, 2) if "phh2o" in vals else None,
+                "total_n_g_kg": round(vals["nitrogen"] / 100.0, 3) if "nitrogen" in vals else None,
+                "cec_cmol_kg": round(vals["cec"] / 10.0, 2) if "cec" in vals else None,
+                "wv0010_m3_m3": round(vals["wv0010"] * 0.001, 4) if "wv0010" in vals else None,
+                "wv0033_m3_m3": round(vals["wv0033"] * 0.001, 4) if "wv0033" in vals else None,
+                "wv1500_m3_m3": round(vals["wv1500"] * 0.001, 4) if "wv1500" in vals else None,
+                "raw_values": vals,
+            })
+
+        if converted_layers:
+            return {
+                "layers": converted_layers,
+                "sample_coordinates": {"lon": round(lon + dlon, 6), "lat": round(lat + dlat, 6)},
+                "offset": {"dlon": dlon, "dlat": dlat} if (dlon or dlat) else None,
+                "request_url": query_url(base_url, params),
+                "provider": "soilgrids_v2",
+            }
     return None
 
 
@@ -369,7 +486,14 @@ def get_soil_snapshot(lon, lat, *, use_cache=True, include_moisture=True):
     if soil.get("offset"):
         result["offset_probe"] = soil["offset"]
     if result["found"]:
-        extensions = {"gis_ref": f"geo:{lat:.6f},{lon:.6f}"}
+        extensions = {
+            "sampling_location": {
+                "lon": round(lon, 6),
+                "lat": round(lat, 6),
+                "crs": "EPSG:4326",
+                "source": "geo_soil",
+            }
+        }
         if soil_info:
             extensions["soil_info"] = soil_info
         result["data"] = reference_data(extensions, result, "geo_soil")

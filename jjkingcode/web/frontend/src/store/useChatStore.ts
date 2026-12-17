@@ -675,6 +675,7 @@ export const useChatStore = create<State>()((set, get) => ({
         error: null,
         usage: null,
         resourceVersion: view.resourceVersion + 1,
+        draftVersion: view.draftVersion + 1,
         notices: skippedNotes.length ? [...view.notices, ...skippedNotes].slice(-20) : view.notices,
       }));
       set((state) => ({ rollbackFocusNonce: state.rollbackFocusNonce + 1 }));

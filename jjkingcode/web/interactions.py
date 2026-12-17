@@ -140,7 +140,15 @@ class UserInteractions:
                 origin = {**origin, 'declaration_source': {'sha256': source['sha256'], 'json': text}}
             else:
                 form = request.inline_form()
-        except (ValidationError, ValueError) as exc:
+        except ValidationError as exc:
+            details = []
+            for err in exc.errors(include_url=False)[:3]:
+                loc = '.'.join(str(part) for part in err.get('loc', ()))
+                msg = err.get('msg', 'invalid')
+                details.append(f'{loc}: {msg}' if loc else msg)
+            summary = '; '.join(details) or str(exc).split('\n')[0]
+            raise MediaError(f'交互声明无效：{summary}', code='invalid_interaction', status=400) from exc
+        except ValueError as exc:
             raise MediaError('交互声明无效：' + str(exc).split('\n')[0], code='invalid_interaction', status=400) from exc
         if origin.get('input_snapshot') is None and workspace is not None:
             origin = {**origin, 'input_snapshot': workspace.freeze_interaction_inputs(run_id, origin.get('input_files', []))}

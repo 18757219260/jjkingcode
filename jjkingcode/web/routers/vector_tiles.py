@@ -106,6 +106,22 @@ def vector_tile_search(
     return request.app.state.vector_tiles.search_features(tile_id, q, field=field, limit=limit)
 
 
+from pydantic import BaseModel, Field
+
+
+class ExtractToPlanRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=160)
+    plot_id: str = Field(min_length=1, max_length=160)
+    season_id: str | None = Field(default=None, max_length=160)
+    filter_field: str | None = Field(default=None, max_length=128)
+    filter_value: str | None = Field(default=None, max_length=256)
+    fids: list[int] | None = Field(default=None, max_length=5000)
+    default_status: Literal["candidate", "confirmed", "excluded"] = "candidate"
+    coord_source_grade: Literal[
+        "survey_wgs84", "external_wgs84_edit", "web_wgs84_edit", "gcj02_approx_edit", "gcj02_approx_sketch"
+    ] = "survey_wgs84"
+
+
 @router.post("/api/map-imports/{sid}/tiled", response_model=VectorTileInfo)
 def import_tiled_vectors(
     sid: SessionId,
@@ -120,3 +136,44 @@ def import_tiled_vectors(
         override_crs=body.override_crs,
         encoding=body.encoding,
     )
+
+
+@router.post("/api/vector-tiles/{tile_id}/extract-to-plan")
+def extract_vector_tile_to_parcel_plan(
+    tile_id: TileId,
+    body: ExtractToPlanRequest,
+    request: Request,
+):
+    from jjkingcode.common.media import MediaError
+    from jjkingcode.domains.agri_structed.db import AgriStorageError
+    from jjkingcode.domains.agri_structed.drafts import DraftStore
+    from jjkingcode.domains.agri_structed.storage import SQLiteStore
+    from jjkingcode.domains.agri_structed.validation import RecordError
+
+    owned_chat(body.session_id, request)
+    raw_items = request.app.state.vector_tiles.extract_raw_features(
+        tile_id,
+        filter_field=body.filter_field,
+        filter_value=body.filter_value,
+        fids=body.fids,
+    )
+    store = SQLiteStore()
+    try:
+        plan = store.spatial.build_import_plan(
+            session_id=body.session_id,
+            plot_id=body.plot_id,
+            season_id=body.season_id,
+            raw_features=raw_items,
+            source_name=f"vector_tile:{tile_id}",
+            default_status=body.default_status,
+            coord_source_grade=body.coord_source_grade,
+        )
+        saved_plan = DraftStore(store).save_spatial_plan(body.session_id, plan)
+    except (AgriStorageError, RecordError) as exc:
+        raise MediaError(str(exc), code=getattr(exc, "code", "spatial_plan_error"), status=getattr(exc, "status", 400)) from exc
+
+    # Return lightweight summary (omit bulky base64 WKB operations array over HTTP)
+    return {
+        k: v for k, v in saved_plan.items()
+        if k != "operations"
+    }

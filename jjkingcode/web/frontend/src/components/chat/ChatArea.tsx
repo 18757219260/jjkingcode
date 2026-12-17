@@ -13,8 +13,13 @@ export function ChatArea() {
   const setIsOpen = useWorkbenchStore((state) => state.setIsOpen);
 
   const activeSessionId = useChatStore((state) => state.activeSessionId);
-  const active = useChatStore((state) => activeSessionId ? state.sessions[activeSessionId] : undefined);
-  const draftWatch = `${active?.connected}:${active?.ready}:${active?.resourceVersion}:${active?.state?.run_id}:${active?.state?.busy}`;
+  const draftWatch = useChatStore((state) => {
+    const view = activeSessionId ? state.sessions[activeSessionId] : undefined;
+    return `${view?.ready ? 1 : 0}:${view?.draftVersion ?? 0}`;
+  });
+  const busy = useChatStore((state) =>
+    activeSessionId ? Boolean(state.sessions[activeSessionId]?.state?.busy) : false,
+  );
 
   return <section className="paper relative flex h-full min-h-0 min-w-0 flex-col" aria-label="对话区">
     {!sidebarOpen && (
@@ -43,7 +48,7 @@ export function ChatArea() {
       </Button>
     )}
     <MessageList />
-    {activeSessionId && <AgriDraftCard key={activeSessionId} sessionId={activeSessionId} watch={draftWatch} busy={!!active?.state?.busy} />}
+    {activeSessionId && <AgriDraftCard key={activeSessionId} sessionId={activeSessionId} watch={draftWatch} busy={busy} />}
     <ChatInputArea />
   </section>;
 }

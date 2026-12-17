@@ -10,7 +10,7 @@ from jjkingcode.voice.asr_backends import (
     active_backend,
 )
 
-_CLOUD_FILE_FALLBACK_ORDER = ("dashscope", "openai_asr", "gemini_live", "deepgram", "baidu_llm")
+CLOUD_FILE_FALLBACK_ORDER = ("dashscope", "openai_asr", "gemini_live", "deepgram", "baidu_llm")
 
 
 def _cloud_backend_has_explicit_auth(backend: SpeechBackend, cfg: dict) -> bool:
@@ -36,7 +36,7 @@ def _resolve_file_asr_candidate(cfg: dict) -> tuple[SpeechBackend | None, dict |
     selected_live = active_backend(cfg, mode="live")
     if selected_live is not None and selected_live.cloud and not selected_live.supports_file:
         # Selected cloud engine only supports live WS; check other explicitly configured cloud file engines first.
-        for candidate_id in _CLOUD_FILE_FALLBACK_ORDER:
+        for candidate_id in CLOUD_FILE_FALLBACK_ORDER:
             cand = BACKENDS.get(candidate_id)
             if cand is None or cand.transcribe is None:
                 continue
