@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { ErrorNotice, display, downloadBlob } from '@/components/Feedback';
 import { appendDrawingPoint, drawingProperties, finishDrawing, isPathSelfIntersecting, isPolygonSelfIntersecting, minimumPoints as minimum, popDrawingPoint, type MapMode as Mode } from '@/lib/mapDrawing';
+import { isOpenRingSelfIntersecting } from '@/lib/parcelGeometryEdit';
 
 const baseStyle: L.PathOptions = { color: '#2a78d6', fillColor: '#2a78d6', weight: 2, fillOpacity: .12 };
 
@@ -22,6 +23,7 @@ export interface MapViewerActionHandle {
   clear: () => void;
   setMode: (mode: Mode) => void;
   popVertex: () => void;
+  redoVertex?: () => void;
   zoomIn?: () => void;
   zoomOut?: () => void;
 }
@@ -45,9 +47,13 @@ export interface EditingVertexEntry {
 export interface EditingParcelOverlay {
   parcelUid: string;
   vertices: EditingVertexEntry[];
+  selectedVertexIdx?: number | null;
+  hideHandles?: boolean;
+  onSelectVertex?: (idx: number | null) => void;
   onMoveVertex: (idx: number, nextCoord: [number, number]) => void;
   onInsertVertex: (afterIdx: number, nextCoord: [number, number]) => void;
   onDeleteVertex: (idx: number) => void;
+  onLivePreview?: (coords: [number, number][]) => void;
 }
 
 export interface MapViewerProps {
@@ -241,6 +247,9 @@ export function LeafletMapViewer({
   const [mode, setMode] = useState<Mode>(initialState?.mode ?? 'pan');
   const modeRef = useRef<Mode>(initialState?.mode ?? 'pan');
   const pointsRef = useRef<Position[]>(initialState?.points ?? []);
+  const undonePointsRef = useRef<Position[]>([]);
+  const editingParcelRef = useRef(editingParcel);
+  editingParcelRef.current = editingParcel;
   const [points, setPoints] = useState<Position[]>(initialState?.points ?? []);
   const lastEmittedPointsRef = useRef<Position[] | undefined>(initialState?.points);
   const [geometry, setGeometry] = useState<Geometry | null>(initialState?.geometry ?? null);
@@ -387,6 +396,7 @@ export function LeafletMapViewer({
   const changeMode = (next: Mode, notify = true) => {
     modeRef.current = next;
     setMode(next);
+    undonePointsRef.current = [];
     updatePoints([], false);
     liveGuide.current?.clearLayers();
     snappedToStart.current = false;
@@ -397,6 +407,10 @@ export function LeafletMapViewer({
   };
 
   const popVertex = () => {
+    if (pointsRef.current.length > 0) {
+      const removed = pointsRef.current[pointsRef.current.length - 1];
+      undonePointsRef.current = [...undonePointsRef.current, removed];
+    }
     if (pointsRef.current.length > 1) {
       const next = popDrawingPoint(pointsRef.current);
       updatePoints(next, next.length > 1 && pointsApproximate.current);
@@ -411,6 +425,24 @@ export function LeafletMapViewer({
       reportError(null);
       notifyChange({ points: [] });
     }
+  };
+
+  const redoVertex = () => {
+    if (undonePointsRef.current.length === 0) return;
+    const restored = undonePointsRef.current[undonePointsRef.current.length - 1];
+    undonePointsRef.current = undonePointsRef.current.slice(0, -1);
+    const next = appendDrawingPoint(modeRef.current, pointsRef.current, restored);
+    updatePoints(next, next.length > 1 && pointsApproximate.current);
+    liveGuide.current?.clearLayers();
+    snappedToStart.current = false;
+    if (modeRef.current === 'path' && isPathSelfIntersecting(next)) {
+      reportError('折线不能交叉，请调整或撤回顶点。');
+    } else if (modeRef.current === 'polygon' && isPolygonSelfIntersecting(next)) {
+      reportError('边界不能交叉，请调整或撤回顶点。');
+    } else {
+      reportError(null);
+    }
+    notifyChange({ points: next });
   };
 
   const finish = () => {
@@ -439,6 +471,7 @@ export function LeafletMapViewer({
   };
 
   const clear = () => {
+    undonePointsRef.current = [];
     updatePoints([], false);
     geometryApproximate.current = false;
     setGeometry(null);
@@ -458,6 +491,7 @@ export function LeafletMapViewer({
         clear,
         setMode: (m) => changeMode(m, true),
         popVertex,
+        redoVertex,
         zoomIn: () => { map?.zoomIn(); },
         zoomOut: () => { map?.zoomOut(); },
       };
@@ -534,6 +568,14 @@ export function LeafletMapViewer({
     const handled = new WeakSet<Event>();
     const capture = (event: L.LeafletMouseEvent) => {
       if (modeRef.current === 'pan') {
+        if (editingParcelRef.current && !editingParcelRef.current.hideHandles) {
+          const origin = event.originalEvent;
+          const hitFeature = Boolean(origin && handledOriginEvents.current.has(origin));
+          if (!hitFeature) {
+            editingParcelRef.current.onSelectVertex?.(null);
+          }
+          return;
+        }
         const origin = event.originalEvent;
         const hitFeature = Boolean(origin && handledOriginEvents.current.has(origin));
         if (!hitFeature) {
@@ -569,6 +611,7 @@ export function LeafletMapViewer({
       }
 
       const point = event.latlng.wrap();
+      undonePointsRef.current = [];
       const values = appendDrawingPoint(modeRef.current, pointsRef.current, [point.lng, point.lat]);
       updatePoints(values, values.length > 1 && pointsApproximate.current);
       if (modeRef.current === 'rectangle' && values.length >= 2) {
@@ -1402,75 +1445,170 @@ export function LeafletMapViewer({
     };
   }, [map, overlapHighlights]);
 
-  // Single-parcel interactive SVG/DOM vertex editor (mounted ONLY for the 1 edited parcel)
+  // Single-parcel live interactive SVG/DOM vertex editor (mounted ONLY for the 1 edited parcel)
+  const editingParcelUid = editingParcel?.parcelUid ?? null;
+  const editingVertices = editingParcel?.vertices ?? null;
+  const editingSelectedIdx = editingParcel?.selectedVertexIdx ?? null;
+  const editingHideHandles = Boolean(editingParcel?.hideHandles);
+
   useEffect(() => {
-    if (!map || !editingParcel || editingParcel.vertices.length < 3) return;
+    if (!map || !editingParcelUid || !editingVertices || editingVertices.length < 3) return;
     const group = L.layerGroup().addTo(map);
-    const verts = editingParcel.vertices;
-    const ringLatLngs: L.LatLngTuple[] = verts.map((v) => [v.coord[1], v.coord[0]]);
-    L.polygon(ringLatLngs, {
-      color: '#d97706',
-      fillColor: '#f59e0b',
-      weight: 2.5,
-      fillOpacity: 0.2,
-      dashArray: '6 4',
-      interactive: false,
-    }).addTo(group);
+    const verts = editingVertices;
+    const liveCoords: [number, number][] = verts.map((v) => [v.coord[0], v.coord[1]]);
+    const initialCrossing = isOpenRingSelfIntersecting(liveCoords);
+
+    const poly = L.polygon(
+      liveCoords.map((c) => [c[1], c[0]] as L.LatLngTuple),
+      editingHideHandles
+        ? {
+            color: '#2d6a4f',
+            fillColor: '#2d6a4f',
+            weight: 2.5,
+            fillOpacity: 0.12,
+            dashArray: '6 4',
+            interactive: false,
+          }
+        : {
+            color: initialCrossing ? '#dc2626' : '#2d6a4f',
+            fillColor: initialCrossing ? '#ef4444' : '#2d6a4f',
+            weight: 2.5,
+            fillOpacity: 0.16,
+            dashArray: '6 4',
+            interactive: false,
+          },
+    ).addTo(group);
+
+    if (editingHideHandles) {
+      return () => {
+        group.clearLayers();
+        group.remove();
+      };
+    }
+
+    let rafId: number | null = null;
+    const schedulePreview = (coords: [number, number][]) => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        editingParcelRef.current?.onLivePreview?.(coords);
+      });
+    };
+
+    const syncPolyVisual = (coords: [number, number][]) => {
+      poly.setLatLngs(coords.map((c) => [c[1], c[0]] as L.LatLngTuple));
+      const crossing = isOpenRingSelfIntersecting(coords);
+      poly.setStyle({
+        color: crossing ? '#dc2626' : '#2d6a4f',
+        fillColor: crossing ? '#ef4444' : '#2d6a4f',
+      });
+    };
+
+    const isDense = verts.length > 80;
+    const midMarkers: L.Marker[] = [];
+
+    if (!isDense) {
+      verts.forEach((v, idx) => {
+        const next = verts[(idx + 1) % verts.length];
+        const midLng = Number(((v.coord[0] + next.coord[0]) * 0.5).toFixed(7));
+        const midLat = Number(((v.coord[1] + next.coord[1]) * 0.5).toFixed(7));
+        const midIcon = L.divIcon({
+          className: 'parcel-midpoint-handle',
+          html: `<div title="拖拽拉出新顶点，或单击此处插入顶点" style="width:22px;height:22px;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%);cursor:copy;"><span style="width:10px;height:10px;border-radius:50%;background:rgba(45,106,79,0.8);border:1.5px solid #ffffff;box-shadow:0 1px 3px rgba(0,0,0,0.3);display:block;"></span></div>`,
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+        });
+        const midMarker = L.marker([midLat, midLng], {
+          icon: midIcon,
+          draggable: true,
+          zIndexOffset: 1700,
+        }).addTo(group);
+        let midDragged = false;
+        midMarker.on('dragstart', () => {
+          midDragged = true;
+        });
+        midMarker.on('drag', () => {
+          const ll = midMarker.getLatLng();
+          const preview: [number, number][] = [
+            ...liveCoords.slice(0, idx + 1),
+            [ll.lng, ll.lat],
+            ...liveCoords.slice(idx + 1),
+          ];
+          syncPolyVisual(preview);
+          schedulePreview(preview);
+        });
+        midMarker.on('dragend', () => {
+          const ll = midMarker.getLatLng();
+          editingParcelRef.current?.onInsertVertex(idx, [Number(ll.lng.toFixed(7)), Number(ll.lat.toFixed(7))]);
+        });
+        midMarker.on('click', (ev: L.LeafletMouseEvent) => {
+          L.DomEvent.stopPropagation(ev);
+          if (!midDragged) {
+            editingParcelRef.current?.onInsertVertex(idx, [midLng, midLat]);
+          }
+          midDragged = false;
+        });
+        midMarkers.push(midMarker);
+      });
+    }
 
     verts.forEach((v, idx) => {
+      const isSelected = editingSelectedIdx === idx;
+      const dotBg = isSelected ? '#b63b2e' : v.modified ? '#b45309' : '#ffffff';
+      const dotBorder = isSelected ? '#ffffff' : v.modified ? '#ffffff' : '#2d6a4f';
+      const dotSize = isSelected ? 14 : isDense ? 8 : 13;
+      const dotBorderWidth = isDense && !isSelected ? 1.5 : 2.5;
+      const dotRing = isSelected ? '0 0 0 2.5px rgba(182,59,46,0.45), 0 2px 6px rgba(0,0,0,0.35)' : '0 1px 3px rgba(0,0,0,0.3)';
       const handleIcon = L.divIcon({
         className: 'parcel-vertex-handle',
-        html: `<div title="拖拽移动顶点；右键或 Alt+点击删除顶点" style="width:12px;height:12px;border-radius:50%;background:${v.modified ? '#ea580c' : '#ffffff'};border:2.5px solid #d97706;box-shadow:0 1px 4px rgba(0,0,0,0.35);transform:translate(-50%,-50%);cursor:grab;"></div>`,
+        html: `<div title="拖拽调整顶点；单击选中后按 Delete 删除；右键直接删除" style="width:${isDense ? 16 : 24}px;height:${isDense ? 16 : 24}px;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%);cursor:grab;"><span style="width:${dotSize}px;height:${dotSize}px;border-radius:50%;background:${dotBg};border:${dotBorderWidth}px solid ${dotBorder};box-shadow:${dotRing};display:block;"></span></div>`,
         iconSize: [0, 0],
         iconAnchor: [0, 0],
       });
       const marker = L.marker([v.coord[1], v.coord[0]], {
         icon: handleIcon,
         draggable: true,
-        zIndexOffset: 1800,
+        zIndexOffset: isSelected ? 1900 : 1800,
       }).addTo(group);
+      marker.on('drag', () => {
+        const ll = marker.getLatLng();
+        liveCoords[idx] = [ll.lng, ll.lat];
+        const n = liveCoords.length;
+        const nextPt = liveCoords[(idx + 1) % n];
+        const prevIdx = (idx - 1 + n) % n;
+        const prevPt = liveCoords[prevIdx];
+        midMarkers[idx]?.setLatLng([(ll.lat + nextPt[1]) * 0.5, (ll.lng + nextPt[0]) * 0.5]);
+        midMarkers[prevIdx]?.setLatLng([(prevPt[1] + ll.lat) * 0.5, (prevPt[0] + ll.lng) * 0.5]);
+        syncPolyVisual(liveCoords);
+        schedulePreview(liveCoords.slice());
+      });
       marker.on('dragend', () => {
         const ll = marker.getLatLng();
-        editingParcel.onMoveVertex(idx, [Number(ll.lng.toFixed(7)), Number(ll.lat.toFixed(7))]);
+        editingParcelRef.current?.onMoveVertex(idx, [Number(ll.lng.toFixed(7)), Number(ll.lat.toFixed(7))]);
       });
       const tryDelete = (ev: L.LeafletEvent) => {
         L.DomEvent.stopPropagation(ev as any);
         if (verts.length > 3) {
-          editingParcel.onDeleteVertex(idx);
+          editingParcelRef.current?.onDeleteVertex(idx);
         }
       };
       marker.on('contextmenu', tryDelete);
       marker.on('click', (ev: L.LeafletMouseEvent) => {
+        L.DomEvent.stopPropagation(ev);
         if (ev.originalEvent?.altKey && verts.length > 3) {
           tryDelete(ev);
+          return;
         }
-      });
-
-      // Midpoint '+' handle to insert a new vertex
-      const next = verts[(idx + 1) % verts.length];
-      const midLng = Number(((v.coord[0] + next.coord[0]) * 0.5).toFixed(7));
-      const midLat = Number(((v.coord[1] + next.coord[1]) * 0.5).toFixed(7));
-      const midIcon = L.divIcon({
-        className: 'parcel-midpoint-handle',
-        html: `<div title="点击在此处插入新顶点" style="width:9px;height:9px;border-radius:50%;background:rgba(245,158,11,0.85);border:1.5px solid #ffffff;box-shadow:0 1px 3px rgba(0,0,0,0.3);transform:translate(-50%,-50%);cursor:copy;"></div>`,
-        iconSize: [0, 0],
-        iconAnchor: [0, 0],
-      });
-      const midMarker = L.marker([midLat, midLng], {
-        icon: midIcon,
-        zIndexOffset: 1700,
-      }).addTo(group);
-      midMarker.on('click', (ev: L.LeafletMouseEvent) => {
-        L.DomEvent.stopPropagation(ev);
-        editingParcel.onInsertVertex(idx, [midLng, midLat]);
+        editingParcelRef.current?.onSelectVertex?.(idx);
       });
     });
 
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       group.clearLayers();
       group.remove();
     };
-  }, [map, editingParcel]);
+  }, [map, editingParcelUid, editingVertices, editingSelectedIdx, editingHideHandles]);
 
   useEffect(() => {
     if (!map) return;

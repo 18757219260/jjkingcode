@@ -93,11 +93,32 @@ function reindexSelection(draft: MapDraft, layerId: string, index: number, delta
   });
 }
 
+export type MapHistoryAction =
+  | { type: 'draw'; key: string }
+  | { type: 'delete'; item: RemovedMapFeature }
+  | {
+      type: 'agri_commit';
+      commitId: string;
+      label: string;
+      plotId: string;
+      detachedLayerIds?: string[];
+      restoredFeature?: RemovedMapFeature;
+      restoredLayer?: MapLayer;
+    };
+
+export type MapRedoAction =
+  | { type: 'restore_deleted'; item: RemovedMapFeature }
+  | { type: 'redelete'; key: string };
+
 interface State {
   canvas: MapCanvasState;
   sessions: Record<string, MapDraft>;
+  history: MapHistoryAction[];
+  redoStack: MapRedoAction[];
   configVersion: number;
   error: string | null;
+  setHistory: (updater: MapHistoryAction[] | ((prev: MapHistoryAction[]) => MapHistoryAction[])) => void;
+  setRedoStack: (updater: MapRedoAction[] | ((prev: MapRedoAction[]) => MapRedoAction[])) => void;
   ensure: (sid: string) => boolean;
   clearTemporaryLayers: () => void;
   updateView: (sid: string, view: MapPreviewState) => void;
@@ -246,7 +267,17 @@ export const useMapStore = create<State>((set, get) => {
     patchCanvas(values as Partial<MapCanvasState>);
   };
   return {
-    canvas: blankCanvas(), sessions: {}, configVersion: 0, error: null,
+    canvas: blankCanvas(), sessions: {}, history: [], redoStack: [], configVersion: 0, error: null,
+    setHistory(updater) {
+      set((state) => ({
+        history: typeof updater === 'function' ? updater(state.history) : updater,
+      }));
+    },
+    setRedoStack(updater) {
+      set((state) => ({
+        redoStack: typeof updater === 'function' ? updater(state.redoStack) : updater,
+      }));
+    },
     ensure(sid) {
       const chat = useChatStore.getState();
       if (chat.activeSessionId !== sid) return false;
@@ -1312,7 +1343,7 @@ export const useMapStore = create<State>((set, get) => {
     reset() {
       markAmapNeedsReload();
       for (const controller of controllers.values()) controller.abort(); controllers.clear(); sent.clear();
-      set((state) => ({ canvas: blankCanvas(), sessions: {}, error: null, configVersion: state.configVersion + 1 }));
+      set((state) => ({ canvas: blankCanvas(), sessions: {}, history: [], redoStack: [], error: null, configVersion: state.configVersion + 1 }));
     },
   };
 });

@@ -6,7 +6,9 @@ import { useVoiceInputStore } from '@/store/useVoiceInputStore';
 import { useUploadStore, uploadIsActive } from '@/store/useUploadStore';
 import { useReferenceStore, EMPTY_FILE_SELECTION } from '@/store/useReferenceStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
+import { useConfigStore } from '@/store/useConfigStore';
 import { useMapStore } from '@/store/useMapStore';
+import { apiRequest } from '@/lib/api';
 import { mapSummary } from '@/lib/maps';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -50,9 +52,17 @@ export function ChatInputArea() {
     }
   }, [chat.draft, dismissedSlashDraft]);
 
-  const selectSlashItem = (item: SlashItem) => {
-    chat.setDraft(item.insertText);
+  const selectSlashItem = (item: SlashItem, via: 'enter' | 'tab' = 'enter') => {
     setActiveSlashIndex(0);
+    if (via === 'enter' && item.submitText) {
+      chat.setDraft(item.submitText);
+      setDismissedSlashDraft(item.submitText);
+      const isBtw = /^\/btw\s+\S/i.test(item.submitText.trim());
+      if (!chat.busy || isBtw) void submit(item.submitText);
+      requestAnimationFrame(() => field.current?.focus());
+      return;
+    }
+    chat.setDraft(item.insertText);
     if (item.keepOpen) {
       setDismissedSlashDraft(null);
     } else {
@@ -144,8 +154,107 @@ export function ChatInputArea() {
       }
     }
   };
-  const submit = async () => {
-    if (chat.busy || chat.submitting || preparing || media.uploading > 0 || queuedMedia || mapWaiting) return;
+  const triggerBrowserDownload = (url: string, filename: string) => {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
+  const handleWebSlashShortcut = async (rawLine: string): Promise<boolean> => {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith('/')) return false;
+    const match = /^\/([a-z0-9_-]+)(?:\s+(.*))?$/i.exec(trimmed);
+    if (!match) return false;
+    const cmd = match[1].toLowerCase();
+    const arg = (match[2] ?? '').trim();
+    const wb = useWorkbenchStore.getState();
+
+    // /btw <question> works concurrently even while the main agent run is busy!
+    if (cmd === 'btw') {
+      if (!arg) {
+        setError('用法：/btw <快速插问内容>');
+        return true;
+      }
+      chat.setDraft('');
+      const sid = chat.activeSessionId ?? (await chat.ensureSession());
+      wb.setBtwState({ open: true, question: arg, answer: '', model: '', loading: true, error: null });
+      try {
+        const res = await apiRequest<{ answer: string; model: string }>(`/api/sessions/${encodeURIComponent(sid)}/btw`, {
+          method: 'POST',
+          body: JSON.stringify({ question: arg }),
+        });
+        useWorkbenchStore.getState().setBtwState({
+          open: true,
+          question: arg,
+          answer: res.answer ?? '',
+          model: res.model ?? '',
+          loading: false,
+          error: null,
+        });
+      } catch (cause) {
+        useWorkbenchStore.getState().setBtwState({
+          open: true,
+          question: arg,
+          answer: '',
+          loading: false,
+          error: cause instanceof Error ? cause.message : '侧问失败，请重试。',
+        });
+      }
+      return true;
+    }
+
+    // Bare UI-opening commands launch their dedicated Web panels/dialogs directly.
+    if (!arg) {
+      if (cmd === 'mcp') { chat.setDraft(''); wb.openSettings('mcp'); return true; }
+      if (cmd === 'plugin') { chat.setDraft(''); wb.openSettings('plugins'); return true; }
+      if (cmd === 'memory') { chat.setDraft(''); wb.openSettings('memory'); return true; }
+      if (cmd === 'config') { chat.setDraft(''); wb.openSettings('basic'); return true; }
+      if (cmd === 'tasks' || cmd === 'task') { chat.setDraft(''); wb.openRunsSubTab('plan'); return true; }
+      if (cmd === 'skills') { chat.setDraft(''); wb.setActiveTab('skills'); return true; }
+      if (cmd === 'context') { chat.setDraft(''); wb.setContextDialogOpen(true); return true; }
+      if (cmd === 'clear' || cmd === 'reset') { chat.setDraft(''); wb.setClearDialogOpen(true); return true; }
+      if (cmd === 'goal') { chat.setDraft(''); wb.setGoalDialogOpen(true); return true; }
+      if (cmd === 'plan') {
+        chat.setDraft('');
+        const sid = chat.activeSessionId ?? (await chat.ensureSession());
+        try {
+          await apiRequest(`/api/sessions/${encodeURIComponent(sid)}/plan/enter`, {
+            method: 'POST',
+            body: JSON.stringify({ task_description: '', start_turn: false }),
+          });
+          await useConfigStore.getState().fetchConfig(sid);
+        } catch (cause) {
+          setError(cause instanceof Error ? cause.message : '无法进入规划模式。');
+        }
+        wb.openRunsSubTab('plan');
+        return true;
+      }
+    }
+
+    if (cmd === 'export' && (!arg || arg.toLowerCase() === 'md' || arg.toLowerCase() === 'zip')) {
+      chat.setDraft('');
+      const sid = chat.activeSessionId ?? (await chat.ensureSession());
+      const isZip = arg.toLowerCase() === 'zip';
+      triggerBrowserDownload(
+        `/api/sessions/${encodeURIComponent(sid)}/export${isZip ? '?format=zip' : ''}`,
+        isZip ? `chat-${sid}.zip` : `chat-${sid}.md`,
+      );
+      return true;
+    }
+
+    return false;
+  };
+
+  const submit = async (overrideRaw?: string) => {
+    const rawCandidate = overrideRaw ?? chat.draft;
+    const trimmedCandidate = rawCandidate.trim();
+    const isConcurrentBtw = /^\/btw(?:\s|$)/i.test(trimmedCandidate);
+    if ((chat.busy && !isConcurrentBtw) || chat.submitting || preparing || media.uploading > 0 || queuedMedia || mapWaiting) return;
+    if (trimmedCandidate.startsWith('/') && (await handleWebSlashShortcut(rawCandidate))) return;
+    if (chat.busy) return;
     const identity = useChatStore.getState().identityVersion;
     const navigation = useChatStore.getState().navigationVersion;
     setPreparing(true); setError(null);
@@ -156,7 +265,7 @@ export function ChatInputArea() {
       const current = useChatStore.getState();
       if (identity !== current.identityVersion || navigation !== current.navigationVersion) return;
       if (useUploadStore.getState().items.some((value) => value.sid === current.activeSessionId && value.kind === 'media' && uploadIsActive(value))) return;
-      const raw = current.activeSessionId ? current.sessions[current.activeSessionId]?.draft ?? '' : current.homeDraft;
+      const raw = overrideRaw ?? (current.activeSessionId ? current.sessions[current.activeSessionId]?.draft ?? '' : current.homeDraft);
       const pendingMedia = current.activeSessionId ? useMediaStore.getState().sessions[current.activeSessionId] ?? EMPTY_MEDIA : EMPTY_MEDIA;
       const pendingFiles = current.activeSessionId ? useReferenceStore.getState().sessions[current.activeSessionId] ?? EMPTY_FILE_SELECTION : EMPTY_FILE_SELECTION;
       const pendingMap = current.activeSessionId ? useMapStore.getState().sessions[current.activeSessionId] : undefined;
@@ -190,6 +299,13 @@ export function ChatInputArea() {
       if (primaryMapRef) await chat.sendPrompt(raw, ids, display, allFileRefs, primaryMapRef);
       else if (allFileRefs.length) await chat.sendPrompt(raw, ids, display, allFileRefs);
       else await chat.sendPrompt(raw, ids, display);
+      if (/^\/goal\s+/i.test(raw.trim())) {
+        useWorkbenchStore.getState().bumpGoalVersion();
+      } else if (/^\/tasks?\s+/i.test(raw.trim())) {
+        useWorkbenchStore.getState().bumpTasksVersion();
+      } else if (/^\/plan\s+/i.test(raw.trim())) {
+        useWorkbenchStore.getState().openRunsSubTab('plan');
+      }
     } catch (cause) {
       const current = useChatStore.getState();
       if (identity === current.identityVersion && navigation === current.navigationVersion) {
@@ -308,12 +424,14 @@ export function ChatInputArea() {
                 if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
                   event.preventDefault();
                   const chosen = slashItems[Math.min(activeSlashIndex, slashItems.length - 1)];
-                  if (chosen) selectSlashItem(chosen);
+                  if (chosen) selectSlashItem(chosen, event.key === 'Tab' ? 'tab' : 'enter');
                   return;
                 }
               }
               if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault(); if (!chat.busy) void submit();
+                event.preventDefault();
+                const isBtw = /^\/btw(?:\s|$)/i.test(chat.draft.trim());
+                if (!chat.busy || isBtw) void submit();
               }
             }
           }} />

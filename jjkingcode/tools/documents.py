@@ -113,7 +113,8 @@ def _pdf(data: bytes) -> dict:
     return _finalize_doc_result(result, empty_status="needs_ocr")
 
 
-def _check_zip(data: bytes, *, label: str = "XLSX") -> None:
+def _check_zip(data: bytes, *, label: str = "XLSX", detect_formulas: bool = False) -> bool:
+    has_formulas = False
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             items = archive.infolist()
@@ -123,16 +124,30 @@ def _check_zip(data: bytes, *, label: str = "XLSX") -> None:
             for item in items:
                 if item.flag_bits & 1:
                     raise MediaError(f"{label}已加密，请先自行解密", code="encrypted_document")
+                scan_sheet = detect_formulas and not has_formulas and item.filename.startswith("xl/worksheets/") and item.filename.endswith(".xml")
+                tail = b""
                 with archive.open(item) as source:
                     while chunk := source.read(64 * 1024):
                         actual += len(chunk)
                         if actual > MAX_ZIP_BYTES:
                             raise MediaError(f"{label}实际解压内容超限", code="document_too_large", status=413)
+                        if scan_sheet and not has_formulas:
+                            window = tail + chunk
+                            if b"<f>" in window or b"<f " in window or b":f>" in window or b":f " in window:
+                                has_formulas = True
+                            tail = chunk[-3:]
     except zipfile.BadZipFile as exc:
         raise MediaError(f"{label}文件损坏或不是有效的压缩包格式", code="invalid_document", status=422) from exc
+    return has_formulas
 
 
-def _markdown_table(rows_data: list[list[str]], *, max_rows: int = 200, max_cols: int = 32) -> str:
+def _markdown_table(
+    rows_data: list[list[str]],
+    *,
+    max_rows: int = 200,
+    max_cols: int = 32,
+    total_rows: int | None = None,
+) -> str:
     """Format table rows cleanly as a Markdown pipe table."""
     clipped_rows = rows_data[:max_rows]
     if not clipped_rows:
@@ -154,8 +169,9 @@ def _markdown_table(rows_data: list[list[str]], *, max_rows: int = 200, max_cols
     ]
     for row in formatted_rows[1:]:
         lines.append("| " + " | ".join(row) + " |")
-    if len(rows_data) > max_rows:
-        lines.append(f"... ({len(rows_data) - max_rows} more rows truncated)")
+    actual_total = total_rows if total_rows is not None else len(rows_data)
+    if actual_total > max_rows:
+        lines.append(f"... ({actual_total - max_rows} more rows truncated)")
     return "\n".join(lines)
 
 
@@ -189,8 +205,9 @@ def extract_docx_pages(
             blocks.append(text)
         elif tag.endswith("}tbl"):
             tbl = Table(child, doc)
-            rows_data = [[cell.text or "" for cell in row.cells] for row in tbl.rows]
-            md = _markdown_table(rows_data, max_rows=200, max_cols=32)
+            all_rows = tbl.rows
+            rows_data = [[cell.text or "" for cell in itertools.islice(row.cells, 32)] for row in itertools.islice(all_rows, 200)]
+            md = _markdown_table(rows_data, max_rows=200, max_cols=32, total_rows=len(all_rows))
             if md:
                 blocks.append(md)
 
@@ -249,8 +266,9 @@ def extract_pptx_slides(
             if title_shape is not None and shape == title_shape:
                 continue
             if getattr(shape, "has_table", False):
-                rows_data = [[cell.text or "" for cell in row.cells] for row in shape.table.rows]
-                md = _markdown_table(rows_data, max_rows=100, max_cols=20)
+                all_rows = shape.table.rows
+                rows_data = [[cell.text or "" for cell in itertools.islice(row.cells, 20)] for row in itertools.islice(all_rows, 100)]
+                md = _markdown_table(rows_data, max_rows=100, max_cols=20, total_rows=len(all_rows))
                 if md:
                     parts.append(md)
                     has_body = True
@@ -457,9 +475,9 @@ def _format_xlsx_cell(cell, cached_value):
 
 def _xlsx(data: bytes) -> dict:
     from openpyxl import load_workbook
-    _check_zip(data)
+    has_formulas = _check_zip(data, detect_formulas=True)
     workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=False, keep_links=False)
-    values_wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
+    values_wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False) if has_formulas else None
     result = _new_doc_result("xlsx_local")
     count = 0
     try:
@@ -468,7 +486,11 @@ def _xlsx(data: bytes) -> dict:
         for sheet in workbook.worksheets:
             if (sheet.max_row or 0) > MAX_ROWS or (sheet.max_column or 0) > MAX_COLUMNS:
                 raise MediaError("工作表超过10000行或100列，请拆分文件", code="document_too_large", status=413)
-            cached_sheet = values_wb[sheet.title] if sheet.title in values_wb.sheetnames else None
+            cached_sheet = (
+                values_wb[sheet.title]
+                if values_wb is not None and sheet.title in values_wb.sheetnames
+                else None
+            )
             cached_rows = cached_sheet.iter_rows(values_only=True) if cached_sheet is not None else iter(())
             for row, cached_row in itertools.zip_longest(sheet.iter_rows(), cached_rows, fillvalue=()):
                 if not row:
@@ -490,7 +512,8 @@ def _xlsx(data: bytes) -> dict:
                                  cell_range=f"{coordinates[0]}:{coordinates[-1]}")
     finally:
         workbook.close()
-        values_wb.close()
+        if values_wb is not None:
+            values_wb.close()
     return _finalize_doc_result(result, empty_status="empty_document")
 
 
@@ -578,9 +601,9 @@ def _render_pdf_page(data: bytes | None, page: int, *, file_path: str | None = N
 def _preview_xlsx(data: bytes, sheet_name: str | None) -> dict:
     from openpyxl import load_workbook
     from openpyxl.utils import get_column_letter
-    _check_zip(data)
+    has_formulas = _check_zip(data, detect_formulas=True)
     workbook = load_workbook(io.BytesIO(data), read_only=True, data_only=False, keep_links=False)
-    values_wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False)
+    values_wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True, keep_links=False) if has_formulas else None
     try:
         sheets = workbook.sheetnames
         if len(sheets) > MAX_SHEETS:
@@ -589,7 +612,7 @@ def _preview_xlsx(data: bytes, sheet_name: str | None) -> dict:
         if selected not in sheets:
             raise MediaError("工作表不存在", code="invalid_document_sheet", status=400)
         sheet = workbook[selected]
-        cached_sheet = values_wb[selected] if selected in values_wb.sheetnames else None
+        cached_sheet = values_wb[selected] if values_wb is not None and selected in values_wb.sheetnames else None
         if (sheet.max_row or 0) > MAX_ROWS or (sheet.max_column or 0) > MAX_COLUMNS:
             raise MediaError("工作表超过安全解析限制，请下载原件", code="document_too_large", status=413)
         width = min(sheet.max_column or 32, 32)
@@ -622,7 +645,8 @@ def _preview_xlsx(data: bytes, sheet_name: str | None) -> dict:
         return result
     finally:
         workbook.close()
-        values_wb.close()
+        if values_wb is not None:
+            values_wb.close()
 
 
 def extract_document(filename: str, data: bytes) -> dict:
@@ -742,7 +766,7 @@ def _review_xlsx(data: bytes, cells: list[dict], *, change: dict | None = None) 
         output = io.BytesIO()
         workbook.save(output)
         if output.tell() > MAX_DOCUMENT_BYTES:
-            raise MediaError("修改后的工作簿超过8MB", code="document_too_large", status=413)
+            raise MediaError(f"修改后的工作簿超过{MAX_DOCUMENT_BYTES // (1024 * 1024)}MB", code="document_too_large", status=413)
         return {'cells': [original], 'data': base64.b64encode(output.getvalue()).decode('ascii')}
     finally:
         workbook.close()
@@ -775,16 +799,13 @@ def _document_process(filename: str, data: bytes | None, *, mode: str, page=1,
         if size <= 0 or size > byte_cap:
             cap_mb = byte_cap // (1024 * 1024)
             raise MediaError(f"文档内容为空或超过{cap_mb}MB", code="document_too_large", status=413)
-        if suffix == ".pdf":
-            resolved_path = str(p)
-        else:
-            data = p.read_bytes()
+        resolved_path = str(p)
     else:
         if not data or len(data) > byte_cap:
             cap_mb = byte_cap // (1024 * 1024)
             raise MediaError(f"文档内容为空或超过{cap_mb}MB", code="document_too_large", status=413)
-        if suffix == ".pdf" and (len(data) > 6 * 1024 * 1024 or mode == "pdf_page"):
-            fd, raw_tmp = tempfile.mkstemp(prefix="jj_doc_", suffix=".pdf")
+        if len(data) > 6 * 1024 * 1024 or (suffix == ".pdf" and mode == "pdf_page"):
+            fd, raw_tmp = tempfile.mkstemp(prefix="jj_doc_", suffix=suffix)
             os.close(fd)
             temp_path = Path(raw_tmp)
             temp_path.write_bytes(data)
@@ -820,7 +841,12 @@ def _document_process(filename: str, data: bytes | None, *, mode: str, page=1,
         _parser_slots.release()
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
-    output_limit = 12 * 1024 * 1024 if (mode == "pdf_page" or (mode == "review" and (options or {}).get("change") is not None)) else 1024 * 1024
+    if mode == "review" and (options or {}).get("change") is not None:
+        output_limit = ((MAX_DOCUMENT_BYTES * 4) // 3) + 1024 * 1024
+    elif mode == "pdf_page":
+        output_limit = 12 * 1024 * 1024
+    else:
+        output_limit = 1024 * 1024
     if process.returncode or len(process.stdout) > output_limit:
         raise MediaError("文档无效或解析资源超限", code="invalid_document")
     try:
@@ -844,8 +870,12 @@ def _worker() -> None:
             pass
         request = json.loads(sys.stdin.buffer.read(12 * 1024 * 1024 + 1))
         file_path = request.get("file_path")
-        data = None if file_path is not None else base64.b64decode(request["data"], validate=True)
         mode = request.get("mode")
+        suffix = request.get("suffix", "")
+        if file_path is not None:
+            data = None if (suffix == ".pdf" and mode in {"preview", "pdf_page"}) else Path(file_path).read_bytes()
+        else:
+            data = base64.b64decode(request["data"], validate=True)
         if mode == "pdf_page":
             opts = request.get("options") or {}
             result = _render_pdf_page(data, request["page"], file_path=file_path, dpi=opts.get("dpi", 150))

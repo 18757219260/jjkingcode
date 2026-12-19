@@ -289,6 +289,19 @@ export function receiveEvent(previous: SessionView, event: ServerEvent): Session
         toolCalls: view.toolCalls.map((tool) => tool.tool_call_id === event.data.tool_call_id
           ? { ...tool, status: 'stopped', result: event.data.result } : tool),
       };
+    case 'subagent_event': {
+      const { tool_call_id: id, subagent } = event.data;
+      const apply = (tool: ToolCallView) => tool.tool_call_id === id ? { ...tool, subagent } : tool;
+      const live = view.toolCalls.some((tool) => tool.tool_call_id === id);
+      const persisted = view.messages.some((message) => message.tool_calls.some((tool) => tool.tool_call_id === id));
+      if (!live && !persisted) return view;
+      return {
+        ...view,
+        toolCalls: live ? view.toolCalls.map(apply) : view.toolCalls,
+        messages: persisted ? view.messages.map((message) => message.tool_calls.some((tool) => tool.tool_call_id === id)
+          ? { ...message, tool_calls: message.tool_calls.map(apply) } : message) : view.messages,
+      };
+    }
     case 'permission_request':
       return { ...view, pendingPermission: event.data, approvalSubmitting: null };
     case 'permission_response':

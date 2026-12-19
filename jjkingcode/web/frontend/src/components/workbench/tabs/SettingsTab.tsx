@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  Brain,
   Check,
   ChevronRight,
   Code,
@@ -8,7 +9,9 @@ import {
   FileCode2,
   Loader2,
   Pencil,
+  Plug,
   Plus,
+  Puzzle,
   Settings,
   Trash2,
   X,
@@ -17,12 +20,12 @@ import type { JsonValue } from '@/generated/protocol';
 import { providerNeedsApiKey, resolveProviderHealth } from '@/lib/providerHealth';
 import { useConfigStore } from '@/store/useConfigStore';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
-import { useWorkbenchStore } from '@/store/useWorkbenchStore';
+import { useWorkbenchStore, type SettingsTabKey } from '@/store/useWorkbenchStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
+import { focusDialogContainer } from '@/lib/dialogFocus';
 import type { Capabilities } from '@/types/workbench';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
   Dialog,
@@ -43,6 +46,9 @@ import { GatewayModels } from './GatewayModels';
 import { ModelLimitsSettings } from './ModelLimitsSettings';
 import { ProviderIcon } from './ProviderIcon';
 import { SpeechSettings } from './SpeechSettings';
+import { McpSettingsPanel } from './McpSettingsPanel';
+import { PluginSettingsPanel } from './PluginSettingsPanel';
+import { MemorySettingsPanel } from './MemorySettingsPanel';
 
 export interface ProviderMeta {
   name: string;
@@ -65,10 +71,22 @@ export const providerPresets: Record<string, ProviderMeta> = {
   custom: { name: '自定义模型', desc: 'OpenAI 兼容接口', keyName: 'custom_api_key' },
 };
 
-const navItems = [
+const navItems: ReadonlyArray<{ id: SettingsTabKey; label: string; icon: typeof Settings }> = [
   { id: 'basic', label: '基础配置', icon: Settings },
   { id: 'advanced', label: '高级', icon: Code },
-] as const;
+  { id: 'mcp', label: 'MCP 服务', icon: Plug },
+  { id: 'plugins', label: '插件', icon: Puzzle },
+  { id: 'memory', label: '记忆', icon: Brain },
+];
+
+// MCP servers, plugins and memories live in user/project config, not in the session.
+const SETTINGS_SCOPE_NOTE: Record<SettingsTabKey, string> = {
+  basic: '配置仅对当前对话生效。',
+  advanced: '配置仅对当前对话生效。',
+  mcp: 'MCP 服务保存在本机配置中，对所有对话生效。',
+  plugins: '插件保存在本机用户目录，安装后立即对所有对话生效。',
+  memory: '记忆在多个对话之间共享。',
+};
 
 function routedModel(provider: string, input: string): string {
   const value = input.trim();
@@ -92,8 +110,8 @@ function SettingsForm({ sid }: { sid: string }) {
   const [localError, setLocalError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [maxTokens, setMaxTokens] = useState('');
-  const [features, setFeatures] = useState('');
-  const [activeTab, setActiveTab] = useState<'basic' | 'advanced'>('basic');
+  const activeTab = useWorkbenchStore((state) => state.settingsTab);
+  const setActiveTab = useWorkbenchStore((state) => state.setSettingsTab);
   const [providerFormMode, setProviderFormMode] = useState<'closed' | 'add' | 'edit'>('closed');
   const [editingProvider, setEditingProvider] = useState<string | null>(null);
   const [chatProvider, setChatProvider] = useState('');
@@ -136,7 +154,6 @@ function SettingsForm({ sid }: { sid: string }) {
 
   useEffect(() => {
     setMaxTokens(String(config?.max_tokens ?? ''));
-    setFeatures(JSON.stringify(config?.optional_features ?? {}, null, 2));
   }, [config]);
 
   const modelIdFor = (provider: string, id: string) => (id.startsWith(`${provider}/`) ? id : `${provider}/${id}`);
@@ -501,15 +518,15 @@ function SettingsForm({ sid }: { sid: string }) {
   const sectionBodyClass = 'mt-3.5 space-y-3 border-t border-border/60 pt-3.5';
 
   return (
-    <div className="flex flex-1 min-h-0 overflow-hidden divide-x divide-border">
-      {/* Left Navigation Sidebar */}
-      <aside className="w-36 sm:w-44 shrink-0 bg-background/85 p-3 space-y-1 select-none overflow-y-auto">
+    <div className="flex flex-1 min-h-0 flex-col sm:flex-row overflow-hidden divide-y sm:divide-y-0 sm:divide-x divide-border">
+      {/* Navigation: horizontal strip on mobile, sidebar on desktop */}
+      <aside className="flex sm:block sm:w-44 shrink-0 gap-1 overflow-x-auto sm:overflow-y-auto bg-background/85 px-3 py-2 sm:p-3 sm:space-y-1 select-none">
         {navItems.map(({ id, label, icon: Icon }) => (
           <button
             key={id}
             type="button"
             onClick={() => setActiveTab(id)}
-            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors duration-150 cursor-pointer ${
+            className={`flex shrink-0 sm:w-full items-center gap-2 sm:gap-2.5 rounded-lg px-2.5 sm:px-3 py-1.5 sm:py-2 text-left text-xs transition-colors duration-150 cursor-pointer ${
               activeTab === id
                 ? 'bg-card font-semibold text-foreground shadow-[0_1px_2px_rgba(25,24,21,0.06)] ring-1 ring-border/75 dark:shadow-none'
                 : 'text-muted-foreground hover:bg-card/60 hover:text-foreground'
@@ -520,16 +537,17 @@ function SettingsForm({ sid }: { sid: string }) {
                 activeTab === id ? 'text-seal' : 'text-muted-foreground'
               }`}
             />
-            <span className="truncate">{label}</span>
+            <span className="whitespace-nowrap sm:truncate">{label}</span>
           </button>
         ))}
       </aside>
 
       {/* Right Content Area */}
-      <main className="flex-1 overflow-y-auto bg-card p-5 sm:p-6 space-y-5">
+      <main className="flex-1 min-w-0 overflow-y-auto bg-card p-4 sm:p-6 space-y-5">
         <ErrorNotice message={error ?? localError ?? capabilities.error} />
 
-        {/* Header Bar */}
+        {/* Header Bar — shown only for session config tabs; management panels own their header actions */}
+        {(activeTab === 'basic' || activeTab === 'advanced') && (
         <div className="flex items-start justify-between gap-4 border-b border-border/80 pb-3.5">
           <div>
             <h3 className="font-serif text-lg font-bold tracking-tight text-foreground">
@@ -547,6 +565,7 @@ function SettingsForm({ sid }: { sid: string }) {
             查看配置
           </Button>
         </div>
+        )}
 
         {/* Basic Settings Tab */}
         {activeTab === 'basic' && (
@@ -1278,30 +1297,6 @@ function SettingsForm({ sid }: { sid: string }) {
           </div>
 
           <div className="rounded-xl border border-border/80 bg-background/55 p-4 space-y-3">
-            <h4 className="font-semibold text-sm text-foreground">可选功能配置（JSON）</h4>
-            <Textarea
-              value={features}
-              onChange={(event) => setFeatures(event.target.value)}
-              className="font-mono text-xs min-h-28"
-              aria-label="可选功能JSON"
-            />
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={saving}
-              onClick={() => {
-                try {
-                  void update('optional_features', JSON.parse(features) as JsonValue);
-                } catch {
-                  setLocalError('JSON 格式不正确。');
-                }
-              }}
-            >
-              应用可选功能
-            </Button>
-          </div>
-
-          <div className="rounded-xl border border-border/80 bg-background/55 p-4 space-y-3">
             <h4 className="font-semibold text-sm text-foreground">对话与运行环境</h4>
             <div className="text-xs space-y-2">
               <div className="flex flex-wrap items-center gap-2 text-muted-foreground">
@@ -1334,6 +1329,10 @@ function SettingsForm({ sid }: { sid: string }) {
           </div>
         </div>
         )}
+
+        {activeTab === 'mcp' && <McpSettingsPanel />}
+        {activeTab === 'plugins' && <PluginSettingsPanel />}
+        {activeTab === 'memory' && <MemorySettingsPanel sid={sid} />}
       </main>
 
       {/* Config File Viewer Dialog */}
@@ -1373,7 +1372,7 @@ function SettingsForm({ sid }: { sid: string }) {
 }
 
 export function SettingsDialog() {
-  const { settingsOpen, setSettingsOpen } = useWorkbenchStore();
+  const { settingsOpen, setSettingsOpen, settingsTab } = useWorkbenchStore();
   const { activeSessionId, ensureSession } = useActiveChat();
   const identity = useChatStore((state) => state.identityVersion);
   const [error, setError] = useState<string | null>(null);
@@ -1388,7 +1387,8 @@ export function SettingsDialog() {
 
   return (
     <Dialog open={settingsOpen} onOpenChange={setSettingsOpen}>
-      <DialogContent className="max-h-[85vh] sm:max-w-4xl p-0 gap-0 overflow-hidden flex flex-col rounded-2xl bg-card">
+      {/* Focus the dialog itself so the Enter that ran /plugin or /memory cannot click the first tab. */}
+      <DialogContent className="max-h-[85vh] sm:max-w-4xl p-0 gap-0 overflow-hidden flex flex-col rounded-2xl bg-card" onOpenAutoFocus={focusDialogContainer}>
         <DialogHeader className="border-b border-border/80 px-5 py-3.5">
           <div className="flex items-center justify-between">
             <div>
@@ -1397,7 +1397,7 @@ export function SettingsDialog() {
                 系统设置
               </DialogTitle>
               <DialogDescription className="text-xs text-muted-foreground mt-0.5">
-                配置仅对当前对话生效。
+                {SETTINGS_SCOPE_NOTE[settingsTab]}
               </DialogDescription>
             </div>
           </div>

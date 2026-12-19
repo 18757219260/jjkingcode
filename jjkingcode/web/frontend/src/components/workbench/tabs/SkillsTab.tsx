@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { RefreshCw, Search, Sparkles } from 'lucide-react';
 import { useActiveChat, useChatStore } from '@/store/useChatStore';
-import { useConfigStore } from '@/store/useConfigStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { useOwnedQuery } from '@/lib/useOwnedQuery';
 import type { SkillItem } from '@/types/workbench';
@@ -9,12 +8,13 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { EmptyState, ErrorNotice, Loading } from '@/components/Feedback';
 
+const SKILL_SOURCE_LABELS: Record<string, string> = { builtin: '内置技能', user: '用户技能', project: '项目技能' };
+
 export function SkillsTab() {
   const chat = useActiveChat();
-  const config = useConfigStore((state) => state.bySession[chat.activeSessionId ?? '']);
   const query = useOwnedQuery<{ skills: SkillItem[]; message: string }>(
     '/api/skills' + (chat.activeSessionId ? `?session_id=${encodeURIComponent(chat.activeSessionId)}` : ''),
-    { watch: JSON.stringify([config?.optional_features]) });
+  );
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
   const items = query.data?.skills.filter((skill) => `${skill.name} ${skill.description}`.toLowerCase().includes(search.toLowerCase())) ?? [];
@@ -45,7 +45,7 @@ export function SkillsTab() {
                     <Sparkles className="size-4 shrink-0 text-seal" />
                     <span className="break-all font-mono text-sm font-semibold">{skill.name}</span>
                   </h3>
-                  <p className="text-xs text-muted-foreground">{skill.source}</p>
+                  <p className="text-xs text-muted-foreground">{SKILL_SOURCE_LABELS[skill.source] ?? skill.source}</p>
                 </div>
                 <Button
                   size="sm"

@@ -20,14 +20,14 @@ from typing import Any, Callable
 
 VECTOR_OPTIONS_SCHEMA = {
     "type": "object", "additionalProperties": False,
-    "description": "Vector inspection only: keeps source CRS, never reprojects or repairs. Multiple feature layers require explicit selection. Oversized input is rejected, not silently fully loaded.",
+    "description": "Inspect in source CRS; no repair/reprojection. Select layer if multiple. Oversize rejected.",
     "properties": {
         "view": {"type": "string", "enum": ["auto", "metadata"]},
-        "layer": {"type": "string", "minLength": 1, "description": "Exact layer/table name, not numeric position. Inspect available layers first."},
+        "layer": {"type": "string", "minLength": 1, "description": "Inspect first; exact name, not index."},
         "fields": {"type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": True,
-                   "items": {"type": "string"}, "description": "Exact attribute names to sample; default first 20. Geometry columns are not attributes."},
-        "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum sampled features, default 10; overrides top-level limit/max_rows."},
-        "encoding": {"type": "string", "description": "SHP DBF encoding override. Otherwise uses CPG, then tentative strict UTF-8. Never silently falls back to GBK/replacement characters."},
+                   "items": {"type": "string"}, "description": "Exact attributes, not geometry. Default first 20."},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Sample size; default 10, overrides limit/max_rows."},
+        "encoding": {"type": "string", "description": "SHP DBF override; else CPG then strict UTF-8, no GBK fallback."},
     },
 }
 
@@ -311,8 +311,9 @@ def _geojson(path, opts, data, check):
             denied = check(path)
             if denied:
                 raise VectorError(str(denied), "path_denied")
-        if path.stat().st_size > _JSON_BYTES:
-            if path.stat().st_size > _STREAMING_META_BYTES:
+        file_size = path.stat().st_size
+        if file_size > _JSON_BYTES:
+            if file_size > _STREAMING_META_BYTES:
                 raise VectorError(
                     f"{path.name} exceeds {_STREAMING_META_BYTES:,}-byte metadata budget; use a dedicated GIS script",
                     "vector_budget_exceeded",
@@ -525,6 +526,7 @@ def _quote(name):
 
 
 def _shapely_observation(geometry, remaining, budget=None, *, empty_flag=None):
+    import numpy as np
     import shapely
     result = _sample_summary()
     if geometry is None:
@@ -534,10 +536,26 @@ def _shapely_observation(geometry, remaining, budget=None, *, empty_flag=None):
     result["empty_geometries"] = int(geometry.is_empty)
     if empty_flag is not None and bool(empty_flag) != bool(geometry.is_empty):
         raise ValueError("GeoPackage empty flag conflicts with WKB")
-    if int(shapely.get_num_coordinates(geometry)) > remaining:
+    num_coords = int(shapely.get_num_coordinates(geometry))
+    if num_coords > remaining:
         raise VectorError("sampled geometry exceeds vertex budget; lower vector.limit", "vector_budget_exceeded")
-    for point in shapely.get_coordinates(geometry):
-        _point(result, point.tolist(), remaining, dimensions="XYZ" if geometry.has_z else "XY (M not inspected)", budget=budget)
+    if budget is not None and num_coords > budget[0]:
+        raise VectorError("sample exceeds vertex inspection budget; lower vector.limit", "vector_budget_exceeded")
+    if num_coords > 0:
+        coords = shapely.get_coordinates(geometry)
+        if not np.isfinite(coords).all():
+            raise ValueError("position contains nonfinite/non-numeric ordinates")
+        if budget is not None:
+            budget[0] -= num_coords
+        result["vertices"] = num_coords
+        dimension = "XYZ" if geometry.has_z else "XY (M not inspected)"
+        result["dimensions"][dimension] = num_coords
+        result["bounds"] = [
+            float(coords[:, 0].min()),
+            float(coords[:, 1].min()),
+            float(coords[:, 0].max()),
+            float(coords[:, 1].max()),
+        ]
     return result
 
 
@@ -695,8 +713,10 @@ def _gpkg(path, opts, data, check):
         count_source = "bounded feature sample row scan"
         if more and seen <= _GPKG_COUNT_LIMIT and time.monotonic() < deadline:
             try:
-                with closing(conn.execute(f"SELECT 1 FROM {_quote(layer)} LIMIT ?", (_GPKG_COUNT_LIMIT + 1,))) as probe:
-                    counted = sum(1 for _ in probe)
+                counted = conn.execute(
+                    f"SELECT COUNT(*) FROM (SELECT 1 FROM {_quote(layer)} LIMIT ?)",
+                    (_GPKG_COUNT_LIMIT + 1,),
+                ).fetchone()[0]
             except sqlite3.OperationalError as exc:
                 if "interrupted" not in str(exc).lower():
                     raise
@@ -820,7 +840,7 @@ def _gdb(path, opts, data, check):
 
     selected = opts.get("layer")
     if selected is not None:
-        if not any(item["name"] == selected for item in layers):
+        if not any(str(name) == selected for name, _ in raw_layers):
             raise VectorError(f"unknown or ambiguous layer {selected!r}", "invalid_vector_options")
     else:
         candidates = [item for item in layers if item["type"] == "features"]
@@ -869,7 +889,7 @@ def _pyogrio_vector(path, opts, data, check, *, driver_label: str):
 
     selected = opts.get("layer")
     if selected is not None:
-        if not any(item["name"] == selected for item in layers):
+        if not any(str(name) == selected for name, _ in raw_layers):
             raise VectorError(f"unknown or ambiguous layer {selected!r}", "invalid_vector_options")
     elif not layers:
         data["warnings"].append(f"No layers found in {driver_label}.")

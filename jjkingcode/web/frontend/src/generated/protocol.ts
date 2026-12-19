@@ -216,6 +216,14 @@ export type StatusData = { "state": "running" | "idle" | "stopping" | "stopped" 
 
 export type StatusEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "status"; "data": StatusData };
 
+export type SubagentEventData = { "tool_call_id": string; "subagent": SubagentView };
+
+export type SubagentEventEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "subagent_event"; "data": SubagentEventData };
+
+export type SubagentStep = { "id": string; "name": string; "summary": string; "status": "running" | "done" | "denied" | "stopped" | "error" };
+
+export type SubagentView = { "task_id": string; "name": string; "agent_type": string; "status": "pending" | "running" | "completed" | "failed" | "cancelled"; "steps": Array<SubagentStep>; "hidden_steps": number; "text": string; "input_tokens": number; "output_tokens": number; "turns": number };
+
 export type TablePreview = { "asset": PreviewAsset; "artifact": (ArtifactRecord | null); "truncated": boolean; "reason": string; "kind": "table"; "columns": Array<string>; "rows": Array<Array<string>> };
 
 export type TextChunkData = { "text": string; "message_id": string };
@@ -228,7 +236,7 @@ export type ThinkingChunkData = { "text": string };
 
 export type ThinkingChunkEvent = { "version": "1.0.0"; "ts": number; "session_id": string; "event_stream": string; "event_cursor": (number | null); "run_id": (string | null); "run_sequence": (number | null); "type": "thinking_chunk"; "data": ThinkingChunkData };
 
-export type ToolCallView = { "name": string; "tool_call_id": string; "run_id": (string | null); "inputs": Record<string, JsonValue>; "status": "running" | "done" | "denied" | "stopped" | "error"; "result": string };
+export type ToolCallView = { "name": string; "tool_call_id": string; "run_id": (string | null); "inputs": Record<string, JsonValue>; "status": "running" | "done" | "denied" | "stopped" | "error"; "result": string; "subagent"?: (SubagentView | null) };
 
 export type ToolEndData = { "name": string; "tool_call_id": string; "result": string; "permitted": boolean; "status"?: "success" | "error" | "denied" | "not_executed"; "error_code"?: (string | null) };
 
@@ -316,7 +324,7 @@ export type WorkbookPreview = { "asset": PreviewAsset; "artifact": (ArtifactReco
 
 export type XyzLayer = { "id": string; "title": string; "visible": boolean; "opacity": number; "type": "xyz"; "provider_id": string };
 
-export type ServerEvent = (HistoryResetEvent | MessageEvent | TextChunkEvent | ThinkingChunkEvent | ToolStartEvent | ToolEndEvent | ToolStoppedEvent | PermissionRequestEvent | PermissionResponseEvent | TurnDoneEvent | StatusEvent | ErrorEvent | RunStatusEvent | RunWarningEvent | ProcessExitEvent | ArtifactReadyEvent | CommandResultEvent | InteractiveMenuEvent | InputRequestEvent | PromptAcceptedEvent | RunStateEvent | UiSnapshotEvent | WatermarkEvent | ActionResultEvent | UserInteractionEvent);
+export type ServerEvent = (HistoryResetEvent | MessageEvent | TextChunkEvent | ThinkingChunkEvent | ToolStartEvent | ToolEndEvent | ToolStoppedEvent | PermissionRequestEvent | PermissionResponseEvent | TurnDoneEvent | StatusEvent | ErrorEvent | RunStatusEvent | RunWarningEvent | ProcessExitEvent | ArtifactReadyEvent | CommandResultEvent | InteractiveMenuEvent | InputRequestEvent | PromptAcceptedEvent | RunStateEvent | UiSnapshotEvent | WatermarkEvent | ActionResultEvent | UserInteractionEvent | SubagentEventEvent);
 
 export type ClientMessage = (ClientSubscribeCmd | ClientPromptCmd | ClientApproveCmd | ClientStopCmd | ClientPingCmd);
 

@@ -98,12 +98,28 @@ _HINTS = {
 }
 
 
+_SK_SECRET_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b")
+_BEARER_SECRET_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._-]{6,}")
+_CONTEXT_OVERFLOW_RE = next(p for c, p in _PATTERNS if c == ErrorCategory.CONTEXT_OVERFLOW)
+_BILLING_REJECTION_RE = re.compile(
+    r"insufficient.{0,20}(?:quota|balance|credit|fund)|credit balance.{0,20}too low",
+    re.IGNORECASE,
+)
+_BILLING_CODES = frozenset({
+    "insufficient_quota", "insufficient_balance", "credit_balance_too_low",
+    "billing_hard_limit_reached", "payment_required",
+})
+_CONTEXT_CODES = frozenset({
+    "context_length_exceeded", "context_window_exceeded", "prompt_too_long",
+})
+
+
 def _sanitize_detail(raw: str, limit: int = 160) -> str:
     text = " ".join((raw or "").split())
     if not text:
         return ""
-    text = re.sub(r"\bsk-[A-Za-z0-9_-]{6,}\b", "[hidden]", text)
-    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._-]{6,}", "Bearer [hidden]", text)
+    text = _SK_SECRET_RE.sub("[hidden]", text)
+    text = _BEARER_SECRET_RE.sub("Bearer [hidden]", text)
     if len(text) > limit:
         return text[:limit].rstrip() + "..."
     return text
@@ -138,13 +154,10 @@ def classify(exc: Exception) -> ClassifiedError:
             code = error.get("code") or error.get("type") or code
             provider_message = error.get('message', '')
     code = str(code or "").lower()
-    context_pattern = next(p for c, p in _PATTERNS if c == ErrorCategory.CONTEXT_OVERFLOW)
-    billing_codes = {"insufficient_quota", "insufficient_balance", "credit_balance_too_low",
-                     "billing_hard_limit_reached", "payment_required"}
-    context_codes = {"context_length_exceeded", "context_window_exceeded", "prompt_too_long"}
-    billing_rejection = (isinstance(provider_message, str) and bool(re.search(
-        r'insufficient.{0,20}(?:quota|balance|credit|fund)|credit balance.{0,20}too low',
-        provider_message, re.IGNORECASE)))
+    context_pattern = _CONTEXT_OVERFLOW_RE
+    billing_codes = _BILLING_CODES
+    context_codes = _CONTEXT_CODES
+    billing_rejection = isinstance(provider_message, str) and bool(_BILLING_REJECTION_RE.search(provider_message))
     cls_lower = err_cls.lower()
 
     # A structured HTTP rejection wins over words quoted in the request body.

@@ -177,8 +177,12 @@ def install_plugin(
     Install a plugin. identifier = 'name' | 'name@git_url' | 'name@local_path'.
     Returns (success, message).
     """
+    if not identifier or not identifier.strip():
+        return False, "插件标识不能为空。请提供「名称@git地址」或本地插件文件夹路径。"
     name, source = parse_plugin_identifier(identifier)
     safe_name = sanitize_plugin_name(name)
+    if not safe_name:
+        return False, "插件名称无效，仅支持字母、数字和下划线。"
 
     # Check if already installed
     existing = get_plugin(safe_name, scope)
@@ -222,7 +226,9 @@ def install_plugin(
         else:
             local_src = Path(source)
             if not local_src.exists():
-                return False, f"Local path not found: {source}"
+                return False, f"本地路径不存在：{source}"
+            if not local_src.is_dir():
+                return False, f"本地路径不是插件文件夹：{source}"
             shutil.copytree(str(local_src), str(plugin_dir))
 
         # Project-supplied dependency lists are not installation authority.
@@ -247,7 +253,7 @@ def install_plugin(
         )
         _save_entry(entry)
         if scope == PluginScope.PROJECT:
-            return True, f"Project plugin '{safe_name}' recorded; review and approve this version from the local terminal."
+            return True, f"Project plugin '{safe_name}' recorded; approve its fingerprint before loading tools."
         return True, f"Plugin '{safe_name}' installed successfully ({scope.value} scope)."
 
     except Exception as e:
@@ -438,7 +444,7 @@ def update_plugin(name: str, scope: PluginScope | None = None) -> tuple[bool, st
     if entry.scope == PluginScope.EXTERNAL:
         return False, f"Plugin '{name}' is external — update the source directory directly."
     if entry.scope == PluginScope.PROJECT:
-        return False, 'Update the project plugin from a trusted local terminal, then approve its new version.'
+        return False, 'Project plugins cannot be auto-updated; update the repository copy directly and re-approve its fingerprint.'
     if not _is_git_url(entry.source):
         return False, f"Plugin '{name}' was installed from a local path; cannot auto-update."
     if not entry.install_dir.exists():

@@ -15,7 +15,8 @@ import {
   Search,
   Sprout,
   Trash2,
-  Unlock,
+  Undo2,
+  X,
 } from 'lucide-react';
 import type { Feature } from 'geojson';
 import type { JsonValue } from '@/generated/protocol';
@@ -44,18 +45,21 @@ import type { AgriContext, EventEntry, ParcelItem, PlotItem, RecordItem, SeasonE
 import {
   EVENT_NAMES,
   QUANTITY_CATEGORIES,
+  asRecordObject,
   buildQuantityPayload,
+  computeSeasonSummary,
   cropDisplayLabel,
   cropOptionValue,
   eventContentText,
   eventQuantityObject,
-  eventSortKey,
-  numericText,
-  asRecordObject,
-  eventStates,
   eventQuotes,
+  eventSortKey,
+  eventStates,
   extractAgronomicSnapshot,
+  formatAreaMu,
+  formatSeasonTabLabel,
   formatShortTimestamp,
+  numericText,
   parseCropOption,
   parseOptionalAreaMu,
 } from './agri/agriHelpers';
@@ -63,6 +67,11 @@ import { AgriBoundaryDrawer } from './agri/AgriBoundaryDrawer';
 import { AgriEventForm, type ParcelScopeOption } from './agri/AgriEventForm';
 import { tradeFields, tradePatch } from './agri/AgriTradeFields';
 import { AgriEventsLedger } from './agri/AgriEventsLedger';
+import {
+  MultiSeasonComparisonList,
+  SeasonKpiOverview,
+  SeasonReconciliationPanel,
+} from './agri/AgriSeasonSummary';
 
 export function AgriTab() {
   const chat = useActiveChat();
@@ -159,6 +168,7 @@ export function AgriTab() {
   const [addParcelScope, setAddParcelScope] = useState<ParcelScopeOption>('unknown');
   const [addCoveredAreaMu, setAddCoveredAreaMu] = useState('');
   const [addParcelUids, setAddParcelUids] = useState<string[]>([]);
+  const [parcelUndoNotice, setParcelUndoNotice] = useState<{ commitId: string; label: string } | null>(null);
 
   const watchKey = `${chat.resourceVersion}:${agriDataVersion}`;
   const context = useOwnedQuery<AgriContext>('/api/agri/context', { watch: watchKey });
@@ -870,25 +880,54 @@ export function AgriTab() {
 
   const handleUnbindGeometry = async (plotId: string, parcelUid?: string) => {
     if (!parcelUid) return;
-    if (!window.confirm('确定归档移除该田块？图形将作为草稿保留在地图上，历史版本与已提交农事记录不受影响。')) return;
+    const targetParcel = (plotParcelsQuery.data?.items ?? []).find((p) => p.parcel_uid === parcelUid);
+    const parcelName = targetParcel?.name ?? '该田块';
     setSaving(true);
     setActionError(null);
     try {
-      await apiRequest(`/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(parcelUid)}`, {
-        method: 'DELETE',
-        body: JSON.stringify({
-          season_id: season !== 'all' ? season : undefined,
-          acknowledge_warnings: true,
-        }),
-      });
+      const res = await apiRequest<{ receipt?: { commit_id?: string } }>(
+        `/api/agri/plots/${encodeURIComponent(plotId)}/parcels/${encodeURIComponent(parcelUid)}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({
+            session_id: activeSid ?? 'web_workbench',
+            season_id: season !== 'all' ? season : undefined,
+            acknowledge_warnings: true,
+          }),
+        },
+      );
       const sid = chat.activeSessionId;
       if (sid && useMapStore.getState().ensure(sid)) {
-        useMapStore.getState().detachAgriLayers(sid, plotId, parcelUid);
+        useMapStore.getState().removeFeature(sid, `agri_plot_${plotId}:${parcelUid}`);
+      }
+      const cid = res?.receipt?.commit_id;
+      if (cid) {
+        setParcelUndoNotice({ commitId: cid, label: `已删除田块「${parcelName}」` });
       }
       bumpAgriDataVersion();
       refreshAll();
     } catch (cause) {
-      setActionError(cause instanceof Error ? cause.message : '归档田块失败，请重试。');
+      setActionError(cause instanceof Error ? cause.message : '删除田块失败，请重试。');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleUndoParcelCommit = async () => {
+    if (!parcelUndoNotice) return;
+    const target = parcelUndoNotice;
+    setSaving(true);
+    setActionError(null);
+    try {
+      await apiRequest(`/api/agri/commits/${encodeURIComponent(target.commitId)}/undo`, {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      setParcelUndoNotice(null);
+      bumpAgriDataVersion();
+      refreshAll();
+    } catch (cause) {
+      setActionError(cause instanceof Error ? cause.message : '撤销失败，请刷新后重试。');
     } finally {
       setSaving(false);
     }
@@ -1120,22 +1159,23 @@ export function AgriTab() {
       <AlertDialog open={deletePlotTarget !== null} onOpenChange={(open) => { if (!open && !saving) setDeletePlotTarget(null); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>归档地块「{deletePlotTarget?.name ?? ''}」</AlertDialogTitle>
+            <AlertDialogTitle>删除地块「{deletePlotTarget?.name ?? ''}」</AlertDialogTitle>
             <AlertDialogDescription>
-              该农场包含 {deletePlotTarget?.seasonCount ?? 0} 个作季、{deletePlotTarget?.eventCount ?? 0} 条农事记录与 {deletePlotTarget?.geomCount ?? 0} 块不可变田块边界。
-              系统已永久禁用物理级联删库（cascade），确认后将执行安全软归档，完整保护所有历史空间与农事档案。
+              该地块包含 {deletePlotTarget?.seasonCount ?? 0} 个作季、{deletePlotTarget?.eventCount ?? 0} 条农事记录与 {deletePlotTarget?.geomCount ?? 0} 块田块边界。
+              删除后会移出当前列表，历史数据仍保留在本地库中以免误删。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="flex-wrap gap-2">
             <AlertDialogCancel disabled={saving}>取消</AlertDialogCancel>
             <AlertDialogAction
+              variant="destructive"
               disabled={saving}
               onClick={(e) => {
                 e.preventDefault();
                 void handleDeletePlot('archive');
               }}
             >
-              {saving ? '归档中…' : '确认软归档'}
+              {saving ? '删除中…' : '确认删除'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -1193,6 +1233,39 @@ export function AgriTab() {
     () => extractAgronomicSnapshot(detailRecords),
     [detailRecords],
   );
+
+  const detailSummary = useMemo(
+    () => computeSeasonSummary(detailEventEntries.map(([, entry]) => entry)),
+    [detailEventEntries],
+  );
+
+  const seasonSummaryBySeasonId = useMemo(() => {
+    const bySeason = new Map<string, EventEntry[]>();
+    for (const entry of events.values()) {
+      if (entry.seasonId) {
+        const list = bySeason.get(entry.seasonId) ?? [];
+        list.push(entry);
+        bySeason.set(entry.seasonId, list);
+      }
+    }
+    const result = new Map<string, ReturnType<typeof computeSeasonSummary>>();
+    bySeason.forEach((list, sid) => result.set(sid, computeSeasonSummary(list)));
+    return result;
+  }, [events]);
+
+  const snapshotBySeasonId = useMemo(() => {
+    const bySeason = new Map<string, RecordItem[]>();
+    for (const rec of allRecords) {
+      if (rec.season_id) {
+        const list = bySeason.get(rec.season_id) ?? [];
+        list.push(rec);
+        bySeason.set(rec.season_id, list);
+      }
+    }
+    const result = new Map<string, ReturnType<typeof extractAgronomicSnapshot>>();
+    bySeason.forEach((list, sid) => result.set(sid, extractAgronomicSnapshot(list)));
+    return result;
+  }, [allRecords]);
 
   const activePlotParcels = plotParcelsQuery.data?.items ?? [];
   const confirmedParcels = useMemo(
@@ -1291,10 +1364,16 @@ export function AgriTab() {
     ].filter((item): item is { label: string; value: string } => Boolean(item));
 
     const showSeasonSublabel = season === 'all' && plotSeasons.length > 1;
+    const isMultiSeasonOverview = season === 'all' && plotSeasons.length > 1;
+    const activeSeasonTitle = activeSeasonObj
+      ? formatSeasonTabLabel(activeSeasonObj.label, activeSeasonObj.crop_type, activeSeasonObj.wheat_type)
+      : plotSeasons.length === 1
+        ? formatSeasonTabLabel(plotSeasons[0].label, plotSeasons[0].crop_type, plotSeasons[0].wheat_type)
+        : undefined;
 
     return (
-      <section className="space-y-4 p-4" aria-label="农事数据工作区">
-        {/* Top Bar */}
+      <section className="space-y-5 p-4 sm:p-5" aria-label="农事数据工作区">
+        {/* Top Navigation Bar */}
         <div className="flex items-center justify-between gap-2">
           <Button
             type="button"
@@ -1307,20 +1386,26 @@ export function AgriTab() {
             <ArrowLeft className="size-3.5" />
             返回地块列表
           </Button>
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1.5">
             {geomCount > 0 && (
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-7 gap-1 px-2.5 text-xs"
+                className="h-7.5 gap-1.5 px-2.5 text-xs shadow-none"
                 onClick={() => void handleLocatePlot(activePlot.id)}
               >
                 <Locate className="size-3.5 text-agri" />
                 在地图查看
               </Button>
             )}
-            <Button size="icon" variant="ghost" className="h-8 w-8" aria-label="刷新农事数据" onClick={refreshAll}>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="h-8 w-8 text-muted-foreground hover:text-foreground"
+              aria-label="刷新农事数据"
+              onClick={refreshAll}
+            >
               <RefreshCw className="size-3.5" />
             </Button>
           </div>
@@ -1328,10 +1413,40 @@ export function AgriTab() {
 
         <ErrorNotice message={actionError ?? records.error ?? context.error ?? recordDetail.error} onRetry={refreshAll} />
 
-        {/* Zone 1: Plot Identity & Spatial Boundaries (clean, focused ONLY on the plot itself) */}
+        {parcelUndoNotice && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-agri/30 bg-agri/8 px-3 py-2 text-xs text-foreground"
+          >
+            <span>{parcelUndoNotice.label}</span>
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 gap-1 px-2.5 text-xs text-agri shadow-none hover:bg-agri/10"
+                disabled={saving}
+                onClick={() => void handleUndoParcelCommit()}
+              >
+                <Undo2 className="size-3.5" />
+                撤销删除
+              </Button>
+              <button
+                type="button"
+                aria-label="关闭撤销提示"
+                className="p-1 text-muted-foreground hover:text-foreground"
+                onClick={() => setParcelUndoNotice(null)}
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Zone 1: Plot Masthead & Spatial Boundaries (Flat architectural sheet, no card-in-card) */}
         <div
           data-plot-card={activePlot.id}
-          className="space-y-3 rounded-xl border border-border/80 bg-background/65 p-4 text-xs"
+          className="space-y-3 border-y border-border/80 bg-background/55 px-4 py-3.5 text-xs"
         >
           {editingPlotId === activePlot.id ? (
             <div className="flex flex-wrap items-center gap-2">
@@ -1347,29 +1462,42 @@ export function AgriTab() {
                 min="0"
                 aria-label="地块面积"
                 placeholder="面积(亩)"
-                className="h-8 w-24 text-xs"
+                className="h-8 w-28 text-xs tabular-nums"
                 value={plotAreaDraft}
                 onChange={(e) => setPlotAreaDraft(e.target.value)}
               />
-              <Button size="sm" className="h-8 px-3 text-xs" disabled={saving} onClick={() => void handleSavePlot(activePlot.id)}>
+              <Button
+                size="sm"
+                className="ink-primary-btn h-8 px-3 text-xs"
+                disabled={saving}
+                onClick={() => void handleSavePlot(activePlot.id)}
+              >
                 保存
               </Button>
-              <Button size="sm" variant="ghost" className="h-8 px-2.5 text-xs" disabled={saving} onClick={() => setEditingPlotId(null)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-8 px-2.5 text-xs"
+                disabled={saving}
+                onClick={() => setEditingPlotId(null)}
+              >
                 取消
               </Button>
             </div>
           ) : (
-            <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-baseline gap-2">
-                  <h2 className="font-serif text-base font-bold text-foreground">{activePlot.name}</h2>
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1.5">
+                <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                  <h2 className="font-serif text-lg font-bold tracking-tight text-foreground">
+                    {activePlot.name}
+                  </h2>
                   <span className="text-xs font-medium tabular-nums text-muted-foreground">
-                    {activePlot.area_mu !== null ? `${activePlot.area_mu} 亩` : '面积未记录'}
+                    {activePlot.area_mu !== null ? `${formatAreaMu(activePlot.area_mu)} 亩` : '面积未记录'}
                   </span>
                 </div>
                 {detailSnapshot.location && (
-                  <p className="flex items-center gap-1 text-xs text-muted-foreground">
-                    <MapPin className="size-3 shrink-0" />
+                  <p className="flex items-start gap-1.5 text-xs leading-relaxed text-muted-foreground">
+                    <MapPin className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/80" />
                     <span>{detailSnapshot.location}</span>
                   </p>
                 )}
@@ -1379,7 +1507,7 @@ export function AgriTab() {
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
+                  className="h-7.5 shrink-0 px-2 text-xs text-muted-foreground hover:text-foreground"
                   aria-label={`编辑地块 ${activePlot.name}`}
                   onClick={() => {
                     setActionError(null);
@@ -1388,19 +1516,19 @@ export function AgriTab() {
                     setPlotAreaDraft(activePlot.area_mu !== null ? String(activePlot.area_mu) : '');
                   }}
                 >
-                  <Pencil className="mr-1 size-3" />
+                  <Pencil className="mr-1 size-3.5" />
                   编辑
                 </Button>
                 <Button
                   type="button"
                   size="sm"
                   variant="ghost"
-                  className="h-7 shrink-0 px-2 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                  className="h-7.5 shrink-0 px-2 text-xs text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                   aria-label={`删除地块 ${activePlot.name}`}
                   disabled={saving}
                   onClick={() => openDeletePlotDialog(activePlot)}
                 >
-                  <Trash2 className="mr-1 size-3" />
+                  <Trash2 className="mr-1 size-3.5" />
                   删除地块
                 </Button>
               </div>
@@ -1410,6 +1538,8 @@ export function AgriTab() {
           <AgriBoundaryDrawer
             plot={activePlot}
             parcels={activePlotParcels}
+            hasActiveSeason={Boolean(activeSeasonObj)}
+            activeSeasonLabel={activeSeasonObj ? activeSeasonTitle : undefined}
             seasonLocked={isSeasonLocked}
             saving={saving}
             bindableMapLayers={bindableMapLayers}
@@ -1456,91 +1586,92 @@ export function AgriTab() {
           />
         </div>
 
-        {/* Zone 2: Season Selector + Agronomic Dossier + Trial Notes */}
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        {/* Zone 2: Season Selector + Concrete KPIs + Dossier + Reconciliation */}
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <button
               type="button"
               onClick={() => {
                 setSeason('all');
                 setCategoryFilter('all');
               }}
-              className={`rounded-lg border px-2.5 py-1 text-xs transition-[color,background-color,border-color] duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 ${
+              className={`h-8 rounded-lg border px-3 text-xs transition-[color,background-color,border-color] duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 ${
                 season === 'all'
                   ? 'border-primary bg-primary font-medium text-primary-foreground'
-                  : 'border-border/80 bg-background/75 text-foreground hover:bg-muted/70'
+                  : 'border-border/80 bg-card text-foreground hover:bg-muted/65'
               }`}
             >
               全部作季
             </button>
-            {plotSeasons.map((s) => (
-              <div
-                key={s.id}
-                className={`inline-flex items-center rounded-lg border transition-[color,background-color,border-color] duration-150 ${
-                  season === s.id
-                    ? 'border-primary bg-primary/10 font-medium text-foreground'
-                    : 'border-border/80 bg-background/75 text-foreground hover:bg-muted/70'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSeason(s.id);
-                    setCategoryFilter('all');
-                  }}
-                  className="inline-flex items-center gap-1 rounded-l-lg px-2.5 py-1 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+            {plotSeasons.map((s) => {
+              const selected = season === s.id;
+              const tabLabel = formatSeasonTabLabel(s.label, s.crop_type, s.wheat_type);
+              return (
+                <div
+                  key={s.id}
+                  className={`inline-flex h-8 items-center rounded-lg border transition-[color,background-color,border-color] duration-150 ${
+                    selected
+                      ? 'border-foreground/80 bg-secondary/75 font-medium text-foreground'
+                      : 'border-border/80 bg-card text-foreground hover:bg-muted/60'
+                  }`}
                 >
-                  <span>{s.label} · {cropDisplayLabel(s.crop_type, s.wheat_type)}</span>
-                  <span className="rounded bg-muted px-1 py-0.5 font-mono text-[10px] text-muted-foreground">
-                    v{s.version}
-                  </span>
-                  {s.status === 'locked' && (
-                    <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
-                      <Lock className="size-2.5" />
-                      已封存
-                    </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSeason(s.id);
+                      setCategoryFilter('all');
+                    }}
+                    className="inline-flex h-full items-center gap-1.5 rounded-l-lg px-3 text-xs focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                  >
+                    <span>{tabLabel}</span>
+                    {s.status === 'locked' && (
+                      <span className="inline-flex items-center gap-0.5 text-xs font-medium text-ochre">
+                        <Lock className="size-3" />
+                        已封存
+                      </span>
+                    )}
+                  </button>
+                  {s.status !== 'locked' && (
+                    <div className="flex items-center border-l border-border/60 pl-0.5 pr-1">
+                      <button
+                        type="button"
+                        aria-label={`编辑作季 ${s.label}`}
+                        onClick={() => {
+                          setActionError(null);
+                          setEditingSeasonId(s.id);
+                          setSeasonLabelDraft(s.label);
+                          setSeasonCropDraft(cropOptionValue(s.crop_type, s.wheat_type));
+                          setSeasonLedgerDraft(s.ledger_area_mu != null ? String(s.ledger_area_mu) : '');
+                          setSeasonPolicyDraft(
+                            s.area_basis_policy === 'confirmed_geom_first' ? 'confirmed_geom_first' : 'ledger_first',
+                          );
+                          setSeasonStartDateDraft(s.start_date ?? '');
+                          setSeasonEndDateDraft(s.end_date ?? '');
+                        }}
+                        className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                      >
+                        <Pencil className="size-3" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`删除作季 ${s.label}`}
+                        title="删除作季"
+                        disabled={saving}
+                        onClick={() => void handleDeleteSeason(s.id, s.label)}
+                        className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
+                      >
+                        <Trash2 className="size-3" />
+                      </button>
+                    </div>
                   )}
-                </button>
-                {s.status !== 'locked' && (
-                  <>
-                    <button
-                      type="button"
-                      aria-label={`编辑作季 ${s.label}`}
-                      onClick={() => {
-                        setActionError(null);
-                        setEditingSeasonId(s.id);
-                        setSeasonLabelDraft(s.label);
-                        setSeasonCropDraft(cropOptionValue(s.crop_type, s.wheat_type));
-                        setSeasonLedgerDraft(s.ledger_area_mu != null ? String(s.ledger_area_mu) : '');
-                        setSeasonPolicyDraft(
-                          s.area_basis_policy === 'confirmed_geom_first' ? 'confirmed_geom_first' : 'ledger_first',
-                        );
-                        setSeasonStartDateDraft(s.start_date ?? '');
-                        setSeasonEndDateDraft(s.end_date ?? '');
-                      }}
-                      className="rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-                    >
-                      <Pencil className="size-3" />
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`删除作季 ${s.label}`}
-                      title="软归档作季"
-                      disabled={saving}
-                      onClick={() => void handleDeleteSeason(s.id, s.label)}
-                      className="mr-0.5 rounded-md p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive focus:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 disabled:opacity-50"
-                    >
-                      <Trash2 className="size-3" />
-                    </button>
-                  </>
-                )}
-              </div>
-            ))}
+                </div>
+              );
+            })}
             <Button
               type="button"
               size="sm"
               variant="ghost"
-              className="h-7 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground"
+              className="h-8 rounded-lg px-2.5 text-xs text-muted-foreground hover:text-foreground"
               disabled={saving}
               aria-label={`新增作季 ${activePlot.name}`}
               onClick={() => {
@@ -1552,178 +1683,16 @@ export function AgriTab() {
                 setNewSeasonEndDate('');
               }}
             >
-              <Plus className="mr-0.5 size-3" />
+              <Plus className="mr-0.5 size-3.5" />
               新增作季
             </Button>
           </div>
 
-          {/* 4-Way Season Area Reconciliation Bar + Explicit Season Seal/Unlock */}
-          {activeSeasonObj && (
-            <div className="space-y-2 rounded-xl border border-border/80 bg-background/70 p-3 text-xs" aria-label="作季四口径面积对账条">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-foreground">
-                    四口径面积对账（当前折算分母：
-                    {activeSeasonObj.effective_area_mu != null ? `${activeSeasonObj.effective_area_mu} 亩` : '待补充'}
-                    ）
-                  </span>
-                  <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                    策略：{activeSeasonObj.area_basis_policy === 'confirmed_geom_first' ? '实种测地优先' : '台账优先 (ledger_first)'}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  {activeSeasonObj.status === 'locked' ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-7 gap-1 px-2.5 text-xs text-amber-800 dark:text-amber-300"
-                      disabled={saving}
-                      onClick={() => {
-                        setUnlockingSeasonId(unlockingSeasonId === activeSeasonObj.id ? null : activeSeasonObj.id);
-                        setUnlockReasonDraft('');
-                      }}
-                    >
-                      <Unlock className="size-3" />
-                      审计解封
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-7 gap-1 px-2.5 text-xs"
-                      disabled={saving}
-                      onClick={() => void handleLockSeason(activeSeasonObj.id, activeSeasonObj.label)}
-                    >
-                      <Lock className="size-3" />
-                      结季封存
-                    </Button>
-                  )}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                <div className="rounded-lg border border-border/60 bg-card px-2.5 py-1.5">
-                  <div className="text-[11px] text-muted-foreground">合同 / 上报台账面积</div>
-                  <div className="mt-0.5 font-semibold tabular-nums text-foreground">
-                    {activeSeasonObj.ledger_area_mu != null ? `${activeSeasonObj.ledger_area_mu} 亩` : '未录入'}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-emerald-600/25 bg-emerald-500/5 px-2.5 py-1.5">
-                  <div className="text-[11px] text-emerald-800 dark:text-emerald-300">
-                    本季实种测地 ({activeSeasonObj.confirmed_parcel_cnt ?? 0} 块)
-                  </div>
-                  <div className="mt-0.5 font-semibold tabular-nums text-emerald-900 dark:text-emerald-200">
-                    {activeSeasonObj.confirmed_geom_area_mu ?? 0} 亩
-                  </div>
-                </div>
-                <div className="rounded-lg border border-sky-600/25 bg-sky-500/5 px-2.5 py-1.5">
-                  <div className="text-[11px] text-sky-800 dark:text-sky-300">
-                    候选池未确认 ({activeSeasonObj.candidate_parcel_cnt ?? 0} 块)
-                  </div>
-                  <div className="mt-0.5 font-semibold tabular-nums text-sky-900 dark:text-sky-200">
-                    {activeSeasonObj.candidate_pool_area_mu ?? 0} 亩
-                    <span className="ml-1 text-[10px] font-normal opacity-80">不参与折算</span>
-                  </div>
-                </div>
-                <div className="rounded-lg border border-border/60 bg-card px-2.5 py-1.5">
-                  <div className="text-[11px] text-muted-foreground">
-                    碎面隔离 / GCJ近似
-                  </div>
-                  <div className="mt-0.5 font-semibold tabular-nums text-foreground">
-                    {activeSeasonObj.quarantined_parcel_cnt ?? 0} 块 / {activeSeasonObj.amap_approx_cnt ?? 0} 块
-                  </div>
-                </div>
-              </div>
-
-              {activeSeasonObj.area_gap_warning && (
-                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-900 dark:text-amber-200">
-                  台账面积与已确认实种测地面积偏差 {activeSeasonObj.area_gap_pct}%（超过 5% 阈值），请核对实种田块勾选范围或修订本季台账面积。
-                </div>
-              )}
-
-              {seasonEnvQuery.data && (
-                <div
-                  aria-label="作季气象与土壤参考状态"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border/60 bg-card/80 px-2.5 py-2 text-[11px]"
-                >
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                    <span className="text-muted-foreground">
-                      气象：
-                      {seasonEnvQuery.data.weather.sync.status === 'pending_window' ? (
-                        <span className="font-medium text-amber-700 dark:text-amber-300">待补日期</span>
-                      ) : seasonEnvQuery.data.weather.sync.status === 'pending_location' ? (
-                        <span className="font-medium text-amber-700 dark:text-amber-300">待绑田块</span>
-                      ) : seasonEnvQuery.data.weather.sync.status === 'failed' ? (
-                        <span className="font-medium text-destructive" title={seasonEnvQuery.data.weather.sync.last_error ?? undefined}>
-                          同步失败
-                        </span>
-                      ) : (
-                        <span className="font-medium text-foreground tabular-nums">
-                          已同步 {seasonEnvQuery.data.weather.summary.days_count} 天 · 积温 {seasonEnvQuery.data.weather.summary.gdd_c_days}°C·d · 降水 {seasonEnvQuery.data.weather.summary.total_precip_mm} mm
-                        </span>
-                      )}
-                    </span>
-                    <span className="text-muted-foreground">
-                      土壤：
-                      {seasonEnvQuery.data.soil.sync.status === 'pending_location' ? (
-                        <span className="font-medium text-amber-700 dark:text-amber-300">待绑田块</span>
-                      ) : seasonEnvQuery.data.soil.sync.status === 'failed' ? (
-                        <span className="font-medium text-destructive" title={seasonEnvQuery.data.soil.sync.last_error ?? undefined}>
-                          同步失败
-                        </span>
-                      ) : (
-                        <span className="font-medium text-foreground tabular-nums">
-                          {seasonEnvQuery.data.soil.sync.layer_count} 层剖面
-                          {seasonEnvQuery.data.soil.layers[0]?.texture_cn ? ` · ${seasonEnvQuery.data.soil.layers[0].texture_cn}` : ''}
-                          {seasonEnvQuery.data.soil.layers[0]?.ph != null ? ` · pH ${seasonEnvQuery.data.soil.layers[0].ph}` : ''}
-                          {seasonEnvQuery.data.soil.layers[0]?.om_g_kg != null ? ` · 有机质 ${seasonEnvQuery.data.soil.layers[0].om_g_kg} g/kg` : ''}
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                  {activeSeasonObj.status !== 'locked' && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 gap-1 px-2 text-[11px]"
-                      disabled={syncingEnv || saving}
-                      onClick={() => void handleSyncSeasonEnvironment(activeSeasonObj.id)}
-                    >
-                      <RefreshCw className={`size-3 ${syncingEnv ? 'animate-spin' : ''}`} />
-                      刷新环境数据
-                    </Button>
-                  )}
-                </div>
-              )}
-
-              {unlockingSeasonId === activeSeasonObj.id && (
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2">
-                  <Input
-                    aria-label="解封审计理由"
-                    className="h-7 min-w-48 flex-1 text-xs"
-                    placeholder="必填：请输入解封修订原因（留存不可篡改审计日志）"
-                    value={unlockReasonDraft}
-                    onChange={(e) => setUnlockReasonDraft(e.target.value)}
-                  />
-                  <Button size="sm" className="h-7 px-2.5 text-xs" disabled={saving} onClick={() => void handleUnlockSeason(activeSeasonObj.id)}>
-                    确认解封
-                  </Button>
-                  <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setUnlockingSeasonId(null)}>
-                    取消
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
-
           {editingSeasonId && plotSeasons.some((s) => s.id === editingSeasonId) && (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/25 p-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-background/80 p-3 text-xs">
               <Input
                 aria-label="编辑作季名称"
-                className="h-7 w-36 text-xs"
+                className="h-8 w-40 text-xs"
                 value={seasonLabelDraft}
                 onChange={(e) => setSeasonLabelDraft(e.target.value)}
               />
@@ -1731,7 +1700,7 @@ export function AgriTab() {
                 value={seasonCropDraft || '__unspecified__'}
                 onValueChange={(value) => setSeasonCropDraft(value === '__unspecified__' ? '' : value)}
               >
-                <SelectTrigger aria-label="编辑作季作物" size="sm" className="h-7 min-w-24 text-xs">
+                <SelectTrigger aria-label="编辑作季作物" size="sm" className="h-8 min-w-28 text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -1748,7 +1717,7 @@ export function AgriTab() {
                 min="0"
                 aria-label="编辑作季台账面积"
                 placeholder="台账面积(亩)"
-                className="h-7 w-28 text-xs"
+                className="h-8 w-32 text-xs tabular-nums"
                 value={seasonLedgerDraft}
                 onChange={(e) => setSeasonLedgerDraft(e.target.value)}
               />
@@ -1756,7 +1725,7 @@ export function AgriTab() {
                 value={seasonPolicyDraft}
                 onValueChange={(val) => setSeasonPolicyDraft(val as 'ledger_first' | 'confirmed_geom_first')}
               >
-                <SelectTrigger aria-label="面积折算策略" size="sm" className="h-7 min-w-32 text-xs">
+                <SelectTrigger aria-label="面积折算策略" size="sm" className="h-8 min-w-36 text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -1768,7 +1737,7 @@ export function AgriTab() {
                 type="date"
                 aria-label="编辑作季开始日期"
                 title="作季开始日期（可选，用于气象同步）"
-                className="h-7 w-32 text-xs"
+                className="h-8 w-36 text-xs"
                 value={seasonStartDateDraft}
                 onChange={(e) => setSeasonStartDateDraft(e.target.value)}
               />
@@ -1776,14 +1745,25 @@ export function AgriTab() {
                 type="date"
                 aria-label="编辑作季结束日期"
                 title="作季结束日期（可选，用于气象同步）"
-                className="h-7 w-32 text-xs"
+                className="h-8 w-36 text-xs"
                 value={seasonEndDateDraft}
                 onChange={(e) => setSeasonEndDateDraft(e.target.value)}
               />
-              <Button size="sm" className="h-7 px-2.5 text-xs" disabled={saving} onClick={() => void handleSaveSeason(editingSeasonId)}>
+              <Button
+                size="sm"
+                className="ink-primary-btn h-8 px-3 text-xs"
+                disabled={saving}
+                onClick={() => void handleSaveSeason(editingSeasonId)}
+              >
                 保存
               </Button>
-              <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={saving} onClick={() => setEditingSeasonId(null)}>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-8 px-2.5 text-xs"
+                disabled={saving}
+                onClick={() => setEditingSeasonId(null)}
+              >
                 取消
               </Button>
             </div>
@@ -1792,13 +1772,13 @@ export function AgriTab() {
           {isAddingSeason && (
             <form
               onSubmit={(e) => void handleCreateSeasonForPlot(e, activePlot.id)}
-              className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-muted/25 p-2.5 text-xs"
+              className="flex flex-wrap items-end gap-2.5 rounded-lg border border-border bg-background/80 p-3 text-xs"
             >
               <label className="grid gap-1">
                 <span className="text-muted-foreground">作季名称</span>
                 <Input
                   aria-label="独立新建作季名称"
-                  className="h-7 w-40 text-xs"
+                  className="h-8 w-44 text-xs"
                   placeholder="例如：2026 早稻季"
                   value={newSeasonLabel}
                   onChange={(e) => setNewSeasonLabel(e.target.value)}
@@ -1807,7 +1787,7 @@ export function AgriTab() {
               <div className="grid gap-1">
                 <span className="text-muted-foreground">作物</span>
                 <Select value={newSeasonCrop} onValueChange={setNewSeasonCrop}>
-                  <SelectTrigger aria-label="独立新建作季作物" size="sm" className="h-7 min-w-28 text-xs">
+                  <SelectTrigger aria-label="独立新建作季作物" size="sm" className="h-8 min-w-28 text-xs">
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -1819,66 +1799,93 @@ export function AgriTab() {
                 </Select>
               </div>
               <label className="grid gap-1">
-                <span className="text-muted-foreground">开始日期（可选）</span>
+                <span className="text-muted-foreground">开始日期（选填）</span>
                 <Input
                   type="date"
                   aria-label="独立新建作季开始日期"
-                  className="h-7 w-32 text-xs"
+                  className="h-8 w-36 text-xs"
                   value={newSeasonStartDate}
                   onChange={(e) => setNewSeasonStartDate(e.target.value)}
                 />
               </label>
               <label className="grid gap-1">
-                <span className="text-muted-foreground">结束日期（可选）</span>
+                <span className="text-muted-foreground">结束日期（选填）</span>
                 <Input
                   type="date"
                   aria-label="独立新建作季结束日期"
-                  className="h-7 w-32 text-xs"
+                  className="h-8 w-36 text-xs"
                   value={newSeasonEndDate}
                   onChange={(e) => setNewSeasonEndDate(e.target.value)}
                 />
               </label>
-              <Button type="submit" size="sm" className="h-7 px-2.5 text-xs" disabled={saving}>保存作季</Button>
-              <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => setAddingSeasonPlotId(null)}>取消</Button>
+              <Button type="submit" size="sm" className="ink-primary-btn h-8 px-3 text-xs" disabled={saving}>
+                保存作季
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-8 px-2.5 text-xs"
+                onClick={() => setAddingSeasonPlotId(null)}
+              >
+                取消
+              </Button>
             </form>
           )}
 
-          {/* Agronomic Dossier Card — surfaces REAL structured cultivation info from DB */}
-          {dossierItems.length > 0 && (
-            <div
-              aria-label="种植概况"
-              className="grid gap-x-4 gap-y-2 rounded-xl border border-border/75 bg-background/55 p-3 text-xs sm:grid-cols-2"
-            >
-              {dossierItems.map((item) => (
-                <div key={item.label} className="min-w-0">
-                  <span className="text-[11px] text-muted-foreground">{item.label}</span>
-                  <div className="mt-0.5 font-medium text-foreground">{item.value}</div>
-                </div>
-              ))}
-            </div>
+          {/* Multi-season overview compares each season side-by-side instead of silently overwriting */}
+          {isMultiSeasonOverview ? (
+            <MultiSeasonComparisonList
+              seasons={plotSeasons}
+              records={detailRecords}
+              events={events}
+              onSelectSeason={(sid) => {
+                setSeason(sid);
+                setCategoryFilter('all');
+              }}
+            />
+          ) : (
+            <>
+              <SeasonKpiOverview summary={detailSummary} scopeLabel={activeSeasonTitle} />
+
+              {/* Agronomic Dossier Sheet */}
+              {dossierItems.length > 0 && (
+                <section aria-label="种植概况" className="space-y-2 border-t border-border/75 pt-3.5">
+                  <h3 className="font-serif text-sm font-bold text-foreground">种植与农艺档案</h3>
+                  <dl className="grid gap-x-6 gap-y-2.5 border-y border-border/65 bg-background/45 px-3.5 py-3 sm:grid-cols-2">
+                    {dossierItems.map((item) => (
+                      <div key={item.label} className="min-w-0">
+                        <dt className="text-xs text-muted-foreground">{item.label}</dt>
+                        <dd className="mt-0.5 text-sm font-medium leading-snug text-foreground">{item.value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+              )}
+            </>
           )}
 
-          {/* Field / Trial Notes Collapsible Card */}
+          {/* Field / Trial Notes Collapsible Disclosure */}
           {detailSnapshot.notes.length > 0 && (
-            <div className="rounded-xl border border-border/75 bg-background/55 text-xs">
+            <div className="border-y border-border/75 bg-background/40 text-xs">
               <button
                 type="button"
                 onClick={() => setNotesExpanded((prev) => !prev)}
-                className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-muted/40"
+                className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left transition-colors hover:bg-muted/40"
               >
-                <span className="flex items-center gap-1.5 font-medium text-foreground">
+                <span className="flex items-center gap-2 font-medium text-foreground">
                   <FileText className="size-3.5 text-muted-foreground" />
                   田间备注与试验设计（{detailSnapshot.notes.length} 条）
                 </span>
                 <ChevronDown
-                  className={`size-3.5 text-muted-foreground transition-transform ${notesExpanded ? 'rotate-180' : ''}`}
+                  className={`size-4 text-muted-foreground transition-transform duration-150 ${notesExpanded ? 'rotate-180' : ''}`}
                 />
               </button>
               {notesExpanded && (
-                <ul className="space-y-1.5 border-t border-border/60 px-3 py-2.5 leading-relaxed text-foreground/90">
+                <ul className="space-y-2 border-t border-border/60 px-3.5 py-3 text-sm leading-relaxed text-foreground/90">
                   {detailSnapshot.notes.map((note, idx) => (
-                    <li key={idx} className="flex items-start gap-2">
-                      <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-seal" />
+                    <li key={idx} className="flex items-start gap-2.5">
+                      <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-seal/80" />
                       <span>{note}</span>
                     </li>
                   ))}
@@ -1886,24 +1893,43 @@ export function AgriTab() {
               )}
             </div>
           )}
+
+          {/* Specific-season Area Reconciliation & Climate/Soil Panel */}
+          {activeSeasonObj && (
+            <SeasonReconciliationPanel
+              seasonObj={activeSeasonObj}
+              plotParcelCount={geomCount}
+              envData={seasonEnvQuery.data}
+              saving={saving}
+              syncingEnv={syncingEnv}
+              unlocking={unlockingSeasonId === activeSeasonObj.id}
+              unlockReason={unlockReasonDraft}
+              onChangeUnlockReason={setUnlockReasonDraft}
+              onToggleUnlock={() => {
+                setUnlockingSeasonId(unlockingSeasonId === activeSeasonObj.id ? null : activeSeasonObj.id);
+                setUnlockReasonDraft('');
+              }}
+              onLockSeason={() => void handleLockSeason(activeSeasonObj.id, activeSeasonObj.label)}
+              onConfirmUnlock={() => void handleUnlockSeason(activeSeasonObj.id)}
+              onSyncEnv={() => void handleSyncSeasonEnvironment(activeSeasonObj.id)}
+            />
+          )}
         </div>
 
-        {/* Zone 3: Farm Operations Ledger — with its actions RIGHT HERE where they belong */}
-        <div className="space-y-2.5 pt-1">
+        {/* Zone 3: Farm Operations Ledger */}
+        <div className="space-y-3 border-t border-border/80 pt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-baseline gap-2">
               <h3 className="font-serif text-base font-bold tracking-tight text-foreground">
                 农事操作记录
               </h3>
-              <span className="text-xs tabular-nums text-muted-foreground">
-                {detailEventEntries.length} 条
-              </span>
+              <span className="text-xs tabular-nums text-muted-foreground">{detailEventEntries.length} 条</span>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
               <Button
                 type="button"
                 size="sm"
-                className="ink-primary-btn h-7.5 gap-1.5 px-3 text-xs"
+                className="ink-primary-btn h-8 gap-1.5 px-3 text-xs"
                 onClick={() => void goToChatAgri()}
               >
                 <MessageSquarePlus className="size-3.5" />
@@ -1913,7 +1939,7 @@ export function AgriTab() {
                 type="button"
                 size="sm"
                 variant="outline"
-                className="h-7.5 gap-1 px-2.5 text-xs shadow-none"
+                className="h-8 gap-1 px-2.5 text-xs shadow-none"
                 onClick={openAddForm}
                 disabled={saving || isSeasonLocked}
                 title={isSeasonLocked ? '当前作季已结季封存，请先审计解封后再新增农事' : undefined}
@@ -1926,16 +1952,20 @@ export function AgriTab() {
 
           {addEventFormElement}
 
-          {/* Category filter pills — only appear when multiple categories exist */}
+          {/* Clean connected category filter control */}
           {categoryCounts.size > 1 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-xs" role="group" aria-label="按操作类别筛选">
+            <div
+              className="flex flex-wrap items-center gap-1 rounded-lg bg-muted/55 p-1 text-xs"
+              role="group"
+              aria-label="按操作类别筛选"
+            >
               <button
                 type="button"
                 onClick={() => setCategoryFilter('all')}
-                className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
                   categoryFilter === 'all'
-                    ? 'bg-primary font-medium text-primary-foreground'
-                    : 'bg-muted/70 text-muted-foreground hover:text-foreground'
+                    ? 'bg-card font-medium text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground'
                 }`}
               >
                 全部 ({detailEventEntries.length})
@@ -1945,10 +1975,10 @@ export function AgriTab() {
                   key={cat}
                   type="button"
                   onClick={() => setCategoryFilter(cat)}
-                  className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                  className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
                     categoryFilter === cat
-                      ? 'bg-primary font-medium text-primary-foreground'
-                      : 'bg-muted/70 text-muted-foreground hover:text-foreground'
+                      ? 'bg-card font-medium text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
                   }`}
                 >
                   {EVENT_NAMES[cat] ?? cat} ({count})
@@ -1964,6 +1994,7 @@ export function AgriTab() {
               entries={filteredEvents}
               showPlotName={false}
               showSeasonSublabel={showSeasonSublabel}
+              groupByDomain={categoryFilter === 'all'}
               seasonLocked={isSeasonLocked}
               saving={saving}
               editingEventId={editingEventId}
@@ -1972,7 +2003,8 @@ export function AgriTab() {
               editQtyValue={editQtyValue}
               editQtyUnit={editQtyUnit}
               editQtyBasis={editQtyBasis}
-              trade={editTrade} onTradeChange={setEditTrade}
+              trade={editTrade}
+              onTradeChange={setEditTrade}
               editNotes={editNotes}
               onChangeEditDate={setEditDate}
               onChangeEditContent={setEditContent}
@@ -1998,19 +2030,19 @@ export function AgriTab() {
 
         {/* Zone 4: Subtle Raw Archive & JSON Export Footer */}
         {detailRecords.length > 0 && (
-          <details className="rounded-xl border border-border/70 bg-background/40 px-3 py-2 text-xs">
+          <details className="border-t border-border/75 pt-3 text-xs">
             <summary className="cursor-pointer select-none font-medium text-muted-foreground hover:text-foreground">
               原始档案与 JSON 导出（{detailRecords.length} 份）
             </summary>
-            <div className="mt-2.5 space-y-2">
+            <div className="mt-3 divide-y divide-border/60 border-y border-border/70 bg-card">
               {detailRecords.map((record) => (
-                <article key={record.id} className="space-y-2 rounded-lg border border-border/70 bg-card p-2.5">
+                <article key={record.id} className="space-y-2.5 p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="font-medium text-foreground">
+                      <div className="text-sm font-medium text-foreground">
                         {display(record.context?.season_label ?? '农事档案')}
                       </div>
-                      <div className="text-[11px] tabular-nums text-muted-foreground">
+                      <div className="text-xs tabular-nums text-muted-foreground">
                         记录于 {formatShortTimestamp(record.created_at)}
                       </div>
                     </div>
@@ -2018,21 +2050,21 @@ export function AgriTab() {
                       <Button
                         size="sm"
                         variant="outline"
-                        className="h-7 px-2 text-xs"
+                        className="h-7.5 px-2.5 text-xs shadow-none"
                         onClick={() => setDetail(detail === record.id ? null : record.id)}
                       >
                         {detail === record.id ? '收起 JSON' : '查看详情'}
                       </Button>
-                      <Button asChild size="sm" variant="outline" className="h-7 gap-1 px-2 text-xs">
+                      <Button asChild size="sm" variant="outline" className="h-7.5 gap-1 px-2.5 text-xs shadow-none">
                         <a href={`/api/agri/records/${encodeURIComponent(record.id)}/export`} download>
-                          <Download className="size-3" />
+                          <Download className="size-3.5" />
                           导出 JSON
                         </a>
                       </Button>
                     </div>
                   </div>
                   {detail === record.id && (
-                    <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-2.5 font-mono text-[11px]">
+                    <pre className="max-h-80 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 font-mono text-xs leading-relaxed">
                       {recordDetail.data ? JSON.stringify(recordDetail.data, null, 2) : '加载中…'}
                     </pre>
                   )}
@@ -2053,36 +2085,49 @@ export function AgriTab() {
   const visiblePlots = normalizedQuery
     ? existingPlots.filter((p) => {
         const snap = snapshotByPlot.get(p.id);
+        const plotSeasons = existingSeasons.filter((s) => s.plot_id === p.id);
         return (
           p.name.toLowerCase().includes(normalizedQuery) ||
           (snap?.location?.toLowerCase().includes(normalizedQuery) ?? false) ||
-          (snap?.variety?.toLowerCase().includes(normalizedQuery) ?? false)
+          (snap?.variety?.toLowerCase().includes(normalizedQuery) ?? false) ||
+          plotSeasons.some(
+            (s) =>
+              s.label.toLowerCase().includes(normalizedQuery) ||
+              (s.variety_name?.toLowerCase().includes(normalizedQuery) ?? false),
+          )
         );
       })
     : existingPlots;
 
   return (
-    <section className="space-y-4 p-4" aria-label="农事数据工作区">
-      {/* Header with calm summary metrics */}
+    <section className="space-y-4 p-4 sm:p-5" aria-label="农事数据工作区">
+      {/* Editorial Masthead */}
       <div className="flex items-start justify-between gap-2">
         <div>
           <h2 className="font-serif text-lg font-bold tracking-tight text-foreground">农事台账</h2>
           {existingPlots.length > 0 && (
-            <p className="mt-0.5 text-xs tabular-nums text-muted-foreground">
-              {existingPlots.length} 块农田
-              {totalAreaMu > 0 ? ` · 共 ${Number(totalAreaMu.toFixed(2))} 亩` : ''}
-              {` · ${totalEventsCount} 条农事记录`}
-            </p>
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
+              <span className="whitespace-nowrap">{existingPlots.length} 块农田</span>
+              {totalAreaMu > 0 && <span className="whitespace-nowrap">· 共 {formatAreaMu(totalAreaMu)} 亩</span>}
+              {existingSeasons.length > 0 && <span className="whitespace-nowrap">· {existingSeasons.length} 个作季</span>}
+              <span className="whitespace-nowrap">· {totalEventsCount} 条农事</span>
+            </div>
           )}
         </div>
-        <Button size="icon" variant="ghost" className="h-8 w-8 text-muted-foreground hover:text-foreground" aria-label="刷新农事数据" onClick={refreshAll}>
+        <Button
+          size="icon"
+          variant="ghost"
+          className="h-8 w-8 text-muted-foreground hover:text-foreground"
+          aria-label="刷新农事数据"
+          onClick={refreshAll}
+        >
           <RefreshCw className="size-4" />
         </Button>
       </div>
 
       {/* Clear Action Hierarchy: Primary AI Entry + Secondary Manual Actions */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-border/70 pb-3.5">
-        <Button size="sm" className="ink-primary-btn h-8 gap-1.5 px-3 text-xs" onClick={() => void goToChatAgri()}>
+      <div className="flex flex-wrap items-center gap-2 border-b border-border/80 pb-3.5">
+        <Button size="sm" className="ink-primary-btn h-8 gap-1.5 px-3.5 text-xs" onClick={() => void goToChatAgri()}>
           <Sprout className="size-3.5" />
           去聊天记农事
         </Button>
@@ -2117,7 +2162,7 @@ export function AgriTab() {
       {creatingPlot && (
         <form
           onSubmit={(e) => void handleCreatePlot(e)}
-          className="ink-card flex flex-wrap items-end gap-2 p-3 text-xs"
+          className="ink-card flex flex-wrap items-end gap-2.5 p-3.5 text-xs"
           data-tone="agri"
         >
           <label className="grid min-w-0 flex-1 gap-1">
@@ -2130,23 +2175,29 @@ export function AgriTab() {
               onChange={(e) => setNewPlotName(e.target.value)}
             />
           </label>
-          <label className="grid w-28 gap-1">
+          <label className="grid w-32 gap-1">
             <span className="text-muted-foreground">面积（亩，选填）</span>
             <Input
               type="number"
               step="any"
               min="0"
               aria-label="独立新建地块面积"
-              className="h-8 text-xs"
+              className="h-8 text-xs tabular-nums"
               placeholder="如 10.5"
               value={newPlotArea}
               onChange={(e) => setNewPlotArea(e.target.value)}
             />
           </label>
-          <Button type="submit" size="sm" className="h-8 px-3 text-xs" disabled={saving}>
+          <Button type="submit" size="sm" className="ink-primary-btn h-8 px-3.5 text-xs" disabled={saving}>
             保存地块
           </Button>
-          <Button type="button" size="sm" variant="ghost" className="h-8 px-2 text-xs" onClick={() => setCreatingPlot(false)}>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8 px-2.5 text-xs"
+            onClick={() => setCreatingPlot(false)}
+          >
             取消
           </Button>
         </form>
@@ -2161,7 +2212,7 @@ export function AgriTab() {
             type="search"
             aria-label="搜索地块"
             placeholder="按地块名称、位置或品种筛选…"
-            className="h-8 pl-8 text-xs"
+            className="h-8.5 pl-8 text-xs"
             value={plotSearch}
             onChange={(e) => setPlotSearch(e.target.value)}
           />
@@ -2170,83 +2221,130 @@ export function AgriTab() {
 
       {(context.loading && !context.data) || (records.loading && !records.data) ? <Loading /> : null}
 
-      {/* Rich, Scannable Plot Cards */}
+      {/* Concrete, Scannable Farm Dossier Cards */}
       {visiblePlots.length > 0 && (
-        <div className="space-y-2.5">
+        <div className="space-y-3">
           {visiblePlots.map((item) => {
             const plotGeoms = item.geometries ?? [];
-            const geomCount = item.geometry_count ?? (plotGeoms.length || (item.has_geometry ? 1 : 0));
+            const geomCount = item.parcel_count ?? item.geometry_count ?? (plotGeoms.length || (item.has_geometry ? 1 : 0));
             const totalMu = item.total_computed_area_mu ?? item.computed_area_mu;
+            const formattedGeomMu = formatAreaMu(totalMu);
             const plotSeasons = existingSeasons.filter((s) => s.plot_id === item.id);
             const eventCount = eventCountByPlot.get(item.id) ?? 0;
             const snap = snapshotByPlot.get(item.id);
-            const latestSeason = plotSeasons[plotSeasons.length - 1];
-            const seasonSummary =
-              plotSeasons.length === 0
-                ? '暂无作季'
-                : plotSeasons.length === 1
-                  ? `${plotSeasons[0].label}（${cropDisplayLabel(plotSeasons[0].crop_type, plotSeasons[0].wheat_type)}）`
-                  : `${plotSeasons.length} 个作季 · 最新：${latestSeason.label}`;
 
             return (
-              <div
+              <article
                 key={item.id}
                 data-plot-card={item.id}
-                className="group relative rounded-xl border border-border/80 bg-background/60 transition-[border-color,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-foreground/25 hover:bg-background hover:shadow-[0_2px_10px_-6px_rgba(25,24,21,0.14)]"
+                className="group relative rounded-xl border border-border/85 bg-background/55 transition-[border-color,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-foreground/30 hover:bg-background hover:shadow-[0_2px_12px_-6px_rgba(25,24,21,0.14)]"
               >
                 <div className="flex items-start">
                   <button
                     type="button"
                     aria-label={`进入地块 ${item.name}`}
                     onClick={() => enterPlot(item.id)}
-                    className="flex-1 space-y-2.5 p-4 pr-2 text-left"
+                    className="min-w-0 flex-1 space-y-2.5 p-4 pr-2 text-left"
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex flex-wrap items-baseline gap-2">
-                          <span className="font-serif text-base font-bold text-foreground">
-                            {item.name}
-                          </span>
-                          <span className="text-xs font-medium tabular-nums text-muted-foreground">
-                            {item.area_mu !== null ? `${item.area_mu} 亩` : '面积未记录'}
-                          </span>
-                        </div>
-                        {(snap?.location || snap?.plantingSummary) && (
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-muted-foreground">
-                            {snap.location && (
-                              <span className="inline-flex items-center gap-1">
-                                <MapPin className="size-3 shrink-0" />
-                                {snap.location}
+                    {/* Plot Header */}
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                        <span className="font-serif text-base font-bold text-foreground transition-colors group-hover:text-agri">
+                          {item.name}
+                        </span>
+                        <span className="text-xs font-medium tabular-nums text-muted-foreground">
+                          {item.area_mu !== null ? `${formatAreaMu(item.area_mu)} 亩` : '面积未记录'}
+                        </span>
+                      </div>
+                      <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-foreground" />
+                    </div>
+
+                    {/* Location & single-season planting summary */}
+                    {(snap?.location || (plotSeasons.length <= 1 && snap?.plantingSummary)) && (
+                      <div className="space-y-1 text-xs text-muted-foreground">
+                        {snap?.location && (
+                          <p
+                            className="flex items-start gap-1.5 leading-relaxed"
+                            title={snap.location}
+                          >
+                            <MapPin className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/80" />
+                            <span className="line-clamp-2">{snap.location}</span>
+                          </p>
+                        )}
+                        {plotSeasons.length <= 1 && snap?.plantingSummary && (
+                          <p className="tabular-nums text-foreground/80">{snap.plantingSummary}</p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Concrete Season Breakdown */}
+                    {plotSeasons.length === 0 ? (
+                      <div className="border-t border-border/55 pt-2 text-xs text-muted-foreground">暂无作季</div>
+                    ) : plotSeasons.length === 1 ? (
+                      (() => {
+                        const s = plotSeasons[0];
+                        const sSnap = snapshotBySeasonId.get(s.id);
+                        const sSum = seasonSummaryBySeasonId.get(s.id);
+                        const variety = sSnap?.variety ?? s.variety_name;
+                        return (
+                          <div className="space-y-1 border-t border-border/55 pt-2 text-xs">
+                            <div className="flex flex-wrap items-baseline justify-between gap-2">
+                              <span className="font-medium text-foreground/90">
+                                {s.label}（{cropDisplayLabel(s.crop_type, s.wheat_type)}）
                               </span>
+                              {sSum?.yieldPrimary && (
+                                <span className="font-semibold tabular-nums text-agri">
+                                  亩产 {sSum.yieldPrimary}
+                                </span>
+                              )}
+                            </div>
+                            {variety && (
+                              <div className="truncate text-xs text-muted-foreground" title={variety}>
+                                品种：{variety}
+                              </div>
                             )}
-                            {snap.plantingSummary && (
-                              <span>{snap.plantingSummary}</span>
-                            )}
+                          </div>
+                        );
+                      })()
+                    ) : (
+                      <div className="divide-y divide-border/50 border-t border-border/60 pt-1">
+                        {plotSeasons.slice(0, 3).map((s) => {
+                          const sSnap = snapshotBySeasonId.get(s.id);
+                          const sSum = seasonSummaryBySeasonId.get(s.id);
+                          const variety = sSnap?.variety ?? s.variety_name;
+                          const sTitle = formatSeasonTabLabel(s.label, s.crop_type, s.wheat_type);
+                          const sCount = sSum?.totalEvents ?? s.event_count ?? 0;
+                          return (
+                            <div
+                              key={s.id}
+                              className="flex items-baseline justify-between gap-3 py-1.5 text-xs"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-baseline gap-x-2">
+                                  <span className="font-medium text-foreground/90">{sTitle}</span>
+                                  {variety && (
+                                    <span className="truncate text-muted-foreground" title={variety}>
+                                      {variety}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-baseline gap-2.5 tabular-nums">
+                                {sSum?.yieldPrimary && (
+                                  <span className="font-medium text-agri">{sSum.yieldPrimary}</span>
+                                )}
+                                <span className="text-muted-foreground">{sCount} 条</span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                        {plotSeasons.length > 3 && (
+                          <div className="pt-1.5 text-xs text-muted-foreground">
+                            另有 {plotSeasons.length - 3} 个历史作季…
                           </div>
                         )}
                       </div>
-
-                      <div className="flex shrink-0 items-center gap-2 pt-0.5">
-                        {geomCount > 0 ? (
-                          <span className="inline-flex items-center gap-1.5 text-xs font-medium tabular-nums text-agri">
-                            <span className="size-1.5 rounded-full bg-agri" aria-hidden="true" />
-                            已关联 {geomCount} 块边界{totalMu ? ` · ${totalMu} 亩` : ''}
-                          </span>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">
-                            未画边界
-                          </span>
-                        )}
-                        <ChevronRight className="size-4 text-muted-foreground transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-foreground" />
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-xs text-muted-foreground">
-                      <span>{seasonSummary}</span>
-                      <span className="font-medium tabular-nums text-foreground/85">
-                        {eventCount} 条农事
-                      </span>
-                    </div>
+                    )}
                   </button>
 
                   <button
@@ -2254,29 +2352,45 @@ export function AgriTab() {
                     aria-label={`删除地块 ${item.name}`}
                     disabled={saving}
                     onClick={() => openDeletePlotDialog(item)}
-                    className="m-3 ml-0 shrink-0 rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
+                    className="mt-3 mr-3 shrink-0 rounded-md p-1.5 text-muted-foreground/75 transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-40"
                     title={`删除地块 ${item.name}`}
                   >
                     <Trash2 className="size-3.5" />
                   </button>
                 </div>
 
-                {geomCount > 0 && (
-                  <div className="flex justify-end border-t border-border/50 px-3.5 py-1.5">
+                {/* Single integrated bottom bar: Spatial status + Event count + Inline Map Locate */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 px-4 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 tabular-nums text-muted-foreground">
+                    {geomCount > 0 ? (
+                      <span
+                        className="inline-flex items-center gap-1.5 font-medium text-agri"
+                        title={totalMu != null ? `已关联田块测地总面积 ${totalMu} 亩` : undefined}
+                      >
+                        <span className="size-1.5 rounded-full bg-agri" aria-hidden="true" />
+                        已关联 {geomCount} 块田{formattedGeomMu ? ` · 测地 ${formattedGeomMu} 亩` : ''}
+                      </span>
+                    ) : (
+                      <span>未画边界</span>
+                    )}
+                    <span className="font-medium text-foreground/85">{eventCount} 条农事</span>
+                  </div>
+
+                  {geomCount > 0 && (
                     <Button
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-6.5 gap-1 px-2 text-xs text-agri hover:bg-agri/10 hover:text-agri"
+                      className="h-7 gap-1 px-2 text-xs text-agri hover:bg-agri/10 hover:text-agri"
                       aria-label={`在地图定位 ${item.name}`}
                       onClick={() => void handleLocatePlot(item.id)}
                     >
                       <Locate className="size-3.5" />
                       在地图定位
                     </Button>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              </article>
             );
           })}
         </div>
@@ -2287,14 +2401,12 @@ export function AgriTab() {
       )}
 
       {existingPlots.length === 0 && orphanEventEntries.length === 0 && !context.loading && !records.loading && (
-        <EmptyState>
-          暂无地块与记录。可在左侧对话中描述农事，或点击「新建地块」添加。
-        </EmptyState>
+        <EmptyState>暂无地块与记录。可在左侧对话中描述农事，或点击「新建地块」添加。</EmptyState>
       )}
 
       {pendingGroups.length > 0 && (
-        <div className="space-y-3 pt-1">
-          <h3 className="text-xs font-semibold text-muted-foreground">
+        <div className="space-y-3 border-t border-border/80 pt-4">
+          <h3 className="font-serif text-sm font-bold text-foreground">
             未关联地块的农事记录（共 {orphanEventEntries.length} 条，{pendingGroups.length} 组）
           </h3>
           {pendingGroups.map((group) => {
@@ -2322,25 +2434,19 @@ export function AgriTab() {
               <div
                 key={group.recordId}
                 data-pending-group={group.recordId}
-                className="space-y-2.5 rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs"
+                className="space-y-3 rounded-xl border border-ochre/35 bg-ochre/[0.045] p-3.5 text-xs"
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="space-y-0.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-foreground">{groupTitle}</span>
-                      <span className="rounded-full bg-background/80 px-2 py-0.5 text-[11px] text-muted-foreground">
-                        {group.entries.length} 条农事
+                  <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                    <span className="text-sm font-semibold text-foreground">{groupTitle}</span>
+                    <span className="font-medium tabular-nums text-ochre">{group.entries.length} 条农事</span>
+                    {group.seasonLabel && <span className="text-muted-foreground">{group.seasonLabel}</span>}
+                    {group.cropType && (
+                      <span className="text-muted-foreground">
+                        {cropDisplayLabel(group.cropType, group.wheatType)}
                       </span>
-                      {group.seasonLabel && (
-                        <span className="text-[11px] text-muted-foreground">{group.seasonLabel}</span>
-                      )}
-                      {group.cropType && (
-                        <span className="text-[11px] text-muted-foreground">
-                          {cropDisplayLabel(group.cropType, group.wheatType)}
-                        </span>
-                      )}
-                      {dateRange && <span className="text-[11px] text-muted-foreground">{dateRange}</span>}
-                    </div>
+                    )}
+                    {dateRange && <span className="tabular-nums text-muted-foreground">{dateRange}</span>}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -2348,7 +2454,7 @@ export function AgriTab() {
                       <Button
                         type="button"
                         size="sm"
-                        className="h-7 px-2.5 text-xs"
+                        className="ink-primary-btn h-7.5 px-2.5 text-xs"
                         disabled={saving}
                         onClick={() =>
                           void handleAssignPendingGroup(group, { createPlotName: group.suggestedPlotName ?? undefined })
@@ -2363,7 +2469,7 @@ export function AgriTab() {
                       type="button"
                       size="sm"
                       variant="outline"
-                      className="h-7 px-2.5 text-xs"
+                      className="h-7.5 px-2.5 text-xs shadow-none"
                       disabled={saving || existingPlots.length === 0}
                       onClick={() => {
                         if (assigning) {
@@ -2387,7 +2493,7 @@ export function AgriTab() {
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-7 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
+                      className="h-7.5 px-2 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
                       disabled={saving}
                       onClick={() =>
                         setDeletePendingTarget({
@@ -2404,7 +2510,7 @@ export function AgriTab() {
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-7 px-2 text-xs text-muted-foreground"
+                      className="h-7.5 px-2 text-xs text-muted-foreground hover:text-foreground"
                       onClick={() =>
                         setExpandedPendingGroups((prev) => ({
                           ...prev,
@@ -2412,16 +2518,20 @@ export function AgriTab() {
                         }))
                       }
                     >
-                      {expanded ? <ChevronDown className="mr-1 size-3.5" /> : <ChevronRight className="mr-1 size-3.5" />}
+                      {expanded ? (
+                        <ChevronDown className="mr-1 size-3.5" />
+                      ) : (
+                        <ChevronRight className="mr-1 size-3.5" />
+                      )}
                       {expanded ? '收起' : '查看明细'}
                     </Button>
                   </div>
                 </div>
 
                 {assigning && (
-                  <div className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-background p-2.5">
+                  <div className="flex flex-wrap items-end gap-2.5 rounded-lg border border-border bg-card p-3">
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-muted-foreground">选择已有地块</span>
+                      <span className="block text-xs text-muted-foreground">选择已有地块</span>
                       <select
                         aria-label="选择归入的地块"
                         value={assignTargetPlotId}
@@ -2431,23 +2541,23 @@ export function AgriTab() {
                           const seasons = existingSeasons.filter((s) => s.plot_id === nextPid);
                           setAssignTargetSeasonId(seasons.length === 1 ? seasons[0].id : '__new__');
                         }}
-                        className="h-7 rounded border border-input bg-background px-2 text-xs"
+                        className="ink-select h-8 px-2.5 text-xs"
                       >
                         {existingPlots.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.name}
-                            {p.area_mu !== null ? ` (${p.area_mu} 亩)` : ''}
+                            {p.area_mu !== null ? ` (${formatAreaMu(p.area_mu)} 亩)` : ''}
                           </option>
                         ))}
                       </select>
                     </label>
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-muted-foreground">选择或新建作季</span>
+                      <span className="block text-xs text-muted-foreground">选择或新建作季</span>
                       <select
                         aria-label="选择归入的作季"
                         value={assignTargetSeasonId}
                         onChange={(e) => setAssignTargetSeasonId(e.target.value)}
-                        className="h-7 rounded border border-input bg-background px-2 text-xs"
+                        className="ink-select h-8 px-2.5 text-xs"
                       >
                         {existingSeasons
                           .filter((s) => s.plot_id === assignTargetPlotId)
@@ -2461,9 +2571,9 @@ export function AgriTab() {
                     </label>
                     {assignTargetSeasonId === '__new__' && (
                       <label className="space-y-1">
-                        <span className="block text-[11px] text-muted-foreground">作季名称（留空设为“未分作季”）</span>
+                        <span className="block text-xs text-muted-foreground">作季名称（留空设为“未分作季”）</span>
                         <Input
-                          className="h-7 w-36 text-xs"
+                          className="h-8 w-40 text-xs"
                           placeholder="未分作季"
                           value={assignSeasonLabel}
                           onChange={(e) => setAssignSeasonLabel(e.target.value)}
@@ -2473,7 +2583,7 @@ export function AgriTab() {
                     <Button
                       type="button"
                       size="sm"
-                      className="h-7 px-3 text-xs"
+                      className="ink-primary-btn h-8 px-3.5 text-xs"
                       disabled={saving || !assignTargetPlotId}
                       onClick={() =>
                         void handleAssignPendingGroup(group, {
@@ -2489,7 +2599,7 @@ export function AgriTab() {
                       type="button"
                       size="sm"
                       variant="ghost"
-                      className="h-7 px-2 text-xs"
+                      className="h-8 px-2.5 text-xs"
                       onClick={() => setAssigningGroupKey(null)}
                     >
                       取消
@@ -2499,8 +2609,8 @@ export function AgriTab() {
 
                 {expanded && (
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <label className="inline-flex items-center gap-1.5">
+                    <div className="flex items-center justify-between text-xs text-muted-foreground">
+                      <label className="inline-flex items-center gap-2">
                         <input
                           type="checkbox"
                           checked={selectedIds.length === group.entries.length && group.entries.length > 0}
@@ -2526,7 +2636,8 @@ export function AgriTab() {
                       editQtyValue={editQtyValue}
                       editQtyUnit={editQtyUnit}
                       editQtyBasis={editQtyBasis}
-                      trade={editTrade} onTradeChange={setEditTrade}
+                      trade={editTrade}
+                      onTradeChange={setEditTrade}
                       editNotes={editNotes}
                       onChangeEditDate={setEditDate}
                       onChangeEditContent={setEditContent}

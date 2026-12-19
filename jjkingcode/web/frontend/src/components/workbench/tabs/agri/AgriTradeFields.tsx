@@ -38,12 +38,25 @@ export function tradePatch(category: string, current: TradeFields, original = tr
     }
     const cleanUnit = unit.trim() || (key === 'amount' ? '元' : '');
     if (!cleanUnit) throw new Error(key === 'unit_price' ? '请填写计价单位，例如元/袋。' : '请填写售出数量单位。');
-    patch[target] = buildQuantityPayload(category, number, cleanUnit, key === 'unit_price' || cleanUnit.endsWith('/亩') ? 'unknown' : 'total');
+    patch[target] = buildQuantityPayload(
+      category,
+      number,
+      cleanUnit,
+      key === 'unit_price' || cleanUnit.endsWith('/亩') ? 'unknown' : 'total',
+    );
   }
   return patch;
 }
 
-export function AgriTradeFields({ category, prefix, fields, onChange }: {
+const INPUT_CLASS =
+  'h-8 rounded-md border border-input bg-card px-2.5 text-xs text-foreground outline-none transition-[border-color,box-shadow] duration-150 focus-visible:border-seal/70 focus-visible:ring-[2px] focus-visible:ring-seal/14';
+
+export function AgriTradeFields({
+  category,
+  prefix,
+  fields,
+  onChange,
+}: {
   category: string;
   prefix: string;
   fields: TradeFields;
@@ -53,19 +66,38 @@ export function AgriTradeFields({ category, prefix, fields, onChange }: {
   const sale = category === 'sale';
   const row = (key: keyof TradeFields, label: string, unitLabel: string, placeholder: string) => {
     const pair = fields[key];
-    const update = (name: 'number' | 'unit', value: string) => onChange({ ...fields, [key]: { ...pair, [name]: value } });
-    return <div className="flex flex-wrap items-center gap-2">
-      <span className="w-24 text-muted-foreground">{label}</span>
-      <input aria-label={`${prefix} ${key === 'unit_price' ? '单价' : label}`} value={pair.number}
-        placeholder="数值或区间" onChange={e => update('number', e.target.value)} className="h-7 w-24 rounded border bg-card px-2" />
-      <input aria-label={`${prefix} ${unitLabel}`} value={pair.unit} placeholder={placeholder}
-        onChange={e => update('unit', e.target.value)} className="h-7 w-28 rounded border bg-card px-2" />
-      {pair.raw && !pair.number && <span className="text-muted-foreground">原述：{pair.raw}</span>}
-    </div>;
+    const update = (name: 'number' | 'unit', value: string) =>
+      onChange({ ...fields, [key]: { ...pair, [name]: value } });
+    return (
+      <div className="grid items-center gap-2 sm:grid-cols-[7.5rem_1fr_1fr]">
+        <span className="text-xs text-muted-foreground">{label}</span>
+        <input
+          aria-label={`${prefix} ${key === 'unit_price' ? '单价' : label}`}
+          value={pair.number}
+          placeholder="数值或区间"
+          onChange={(e) => update('number', e.target.value)}
+          className={`${INPUT_CLASS} w-full tabular-nums`}
+        />
+        <input
+          aria-label={`${prefix} ${unitLabel}`}
+          value={pair.unit}
+          placeholder={placeholder}
+          onChange={(e) => update('unit', e.target.value)}
+          className={`${INPUT_CLASS} w-full`}
+        />
+        {pair.raw && !pair.number && (
+          <span className="text-xs text-muted-foreground sm:col-span-3 sm:pl-[8rem]">
+            原述：{pair.raw}
+          </span>
+        )}
+      </div>
+    );
   };
-  return <div className="space-y-1.5 sm:col-span-full">
-    {row('unit_price', sale ? '销售单价' : '采购或服务单价', '计价单位', sale ? '元/斤' : '元/袋、元/亩')}
-    {sale && row('sold_quantity', '售出数量', '售出单位', '斤、公斤')}
-    {row('amount', sale ? '实际收入' : '实际支出', '金额单位', '元')}
-  </div>;
+  return (
+    <div className="space-y-2 sm:col-span-full">
+      {row('unit_price', sale ? '销售单价' : '采购或服务单价', '计价单位', sale ? '元/斤' : '元/袋、元/亩')}
+      {sale && row('sold_quantity', '售出数量', '售出单位', '斤、公斤')}
+      {row('amount', sale ? '实际收入' : '实际支出', '金额单位', '元')}
+    </div>
+  );
 }

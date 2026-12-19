@@ -459,16 +459,17 @@ def _export_locked_season_archive(
             "covered_area_mu": em.get("covered_area_mu"),
             "target_area_mu": em.get("target_area_mu"),
             "total_value": em.get("total_value"),
-            "unit": em.get("unit"),
+            "total_unit": em.get("total_unit"),
             "rate_per_covered_mu": em.get("rate_per_covered_mu"),
             "rate_per_target_mu": em.get("rate_per_target_mu"),
+            "rate_unit": em.get("rate_unit"),
             "payload_json": canonical_json(ev),
         })
     ev_df = pd.DataFrame(ev_rows) if ev_rows else pd.DataFrame(
         columns=[
             "season_id", "lock_no", "event_id", "category", "date", "date_raw",
             "parcel_scope", "covered_area_mu", "target_area_mu", "total_value",
-            "unit", "rate_per_covered_mu", "rate_per_target_mu", "payload_json",
+            "total_unit", "rate_per_covered_mu", "rate_per_target_mu", "rate_unit", "payload_json",
         ]
     )
     pq.write_table(pa.Table.from_pandas(ev_df, preserve_index=False), events_parquet_path)

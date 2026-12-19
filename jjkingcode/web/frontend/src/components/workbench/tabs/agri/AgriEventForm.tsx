@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import type { ParcelItem, PlotItem, SeasonItem } from './agriTypes';
-import { EVENT_CONTENT_PLACEHOLDERS, EVENT_NAMES, QUANTITY_CATEGORIES } from './agriHelpers';
+import { EVENT_CONTENT_PLACEHOLDERS, EVENT_NAMES, QUANTITY_CATEGORIES, formatAreaMu } from './agriHelpers';
 
 export type ParcelScopeOption = 'unknown' | 'whole_season' | 'selected_parcels' | 'partial_area';
 
@@ -112,7 +112,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
         <span className="text-muted-foreground">地块</span>
         <button
           type="button"
-          className="text-[11px] font-medium text-seal hover:underline"
+          className="text-xs font-medium text-seal hover:underline"
           onClick={() => onChangePlotId('__new__')}
         >
           + 新建
@@ -140,7 +140,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
         <span className="text-muted-foreground">作季</span>
         <button
           type="button"
-          className="text-[11px] font-medium text-seal hover:underline"
+          className="text-xs font-medium text-seal hover:underline"
           onClick={() => onChangeSeasonId('__new__')}
         >
           + 新建
@@ -153,7 +153,8 @@ export function AgriEventForm(props: AgriEventFormProps) {
         <SelectContent>
           {availableSeasons.map((item) => (
             <SelectItem key={item.id} value={item.id}>
-              {item.label}{item.status === 'locked' ? '（已封存）' : ''}
+              {item.label}
+              {item.status === 'locked' ? '（已封存）' : ''}
             </SelectItem>
           ))}
           <SelectItem value="__new__">+ 新建作季…</SelectItem>
@@ -207,14 +208,14 @@ export function AgriEventForm(props: AgriEventFormProps) {
   );
 
   const newPlotRow = (
-    <div className="grid gap-2 sm:grid-cols-2">
+    <div className="grid gap-2.5 sm:grid-cols-2">
       <div className="grid gap-1">
         <div className="flex items-center justify-between gap-2">
           <span className="text-muted-foreground">新地块名称</span>
           {hasExistingPlots && (
             <button
               type="button"
-              className="text-[11px] font-medium text-seal hover:underline"
+              className="text-xs font-medium text-seal hover:underline"
               onClick={onSwitchToExistingPlot}
             >
               选已有
@@ -236,7 +237,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
           step="any"
           min="0"
           aria-label="新地块面积"
-          className="h-8 text-xs"
+          className="h-8 text-xs tabular-nums"
           placeholder="例如：12.5"
           value={addNewPlotArea}
           onChange={(e) => onChangeNewPlotArea(e.target.value)}
@@ -246,14 +247,14 @@ export function AgriEventForm(props: AgriEventFormProps) {
   );
 
   const newSeasonRow = (
-    <div className="grid gap-2 sm:grid-cols-2">
+    <div className="grid gap-2.5 sm:grid-cols-2">
       <div className="grid gap-1">
         <div className="flex items-center justify-between gap-2">
           <span className="text-muted-foreground">新作季名称</span>
           {hasExistingSeasons && (
             <button
               type="button"
-              className="text-[11px] font-medium text-seal hover:underline"
+              className="text-xs font-medium text-seal hover:underline"
               onClick={() => onChangeSeasonId(availableSeasons[0].id)}
             >
               选已有
@@ -286,14 +287,10 @@ export function AgriEventForm(props: AgriEventFormProps) {
   );
 
   return (
-    <form
-      onSubmit={onSubmit}
-      className="ink-card space-y-3 p-4 text-xs"
-      data-tone="agri"
-    >
-      <div className="flex items-center justify-between">
-        <span className="font-serif text-sm font-bold text-foreground">手动新增农事</span>
-        <span className="text-[11px] text-muted-foreground">未知项可留空，稍后补充</span>
+    <form onSubmit={onSubmit} className="ink-card space-y-3.5 p-4 text-xs" data-tone="agri">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-border/65 pb-2.5">
+        <span className="font-serif text-base font-bold text-foreground">手动新增农事</span>
+        <span className="text-xs text-muted-foreground">未知项可留空，稍后补充</span>
       </div>
 
       {lockedPlotId ? (
@@ -301,7 +298,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
           {isNewSeason ? (
             <>
               {newSeasonRow}
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 {categorySelect}
                 {dateInput}
               </div>
@@ -309,7 +306,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
             </>
           ) : (
             <>
-              <div className="grid gap-2 sm:grid-cols-3">
+              <div className="grid gap-2.5 sm:grid-cols-3">
                 {seasonSelect}
                 {categorySelect}
                 {dateInput}
@@ -322,12 +319,12 @@ export function AgriEventForm(props: AgriEventFormProps) {
         <>
           {!isNewPlot && !isNewSeason && (
             <>
-              <div className="grid gap-2 sm:grid-cols-3">
+              <div className="grid gap-2.5 sm:grid-cols-3">
                 {plotSelect}
                 {seasonSelect}
                 {categorySelect}
               </div>
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 {dateInput}
                 {contentInput}
               </div>
@@ -337,7 +334,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
             <>
               {newPlotRow}
               {newSeasonRow}
-              <div className="grid gap-2 sm:grid-cols-3">
+              <div className="grid gap-2.5 sm:grid-cols-3">
                 {categorySelect}
                 {dateInput}
                 {contentInput}
@@ -346,12 +343,12 @@ export function AgriEventForm(props: AgriEventFormProps) {
           )}
           {!isNewPlot && isNewSeason && (
             <>
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 {plotSelect}
                 {categorySelect}
               </div>
               {newSeasonRow}
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 {dateInput}
                 {contentInput}
               </div>
@@ -362,13 +359,13 @@ export function AgriEventForm(props: AgriEventFormProps) {
 
       <AgriTradeFields prefix="新增农事" category={addCategory} fields={props.trade} onChange={props.onTradeChange} />
       {QUANTITY_CATEGORIES.has(addCategory) && (
-        <div className="grid gap-2 sm:grid-cols-3">
+        <div className="grid gap-2.5 sm:grid-cols-3">
           <label className="grid gap-1">
             <span className="text-muted-foreground">用量 / 金额</span>
             <Input
               type="text"
               aria-label="新增农事数值"
-              className="h-8 text-xs"
+              className="h-8 text-xs tabular-nums"
               placeholder="数值或区间"
               value={addQtyValue}
               onChange={(e) => onChangeQtyValue(e.target.value)}
@@ -386,7 +383,10 @@ export function AgriEventForm(props: AgriEventFormProps) {
           </label>
           <div className="grid gap-1">
             <span className="text-muted-foreground">统计基准</span>
-            <Select value={addQtyBasis} onValueChange={(value) => onChangeQtyBasis(value as 'per_mu' | 'total' | 'unknown')}>
+            <Select
+              value={addQtyBasis}
+              onValueChange={(value) => onChangeQtyBasis(value as 'per_mu' | 'total' | 'unknown')}
+            >
               <SelectTrigger aria-label="新增农事基准" size="sm" className="h-8 w-full min-w-0 text-xs">
                 <SelectValue />
               </SelectTrigger>
@@ -400,34 +400,35 @@ export function AgriEventForm(props: AgriEventFormProps) {
         </div>
       )}
 
-      {addCategory !== 'sale' && <label className="grid gap-1">
-        <span className="text-muted-foreground">补充备注（选填）</span>
-        <Input
-          aria-label="新增农事备注"
-          className="h-8 text-xs"
-          placeholder="如作业方式、天气情况或特别说明"
-          value={addNotes}
-          onChange={(e) => onChangeNotes(e.target.value)}
-        />
-      </label>}
+      {addCategory !== 'sale' && (
+        <label className="grid gap-1">
+          <span className="text-muted-foreground">补充备注（选填）</span>
+          <Input
+            aria-label="新增农事备注"
+            className="h-8 text-xs"
+            placeholder="如作业方式、天气情况或特别说明"
+            value={addNotes}
+            onChange={(e) => onChangeNotes(e.target.value)}
+          />
+        </label>
+      )}
 
       {onChangeParcelScope && (
-        <div className="rounded-lg border border-border/65 bg-background/50 px-3 py-2">
+        <div className="border-t border-border/65 pt-2.5">
           <button
             type="button"
-            className="flex w-full items-center justify-between text-left text-[11px] font-medium text-muted-foreground hover:text-foreground"
+            className="flex w-full items-center justify-between text-left text-xs font-medium text-muted-foreground hover:text-foreground"
             onClick={() => setScopeOpen((prev) => !prev)}
           >
             <span>
-              作业范围与局部覆盖面积（选填
-              {addParcelScope !== 'unknown' || addCoveredAreaMu.trim() ? ' · 已设置' : ' · 默认不盲乘整场面积'}
-              ）
+              作业范围与覆盖面积（选填
+              {addParcelScope !== 'unknown' || addCoveredAreaMu.trim() ? ' · 已设置' : ' · 默认不乘整场面积'}）
             </span>
-            <ChevronDown className={`size-3.5 transition-transform ${scopeOpen ? 'rotate-180' : ''}`} />
+            <ChevronDown className={`size-3.5 transition-transform duration-150 ${scopeOpen ? 'rotate-180' : ''}`} />
           </button>
           {scopeOpen && (
-            <div className="mt-2.5 space-y-2.5 border-t border-border/50 pt-2.5">
-              <div className="grid gap-2 sm:grid-cols-2">
+            <div className="mt-2.5 space-y-2.5">
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 <div className="grid gap-1">
                   <span className="text-muted-foreground">作业空间范围</span>
                   <Select
@@ -452,7 +453,7 @@ export function AgriEventForm(props: AgriEventFormProps) {
                     step="any"
                     min="0"
                     aria-label="新增农事覆盖亩数"
-                    className="h-8 text-xs"
+                    className="h-8 text-xs tabular-nums"
                     placeholder="如局部补追 80 亩"
                     value={addCoveredAreaMu}
                     onChange={(e) => onChangeCoveredAreaMu?.(e.target.value)}
@@ -460,30 +461,32 @@ export function AgriEventForm(props: AgriEventFormProps) {
                 </label>
               </div>
               {addParcelScope === 'selected_parcels' && (
-                <div className="space-y-1">
-                  <span className="text-[11px] text-muted-foreground">
+                <div className="space-y-1.5">
+                  <span className="text-xs text-muted-foreground">
                     勾选关联实种田块（已选 {addParcelUids.length} 块）
                   </span>
                   {confirmedParcels.length > 0 ? (
-                    <div className="grid max-h-32 grid-cols-2 gap-1 overflow-y-auto rounded border border-border/60 bg-background p-2 sm:grid-cols-3">
+                    <div className="grid max-h-32 grid-cols-2 gap-1.5 overflow-y-auto rounded-lg border border-border/70 bg-background p-2.5 sm:grid-cols-3">
                       {confirmedParcels.map((p) => {
                         const checked = addParcelUids.includes(p.parcel_uid);
                         return (
-                          <label key={p.parcel_uid} className="flex cursor-pointer items-center gap-1.5 truncate text-[11px]">
+                          <label key={p.parcel_uid} className="flex cursor-pointer items-center gap-1.5 truncate text-xs">
                             <input
                               type="checkbox"
                               checked={checked}
                               onChange={(e) => onToggleParcelUid?.(p.parcel_uid, e.target.checked)}
                             />
                             <span className="truncate">{p.name}</span>
-                            <span className="shrink-0 text-[10px] text-muted-foreground">({p.geom_area_mu}亩)</span>
+                            <span className="shrink-0 tabular-nums text-muted-foreground">
+                              ({formatAreaMu(p.geom_area_mu)}亩)
+                            </span>
                           </label>
                         );
                       })}
                     </div>
                   ) : (
-                    <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                      当前作季尚无「实种」状态田块，请先在上方边界列表或地图中将候选田块设为实种。
+                    <p className="text-xs text-ochre">
+                      当前作季尚无实种状态田块，请先在上方边界列表或地图中将候选田块设为实种。
                     </p>
                   )}
                 </div>
@@ -493,8 +496,8 @@ export function AgriEventForm(props: AgriEventFormProps) {
         </div>
       )}
 
-      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border/70 pt-2.5">
-        <Button type="button" size="sm" variant="ghost" className="h-8 px-2.5 text-xs" onClick={onCancel} disabled={saving}>
+      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-border/70 pt-3">
+        <Button type="button" size="sm" variant="ghost" className="h-8 px-3 text-xs" onClick={onCancel} disabled={saving}>
           取消
         </Button>
         <Button type="submit" size="sm" className="ink-primary-btn h-8 px-4 text-xs" disabled={saving}>

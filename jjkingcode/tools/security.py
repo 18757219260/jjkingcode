@@ -76,17 +76,23 @@ _READ_ONLY_SUBCOMMANDS = {
     "conda":   frozenset({"list", "info", "env"}),
 }
 
+_GIT_BRANCH_MUTATING_EXACT = frozenset({
+    "-d", "-D", "-m", "-M", "-c", "-C",
+    "--delete", "--move", "--copy", "--edit-description",
+    "--set-upstream-to", "--unset-upstream", "-u", "-f", "--force",
+})
+_GIT_BRANCH_MUTATING_PREFIXES = ("-d", "-D", "-m", "-M", "-c", "-C", "--set-upstream-to=")
+_GIT_BRANCH_FILTER_VALUE_FLAGS = frozenset({
+    "--contains", "--no-contains", "--merged", "--no-merged",
+    "--points-at", "--format", "--sort",
+})
+_GIT_TAG_MUTATING_EXACT = frozenset({
+    "-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u", "-f", "--force",
+})
+_GIT_TAG_MUTATING_PREFIXES = ("-d", "-a", "-s", "-u", "-f")
+
+
 def _guard_git_branch(args: list[str]) -> bool:
-    mutating_exact = {
-        "-d", "-D", "-m", "-M", "-c", "-C",
-        "--delete", "--move", "--copy", "--edit-description",
-        "--set-upstream-to", "--unset-upstream", "-u", "-f", "--force",
-    }
-    mutating_prefixes = ("-d", "-D", "-m", "-M", "-c", "-C", "--set-upstream-to=")
-    filter_value_flags = {
-        "--contains", "--no-contains", "--merged", "--no-merged",
-        "--points-at", "--format", "--sort",
-    }
     has_list_flag = False
     positional: list[str] = []
     skip_next = False
@@ -94,7 +100,7 @@ def _guard_git_branch(args: list[str]) -> bool:
         if skip_next:
             skip_next = False
             continue
-        if a in mutating_exact or any(a.startswith(p) for p in mutating_prefixes):
+        if a in _GIT_BRANCH_MUTATING_EXACT or a.startswith(_GIT_BRANCH_MUTATING_PREFIXES):
             return False
         if a.startswith("-") and not a.startswith("--") and any(ch in a[1:] for ch in "dDmMcCuf"):
             return False
@@ -102,11 +108,31 @@ def _guard_git_branch(args: list[str]) -> bool:
             has_list_flag = True
             continue
         if a.startswith("-"):
-            if a in filter_value_flags:
+            if a in _GIT_BRANCH_FILTER_VALUE_FLAGS:
                 skip_next = True
             continue
         positional.append(a)
     return not positional or has_list_flag
+
+
+def _guard_git_tag(args: list[str]) -> bool:
+    has_positional = False
+    has_read_flag = False
+    for a in args:
+        if a in _GIT_TAG_MUTATING_EXACT or a.startswith(_GIT_TAG_MUTATING_PREFIXES):
+            return False
+        if a in ("-l", "--list", "-v", "--verify"):
+            has_read_flag = True
+        elif not a.startswith("-"):
+            has_positional = True
+    return not has_positional or has_read_flag
+
+
+def _guard_git_remote(args: list[str]) -> bool:
+    for a in args:
+        if not a.startswith("-"):
+            return a in ("show", "get-url")
+    return True
 
 
 # Subcommands that are read-only only with the right flag.
@@ -119,16 +145,8 @@ _SUBCOMMAND_FLAG_GUARDS = {
     ("git", "bisect"):    lambda args: bool(args) and args[0] in ("log", "view"),
     ("git", "notes"):     lambda args: bool(args) and args[0] in ("list", "show"),
     ("git", "branch"):    _guard_git_branch,
-    ("git", "tag"):       lambda args: (
-        not any(a in {"-d", "--delete", "-a", "--annotate", "-s", "--sign", "-u", "-f", "--force"}
-                or any(a.startswith(m) for m in ("-d", "-a", "-s", "-u", "-f"))
-                for a in args)
-        and (not [a for a in args if not a.startswith("-")] or any(a in ("-l", "--list", "-v", "--verify") for a in args))
-    ),
-    ("git", "remote"):    lambda args: (
-        not [a for a in args if not a.startswith("-")]
-        or [a for a in args if not a.startswith("-")][0] in ("show", "get-url")
-    ),
+    ("git", "tag"):       _guard_git_tag,
+    ("git", "remote"):    _guard_git_remote,
     ("docker", "image"):  lambda args: bool(args) and args[0] in ("ls", "list",
                                                                   "inspect", "history"),
     ("conda", "env"):     lambda args: bool(args) and args[0] == "list",
@@ -136,10 +154,14 @@ _SUBCOMMAND_FLAG_GUARDS = {
 }
 
 # Flags that turn an otherwise read-only command into a mutating one.
+_FIND_BANNED = frozenset({
+    "-delete", "-exec", "-execdir", "-ok", "-okdir",
+    "-fprint", "-fprint0", "-fprintf", "-fls",
+})
+
+
 def _guard_find(args: list[str]) -> bool:
-    banned = {"-delete", "-exec", "-execdir", "-ok", "-okdir",
-              "-fprint", "-fprint0", "-fprintf", "-fls"}
-    return not any(a in banned for a in args)
+    return not any(a in _FIND_BANNED for a in args)
 
 
 def _guard_no_flags(banned: set[str]):
@@ -255,9 +277,12 @@ def _is_safe_sed_script(script: str) -> bool:
     return True
 
 
+_SED_BANNED_LONG = frozenset({"--in-place", "--separate", "--file"})
+
+
 def _guard_sed(args: list[str]) -> bool:
     """Block in-place edits, external script files, and e/w/W/r/R commands."""
-    banned_long = {"--in-place", "--separate", "--file"}
+    banned_long = _SED_BANNED_LONG
     scripts: list[str] = []
     positionals: list[str] = []
     expect_expr = False
@@ -348,26 +373,31 @@ def _guard_tar(args: list[str]) -> bool:
     return has_list
 
 
+_RG_BANNED = frozenset({"--pre", "--pre-glob"})
+_SORT_BANNED = frozenset({"--output", "--compress-program"})
+_XXD_VALUE_FLAGS = frozenset({"-c", "-g", "-l", "-o", "-s"})
+_XXD_VALUE_LONG = frozenset({"--cols", "--groupsize", "--len", "--offset", "--seek"})
+_XXD_BANNED_LONG = frozenset({"--revert", "--include"})
+
+
 def _guard_rg(args: list[str]) -> bool:
-    banned = frozenset({"--pre", "--pre-glob"})
     for a in args:
         if a == "--":
             break
         if a.startswith("--"):
-            if _matches_banned_long(a.split("=", 1)[0], banned, min_prefix=5):
+            if _matches_banned_long(a.split("=", 1)[0], _RG_BANNED, min_prefix=5):
                 return False
     return True
 
 
 def _guard_sort(args: list[str]) -> bool:
-    banned = frozenset({"--output", "--compress-program"})
     for a in args:
         if a == "--":
             break
         if a in ("-o", "--output"):
             return False
         if a.startswith("--"):
-            if _matches_banned_long(a.split("=", 1)[0], banned, min_prefix=5):
+            if _matches_banned_long(a.split("=", 1)[0], _SORT_BANNED, min_prefix=5):
                 return False
         elif a.startswith("-") and a != "-":
             if "o" in a[1:]:
@@ -377,8 +407,8 @@ def _guard_sort(args: list[str]) -> bool:
 
 def _guard_xxd(args: list[str]) -> bool:
     # Second positional argument in xxd is an output file path.
-    value_flags = frozenset({"-c", "-g", "-l", "-o", "-s"})
-    value_long = frozenset({"--cols", "--groupsize", "--len", "--offset", "--seek"})
+    value_flags = _XXD_VALUE_FLAGS
+    value_long = _XXD_VALUE_LONG
     positionals = 0
     skip_next = False
     end_opts = False
@@ -392,7 +422,7 @@ def _guard_xxd(args: list[str]) -> bool:
                 continue
             if a.startswith("--"):
                 flag = a.split("=", 1)[0]
-                if flag in ("--revert", "--include") or _matches_banned_long(flag, frozenset({"--revert", "--include"}), min_prefix=5):
+                if _matches_banned_long(flag, _XXD_BANNED_LONG, min_prefix=5):
                     return False
                 if flag in value_long and "=" not in a:
                     skip_next = True
@@ -723,10 +753,11 @@ def bash_grants_cover(command: str, grants: set[str], config: dict) -> bool:
 # your own secrets).
 _SAFE_ENV_SUFFIXES = (".example", ".sample", ".template", ".dist", ".schema", ".default")
 _SECRET_SSH_PUBLIC = frozenset({"config", "known_hosts", "known_hosts.old", "authorized_keys"})
-_SECRET_CACHE: tuple[Path, tuple[Path, ...], tuple[Path, ...], Path] | None = None
+_SECRET_CACHE: tuple[Path, tuple[Path, ...], frozenset[Path], Path] | None = None
+_AGRI_DIR_CACHE: tuple[str | None, Path, Path] | None = None
 
 
-def _resolved_secrets() -> tuple[tuple[Path, ...], tuple[Path, ...], Path]:
+def _resolved_secrets() -> tuple[tuple[Path, ...], frozenset[Path], Path]:
     global _SECRET_CACHE
     home = Path.home()
     if _SECRET_CACHE is not None and _SECRET_CACHE[0] == home:
@@ -740,7 +771,7 @@ def _resolved_secrets() -> tuple[tuple[Path, ...], tuple[Path, ...], Path]:
         Path("/root"),
         Path("/etc/sudoers.d"),
     ))
-    files = tuple(p.resolve(strict=False) for p in (
+    files = frozenset(p.resolve(strict=False) for p in (
         home / ".jjkingcode" / "web_secret",
         home / ".jjkingcode" / "web.db",
         home / ".netrc",
@@ -754,17 +785,23 @@ def _resolved_secrets() -> tuple[tuple[Path, ...], tuple[Path, ...], Path]:
     return dirs, files, ssh_prefix
 
 
-def _is_secret_path(resolved: Path) -> bool:
-    """Best-effort check: is this path a known credential / secret store?"""
-    name = resolved.name.lower()
-    if name == ".env":
-        return True
-    if name.startswith(".env.") and not name.endswith(_SAFE_ENV_SUFFIXES):
-        return True
-    secret_dirs, secret_files, ssh_prefix = _resolved_secrets()
-    if any(resolved.is_relative_to(d) for d in secret_dirs):
+def _is_secret_name(name_lower: str) -> bool:
+    return name_lower == ".env" or (
+        name_lower.startswith(".env.") and not name_lower.endswith(_SAFE_ENV_SUFFIXES)
+    )
+
+
+def _is_secret_path_with(
+    resolved: Path,
+    secret_dirs: tuple[Path, ...],
+    secret_files: frozenset[Path],
+    ssh_prefix: Path,
+) -> bool:
+    if _is_secret_name(resolved.name.lower()):
         return True
     if resolved in secret_files:
+        return True
+    if any(resolved.is_relative_to(d) for d in secret_dirs):
         return True
     # ~/.ssh: deny everything except the documented public files (config,
     # known_hosts, authorized_keys). Private keys (id_*) are always denied.
@@ -774,11 +811,23 @@ def _is_secret_path(resolved: Path) -> bool:
     return False
 
 
+def _is_secret_path(resolved: Path) -> bool:
+    """Best-effort check: is this path a known credential / secret store?"""
+    secret_dirs, secret_files, ssh_prefix = _resolved_secrets()
+    return _is_secret_path_with(resolved, secret_dirs, secret_files, ssh_prefix)
+
+
 def protected_agri_dir() -> Path:
     """Resolve the active agronomy production data directory (~/.jjkingcode/agri or JJKINGCODE_AGRI_DIR)."""
+    global _AGRI_DIR_CACHE
     raw = os.environ.get("JJKINGCODE_AGRI_DIR")
-    target = Path(raw).expanduser() if raw else (Path.home() / ".jjkingcode" / "agri")
-    return target.resolve(strict=False)
+    home = Path.home()
+    if _AGRI_DIR_CACHE is not None and _AGRI_DIR_CACHE[0] == raw and _AGRI_DIR_CACHE[1] == home:
+        return _AGRI_DIR_CACHE[2]
+    target = Path(raw).expanduser() if raw else (home / ".jjkingcode" / "agri")
+    resolved = target.resolve(strict=False)
+    _AGRI_DIR_CACHE = (raw, home, resolved)
+    return resolved
 
 
 def is_inside_protected_agri_dir(path: str | Path, *, allow_attachments_read: bool = False) -> bool:
@@ -797,6 +846,61 @@ def is_inside_protected_agri_dir(path: str | Path, *, allow_attachments_read: bo
     return True
 
 
+def _check_agri_dir_guard(resolved: Path, *, read_only: bool, agri_root: Path | None = None) -> str | None:
+    root = agri_root if agri_root is not None else protected_agri_dir()
+    if resolved == root or resolved.is_relative_to(root):
+        if not read_only:
+            return (
+                "Error: direct write/edit access to the agri production directory "
+                f"('{root}') is strictly forbidden. Use controlled Agri*/Parcel* tools."
+            )
+        rel = resolved.relative_to(root)
+        first_part = rel.parts[0] if rel.parts else ""
+        if (
+            first_part == "backups"
+            or ".sqlite3" in resolved.name.lower()
+            or resolved == root
+        ):
+            return (
+                "Error: direct file read of agri production databases or backups is forbidden. "
+                "Use AgriRead or ParcelInspect instead."
+            )
+    return None
+
+
+def _check_resolved_path(
+    resolved: Path,
+    display_path: str,
+    config: dict | None,
+    *,
+    read_only: bool = True,
+) -> str | None:
+    cfg = config or {}
+    agri_denied = _check_agri_dir_guard(resolved, read_only=read_only)
+    if agri_denied:
+        return agri_denied
+
+    allowed_root = cfg.get("allowed_root") or cfg.get("_worktree_cwd")
+    if allowed_root:
+        roots = [allowed_root]
+        if read_only:
+            roots.extend(cfg.get("_readonly_roots") or [])
+        try:
+            if not any(resolved.is_relative_to(Path(root).resolve()) for root in roots):
+                return "Error: path is outside the allowed root for this run (workspace and permitted read-only assets)."
+        except (OSError, TypeError, ValueError) as e:
+            return f"Error: path validation failed: {e}"
+
+    if os.environ.get("JJKINGCODE_FS_NO_SANDBOX", "0") != "1":
+        if _is_secret_path(resolved):
+            return (
+                f"Error: path '{display_path}' is on the credential denylist "
+                f"(SSH keys, ~/.aws, ~/.gnupg, /etc/shadow, etc.). "
+                f"Set JJKINGCODE_FS_NO_SANDBOX=1 to override."
+            )
+    return None
+
+
 def check_path_access(file_path: str, config: dict | None, *, write: bool = False) -> tuple[Path | None, str | None]:
     """Resolve file_path relative to session worktree and enforce security/agri-dir guards."""
     cfg = config or {}
@@ -805,32 +909,10 @@ def check_path_access(file_path: str, config: dict | None, *, write: bool = Fals
         resolved = (base / file_path).resolve(strict=False)
     except Exception as exc:
         return None, f"Error: path validation failed: {exc}"
-    denied = _check_path_allowed(str(resolved), cfg, read_only=not write)
+    denied = _check_resolved_path(resolved, str(resolved), cfg, read_only=not write)
     if denied:
         return None, denied
     return resolved, None
-
-
-def _check_agri_dir_guard(resolved: Path, *, read_only: bool) -> str | None:
-    agri_root = protected_agri_dir()
-    if resolved == agri_root or resolved.is_relative_to(agri_root):
-        if not read_only:
-            return (
-                "Error: direct write/edit access to the agri production directory "
-                f"('{agri_root}') is strictly forbidden. Use controlled Agri*/Parcel* tools."
-            )
-        rel = resolved.relative_to(agri_root)
-        first_part = rel.parts[0] if rel.parts else ""
-        if (
-            first_part == "backups"
-            or ".sqlite3" in resolved.name.lower()
-            or resolved == agri_root
-        ):
-            return (
-                "Error: direct file read of agri production databases or backups is forbidden. "
-                "Use AgriRead or ParcelInspect instead."
-            )
-    return None
 
 
 def _check_path_allowed(file_path: str, config: dict, *, read_only: bool = True) -> str | None:
@@ -848,30 +930,116 @@ def _check_path_allowed(file_path: str, config: dict, *, read_only: bool = True)
         resolved = (base / file_path).resolve()
     except Exception as e:
         return f"Error: path validation failed: {e}"
+    return _check_resolved_path(resolved, file_path, config, read_only=read_only)
 
-    agri_denied = _check_agri_dir_guard(resolved, read_only=read_only)
-    if agri_denied:
-        return agri_denied
 
-    allowed_root = (config or {}).get("allowed_root") or (config or {}).get("_worktree_cwd")
-    if allowed_root:
-        roots = [allowed_root]
-        if read_only:
-            roots.extend((config or {}).get("_readonly_roots") or [])
-        try:
-            if not any(resolved.is_relative_to(Path(root).resolve()) for root in roots):
+class CompiledPathChecker:
+    """Pre-resolved path authorization checker for bulk directory scans (Glob, GIS sidecars)."""
+
+    __slots__ = (
+        "base",
+        "read_only",
+        "agri_root",
+        "allowed_roots",
+        "roots_error",
+        "no_sandbox",
+        "secret_dirs",
+        "secret_files",
+        "ssh_prefix",
+    )
+
+    def __init__(self, config: dict | None, *, read_only: bool = True):
+        cfg = config or {}
+        self.base = Path(cfg.get("_worktree_cwd") or Path.cwd())
+        self.read_only = read_only
+        self.agri_root = protected_agri_dir()
+        self.roots_error: str | None = None
+        allowed_root = cfg.get("allowed_root") or cfg.get("_worktree_cwd")
+        if allowed_root:
+            raw_roots = [allowed_root]
+            if read_only:
+                raw_roots.extend(cfg.get("_readonly_roots") or [])
+            try:
+                self.allowed_roots: tuple[Path, ...] | None = tuple(Path(r).resolve() for r in raw_roots)
+            except (OSError, TypeError, ValueError) as exc:
+                self.allowed_roots = ()
+                self.roots_error = f"Error: path validation failed: {exc}"
+        else:
+            self.allowed_roots = None
+        self.no_sandbox = os.environ.get("JJKINGCODE_FS_NO_SANDBOX", "0") == "1"
+        if self.no_sandbox:
+            self.secret_dirs: tuple[Path, ...] = ()
+            self.secret_files: frozenset[Path] = frozenset()
+            self.ssh_prefix: Path | None = None
+        else:
+            self.secret_dirs, self.secret_files, self.ssh_prefix = _resolved_secrets()
+
+    def check_resolved(self, resolved: Path, display_path: str = "") -> str | None:
+        agri_denied = _check_agri_dir_guard(resolved, read_only=self.read_only, agri_root=self.agri_root)
+        if agri_denied:
+            return agri_denied
+        if self.roots_error is not None:
+            return self.roots_error
+        if self.allowed_roots is not None:
+            if not any(resolved.is_relative_to(r) for r in self.allowed_roots):
                 return "Error: path is outside the allowed root for this run (workspace and permitted read-only assets)."
-        except (OSError, TypeError, ValueError) as e:
-            return f"Error: path validation failed: {e}"
+        if not self.no_sandbox and self.ssh_prefix is not None:
+            if _is_secret_path_with(resolved, self.secret_dirs, self.secret_files, self.ssh_prefix):
+                return (
+                    f"Error: path '{display_path or resolved}' is on the credential denylist "
+                    f"(SSH keys, ~/.aws, ~/.gnupg, /etc/shadow, etc.). "
+                    f"Set JJKINGCODE_FS_NO_SANDBOX=1 to override."
+                )
+        return None
 
-    if os.environ.get("JJKINGCODE_FS_NO_SANDBOX", "0") != "1":
-        if _is_secret_path(resolved):
-            return (
-                f"Error: path '{file_path}' is on the credential denylist "
-                f"(SSH keys, ~/.aws, ~/.gnupg, /etc/shadow, etc.). "
-                f"Set JJKINGCODE_FS_NO_SANDBOX=1 to override."
-            )
-    return None
+    def check_path(self, file_path: str | Path) -> str | None:
+        try:
+            resolved = (self.base / file_path).resolve()
+        except Exception as e:
+            return f"Error: path validation failed: {e}"
+        return self.check_resolved(resolved, str(file_path))
+
+    def dir_fully_denied(self, resolved_dir: Path) -> bool:
+        """Return True when every non-symlink descendant inside resolved_dir is guaranteed denied."""
+        if self.roots_error is not None:
+            return True
+        if self.allowed_roots is not None:
+            if not any(resolved_dir.is_relative_to(r) or r.is_relative_to(resolved_dir) for r in self.allowed_roots):
+                return True
+        if resolved_dir == self.agri_root or resolved_dir.is_relative_to(self.agri_root):
+            if not self.read_only:
+                return True
+            rel = resolved_dir.relative_to(self.agri_root)
+            if rel.parts and rel.parts[0] == "backups":
+                return True
+        if not self.no_sandbox and self.ssh_prefix is not None:
+            if any(resolved_dir.is_relative_to(d) for d in self.secret_dirs):
+                return True
+            # Subdirectories inside ~/.ssh are always denied; direct children may be public files.
+            if resolved_dir != self.ssh_prefix and resolved_dir.is_relative_to(self.ssh_prefix):
+                return True
+        return False
+
+    def dir_is_clean_root(self, resolved_dir: Path) -> bool:
+        """Return True when non-symlink children cannot overlap agri/secret_dirs/ssh or escape allowed_roots."""
+        if self.roots_error is not None:
+            return False
+        if self.allowed_roots is not None and not any(resolved_dir.is_relative_to(r) for r in self.allowed_roots):
+            return False
+        if resolved_dir == self.agri_root or resolved_dir.is_relative_to(self.agri_root) or self.agri_root.is_relative_to(resolved_dir):
+            return False
+        if not self.no_sandbox and self.ssh_prefix is not None:
+            for d in (*self.secret_dirs, self.ssh_prefix):
+                if resolved_dir == d or resolved_dir.is_relative_to(d) or d.is_relative_to(resolved_dir):
+                    return False
+            for f in self.secret_files:
+                if f.is_relative_to(resolved_dir):
+                    return False
+        return True
+
+
+def make_path_checker(config: dict | None, *, read_only: bool = True) -> CompiledPathChecker:
+    return CompiledPathChecker(config, read_only=read_only)
 
 
 def secret_search_excludes(root: Path) -> list[str]:
@@ -917,8 +1085,9 @@ def scoped_file_params(name: str, params: dict, config: dict) -> tuple[dict, str
         return params, 'Error: path must be a string.'
     try:
         base = Path((config or {}).get("_worktree_cwd") or Path.cwd())
-        resolved = str((base / value).resolve())
+        resolved_path = (base / value).resolve()
+        resolved = str(resolved_path)
     except (OSError, ValueError) as exc:
         return params, f"Error: path validation failed: {exc}"
-    denied = _check_path_allowed(resolved, config or {}, read_only=read_only)
+    denied = _check_resolved_path(resolved_path, resolved, config or {}, read_only=read_only)
     return {**params, key: resolved}, denied

@@ -510,6 +510,27 @@
   padding: 0.4rem 0.65rem;
 }
 
+/* Slash-command output cards: a dense reference layout instead of chat prose. */
+.command-output .markdown-content h3 {
+  margin: 0 0 0.5rem;
+  font-size: 0.875rem;
+}
+.command-output .markdown-content h4 {
+  margin: 0.85rem 0 0.25rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted-foreground);
+}
+.command-output .markdown-content ul { padding-left: 1.1rem; }
+.command-output .markdown-content li { margin: 0.18rem 0; }
+.command-output .markdown-content li > code:first-child {
+  font-weight: 600;
+  color: var(--foreground);
+}
+.command-output .markdown-content .md-table-block { margin: 0.5rem 0; }
+.command-output .markdown-content tbody td:first-child { width: 1%; }
+
 * { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
 .trajectory-scrollbox {
   scrollbar-width: auto;

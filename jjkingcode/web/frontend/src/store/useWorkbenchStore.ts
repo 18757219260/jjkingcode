@@ -5,14 +5,32 @@ import { previewKey } from '@/types/preview';
 import { useChatStore } from './useChatStore';
 
 export const MAX_PREVIEW_TABS = 10;
+export type SettingsTabKey = 'basic' | 'advanced' | 'mcp' | 'plugins' | 'memory';
+export type RunsSubTab = 'timeline' | 'plan';
+export interface BtwState {
+  open: boolean;
+  question: string;
+  answer: string;
+  model: string;
+  loading: boolean;
+  error: string | null;
+}
 interface WorkbenchState {
   isOpen: boolean;
   sidebarOpen: boolean;
   activeTab: WorkbenchTab;
   filesSection: FilesSection;
   runsViewMode: RunsViewMode;
+  runsSubTab: RunsSubTab;
   mobileView: MobileView;
   settingsOpen: boolean;
+  settingsTab: SettingsTabKey;
+  contextDialogOpen: boolean;
+  clearDialogOpen: boolean;
+  goalDialogOpen: boolean;
+  goalVersion: number;
+  tasksVersion: number;
+  btw: BtwState;
   filesBrowserOpen: boolean;
   filesBrowserSpace: 'session' | 'uploads';
   selectedRunId: string | null;
@@ -36,8 +54,19 @@ interface WorkbenchState {
   toggleTab: (tab: WorkbenchTab) => void;
   setFilesSection: (section: FilesSection) => void;
   setRunsViewMode: (mode: RunsViewMode) => void;
+  setRunsSubTab: (sub: RunsSubTab) => void;
+  openRunsSubTab: (sub: RunsSubTab) => void;
   setMobileView: (view: MobileView) => void;
   setSettingsOpen: (open: boolean) => void;
+  setSettingsTab: (tab: SettingsTabKey) => void;
+  openSettings: (tab?: SettingsTabKey) => void;
+  setContextDialogOpen: (open: boolean) => void;
+  setClearDialogOpen: (open: boolean) => void;
+  setGoalDialogOpen: (open: boolean) => void;
+  bumpGoalVersion: () => void;
+  bumpTasksVersion: () => void;
+  setBtwState: (patch: Partial<BtwState>) => void;
+  closeBtw: () => void;
   openFileWorkbench: (section?: FilesSection) => void;
   openProjectFile: (path: string) => void;
   clearProjectFocusPath: () => void;
@@ -67,10 +96,17 @@ interface WorkbenchState {
 let epoch = 0;
 const emptyPreviews = () => ({ previewTabs: [] as PreviewTab[], activePreviewKey: null,
   selectedArtifactId: null, previewError: null, previewFullscreen: false, previewEpoch: ++epoch });
+const emptyBtw = (): BtwState => ({
+  open: false, question: '', answer: '', model: '', loading: false, error: null,
+});
 const initial = { isOpen: true, sidebarOpen: true, activeTab: 'files' as WorkbenchTab,
   filesSection: 'project' as FilesSection, runsViewMode: 'list' as RunsViewMode,
+  runsSubTab: 'timeline' as RunsSubTab,
   mobileView: 'chat' as MobileView,
-  settingsOpen: false, filesBrowserOpen: false, filesBrowserSpace: 'session' as const,
+  settingsOpen: false, settingsTab: 'basic' as SettingsTabKey,
+  contextDialogOpen: false, clearDialogOpen: false, goalDialogOpen: false,
+  goalVersion: 0, tasksVersion: 0, btw: emptyBtw(),
+  filesBrowserOpen: false, filesBrowserSpace: 'session' as const,
   selectedRunId: null, scope: 'session' as const,
   agriDataVersion: 0, agriFocusPlotId: null as string | null, projectFocusPath: null as string | null,
   projectDirByProject: {} as Record<string, string>,
@@ -86,8 +122,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   toggleTab(tab) { get().setActiveTab(tab); },
   setFilesSection: (filesSection) => set({ filesSection, activePreviewKey: null, selectedArtifactId: null, previewFullscreen: false }),
   setRunsViewMode: (runsViewMode) => set({ runsViewMode }),
+  setRunsSubTab: (runsSubTab) => set({ runsSubTab }),
+  openRunsSubTab: (runsSubTab) => set({
+    activeTab: 'runs', runsSubTab, isOpen: true, mobileView: 'workbench', previewFullscreen: false,
+  }),
   setMobileView: (mobileView) => set({ mobileView, previewFullscreen: false }),
   setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  setSettingsTab: (settingsTab) => set({ settingsTab }),
+  openSettings: (tab = 'basic') => set({ settingsOpen: true, settingsTab: tab }),
+  setContextDialogOpen: (contextDialogOpen) => set({ contextDialogOpen }),
+  setClearDialogOpen: (clearDialogOpen) => set({ clearDialogOpen }),
+  setGoalDialogOpen: (goalDialogOpen) => set({ goalDialogOpen }),
+  bumpGoalVersion: () => set((state) => ({ goalVersion: state.goalVersion + 1 })),
+  bumpTasksVersion: () => set((state) => ({ tasksVersion: state.tasksVersion + 1 })),
+  setBtwState: (patch) => set((state) => ({ btw: { ...state.btw, ...patch } })),
+  closeBtw: () => set({ btw: emptyBtw() }),
   openFileWorkbench: (filesSection) => set((state) => ({
     isOpen: true,
     activeTab: 'files',
@@ -185,7 +234,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 const unsubscribe = useChatStore.subscribe((state, previous) => {
   if (state.identityVersion !== previous.identityVersion) useWorkbenchStore.getState().reset();
   else if (state.activeSessionId !== previous.activeSessionId) {
-    useWorkbenchStore.setState({ selectedRunId: null, projectFocusPath: null, ...emptyPreviews() });
+    useWorkbenchStore.setState({
+      selectedRunId: null, projectFocusPath: null, runsSubTab: 'timeline', btw: emptyBtw(), ...emptyPreviews(),
+    });
   }
 });
 if (import.meta.hot) import.meta.hot.dispose(unsubscribe);

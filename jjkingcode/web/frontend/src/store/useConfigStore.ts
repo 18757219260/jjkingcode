@@ -35,6 +35,15 @@ export interface ThinkingCapabilityView {
   source: string;
 }
 
+export interface SessionGoal {
+  text: string;
+  status: 'active' | 'paused' | 'completed';
+  max_auto_turns: number;
+  auto_turns_used: number;
+  updated_at: number;
+  pause_reason?: string;
+}
+
 export interface SafeConfig {
   model?: string; image_vision_model?: string; custom_image_input?: boolean;
   custom_base_url?: string; ollama_base_url?: string;
@@ -50,7 +59,8 @@ export interface SafeConfig {
   permission_mode?: string; max_tokens?: number;
   thinking?: boolean; show_thinking?: boolean; thinking_budget?: number;
   reasoning_effort?: '' | ReasoningEffort;
-  tool_profile?: string; optional_features?: JsonValue;
+  tool_profile?: string;
+  session_goal?: SessionGoal | null;
   max_model_requests_per_run?: number;
   model_limits?: Record<string, { context_window: number; max_output_tokens: number }>;
   api_keys_configured: Record<string, boolean>;

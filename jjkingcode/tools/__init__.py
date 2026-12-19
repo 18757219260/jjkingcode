@@ -7,7 +7,7 @@ Implementations live in focused sub-modules:
   tools.web          WebFetch / WebSearch
   tools.notebook     NotebookEdit
   tools.diagnostics  GetDiagnostics
-  tools.interaction  AskUserQuestion / SleepTimer / web input
+  tools.interaction  AskUserQuestion / web input
 
 This module re-exports every public symbol for backward compatibility,
 holds the TOOL_SCHEMAS list, the execute_tool dispatcher, and calls
@@ -44,10 +44,9 @@ from jjkingcode.tools.diagnostics import (  # noqa: F401
 from jjkingcode.tools.interaction import (  # noqa: F401
     _is_in_web_turn,
     _ask_user_question, question_tool,
-    _sleeptimer,
 )
 
-from jjkingcode.tools.registry import ToolDef, ToolOutcome, register_tool
+from jjkingcode.tools.registry import ToolDef, ToolOutcome, register_tool, tool_input_schema
 from jjkingcode.tools.raster import RASTER_OPTIONS_SCHEMA
 from jjkingcode.tools.vector import VECTOR_OPTIONS_SCHEMA
 from jjkingcode.voice.stt import PURE_AUDIO_EXTENSIONS as _PURE_AUDIO_EXTENSIONS
@@ -63,32 +62,25 @@ TOOL_SCHEMAS = [
     {
         "name": "Read",
         "description": (
-            "Unified polymorphic file reader. Directly reads source code and plain text "
-            "(with 6-digit line numbers and offset/limit slicing), spreadsheets (.xlsx, .xls, .csv, .tsv), "
-            "columnar tables (.parquet), documents (.pdf, .docx, .pptx), "
-            "images with OCR and multimodal vision (.png, .jpg, .webp, .bmp, .gif), "
-            f"audio recordings ({_AUDIO_EXT_DESC}) transcribed via the user's configured speech engine & hotwords "
-            "(with native audio attached for verification when supported by the main model; always use Read directly "
-            "for audio files rather than writing Bash/Python ASR scripts), "
-            "agricultural remote sensing rasters (.tif, .tiff, .geotiff, .dem, .hgt, .asc), "
-            "GIS vector datasets (.shp, .gpkg, .geojson, .kml, .gpx, .gdb), "
-            "scientific multidimensional arrays (.nc, .h5, .hdf, .npy, .npz), "
-            "and read-only ZIP archive listings (.zip)."
+            "Read text/code (numbered slices), Excel/CSV/TSV/Parquet, PDF/DOCX/PPTX, images (OCR/vision), "
+            f"audio ({_AUDIO_EXT_DESC}; always use Read, not ASR scripts; configured transcription, hotwords and "
+            "native verification when supported), rasters (TIFF/GeoTIFF/DEM/HGT/ASC), vectors (SHP/GPKG/GeoJSON/KML/GPX/GDB), "
+            "arrays (NC/H5/HDF/NPY/NPZ) and ZIP listings."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "file_path": {"type": "string", "description": "Absolute file path"},
-                "limit":     {"type": "integer", "description": "Max lines, transcript segments, records/rows, or archive entries to read"},
-                "offset":    {"type": "integer", "description": "Start line or transcript segment (0-indexed, forces raw line-numbered slice on .csv/.tsv/.geojson/.kml/.gpx)"},
-                "pages":     {"type": "string", "description": "Page/section/slide range for PDF, DOCX, or PPTX files (e.g. '1-5', '3', '1,3,5-8')"},
-                "sheet":     {"type": "string", "description": "Sheet name or 1-based index for Excel files (.xlsx/.xls)"},
-                "mode":      {"type": "string", "description": "Inspection mode: 'auto'/'data'/'summary'/'both' for spreadsheets, 'summary' for structured data (.json/.yaml/.yml/.xml/.sql), 'both'/'ocr'/'visual' for images, or 'raw' for raw text slice"},
-                "language":  {"type": "string", "description": "OCR language for images (default: 'chi_sim+eng')"},
-                "max_rows":  {"type": "integer", "description": "Alias of limit for spreadsheet/table preview rows"},
+                "limit":     {"type": "integer", "description": "Max lines, transcript segments, rows or entries"},
+                "offset":    {"type": "integer", "description": "0-based line/segment; forces raw CSV/TSV/GeoJSON/KML/GPX slice"},
+                "pages":     {"type": "string", "description": "PDF/DOCX/PPTX pages/sections/slides, e.g. 1,3,5-8"},
+                "sheet":     {"type": "string", "description": "Excel name or 1-based index"},
+                "mode":      {"type": "string", "description": "Tables: auto/data/summary/both; JSON/YAML/XML/SQL: summary; images: both/ocr/visual; raw: text slice"},
+                "language":  {"type": "string", "description": "OCR; default chi_sim+eng"},
+                "max_rows":  {"type": "integer", "description": "Table alias for limit"},
                 "raster":    RASTER_OPTIONS_SCHEMA,
                 "vector":    VECTOR_OPTIONS_SCHEMA,
-                "force":     {"type": "boolean", "description": "If true, bypass binary guards and summary redirect to read raw text/slice directly."},
+                "force":     {"type": "boolean", "description": "Bypass binary/summary guards for raw text"},
             },
             "required": ["file_path"],
         },
@@ -96,9 +88,7 @@ TOOL_SCHEMAS = [
     {
         "name": "SummarizeLargeFile",
         "description": (
-            "Summarize a file that may be too large to fit in your context window. "
-            "Reads the file (PDF / DOCX / PPTX / txt / md / code), splits it into adaptive chunks, "
-            "summarizes each chunk in parallel via sub-LLM calls, and merges into one unified summary."
+            "Parallel sub-model chunk summaries for oversized PDF, DOCX, PPTX, text, Markdown or code; incurs extra calls."
         ),
         "input_schema": {
             "type": "object",
@@ -131,9 +121,9 @@ TOOL_SCHEMAS = [
             "type": "object",
             "properties": {
                 "file_path":   {"type": "string"},
-                "old_string":  {"type": "string", "description": "Exact text to replace"},
-                "new_string":  {"type": "string", "description": "Replacement text"},
-                "replace_all": {"type": "boolean", "description": "Replace all occurrences"},
+                "old_string":  {"type": "string", "description": "Exact match"},
+                "new_string":  {"type": "string", "description": "Replacement"},
+                "replace_all": {"type": "boolean", "description": "All matches"},
             },
             "required": ["file_path", "old_string", "new_string"],
         },
@@ -145,7 +135,7 @@ TOOL_SCHEMAS = [
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout": {"type": "integer", "description": "Seconds before timeout (default 30). Use 120-300 for package installs (npm, pip, npx), builds, and long-running commands."},
+                "timeout": {"type": "integer", "description": "Seconds; default 30, use 120–300 for installs/builds."},
             },
             "required": ["command"],
         },
@@ -174,7 +164,7 @@ TOOL_SCHEMAS = [
                 "output_mode":      {
                     "type": "string",
                     "enum": ["content", "files_with_matches", "count"],
-                    "description": "content=matching lines, files_with_matches=file paths, count=match counts",
+                    "description": "Lines, paths (default), or counts",
                 },
                 "case_insensitive": {"type": "boolean"},
                 "context":          {"type": "integer", "description": "Lines of context around matches"},
@@ -208,10 +198,7 @@ TOOL_SCHEMAS = [
     {
         "name": "NotebookEdit",
         "description": (
-            "Edit a Jupyter notebook (.ipynb) cell. "
-            "Supports replace (modify existing cell), insert (add new cell after cell_id), "
-            "and delete (remove cell) operations. "
-            "Read the notebook with the Read tool first to see cell IDs."
+            "Edit an ipynb cell. Read first for IDs."
         ),
         "input_schema": {
             "type": "object",
@@ -227,8 +214,7 @@ TOOL_SCHEMAS = [
                 "cell_id": {
                     "type": "string",
                     "description": (
-                        "ID of the cell to edit. For insert, the new cell is inserted after this cell "
-                        "(or at the beginning if omitted). Use 'cell-N' (0-indexed) if no IDs are set."
+                        "Insert after ID (omit for start); cell-N is zero-based for notebooks without IDs."
                     ),
                 },
                 "cell_type": {
@@ -239,7 +225,7 @@ TOOL_SCHEMAS = [
                 "edit_mode": {
                     "type": "string",
                     "enum": ["replace", "insert", "delete"],
-                    "description": "replace (default) / insert / delete",
+                    "description": "Default replace",
                 },
             },
             "required": ["notebook_path"],
@@ -248,9 +234,7 @@ TOOL_SCHEMAS = [
     {
         "name": "GetDiagnostics",
         "description": (
-            "Get LSP-style diagnostics (errors, warnings, hints) for a source file. "
-            "Uses pyright/mypy/flake8 for Python, tsc for TypeScript/JavaScript, "
-            "and shellcheck for shell scripts. Returns structured diagnostic output."
+            "LSP-style diagnostics: Python (pyright/mypy/flake8), JS/TS (tsc), shell (shellcheck)."
         ),
         "input_schema": {
             "type": "object",
@@ -262,8 +246,7 @@ TOOL_SCHEMAS = [
                 "language": {
                     "type": "string",
                     "description": (
-                        "Override auto-detected language: python, javascript, typescript, "
-                        "shellscript. Omit to auto-detect from file extension."
+                        "Override file extension: python/javascript/typescript/shellscript."
                     ),
                 },
             },
@@ -273,33 +256,12 @@ TOOL_SCHEMAS = [
     {
         "name": "AskUserQuestion",
         "description": (
-            "Request clarification, editable parameters, choices, or a decision when useful for the current task. "
-            "Use verified facts for defaults and choose whether to ask based on user intent and available context. "
-            "In an authenticated Web run, creates an owned interaction and ends this turn without blocking. "
-            "Returns an interaction receipt; a validated user submission starts a linked follow-up turn. "
-            "Always pass top-level `question` (never a `questions` array) and choose at most ONE of `options`, `form`, or `form_file`: "
-            "for a single question pass `question` + `options` ([{label, description?}]) + optional `allow_freetext`; "
-            "for multiple questions or typed inputs pass `question` + `form` ({version: 1, title, description?, submit_label?, fields: [...]}) "
-            "where `allow_custom` is only for `select`/`radio` fields, and `multiselect` returns declared option values bounded by `min_selected`/`max_selected`. "
-            "Large declarations may use `form_file`, a JSON file relative to this run's workspace. "
-            "Tool execution follows the host's permission policy."
+            "Ask for decisions, choices or editable inputs with verified defaults. Web ends this turn; validated submission resumes. "
+            "Pass question (not questions) and at most one: options [{label,description?}] with allow_freetext, "
+            "form {version:1,title,fields:[...]} for typed/multiple questions, or form_file (workspace-relative JSON). "
+            "allow_custom only for select/radio; multiselect uses declared values within min_selected/max_selected."
         ),
-        "input_schema": QuestionRequest.model_json_schema(),
-    },
-    {
-        "name": "SleepTimer",
-        "description": (
-            "Schedule a silent background timer. When the timer finishes, it injects an automated "
-            "prompt: '(System Automated Event): The timer has finished...' so you can wake up and "
-            "execute deferred monitoring tasks."
-        ),
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "seconds": {"type": "integer", "description": "Number of seconds to sleep before waking up."},
-            },
-            "required": ["seconds"],
-        },
+        "input_schema": tool_input_schema(QuestionRequest),
     },
 ]
 
@@ -657,12 +619,6 @@ def _register_builtins() -> None:
             func=question_tool,
             read_only=True, concurrent_safe=False, may_request_input=True,
         ),
-        ToolDef(
-            name="SleepTimer",
-            schema=_schemas["SleepTimer"],
-            func=lambda p, c: _sleeptimer(p["seconds"], c),
-            read_only=False, concurrent_safe=True,
-        ),
     ]
     for td in _tool_defs:
         if td.name in FILE_PATH_FIELDS:
@@ -697,12 +653,6 @@ try:
     _reg_plugin_tools()
 except Exception:
     pass   # Plugin loading is best-effort; never crash startup
-
-try:
-    from jjkingcode.checkpoint.hooks import install_hooks as _install_checkpoint_hooks
-    _install_checkpoint_hooks()
-except Exception:
-    pass
 
 # Sub-modules within tools/ package (self-registering on import)
 for _sub in ("browser", "artifacts"):

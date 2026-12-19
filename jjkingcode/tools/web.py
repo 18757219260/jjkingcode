@@ -71,6 +71,10 @@ def _coerce_max_seconds(value: int | float) -> float:
         return float(_DEFAULT_WEB_MAX_SECONDS)
 
 
+_IGNORED_HTML_TAGS = frozenset({"script", "style", "noscript", "template"})
+_SNIPPET_CLASS_PREFIXES = ("c-abstract", "content-right", "VwiC3b", "IsZvec", "BNeawe")
+
+
 class _HTMLTextExtractor(HTMLParser):
     """Extract visible HTML text without regex backtracking hazards."""
 
@@ -82,11 +86,11 @@ class _HTMLTextExtractor(HTMLParser):
         self._ignored_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() in {"script", "style", "noscript", "template"}:
+        if tag in _IGNORED_HTML_TAGS:
             self._ignored_depth += 1
 
     def handle_endtag(self, tag):
-        if tag.lower() in {"script", "style", "noscript", "template"}:
+        if tag in _IGNORED_HTML_TAGS:
             self._ignored_depth = max(0, self._ignored_depth - 1)
 
     def handle_data(self, data):
@@ -132,41 +136,39 @@ class _DuckDuckGoResultParser(HTMLParser):
         self._snippet_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag.lower() in _VOID_ELEMENTS:
+        if tag in _VOID_ELEMENTS:
             # No end tag will follow, so touching the depth counters here would
             # leave title/snippet depth permanently offset and misattribute the
             # rest of the result's text.
             return
-        classes = self._classes(attrs)
-        if tag.lower() == "div" and "result" in classes:
+        if self._current is None and tag != "div":
+            return
+        classes = self._classes(attrs) if attrs else set()
+        if tag == "div" and "result" in classes:
             self._finish_current()
             if len(self.results) < self._result_cap:
                 self._current = {"title": "", "link": "", "snippet": ""}
                 self._result_div_depth = 1
         if self._current is None:
             return
-        if tag.lower() == "div" and not ("result" in classes and self._result_div_depth == 1):
+        if tag == "div" and not ("result" in classes and self._result_div_depth == 1):
             self._result_div_depth += 1
-        if "result__title" in classes:
+        if "result__title" in classes or self._title_depth:
             self._title_depth += 1
-        elif self._title_depth:
-            self._title_depth += 1
-        if "result__snippet" in classes:
+        if "result__snippet" in classes or self._snippet_depth:
             self._snippet_depth += 1
-        elif self._snippet_depth:
-            self._snippet_depth += 1
-        if tag.lower() == "a" and self._title_depth:
+        if tag == "a" and self._title_depth and attrs:
             href = dict(attrs).get("href")
             if href:
                 self._current["link"] = href[:self._field_cap]
 
     def handle_endtag(self, tag):
-        if tag.lower() in _VOID_ELEMENTS:
+        if tag in _VOID_ELEMENTS:
             # Mirror handle_starttag: a self-closed void tag (``<br/>``) drives
             # the parser's default start+end pair, so skip it on both sides to
             # keep the depth counters balanced.
             return
-        if tag.lower() == "div" and self._current is not None:
+        if tag == "div" and self._current is not None:
             self._result_div_depth -= 1
             if self._result_div_depth <= 0:
                 self._finish_current()
@@ -408,9 +410,13 @@ class _SearchParser(HTMLParser):
         self.current = None
 
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
         if tag == "a":
-            self.anchor = (attrs.get("href") or "")[:4000]
+            href = ""
+            for k, v in attrs:
+                if k == "href":
+                    href = v or ""
+                    break
+            self.anchor = href[:4000]
             if self.in_heading:
                 self.current["link"] = self.anchor
         if tag == self.heading:
@@ -420,11 +426,18 @@ class _SearchParser(HTMLParser):
         elif self.snippet_depth:
             self.snippet_depth += tag == self.snippet_tag
         elif self.current and not self.in_heading and not self.current["snippet"]:
-            classes = (attrs.get("class") or "").split()
-            prefixes = ("c-abstract", "content-right", "VwiC3b", "IsZvec", "BNeawe")
-            if tag == "p" or any(c.startswith(prefixes) for c in classes):
+            if tag == "p":
                 self.snippet_tag = tag
                 self.snippet_depth = 1
+            elif attrs:
+                cls_val = ""
+                for k, v in attrs:
+                    if k == "class":
+                        cls_val = v or ""
+                        break
+                if cls_val and any(c.startswith(_SNIPPET_CLASS_PREFIXES) for c in cls_val.split()):
+                    self.snippet_tag = tag
+                    self.snippet_depth = 1
 
     def handle_endtag(self, tag):
         if tag == "a":
@@ -439,7 +452,9 @@ class _SearchParser(HTMLParser):
     def handle_data(self, data):
         if self.in_heading or self.snippet_depth:
             field = "title" if self.in_heading else "snippet"
-            self.current[field] = (self.current[field] + data)[:4000]
+            existing = self.current[field]
+            if len(existing) < 4000:
+                self.current[field] = (existing + data)[:4000]
 
 
 def _result_url(engine, href):

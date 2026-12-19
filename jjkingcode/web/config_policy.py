@@ -32,16 +32,16 @@ CONFIG_KEY_TO_PROVIDER = {value: key for key, value in API_KEY_CONFIG_MAP.items(
 
 
 SECRET_KEYS = frozenset(CONFIG_KEY_TO_PROVIDER)
-PROJECT_CONFIG_BLOCKED_KEYS = SECRET_KEYS | frozenset({'custom_base_url'})
+PROJECT_CONFIG_BLOCKED_KEYS = SECRET_KEYS | frozenset({'custom_base_url', 'session_goal'})
 _SESSION_SETTINGS = MODEL_LIMIT_CONFIG_KEYS | SPEECH_CONFIG_KEYS | frozenset({
     'model', 'permission_mode', 'thinking', 'show_thinking',
-    'thinking_budget', 'reasoning_effort', 'max_tokens', 'optional_features',
+    'thinking_budget', 'reasoning_effort', 'max_tokens',
     'custom_base_url', 'ollama_base_url', 'image_vision_model', 'custom_image_input',
     'custom_vision_declaration', 'custom_audio_declaration',
 })
 WRITABLE_CONFIG_KEYS = _SESSION_SETTINGS | SECRET_KEYS
 SAFE_CONFIG_KEYS = _SESSION_SETTINGS | frozenset({
-    'max_tool_output', 'max_agent_depth', 'shell_policy', 'log_level', 'always_allow',
+    'max_tool_output', 'max_agent_depth', 'shell_policy', 'log_level', 'always_allow', 'session_goal',
 })
 
 

@@ -1,6 +1,7 @@
 """Bounded, read-only inspection and preview helpers for .nc, .h5, .hdf, and .parquet."""
 from __future__ import annotations
 
+from itertools import islice
 import io
 import json
 import math
@@ -131,8 +132,9 @@ def inspect_netcdf(path: Path | str, *, max_output_chars: int = _DEFAULT_MAX_CHA
                         f"  - {full_name} ({dims_str}): shape={tuple(var.shape)}, dtype={var.dtype}"
                     )
                     attr_notes = []
+                    var_attrs = set(var.ncattrs())
                     for key in _KEY_VAR_ATTRS:
-                        if key in var.ncattrs():
+                        if key in var_attrs:
                             attr_notes.append(f"{key}={_format_attr_value(var.getncattr(key), max_len=80)}")
                     coord_summary = _summarize_1d_coordinate(var, np)
                     if coord_summary:
@@ -217,7 +219,7 @@ def inspect_hdf5(path: Path | str, *, max_output_chars: int = _DEFAULT_MAX_CHARS
                     if isinstance(item, h5py.Group):
                         attr_str = ", ".join(
                             f"{ak}={_format_attr_value(av, max_len=60)}"
-                            for ak, av in list(item.attrs.items())[:10]
+                            for ak, av in islice(item.attrs.items(), 10)
                         )
                         extra = f" | attrs: {attr_str}" if attr_str else ""
                         lines.append(f"  [Group] {item.name} ({len(item)} children){extra}")
@@ -232,7 +234,7 @@ def inspect_hdf5(path: Path | str, *, max_output_chars: int = _DEFAULT_MAX_CHARS
                         if item.attrs:
                             attr_str = "; ".join(
                                 f"{ak}={_format_attr_value(av, max_len=60)}"
-                                for ak, av in list(item.attrs.items())[:10]
+                                for ak, av in islice(item.attrs.items(), 10)
                             )
                             lines.append(f"      attrs: {attr_str}")
                         if 0 < item.size <= 1000:
@@ -314,7 +316,7 @@ def inspect_parquet(
             "Schema:",
         ]
         rg0 = meta.row_group(0) if meta.num_row_groups > 0 else None
-        for idx, field in enumerate(list(schema)[:100]):
+        for idx, field in enumerate(islice(schema, 100)):
             stat_str = ""
             if rg0 is not None and idx < rg0.num_columns:
                 col_meta = rg0.column(idx)
@@ -334,7 +336,7 @@ def inspect_parquet(
 
         if mode != "summary" and meta.num_rows > 0:
             shown_rows: list[list[str]] = []
-            col_names = [f.name for f in list(schema)[:32]]
+            col_names = [f.name for f in islice(schema, 32)]
             for batch in pf.iter_batches(batch_size=min(limit, 256), columns=col_names):
                 py_cols = [batch.column(i).to_pylist() for i in range(len(col_names))]
                 for r_idx in range(batch.num_rows):
@@ -384,7 +386,7 @@ def preview_parquet_table(
         pf = pq.ParquetFile(source)
         meta = pf.metadata
         schema = pf.schema_arrow
-        col_names = [f.name for f in list(schema)[:max_cols]]
+        col_names = [f.name for f in islice(schema, max_cols)]
         truncated = len(schema) > max_cols or meta.num_rows > max_rows
         rows: list[list[str]] = []
         payload_bytes = 0

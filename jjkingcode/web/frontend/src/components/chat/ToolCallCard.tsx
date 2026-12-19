@@ -5,6 +5,7 @@ import { useWorkbenchStore } from '@/store/useWorkbenchStore';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Button } from '@/components/ui/button';
 import { ArtifactResultList, publicationBatch } from './ArtifactResultList';
+import { SubagentCallCard } from './SubagentCallCard';
 
 function publication(tool: ToolCallItem): { id: string; filename: string } | null {
   if (tool.name !== 'PublishArtifact' || tool.status !== 'done') return null;
@@ -18,6 +19,11 @@ function publication(tool: ToolCallItem): { id: string; filename: string } | nul
 }
 
 export const ToolCallCard = memo(function ToolCallCard({ tool }: { tool: ToolCallItem }) {
+  if (tool.name === 'Agent') return <SubagentCallCard tool={tool} />;
+  return <GenericToolCallCard tool={tool} />;
+});
+
+const GenericToolCallCard = memo(function GenericToolCallCard({ tool }: { tool: ToolCallItem }) {
   const [open, setOpen] = useState(false);
   const batch = publicationBatch(tool);
   const artifact = batch ? null : publication(tool);

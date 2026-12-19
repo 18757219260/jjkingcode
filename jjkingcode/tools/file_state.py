@@ -74,7 +74,17 @@ def _last_read(path: str, config: dict) -> ReadObservation | None:
 
 
 def normalize_lines(text: str) -> str:
-    return _BREAK.sub('\n', text)
+    return text.replace('\r\n', '\n').replace('\r', '\n')
+
+
+def _uniform_break(text: str) -> str | None:
+    """Return the line separator, '' for no breaks or None for mixed styles."""
+    if '\r' not in text:
+        return '\n' if '\n' in text else ''
+    if '\n' not in text:
+        return '\r'
+    pairs = text.count('\r\n')
+    return '\r\n' if pairs == text.count('\r') == text.count('\n') else None
 
 
 def replacement_text(old: str | None, new: str) -> str:
@@ -83,10 +93,10 @@ def replacement_text(old: str | None, new: str) -> str:
         raise FileEditError('file_too_large_to_edit', 'Native text editing is limited to 4 MiB.')
     if old is None:
         return new
-    styles = set(_BREAK.findall(old))
-    if len(styles) > 1:
+    style = _uniform_break(old)
+    if style is None:
         raise FileEditError('mixed_line_endings', 'File uses mixed line endings. Use targeted Edit to preserve them.')
-    return normalize_lines(new).replace('\n', next(iter(styles))) if styles else new
+    return normalize_lines(new).replace('\n', style) if style else new
 
 
 def edit_text(content: str, old_string: str, new_string: str, replace_all: bool) -> str:
@@ -95,13 +105,28 @@ def edit_text(content: str, old_string: str, new_string: str, replace_all: bool)
         raise FileEditError('edit_invalid_args', 'old_string cannot be empty.')
     if max(len(old_string), len(new_string)) > _MAX_EDIT_BYTES:
         raise FileEditError('file_too_large_to_edit', 'Native text editing is limited to 4 MiB.')
-    pattern = re.compile(r'(?:\r\n|\r(?!\n)|(?<!\r)\n)'.join(map(re.escape, normalize_lines(old_string).split('\n'))))
+    def validate_matches(found, ambiguous):
+        if not found:
+            raise FileEditError('edit_not_found', 'old_string not found. Match the exact file text, including whitespace.')
+        if ambiguous:
+            raise FileEditError('edit_ambiguous', 'old_string matches more than once. Provide more context or use replace_all=true.')
+
+    old_string = normalize_lines(old_string)
+    new_string = normalize_lines(new_string)
+    style = _uniform_break(content) if '\n' in old_string or '\n' in new_string else ''
+    if style is not None:
+        needle = old_string.replace('\n', style or '\n')
+        replacement = new_string.replace('\n', style or '\n')
+        matches = content.count(needle)
+        validate_matches(matches, not replace_all and matches > 1)
+        if len(content) + matches * (len(replacement) - len(needle)) > _MAX_EDIT_BYTES:
+            raise FileEditError('file_too_large_to_edit', 'Native text editing is limited to 4 MiB.')
+        return content.replace(needle, replacement)
+
+    pattern = re.compile(r'(?:\r\n|\r(?!\n)|(?<!\r)\n)'.join(map(re.escape, old_string.split('\n'))))
     first = pattern.search(content)
-    if first is None:
-        raise FileEditError('edit_not_found', 'old_string not found. Match the exact file text, including whitespace.')
-    if not replace_all and pattern.search(content, first.end()) is not None:
-        raise FileEditError('edit_ambiguous', 'old_string matches more than once. Provide more context or use replace_all=true.')
-    pieces = normalize_lines(new_string).split('\n')
+    validate_matches(first, first and not replace_all and pattern.search(content, first.end()))
+    pieces = new_string.split('\n')
     default_break = next_break = _BREAK.search(content) if len(pieces) > 1 else None
     remaining = _MAX_EDIT_BYTES - len(content)
 

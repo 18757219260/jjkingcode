@@ -221,6 +221,7 @@ def _run_native(
         cap = config.get("max_model_requests_per_run", 50)
         counter = _quota.RunRequestCounter(cap if type(cap) is int and 1 <= cap <= 500 else 50)
     config = {**config, "_turn_control": control, "_run_request_counter": counter}
+    inline_fallback = config.pop('_inline_fallback', None)
     # Append user turn in neutral format
     user_msg = {"role": "user", "content": user_message}
     # Attach pending images from /image command or tools if present
@@ -352,6 +353,17 @@ def _run_native(
                 return
             try:
                 request_messages = state.messages
+                if inline_fallback:
+                    anchor, full = inline_fallback
+                    if not any(m.get('role') == 'user' and m.get('content') == anchor for m in request_messages):
+                        # Compaction may evict the instructions after the reply was admitted.
+                        request_messages = list(request_messages)
+                        for i in range(len(request_messages) - 1, -1, -1):
+                            if request_messages[i].get('role') == 'user' and request_messages[i].get('content') == user_message:
+                                request_messages[i] = {**request_messages[i], 'content': full}
+                                break
+                        else:
+                            request_messages.append({'role': 'user', 'content': full})
                 if run_images:
                     from jjkingcode.core.image_capabilities import image_input_support
                     if image_input_support(config, with_tools=bool(active_tool_schemas)) is not True:
@@ -819,14 +831,14 @@ def _run_native(
 
 # ── Helpers ───────────────────────────────────────────────────────────────
 
-# Tools that mutate only JjKingCode' own session state — task lists, saved
-# memories, loaded skill text, a sleep timer.  They touch nothing in the
+# Tools that mutate only JjKingCode's own session state — task lists, saved
+# memories, loaded skill text.  They touch nothing in the
 # user's repo, reach no network, and are undone by editing the same store, so
 # prompting for them is pure friction.  Anything that can reach the user's
 # files, the shell, or the outside world stays off this list — notably Agent
 # (a sub-agent runs its own tool loop) and MemoryDelete (destroys user data).
 _SELF_STATE_TOOLS = frozenset({
-    "TaskCreate", "TaskUpdate", "MemorySave", "Skill", "SleepTimer",
+    "TaskCreate", "TaskUpdate", "MemorySave", "Skill",
     "EnterPlanMode", "ExitPlanMode", "AskUserQuestion",
 })
 
@@ -1099,22 +1111,8 @@ def run_tool_call(name: str, inputs: dict, config: dict, *, cancel_check=None) -
 
 
 def _compute_active_tools(config: dict) -> tuple[list[dict], frozenset[str]]:
-    disabled_tools = config.get("disabled_tools") or ()
-    if not isinstance(disabled_tools, (list, tuple, set, frozenset)):
-        disabled_tools = ()
-    allowed_tools = config.get("_allowed_tools")
-    active_tool_schemas = [] if config.get("no_tools") else get_tool_schemas(
-        disabled_tools=disabled_tools, config=config)
-    if allowed_tools is not None:
-        allowed_names = (
-            set(allowed_tools)
-            if isinstance(allowed_tools, (list, tuple, set, frozenset))
-            and all(isinstance(name, str) for name in allowed_tools)
-            else set()
-        )
-        active_tool_schemas = [schema for schema in active_tool_schemas if schema["name"] in allowed_names]
-    active_tool_names = frozenset(schema["name"] for schema in active_tool_schemas)
-    return active_tool_schemas, active_tool_names
+    from jjkingcode.tools.registry import compute_active_tools
+    return compute_active_tools(config)
 
 
 def _is_causal_barrier(tc: dict, permitted: bool, active_tool_names: frozenset[str]) -> bool:

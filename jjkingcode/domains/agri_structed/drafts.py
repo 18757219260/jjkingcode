@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import datetime as dt
+import hmac
 import json
 import os
+import re
 from typing import Any
 
 from .db import AgriStorageError, canonical_json, open_sqlite_connection, validate_local_db_path
+from .delta import DRAFT_SCHEMA_VERSION
 from .validation import RecordError
 
 SPATIAL_PLAN_TTL_SECONDS = 24 * 3600
@@ -84,7 +87,12 @@ class DraftStore:
         if not has_tbl:
             return None
         row = db.execute("SELECT body FROM review_drafts WHERE session_id=?", (sid,)).fetchone()
-        return json.loads(row[0]) if row else None
+        if not row:
+            return None
+        doc = json.loads(row[0])
+        if not isinstance(doc, dict) or doc.get("schema_version") != DRAFT_SCHEMA_VERSION:
+            return None
+        return doc
 
     @contextmanager
     def locked(self, sid: str):
@@ -99,10 +107,32 @@ class DraftStore:
                 db.execute("ROLLBACK")
                 raise
 
-    def replace(self, sid: str, preview: dict[str, Any], *, previous_id: str | None, inherited: bool = False) -> None:
+    def replace(
+        self,
+        sid: str,
+        preview: dict[str, Any],
+        *,
+        previous_id: str | None,
+        previous_digest: str | None = None,
+        inherited: bool = False,
+    ) -> None:
+        if not isinstance(preview, dict) or preview.get("schema_version") != DRAFT_SCHEMA_VERSION:
+            raise RecordError("草稿结构版本无效，请重新生成预览", code="invalid_payload", status=400)
         with self.locked(sid) as (db, current):
-            if (current["id"] if current else None) != previous_id or inherited and (
-                expired(current) or self._store.saved_draft(sid, previous_id)
+            cur_id = current["id"] if current else None
+            cur_digest = str(current.get("digest") or "") if current else None
+            if cur_id != previous_id:
+                raise RecordError("已有更新的预览，请重新核对", code="preview_changed", status=409)
+            if current is not None and (
+                not isinstance(previous_digest, str)
+                or not previous_digest
+                or not hmac.compare_digest(cur_digest or "", previous_digest)
+            ):
+                raise RecordError("草稿已被修改，请重新核对最新版本", code="preview_changed", status=409)
+            if inherited and (
+                current is None
+                or expired(current)
+                or self._store.saved_draft_receipt(sid, previous_id)
             ):
                 raise RecordError("已有更新的预览，请重新核对", code="preview_changed", status=409)
             body = canonical_json(preview).encode("utf-8")
@@ -123,10 +153,16 @@ class DraftStore:
 
     def restore(self, sid: str, preview: dict[str, Any] | None) -> bool:
         """Restore or clear a session's review draft during rollback."""
-        if not self.path.is_file() and (preview is None or expired(preview)):
+        invalid = (
+            preview is None
+            or not isinstance(preview, dict)
+            or preview.get("schema_version") != DRAFT_SCHEMA_VERSION
+            or expired(preview)
+        )
+        if not self.path.is_file() and invalid:
             return False
         with self.locked(sid) as (db, current):
-            if preview is None or expired(preview):
+            if invalid:
                 if current is None:
                     return False
                 db.execute("DELETE FROM review_drafts WHERE session_id=?", (sid,))
@@ -149,12 +185,16 @@ class DraftStore:
             )
             return True
 
-    def discard(self, sid: str, preview_id: str) -> dict[str, Any]:
-        if self._store.saved_draft(sid, preview_id):
+    def discard(self, sid: str, preview_id: str, *, expected_digest: str) -> dict[str, Any]:
+        if not isinstance(expected_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_digest):
+            raise RecordError("放弃草稿须提供精确版本摘要 expected_digest", code="invalid_payload", status=400)
+        if self._store.saved_draft_receipt(sid, preview_id):
             raise RecordError("该农事草稿已保存入库，无法放弃", code="already_saved", status=409)
         with self.locked(sid) as (db, current):
             if current is None or current.get("id") != preview_id:
                 raise RecordError("待核对草稿不存在或已变更", code="preview_not_found", status=404)
+            if not hmac.compare_digest(str(current.get("digest") or ""), expected_digest):
+                raise RecordError("草稿已被修改，请刷新核对后再放弃", code="preview_changed", status=409)
             db.execute("DELETE FROM review_drafts WHERE session_id=?", (sid,))
             return {"status": "discarded", "preview_id": preview_id}
 

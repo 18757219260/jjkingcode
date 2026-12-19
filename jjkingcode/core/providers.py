@@ -1951,10 +1951,15 @@ def stream_openai_compat(
         stream = client.chat.completions.create(**kwargs)
         config['_request_budget'].response_started = True
         finished = False
+        metrics = getattr(config['_request_budget'], 'metrics', None)
         for chunk in stream:
             if chunk.choices and getattr(chunk.choices[0], 'finish_reason', None):
                 finished = True
+            if metrics is not None and chunk.choices and getattr(chunk.choices[0].delta, 'tool_calls', None):
+                metrics.first_token()
             if getattr(chunk, "usage", None):
+                if metrics is not None:
+                    metrics.raw = chunk.usage
                 in_tok = chunk.usage.prompt_tokens or in_tok
                 out_tok = chunk.usage.completion_tokens or out_tok
                 cache_read_tok = _openai_cached_read_tokens(chunk.usage) or cache_read_tok
@@ -2114,9 +2119,11 @@ def stream_ollama(
     except urllib.error.HTTPError as e:
         if e.code == 500 and "tools" in payload:
             e.close()
-            print(
-                f"\n\033[33m[warn] {model} does not support tool calling."
-                " Retrying in chat-only mode (no file editing, search, etc.).\033[0m"
+            from jjkingcode.common import logging_utils as _log
+            _log.warn(
+                "ollama_tools_unsupported_fallback",
+                model=model,
+                detail="Retrying in chat-only mode without tool schemas.",
             )
             payload.pop("tools", None)
             config['_request_budget'].start(payload, options=True)

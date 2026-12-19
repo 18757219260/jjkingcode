@@ -17,8 +17,8 @@ triggers: [/agri-structed, /agri]
 3. **1 块物理田 = 1 个 Simple Polygon (`parcel_uid`)**：严禁将多块田合并成匿名 `MultiPolygon`，严禁只取 `features[0]` 丢块。`<10 m²` 碎面自动标为 `sliver_quarantined` 隔离（禁止设为 `confirmed` 实种）；同季 `confirmed` 实种田块间任意交叠 `>1.0 m²` 硬阻断提交。
 4. **零农场面积广播**：每块田仅保存自身 WGS-84 椭球测地净面积 `geom_area_mu`，严禁将农场总面积 `ledger_area_mu` 广播写入单块田属性或导出文件；三轨导出严格区分 `editable_checkout`（可回导）、`readonly_thematic`（带 `_jjk_ro=1` 禁回导）、`archive_geoparquet`（封存季科研归档）。
 5. **四口径面积对账与 `ledger_first`**：作季面积默认 `ledger_first`（优先作季独立 `ledger_area_mu`，无台账才回退 `confirmed_geom_area_mu`，**`candidate` 候选池面积永不参与任何农事折算**）；台账与实种面积偏差 `>5%` 必须提示用户核对。
-6. **农事范围默认 `unknown`，严禁盲乘整场面积**：农户未明确说明“全部田块都施了”时，`parcel_scope` **必须保持 `'unknown'`**（绝不能默认填 `'whole_season'` 把单次局部施肥乘上全农场 1000 亩！）。明确全季填 `'whole_season'`；明确具体田块填 `'selected_parcels'` + `parcel_uids`；明确局部亩数但未指明田块填 `'partial_area'` + `covered_area_mu`（若已知具体田块且仅作业其中一部分，可同时填 `selected_parcels` + `parcel_uids` + `covered_area_mu`）。
-7. **极简差异化与分档农事**：不同田块不同用量直接拆为同批次多条事件（共享同一 `operation_group` 供前端卡片合并展示）；无边界分档作业记入 `rate_tiers`（保留原始单位与产品名，后端自动作为唯一计算源汇总）；无人机处方图与作业日志直接走附件证据（区分 `prescription_file` 与 `application_log`，单凭处方图不自动认定已施用）。
+6. **农事范围默认 `unknown`，严禁盲乘整场面积**：农户未明确说明全田作业时，`parcel_scope` 必须保持 `'unknown'`；即使模型给出 `'whole_season'` 也仅作为待核对建议（`suggested_scopes`），不自动乘算整季面积，须用户在网页草稿卡显式确认后生效。局部亩数与分田绑定规则见 `references/schema_and_mapping.md`。
+7. **极简差异化与分档农事**：不同田块不同用量直接拆为同批次多条事件（共享 `operation_group`）；无边界分档记入 `rate_tiers`；无人机处方图与作业日志走附件证据（区分 `prescription_file` 与 `application_log`）。
 8. **历史不可变与显式结季封存**：严禁物理级联删库（`AgriManage` 仅允许软归档 `mode="archive"`）。已结季封存（`locked`）的作季禁止任何农事或空间绑定写入；确需修订须先调用 `AgriManage(action="unlock_season", reason=...)` 留存审计解封记录。
    - **环境参考数据治理边界**：外部历史气象（`season_weather_sync`/`season_weather_daily`）与 5 层土壤剖面（`season_soil_sync`/`season_soil_layers`）属于宿主托管的派生参考数据，在作季起止日期与田块质心齐备后由宿主自动同步写库、不进入农事草稿，但仍严格受铁律 1（沙盒零直连）与铁律 8（`locked` 后数据库触发器禁止任何写入）约束；农户实测测土仍记录在 `extensions.soil_info`，两者完全隔离。
 
@@ -37,6 +37,6 @@ triggers: [/agri-structed, /agri]
 1. 结合上下文解释口语、指代和数字，按映射文档直接给出结构化值。原话保留在 `raw_inputs` 或附件证据中；区分购买、计划、实际作业和销售。只有明确发生的作业才进入作业记录，缺失信息留空。
    - 访谈中只采纳农户回答或明确认可的复述。提问、推测、未回答的数字不作为事实；数字、单位或作业方式听不清时保留原句，不凭常识补齐。逐项对照地块面积、品种、播种、整地、各次投入与收获，区分作季和受访者。
    - 证据限本轮用户指定材料、当前草稿和对应档案。录音关键字段在 `field_meta` 引用回答原句；历史文件、源码和其他访谈不能用于推断本次事实。
-2. 同一作季续录时只传本轮变化。先用 `AgriRead(action="pending", fields=["id","events"])` 或已有记录核对目标，新增用 `add`，补充和更正用 `supplement` / `correct` 加 `target_event_id`。已有草稿会继承，不重发整份历史。
+2. 同一作季续录时只传本轮变化（草稿本身为纯增量）。先用 `AgriRead(action="pending", fields=["id","events"])` 或已有记录核对目标，新增用 `add`，补充和更正用 `supplement` / `correct` 加 `target_event_id`。修改面积/作物/品种等属性自动继承当前草稿；若已有未保存草稿而需更换目标地块或作季，口误改归属须显式传 `retarget=true`（仅迁移未保存增量），确认放弃旧草稿须传 `start_new=true`。
 3. 调用 `AgriPreview`。字段格式错误时，对照原述只修正格式或映射并重试一次；保留农户数值、冲突和不确定性。只有用户才能消解的事实歧义才追问。遇到 `attachment_changed` 立即停止本轮并请用户核对最新转写，不循环重试或搜索工作区。
-4. `AgriPreview` 完成后，由用户在「待确认农事记录」卡核对并保存。
+4. `AgriPreview` 完成后，由用户在「待确认农事记录」卡核对作业范围、增删改内容并点击保存。

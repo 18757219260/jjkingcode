@@ -141,7 +141,7 @@ def build_scenarios_dataset(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build 168 weather scenarios dataset for ricegym")
     default_src = Path(__file__).resolve().parents[2] / "surrogate_model" / "artifacts" / "full_run" / "weather"
-    default_dst = Path(__file__).resolve().parents[1] / "ricegym" / "data" / "weather_168_scenarios.pkl"
+    default_dst = Path(__file__).resolve().parents[1] / "ricegym" / "data" / "weather_126_scenarios.pkl"
 
     parser.add_argument("--source-dir", type=Path, default=default_src, help="Path to surrogate_model weather directory")
     parser.add_argument("--output-file", type=Path, default=default_dst, help="Path to target pickle file")

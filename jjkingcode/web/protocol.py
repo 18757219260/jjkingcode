@@ -30,6 +30,11 @@ def _optional_extensions(schema: dict) -> None:
                           )]
 
 
+def _optional_subagent(schema: dict) -> None:
+    # Tool calls recorded before live sub-agent views omit this field.
+    schema['required'] = [key for key in schema.get('required', []) if key != 'subagent']
+
+
 class FileReference(PublicModel):
     kind: Literal["data", "artifact"]
     id: Identifier
@@ -41,13 +46,36 @@ class MapContextRef(PublicModel):
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+class SubagentStep(PublicModel):
+    id: str
+    name: str
+    summary: str = ""
+    status: Literal["running", "done", "denied", "stopped", "error"] = "running"
+
+
+class SubagentView(PublicModel):
+    """Bounded live view of a child agent started by one Agent tool call."""
+    task_id: str
+    name: str
+    agent_type: str = "general-purpose"
+    status: Literal["pending", "running", "completed", "failed", "cancelled"] = "pending"
+    steps: list[SubagentStep] = Field(default_factory=list, max_length=200)
+    hidden_steps: int = Field(default=0, ge=0)
+    text: str = ""
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    turns: int = Field(default=0, ge=0)
+
+
 class ToolCallView(PublicModel):
+    model_config = ConfigDict(json_schema_extra=_optional_subagent)
     name: str
     tool_call_id: str
     run_id: str | None = None
     inputs: dict[str, JsonValue] = Field(default_factory=dict)
     status: Literal["running", "done", "denied", "stopped", "error"] = "running"
     result: str = ""
+    subagent: SubagentView | None = None
 
 
 class TurnDoneData(PublicModel):
@@ -125,6 +153,11 @@ class ToolStoppedData(PublicModel):
     name: str
     tool_call_id: str
     result: str = ""
+
+
+class SubagentEventData(PublicModel):
+    tool_call_id: str
+    subagent: SubagentView
 
 
 class PermissionRequestData(PendingPermission):
@@ -321,6 +354,11 @@ class ToolStoppedEvent(BaseServerEnvelope):
     data: ToolStoppedData
 
 
+class SubagentEventEvent(BaseServerEnvelope):
+    type: Literal["subagent_event"] = "subagent_event"
+    data: SubagentEventData
+
+
 class PermissionRequestEvent(BaseServerEnvelope):
     type: Literal["permission_request"] = "permission_request"
     data: PermissionRequestData
@@ -421,7 +459,7 @@ ServerEvent = Annotated[Union[
     TurnDoneEvent, StatusEvent, ErrorEvent, RunStatusEvent, RunWarningEvent,
     ProcessExitEvent, ArtifactReadyEvent, CommandResultEvent, InteractiveMenuEvent,
     InputRequestEvent, PromptAcceptedEvent, RunStateEvent, UiSnapshotEvent,
-    WatermarkEvent, ActionResultEvent, UserInteractionEvent,
+    WatermarkEvent, ActionResultEvent, UserInteractionEvent, SubagentEventEvent,
 ], Field(discriminator="type")]
 SERVER_EVENT = TypeAdapter(ServerEvent)
 

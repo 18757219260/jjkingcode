@@ -8,7 +8,7 @@ from .store import (
 )
 from .loader import (
     load_all_plugins, load_plugin_tools, load_plugin_skills,
-    load_plugin_mcp_configs, register_plugin_tools,
+    load_plugin_mcp_configs, register_plugin_tools, sync_plugin_tools,
 )
 from .recommend import (
     recommend_plugins, recommend_from_files, format_recommendations,
@@ -23,7 +23,7 @@ __all__ = [
     "update_plugin", "list_plugins", "get_plugin",
     "PLUGIN_PATH_ENV",
     "load_all_plugins", "load_plugin_tools", "load_plugin_skills",
-    "load_plugin_mcp_configs", "register_plugin_tools",
+    "load_plugin_mcp_configs", "register_plugin_tools", "sync_plugin_tools",
     "recommend_plugins", "recommend_from_files", "format_recommendations",
     "get_marketplace", "register_marketplace_entry", "clear_custom_marketplace",
     "BUILTIN_MARKETPLACE",

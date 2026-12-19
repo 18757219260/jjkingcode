@@ -1,13 +1,11 @@
 """Operator approvals for project extensions. Discovery never executes code."""
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
 import re
 import stat
-import sys
 import tempfile
 import threading
 import time
@@ -362,6 +360,24 @@ def _record_approval(approval: Approval) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
+def approve(approval: Approval) -> bool:
+    """Persist approval for a reviewed project extension snapshot if still current."""
+    current = _preview(approval.root, approval.kind, approval.name)
+    if current is None or current.fingerprint != approval.fingerprint:
+        return False
+    _record_approval(current)
+    return True
+
+
+def revoke(approval: Approval) -> bool:
+    """Remove a previously recorded approval for a project extension."""
+    path = _approval_file(approval.root, approval.kind, approval.name)
+    if not path.exists():
+        return False
+    path.unlink(missing_ok=True)
+    return True
+
+
 def _preview(root, kind, name) -> Approval | None:
     if kind == 'plugin':
         snapshot = plugin_snapshot(root, name, require_approval=False)
@@ -370,56 +386,3 @@ def _preview(root, kind, name) -> Approval | None:
     if valid_mcp_record(raw) and not raw.get('disabled'):
         return mcp_approval(root, name, raw)
     return None
-
-
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='Inspect and approve local workspace extension versions.')
-    parser.add_argument('--workspace', type=Path, default=None)
-    actions = parser.add_subparsers(dest='action', required=True)
-    actions.add_parser('status', help='Print fingerprints only; never import or connect')
-    for action in ('approve', 'revoke'):
-        command = actions.add_parser(action)
-        command.add_argument('kind', choices=('mcp', 'plugin'))
-        command.add_argument('name')
-        if action == 'approve':
-            command.add_argument('fingerprint')
-    args = parser.parse_args(argv)
-    try:
-        root = workspace_root(args.workspace)
-        print(f'Workspace: {root}')
-        if args.action == 'status':
-            for kind, records in (('mcp', project_mcp_records(root)), ('plugin', project_plugin_records(root))):
-                for name in sorted(records):
-                    candidate = _preview(root, kind, name)
-                    if candidate:
-                        state = 'approved' if candidate.approved() else 'pending'
-                        print(f'{kind} {name} [{state}] {candidate.fingerprint}')
-                    else:
-                        print(f'{kind} {name} [blocked: disabled, invalid or outside workspace]')
-            return 0
-        if not sys.stdin.isatty() or not _valid_name(args.name):
-            raise ValueError('A local interactive terminal and a valid name are required')
-        if args.action == 'approve':
-            candidate = _preview(root, args.kind, args.name)
-            if not candidate or candidate.fingerprint != args.fingerprint:
-                raise ValueError('Fingerprint does not match the current version; inspect status again')
-            print('Review the local configuration and code before approving. This is not a sandbox.')
-            if input(f'Type approve to trust {args.kind} {args.name}: ').strip() != 'approve':
-                return 2
-            if _preview(root, args.kind, args.name) != candidate:
-                raise ValueError('Extension changed during confirmation; no approval was saved')
-            _record_approval(candidate)
-            print('Approval saved. Restart the application or reload MCP for changes to take effect.')
-        else:
-            if input(f'Type revoke to remove trust for {args.kind} {args.name}: ').strip() != 'revoke':
-                return 2
-            _approval_file(root, args.kind, args.name).unlink(missing_ok=True)
-            print('Approval removed. Restart the application or reload MCP to clear existing registrations.')
-        return 0
-    except (OSError, ValueError, EOFError, KeyboardInterrupt) as exc:
-        print(f'Project trust: {exc}', file=sys.stderr)
-        return 2
-
-
-if __name__ == '__main__':
-    raise SystemExit(main())

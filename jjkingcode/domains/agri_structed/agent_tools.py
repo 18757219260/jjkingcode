@@ -29,7 +29,7 @@ _PREVIEW_GUIDE = (
 )
 _PAYLOAD_KEYS = {
     "data", "context", "plot_id", "season_id", "record_id", "field_meta",
-    "attachment_ids", "raw_inputs", "start_new", "assignment_hint",
+    "attachment_ids", "raw_inputs", "start_new", "retarget", "expected_digest", "assignment_hint",
 }
 _PAYLOAD_PROPERTIES = {
     "data": {
@@ -44,7 +44,7 @@ _PAYLOAD_PROPERTIES = {
                     "intent": {"type": "string", "enum": ["add", "supplement", "correct"]},
                     "target_event_id": {"type": "string", "description": "补充、更正时取自 pending 或已保存事件"},
                     "parcel_scope": {"type": "string", "enum": ["unknown", "whole_season", "selected_parcels", "partial_area"],
-                                     "description": "默认 unknown。地块面积不是作业范围。whole_season 须在 field_meta 的 events[序号].parcel_scope.raw 引用明确覆盖全田的原话。"},
+                                     "description": "默认 unknown。地块面积不是作业范围。模型输出 whole_season 仅作建议，须用户在草稿卡显式确认后才按整季面积折算。"},
                 },
             }},
         },
@@ -53,7 +53,9 @@ _PAYLOAD_PROPERTIES = {
     "plot_id": {"type": "string"},
     "season_id": {"type": "string"},
     "record_id": {"type": "string", "description": "Existing record to read as context or promote from unassigned storage."},
-    "start_new": {"type": "boolean"},
+    "start_new": {"type": "boolean", "description": "明确放弃当前未保存草稿并新建草稿。"},
+    "retarget": {"type": "boolean", "description": "明确将当前未保存草稿增量迁移到新的目标地块/作季（适用于口误改归属）。"},
+    "expected_digest": {"type": "string", "description": "可选：续录时校验当前待核对草稿版本摘要。"},
     "field_meta": {"type": "object"},
     "attachment_ids": {"type": "array", "items": {"type": "string"}, "maxItems": 5},
     "raw_inputs": {"type": "array", "items": {"type": "string"}},
@@ -240,7 +242,7 @@ def commit_spatial_plan(
 
 def _pending(sid, *, current=None):
     preview = current if current is not None else DraftStore().current(sid)
-    if preview is None or expired(preview) or SQLiteStore().saved_draft(sid, preview["id"]):
+    if preview is None or expired(preview) or SQLiteStore().saved_draft_receipt(sid, preview["id"]):
         return None
     return preview
 
@@ -255,52 +257,90 @@ def _receipt(row):
     }
 
 
-def draft_review(sid):
-    """Read a durable review or its receipt; never expose a continuation token."""
-    store = SQLiteStore()
-    preview = DraftStore(store).current(sid)
-    if preview is None:
-        return None
-    saved = store.saved_draft(sid, preview["id"], preview["digest"])
-    if saved:
-        return {"preview_id": preview["id"], **_receipt(saved)}
+def _format_draft_review(store: SQLiteStore, preview: dict[str, Any], *, rebased: bool = False) -> dict[str, Any]:
+    """Build the web draft card response directly from a concrete v2 preview object."""
     live_ctx = store.context()
-    record = preview.get("record") or {}
+    live_season_info, confirmed_parcels = store.season_draft_display(preview.get("season_id"))
+    profile_patch = preview.get("profile_patch") or {}
+    ctx = preview.get("context") or {}
+
+    basic_info = dict(profile_patch.get("basic_info") or {})
+    if preview.get("plot_id"):
+        basic_info.setdefault("plot_id", preview["plot_id"])
+    if ctx.get("plot_name"):
+        basic_info.setdefault("plot_name", ctx["plot_name"])
+    if ctx.get("area_mu") is not None and "area_mu" not in basic_info:
+        basic_info["area_mu"] = ctx["area_mu"]
+
+    # Overlay this draft's explicit season_info patch onto latest DB season_info for accurate form display
+    season_info = dict(live_season_info)
+    for k, v in (profile_patch.get("season_info") or {}).items():
+        if v is None:
+            season_info.pop(k, None)
+        else:
+            season_info[k] = v
+    if ctx.get("season_label") and "season_label" not in season_info:
+        season_info["season_label"] = ctx["season_label"]
+    if ctx.get("crop_type") and "crop_type" not in (profile_patch.get("season_info") or {}) and "crop_type" not in season_info:
+        season_info["crop_type"] = ctx["crop_type"]
+    if ctx.get("wheat_type") and "wheat_type" not in (profile_patch.get("season_info") or {}) and "wheat_type" not in season_info:
+        season_info["wheat_type"] = ctx["wheat_type"]
+
+    sowing_patch = profile_patch.get("sowing_info") or {}
+    sowing_info = {k: v for k, v in sowing_patch.items() if v is not None} if isinstance(sowing_patch, dict) else {}
+
     return {
         "preview_id": preview["id"],
         "status": "expired" if expired(preview) else "preview",
         "save_mode": preview.get("save_mode"),
         "plot_id": preview.get("plot_id"),
         "season_id": preview.get("season_id"),
-        "context": preview.get("context") or {},
-        "basic_info": record.get("basic_info") or {},
-        "season_info": record.get("season_info") or {},
-        "sowing_info": record.get("sowing_info") or {},
+        "base_version": preview.get("base_version", 0),
+        "rebased": rebased,
+        "context": ctx,
+        "basic_info": basic_info,
+        "season_info": season_info,
+        "sowing_info": sowing_info,
         "sowing_meta": {key: value for key, value in preview["field_meta"].items() if key.startswith("sowing_info.")},
+        "profile_patch": profile_patch,
         "events": preview.get("events") or [],
         "inherited_event_ids": preview.get("inherited_event_ids", []),
+        "suggested_scopes": preview.get("suggested_scopes") or {},
+        "confirmed_parcels": confirmed_parcels,
         "notices": preview.get("notices", []),
         "assignment_hint": preview.get("assignment_hint"),
         "missing_fields": preview.get("missing_fields") or [],
         "existing_plots": live_ctx.get("plots", []),
         "existing_seasons": live_ctx.get("seasons", []),
         **{key: preview[key] for key in ("expires_at", "digest", "markdown", "warnings",
-                                         "possible_duplicates", "field_evidence")},
+                                         "possible_duplicates", "field_evidence", "calculated")},
     }
 
 
+def draft_review(sid):
+    """Read a durable review or its O(1) receipt; never expose a continuation token."""
+    store = SQLiteStore()
+    preview = DraftStore(store).current(sid)
+    if preview is None:
+        return None
+    saved = store.saved_draft_receipt(sid, preview["id"], preview["digest"])
+    if saved:
+        return {"preview_id": preview["id"], **saved}
+    return _format_draft_review(store, preview, rebased=False)
+
+
 def patch_draft(sid, preview_id, patch):
-    """Apply editable form updates to the current session review draft."""
+    """Apply editable form updates to the current session review draft and return that exact version."""
     if not isinstance(preview_id, str) or not preview_id:
         raise RecordError("请提供预览编号", code="preview_not_found", status=404)
     store = SQLiteStore()
     drafts = DraftStore(store)
     with drafts.locked(sid) as (db, preview):
-        if store.saved_draft(sid, preview_id):
+        if store.saved_draft_receipt(sid, preview_id):
             raise RecordError("该农事草稿已保存入库，无法修改", code="already_saved", status=409)
         if preview is None or preview["id"] != preview_id:
             raise RecordError("待核对草稿不存在或已变更", code="preview_not_found", status=404)
-        updated = store.patch_preview(sid, preview, patch)
+        updated, rebased = store.patch_preview(sid, preview, patch)
         encoded = encode(updated)
         if len(encoded.encode()) > 512 * 1024:
             raise RecordError("农事草稿过大，请拆分记录", code="input_too_large", status=413)
@@ -309,14 +349,15 @@ def patch_draft(sid, preview_id, patch):
             ON CONFLICT(session_id) DO UPDATE SET expires_at=excluded.expires_at,body=excluded.body""",
             (sid, updated["expires_at"], encoded),
         )
-    return draft_review(sid)
+    # Never re-read DraftStore.current(sid) after releasing lock; return exact version written above!
+    return _format_draft_review(store, updated, rebased=rebased)
 
 
-def discard_draft(sid, preview_id):
-    """Discard an uncommitted session draft cleanly."""
+def discard_draft(sid, preview_id, *, expected_digest: str):
+    """Discard an uncommitted session draft cleanly with CAS digest check."""
     if not isinstance(preview_id, str) or not preview_id:
         raise RecordError("请提供预览编号", code="preview_not_found", status=404)
-    return DraftStore().discard(sid, preview_id)
+    return DraftStore().discard(sid, preview_id, expected_digest=expected_digest)
 
 
 def confirm_draft(sid, identifier, *, digest: str, acknowledge_warnings=False,
@@ -328,9 +369,9 @@ def confirm_draft(sid, identifier, *, digest: str, acknowledge_warnings=False,
         raise RecordError("请确认所显示草稿的精确版本", code="invalid_payload")
     store = SQLiteStore()
     with DraftStore(store).locked(sid) as (_, preview):
-        saved = store.saved_draft(sid, identifier, digest)
+        saved = store.saved_draft_receipt(sid, identifier, digest)
         if saved:
-            return _receipt(saved)
+            return saved
         if preview is None:
             raise RecordError("预览不存在", code="preview_not_found", status=404)
         if preview["id"] != identifier or not hmac.compare_digest(preview["digest"], digest):
@@ -347,6 +388,13 @@ def _build_snapshot(params, config):
     sid = _session_id(config)
     if not isinstance(params.get("start_new", False), bool):
         raise RecordError("start_new 必须为布尔值")
+    if not isinstance(params.get("retarget", False), bool):
+        raise RecordError("retarget 必须为布尔值")
+    start_new = bool(params.get("start_new", False))
+    retarget = bool(params.get("retarget", False))
+    if start_new and retarget:
+        raise RecordError("start_new 与 retarget 不能同时为 true", code="invalid_payload")
+
     data = record_payload(copy.deepcopy(params.get("data")))
     if "field_meta" in params:
         data["field_meta"] = params["field_meta"]
@@ -358,16 +406,75 @@ def _build_snapshot(params, config):
         value = data["record"].get(group, {}).get(key)
         if value is not None:
             requested_context.setdefault(key, value)
+
     current = DraftStore().current(sid)
     previous_id = current["id"] if current is not None else None
+    previous_digest = str(current.get("digest") or "") if current is not None else None
     previous = _pending(sid, current=current) if current is not None else None
-    if params.get("start_new") or params.get("record_id") or previous and (
-        any(key in previous["context"] and previous["context"][key] != value for key, value in requested_context.items())
-        or params.get("plot_id") and previous.get("plot_id") != params["plot_id"]
-        or params.get("season_id") and previous.get("season_id") != params["season_id"]
-    ):
+
+    if "expected_digest" in params:
+        exp = params["expected_digest"]
+        if not isinstance(exp, str) or not previous_digest or not hmac.compare_digest(previous_digest, exp):
+            raise RecordError("草稿已被修改，请先读取最新待核对草稿", code="preview_changed", status=409)
+
+    # P0-1: Separate attribute updates (area_mu, crop_type, wheat_type, variety_name) from target switches!
+    # Attribute updates ALWAYS inherit `previous`. Target switches require explicit `retarget=True` or `start_new=True`.
+    target_changed = False
+    if start_new:
         previous = None
-    context = {**(previous["context"] if previous else {}), **requested_context}
+    elif previous is not None:
+        prev_ctx = previous.get("context") or {}
+        req_plot_id = params.get("plot_id") or data["record"].get("basic_info", {}).get("plot_id")
+        req_season_id = params.get("season_id") or data["record"].get("season_info", {}).get("season_id")
+        req_record_id = params.get("record_id")
+        if req_record_id and req_record_id not in {previous.get("season_id"), previous.get("pending_record_id")}:
+            target_changed = True
+        if req_plot_id and previous.get("plot_id") and req_plot_id != previous["plot_id"]:
+            target_changed = True
+        if req_season_id and previous.get("season_id") and req_season_id != previous["season_id"]:
+            target_changed = True
+        if (
+            requested_context.get("plot_name")
+            and prev_ctx.get("plot_name")
+            and requested_context["plot_name"] != prev_ctx["plot_name"]
+        ):
+            target_changed = True
+        if (
+            requested_context.get("season_label")
+            and prev_ctx.get("season_label")
+            and requested_context["season_label"] != prev_ctx["season_label"]
+        ):
+            target_changed = True
+
+        if target_changed and not retarget:
+            raise RecordError(
+                "当前会话已有未保存的农事草稿，禁止隐式切换目标地块或作季以免丢失上轮事件；"
+                "请先确认或放弃旧草稿，或明确传 retarget=true 仅迁移未保存增量，或传 start_new=true 放弃旧草稿新建。",
+                code="draft_target_mismatch",
+                status=409,
+                details={
+                    "existing_preview_id": previous["id"],
+                    "existing_context": prev_ctx,
+                    "existing_event_count": len(previous.get("events") or []),
+                },
+            )
+
+    if previous and retarget:
+        prev_non_target_ctx = {
+            k: v for k, v in (previous.get("context") or {}).items()
+            if k not in {"plot_name", "season_label"}
+        }
+        context = {**prev_non_target_ctx, **requested_context}
+        # Only fall back to previous plot_id/season_id if new request did not specify new plot/season identity
+        eff_plot_id = params.get("plot_id") if (params.get("plot_id") or requested_context.get("plot_name")) else previous.get("plot_id")
+        eff_season_id = params.get("season_id") if (
+            params.get("season_id") or requested_context.get("season_label") or params.get("plot_id") or requested_context.get("plot_name")
+        ) else previous.get("season_id")
+    else:
+        context = {**(previous["context"] if previous else {}), **requested_context}
+        eff_plot_id = params.get("plot_id") or (previous.get("plot_id") if previous else None)
+        eff_season_id = params.get("season_id") or (previous.get("season_id") if previous else None)
+
     inherited_sources = [source for source in previous["sources"] if not source.get("field")] if previous else []
     inherited_inputs = previous["raw_inputs"] if previous else []
     inputs = params.get("raw_inputs", data.get("raw_inputs", []))
@@ -402,21 +509,30 @@ def _build_snapshot(params, config):
         raise RecordError("预览输入过大，请拆分记录", code="input_too_large", status=413)
     preview = SQLiteStore().preview(
         sid, data, context=context,
-        plot_id=params.get("plot_id") or (previous.get("plot_id") if previous else None),
-        season_id=params.get("season_id") or (previous.get("season_id") if previous else None),
+        plot_id=eff_plot_id,
+        season_id=eff_season_id,
         record_id=params.get("record_id"), base_preview=previous,
         assignment_hint=params.get("assignment_hint", previous.get("assignment_hint") if previous else None),
         scope_sources=[*inputs, *attachment_inputs],
+        from_agent=True,
+        retarget=retarget,
     )
-    return sid, bind_evidence(preview, verified, versions), previous_id, previous is not None
+    return sid, bind_evidence(preview, verified, versions), previous_id, previous_digest, previous is not None
 
 
 def _prepare(params, config):
-    sid, preview, previous_id, inherited = _build_snapshot(params, config)
-    DraftStore().replace(sid, preview, previous_id=previous_id, inherited=inherited)
+    sid, preview, previous_id, previous_digest, inherited = _build_snapshot(params, config)
+    DraftStore().replace(
+        sid, preview,
+        previous_id=previous_id,
+        previous_digest=previous_digest,
+        inherited=inherited,
+    )
     result = {"preview_id": preview["id"], **{key: preview[key] for key in (
         "status", "can_save", "save_mode", "markdown", "questions", "missing_fields", "warnings",
-        "unknown_fields", "possible_duplicates", "base_version", "calculated")}}
+        "notices", "unknown_fields", "possible_duplicates", "base_version", "calculated")}}
+    if preview.get("suggested_scopes"):
+        result["suggested_scopes"] = preview["suggested_scopes"]
     if preview.get("assignment_hint") is not None:
         result["assignment_hint"] = preview["assignment_hint"]
     return result
@@ -792,11 +908,12 @@ def register(*, attachment_sources=None, attachment_guard=None, vector_tile_extr
     concurrent_ro_tools = {"AgriRead", "ParcelInspect"}
 
     definitions = [
-        ("AgriPreview", "生成待核对草稿，不入库。由用户在网页草稿卡确认保存。" + _PREVIEW_GUIDE +
-         " 未明确全田时 parcel_scope=unknown，面积或亩均不代表全田。保留 field_meta.raw 逐字原述，录音只引用本轮核验材料；"
-         "采访提问未获回答就留空。可选追问不阻塞保存。格式错误仅修正一次，附件变化停止并请用户核对，不搜源码或历史文件。",
+        ("AgriPreview", "生成待核对增量草稿，不入库。由用户在网页草稿卡确认保存。" + _PREVIEW_GUIDE +
+         " 未明确全田时 parcel_scope=unknown，模型输出 whole_season 仅作建议，须用户在草稿卡显式确认后才按整季折算。"
+         " 已有未保存草稿时，修改面积/作物/品种自动继承；切换地块/作季须显式传 retarget=true（迁移增量）或 start_new=true（放弃旧草稿）。"
+         " 保留 field_meta.raw 逐字原述，录音只引用本轮核验材料；采访提问未获回答就留空。可选追问不阻塞保存。格式错误仅修正一次，附件变化停止并请用户核对，不搜源码或历史文件。",
          _PAYLOAD_PROPERTIES, ["data"], _prepare),
-        ("AgriRead", "Read plots/seasons context, paginated parcel inventories (action='parcels'), immutable parcel version & lineage history (action='parcel_history'), 4-way season area reconciliation (action='season_reconciliation'), model-agnostic season weather/soil reference tables (action='season_weather'|'season_soil'|'season_environment'), per-parcel RFC 7946 FeatureCollection (action='plot_geometry'), normalized season records, unassigned records, pending draft, or attachment sources.", {
+        ("AgriRead", "Query plots/seasons, paged parcels, immutable lineage, four-way area reconciliation, weather/soil references, RFC 7946 geometry, records, drafts or sources.", {
             "action": {"type": "string", "enum": [
                 "context", "parcels", "parcel_history", "season_reconciliation",
                 "season_weather", "season_soil", "season_environment",
@@ -816,7 +933,7 @@ def register(*, attachment_sources=None, attachment_guard=None, vector_tile_extr
             "offset": {"type": "integer", "minimum": 0},
             "fields": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 16,
                        "description": "Optional field paths for record or pending. For corrections use pending with fields=[\"id\",\"events\"]."}}, [], _read),
-        ("AgriManage", "Create, rename, or soft-archive plots/seasons, seal/lock or audited-unlock a season, batch-assign or delete unassigned pending records, or soft-void a single event. Physical cascade deletion is forbidden. Requires explicit host confirmation.", {
+        ("AgriManage", "Manage plots/seasons, audit unlocks, assign/delete pending records or soft-void events. No physical cascade deletes. Host confirmation required.", {
             "action": {"type": "string", "enum": sorted(_MANAGE_ACTIONS)},
             "plot_id": {"type": "string"},
             "name": {"type": "string"},
@@ -841,15 +958,15 @@ def register(*, attachment_sources=None, attachment_guard=None, vector_tile_extr
             "event_id": {"type": "string"},
             "expected_version": {"type": "integer"},
         }, ["action"], _manage),
-        ("ParcelInspect", "Read-only spatial health check on an external vector file (.gpkg/.geojson/.shp/.parquet) or loaded large basemap tile_id. Reports CRS, WGS-84 geodesic areas (raw sum vs deduplicated union vs eligible candidate vs <10 m² quarantined slivers), pairwise overlaps, datum shift warnings, and readonly sentinel checks.", {
+        ("ParcelInspect", "Inspect CRS, WGS-84 areas (sum/union/candidate/quarantined <10 m²), overlaps, shifts and read-only markers. No writes.", {
             "source_path": {"type": "string", "description": "Path to vector file (.gpkg, .geojson, .shp, .parquet)."},
             "tile_id": {"type": "string", "description": "Loaded large vector tile_id (mutually exclusive with source_path)."},
             "layer": {"type": "string"},
             "declared_crs": {"type": "string"},
-            "filter": {"type": "object", "description": "Attribute filter e.g. {'field': 'nhxm', 'op': '=', 'value': '夏志祥家庭农场'}."},
+            "filter": {"type": "object", "description": "Filter e.g. {'field':'id','op':'=','value':'A'}"},
             "plot_id": {"type": "string", "description": "Optional target plot_id for datum shift comparison."},
         }, [], _parcel_inspect),
-        ("ParcelImportPreview", "Stage a restart-safe spatial import or external GIS check-in diff plan without mutating agri.sqlite3. Enforces 1 parcel = 1 Simple Polygon, <10 m² sliver quarantine, parcel_uid + IoU/containment split/merge lineage alignment, OCC conflict detection, and confirmed overlap (>1.0 m²) blocking. Returns plan_id and digest for ParcelCommit.", {
+        ("ParcelImportPreview", "Preview GIS import/check-in; no DB writes. One Simple Polygon/parcel; quarantine <10 m². Check lineage, version conflicts and confirmed overlaps >1 m². Returns plan_id + digest for ParcelCommit.", {
             "plot_id": {"type": "string"},
             "season_id": {"type": "string"},
             "source_path": {"type": "string"},
@@ -862,7 +979,7 @@ def register(*, attachment_sources=None, attachment_guard=None, vector_tile_extr
             "sync_mode": {"type": "string", "enum": ["upsert_only", "full_sync"]},
             "checkout_token": {"type": "string"},
         }, ["plot_id"], _parcel_import_preview),
-        ("ParcelEditPreview", "Stage a controlled parcel mutation plan (set_status candidate/confirmed/excluded, rename, archive, update_geometry, update_amap_vertices, clip_overlap, split, merge, revert_to_survey) without mutating agri.sqlite3. Returns plan_id and digest for ParcelCommit.", {
+        ("ParcelEditPreview", "Preview parcel edit; no DB writes. set_status: candidate/confirmed/excluded. Returns plan_id + digest for ParcelCommit.", {
             "plot_id": {"type": "string"},
             "season_id": {"type": "string"},
             "action": {"type": "string", "enum": [
@@ -872,12 +989,12 @@ def register(*, attachment_sources=None, attachment_guard=None, vector_tile_extr
             "targets": {"type": "array", "items": {"type": "string"}, "minItems": 1},
             "payload": {"type": "object"},
         }, ["plot_id", "action", "targets"], _parcel_edit_preview),
-        ("ParcelCommit", "Atomically commit a staged ParcelImportPreview or ParcelEditPreview plan into agri.sqlite3 by plan_id and expected_digest. Requires explicit host approval for this exact call.", {
+        ("ParcelCommit", "Atomic import/edit preview commit. Explicit host approval required for this exact call.", {
             "plan_id": {"type": "string"},
             "expected_digest": {"type": "string"},
             "acknowledge_warnings": {"type": "boolean"},
         }, ["plan_id", "expected_digest"], _parcel_commit),
-        ("ParcelExport", "Controlled 3-track spatial exporter: 'editable_checkout' (GPKG/GeoJSON with checkout_token & parcel_uid), 'readonly_thematic' (cartographic GPKG/GeoJSON with meta_season_summary & _jjk_ro=1 anti-reimport sentinel), or 'archive_geoparquet' (locked season GeoParquet 1.1 + events Parquet + manifest.sha256). Shapefile export is forbidden.", {
+        ("ParcelExport", "GPKG/GeoJSON: editable with checkout_token + parcel_uid or thematic with meta_season_summary + _jjk_ro=1 (no reimport). Locked archive: GeoParquet 1.1 + events + manifest.sha256. No SHP.", {
             "plot_id": {"type": "string"},
             "season_id": {"type": "string"},
             "export_mode": {"type": "string", "enum": ["editable_checkout", "readonly_thematic", "archive_geoparquet"]},

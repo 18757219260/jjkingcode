@@ -35,16 +35,29 @@ export const EVENT_CONTENT_PLACEHOLDERS: Record<string, string> = {
 };
 
 export const EVENT_BADGE_STYLES: Record<string, string> = {
-  fertilization: 'bg-ochre/12 text-ochre border-ochre/25',
-  irrigation: 'bg-mineral/12 text-mineral border-mineral/25',
-  protection: 'bg-agri/12 text-agri border-agri/25',
-  observation: 'bg-secondary text-foreground/80 border-border',
-  tillage: 'bg-ochre/10 text-ochre border-ochre/20',
-  phenology: 'bg-agri/14 text-agri border-agri/25',
-  harvest: 'bg-seal/10 text-seal border-seal/25',
-  cost: 'bg-muted text-muted-foreground border-border',
-  sale: 'bg-agri/12 text-agri border-agri/25',
+  fertilization: 'bg-ochre/10 text-ochre',
+  irrigation: 'bg-mineral/10 text-mineral',
+  protection: 'bg-agri/10 text-agri',
+  observation: 'bg-secondary text-foreground/80',
+  tillage: 'bg-ochre/10 text-ochre',
+  phenology: 'bg-agri/10 text-agri',
+  harvest: 'bg-seal/10 text-seal',
+  cost: 'bg-secondary text-muted-foreground',
+  sale: 'bg-agri/10 text-agri',
 };
+
+export const ECONOMIC_CATEGORIES = new Set(['cost', 'sale']);
+
+export function formatAreaMu(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '';
+  return String(Number(value.toFixed(2)));
+}
+
+export function formatSeasonTabLabel(label: string, cropType?: string | null, wheatType?: string | null): string {
+  const crop = cropDisplayLabel(cropType, wheatType);
+  if (!crop || crop === '作物未指定' || label.includes(crop)) return label;
+  return `${label} · ${crop}`;
+}
 
 export const QUANTITY_CATEGORIES = new Set([
   'fertilization',
@@ -88,6 +101,49 @@ export function eventContentText(event: Record<string, JsonValue>): string {
   return typeof val === 'string' ? val : '';
 }
 
+export function eventDisplayTitle(event: Record<string, JsonValue>): string {
+  const explicit = eventContentText(event).trim();
+  const category = typeof event.category === 'string' ? event.category : '';
+  if (explicit) {
+    // Avoid using long reconciliation notes as the main title when a clearer agronomic heading exists
+    if (
+      event.notes === explicit &&
+      !event.fertilizer_name &&
+      !event.pesticide_name &&
+      !event.operation &&
+      !event.observation &&
+      !event.stage &&
+      !event.cost_category &&
+      !event.harvest_method
+    ) {
+      if (category === 'protection') {
+        const parts = [asCleanString(event.purpose), asCleanString(event.target)].filter(Boolean);
+        if (parts.length > 0) return parts.join(' · ');
+      }
+      if (category === 'irrigation') {
+        const alt = asCleanString(event.method) ?? asCleanString(event.water_depth_description);
+        if (alt) return alt;
+      }
+    }
+    return explicit;
+  }
+  if (category === 'protection') {
+    const parts = [asCleanString(event.purpose), asCleanString(event.target)].filter(Boolean);
+    if (parts.length > 0) return parts.join(' · ');
+  }
+  if (category === 'irrigation') {
+    const alt = asCleanString(event.method) ?? asCleanString(event.water_depth_description);
+    if (alt) return alt;
+  }
+  if (category === 'tillage') {
+    const alt = asCleanString(event.method);
+    if (alt) return `${alt}整地`;
+  }
+  if (category === 'harvest') return '作物收获';
+  if (category === 'sale') return '农产品销售';
+  return EVENT_NAMES[category] ?? display(event.category);
+}
+
 export function eventQuantityValue(event: Record<string, JsonValue>): JsonValue | undefined {
   if (event.category === 'cost') return event.amount;
   if (event.category === 'sale') return event.reported_revenue;
@@ -105,6 +161,13 @@ export function numericText(amount: Record<string, JsonValue>): string {
   return asFiniteNumber(amount.value)?.toString() ?? '';
 }
 
+function normalizeRawMeasurement(raw: string): string {
+  return raw
+    .replace(/(\d)(元|斤|公斤|kg|g|L|mL)/g, '$1 $2')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
 export function formatMeasurementParts(value: JsonValue | undefined, approximate = false) {
   if (value == null) return null;
   const amount = asRecordObject(value);
@@ -112,7 +175,7 @@ export function formatMeasurementParts(value: JsonValue | undefined, approximate
   const number = numericText(amount);
   const unit = asCleanString(amount.unit) ?? '';
   const prefix = approximate || /约|大概|左右/.test(raw ?? '') ? '约' : '';
-  let primary = number ? `${prefix}${number}${unit ? ` ${unit}` : ''}` : raw;
+  let primary = number ? `${prefix}${number}${unit ? ` ${unit}` : ''}` : (raw ? normalizeRawMeasurement(raw) : null);
   if (!primary) return null;
   if (amount.basis === 'per_mu' && !/每亩|[/／]亩|亩用|亩产/.test(primary)) {
     primary += number && unit ? '/亩' : '（每亩）';
@@ -202,14 +265,21 @@ export function extractEventTiming(event: Record<string, JsonValue>, approximate
   if (stageHint) {
     return { primary: stageHint, secondary: '日期待补', isUnknownDate: true };
   }
+  const category = typeof event.category === 'string' ? event.category : '';
+  if (category === 'cost' || category === 'sale') {
+    return { primary: '本季核算', secondary: null, isUnknownDate: true };
+  }
   return { primary: '日期待补', secondary: null, isUnknownDate: true };
 }
 
-export function extractEventDetailTags(event: Record<string, JsonValue>): string[] {
-  const tags: string[] = [];
-  const mainContent = eventContentText(event).trim();
+export function extractEventStructuredDetails(
+  event: Record<string, JsonValue>,
+  displayedTitle?: string,
+): { specs: string[]; note: string | null } {
+  const specs: string[] = [];
+  const titleText = (displayedTitle ?? eventDisplayTitle(event)).trim();
   const push = (text: string | null) => {
-    if (text && text !== mainContent && !tags.includes(text)) tags.push(text);
+    if (text && text !== titleText && !specs.includes(text)) specs.push(text);
   };
 
   // Fertilization details
@@ -230,11 +300,11 @@ export function extractEventDetailTags(event: Record<string, JsonValue>): string
   if (depthCm !== null) push(`深度 ${depthCm} cm`);
   if (durationDays !== null) push(`持续 ${durationDays} 天`);
 
-  // Protection details
+  // Protection details (omit purpose/target if already surfaced cleanly in displayedTitle)
   const purpose = asCleanString(event.purpose);
   const target = asCleanString(event.target);
-  if (purpose) push(purpose);
-  if (target) push(`对象：${target}`);
+  if (purpose && !titleText.includes(purpose)) push(purpose);
+  if (target && !titleText.includes(target)) push(`对象：${target}`);
 
   // Observation / Scouting details
   const issueType = asCleanString(event.issue_type);
@@ -248,11 +318,241 @@ export function extractEventDetailTags(event: Record<string, JsonValue>): string
   if (harvestArea !== null) push(`收割 ${harvestArea} 亩`);
   if (moisture !== null) push(`含水率 ${moisture}%`);
 
-  // Notes (only if not already used as main content)
-  const notes = asCleanString(event.notes);
-  if (notes && notes !== mainContent) push(notes);
+  const rawNote = asCleanString(event.notes);
+  const note = rawNote && rawNote !== titleText ? rawNote : null;
+  return { specs, note };
+}
 
-  return tags;
+export function extractEventDetailTags(event: Record<string, JsonValue>): string[] {
+  const { specs, note } = extractEventStructuredDetails(event);
+  return note ? [...specs, note] : specs;
+}
+
+export interface SeasonCostItem {
+  id: string;
+  label: string;
+  displayText: string;
+  midValue: number | null;
+}
+
+export interface SeasonAgronomicSummary {
+  totalEvents: number;
+  fieldOpCount: number;
+  economicCount: number;
+  yieldPrimary: string | null;
+  yieldSub: string | null;
+  fertCount: number;
+  fertPrimary: string | null;
+  fertSub: string | null;
+  protectionCount: number;
+  protectionTargets: string[];
+  irrigationCount: number;
+  tillageCount: number;
+  costCount: number;
+  costPrimary: string | null;
+  costSub: string | null;
+  costItems: SeasonCostItem[];
+  salePrimary: string | null;
+  saleSub: string | null;
+}
+
+function parsePerMuCostRange(amount: Record<string, JsonValue>): { low: number; high: number; approx: boolean } | null {
+  const unit = asCleanString(amount.unit) ?? '';
+  const raw = asCleanString(amount.raw) ?? '';
+  const isYuan = unit === '元' || unit === '元/亩' || /元/.test(raw);
+  const isPerMu = amount.basis === 'per_mu' || unit.endsWith('/亩') || /[/／]亩|每亩/.test(raw);
+  if (!isYuan || !isPerMu) return null;
+
+  if (Array.isArray(amount.bounds) && amount.bounds.length === 2 && amount.bounds.every(Number.isFinite)) {
+    const [lo, hi] = amount.bounds as number[];
+    return { low: lo, high: hi, approx: true };
+  }
+  const rangeMatch = /(\d+(?:\.\d+)?)\s*[-–—~～至]\s*(\d+(?:\.\d+)?)/.exec(raw);
+  if (rangeMatch) {
+    const lo = Number(rangeMatch[1]);
+    const hi = Number(rangeMatch[2]);
+    if (Number.isFinite(lo) && Number.isFinite(hi) && lo <= hi) {
+      return { low: lo, high: hi, approx: true };
+    }
+  }
+  const val = asFiniteNumber(amount.value);
+  if (val !== null) {
+    return { low: val, high: val, approx: /约|大概|左右|不到|低于|以上|多/.test(raw) };
+  }
+  return null;
+}
+
+function formatCompactYuan(n: number): string {
+  return Number.isInteger(n) ? n.toLocaleString('zh-CN') : Number(n.toFixed(1)).toLocaleString('zh-CN');
+}
+
+export function computeSeasonSummary(
+  entries: Array<{ value: Record<string, JsonValue>; fieldMeta?: Record<string, JsonValue> }>,
+): SeasonAgronomicSummary {
+  let fieldOpCount = 0;
+  let economicCount = 0;
+
+  let yieldPrimary: string | null = null;
+  let yieldSub: string | null = null;
+
+  let fertCount = 0;
+  const fertNames: string[] = [];
+  const fertMeasures: Array<{ val: number; unit: string; basis: string; approx: boolean }> = [];
+
+  let protectionCount = 0;
+  const protectionTargets: string[] = [];
+  let irrigationCount = 0;
+  let tillageCount = 0;
+
+  let costCount = 0;
+  let costLowSum = 0;
+  let costHighSum = 0;
+  let costSummedCount = 0;
+  let costApprox = false;
+  const costItems: SeasonCostItem[] = [];
+
+  let salePrimary: string | null = null;
+  let saleSub: string | null = null;
+
+  for (const entry of entries) {
+    const ev = entry.value;
+    const cat = typeof ev.category === 'string' ? ev.category : '';
+    const id = typeof ev.event_id === 'string' ? ev.event_id : '';
+    const isApprox = (key: string) =>
+      asRecordObject(entry.fieldMeta?.[`events[${JSON.stringify(id)}].${key}`]).precision === 'approximate';
+
+    if (ECONOMIC_CATEGORIES.has(cat)) economicCount += 1;
+    else fieldOpCount += 1;
+
+    if (cat === 'harvest') {
+      const text = measurementText(ev.quantity, isApprox('quantity'));
+      if (text) {
+        yieldPrimary = text;
+        const timing = extractEventTiming(ev, isApprox('date'));
+        const method = asCleanString(ev.harvest_method);
+        yieldSub = [timing.isUnknownDate ? null : timing.primary, method].filter(Boolean).join(' · ') || null;
+      }
+    } else if (cat === 'fertilization') {
+      fertCount += 1;
+      const name = asCleanString(ev.fertilizer_name);
+      if (name) {
+        const shortName = name.replace(/[（(].*?[）)]/g, '').trim() || name;
+        if (!fertNames.includes(shortName)) fertNames.push(shortName);
+      }
+      const qty = asRecordObject(ev.quantity);
+      const val = asFiniteNumber(qty.value);
+      const unit = asCleanString(qty.unit);
+      const basis = asCleanString(qty.basis) ?? 'unknown';
+      const raw = asCleanString(qty.raw) ?? '';
+      if (val !== null && unit) {
+        fertMeasures.push({ val, unit, basis, approx: isApprox('quantity') || /约|大概|左右|不到|多/.test(raw) });
+      }
+    } else if (cat === 'protection') {
+      protectionCount += 1;
+      const target = asCleanString(ev.target);
+      const purpose = asCleanString(ev.purpose);
+      const tag = target && target !== '虫害' && target !== '病害' ? target : (purpose ?? target);
+      if (tag && !protectionTargets.includes(tag)) protectionTargets.push(tag);
+    } else if (cat === 'irrigation') {
+      irrigationCount += 1;
+    } else if (cat === 'tillage') {
+      tillageCount += 1;
+    } else if (cat === 'cost') {
+      costCount += 1;
+      const label = asCleanString(ev.cost_category) ?? asCleanString(ev.notes) ?? '其他费用';
+      const amtObj = asRecordObject(ev.amount);
+      const priceObj = asRecordObject(ev.unit_price);
+      const displayVal = measurementText(ev.amount, isApprox('amount')) || measurementText(ev.unit_price, isApprox('unit_price'));
+      const parsed = parsePerMuCostRange(amtObj) ?? parsePerMuCostRange(priceObj);
+      if (parsed) {
+        costLowSum += parsed.low;
+        costHighSum += parsed.high;
+        costSummedCount += 1;
+        if (parsed.approx) costApprox = true;
+      }
+      if (displayVal) {
+        costItems.push({
+          id: id || `${label}-${costCount}`,
+          label,
+          displayText: displayVal,
+          midValue: parsed ? (parsed.low + parsed.high) / 2 : null,
+        });
+      }
+    } else if (cat === 'sale') {
+      const price = measurementText(ev.unit_price, isApprox('unit_price'));
+      const rev = measurementText(ev.reported_revenue, isApprox('reported_revenue'));
+      const qty = measurementText(ev.quantity, isApprox('quantity'));
+      if (rev) {
+        salePrimary = rev;
+        saleSub = [price, qty].filter(Boolean).join(' · ') || null;
+      } else if (price) {
+        salePrimary = price;
+        saleSub = qty || null;
+      }
+    }
+  }
+
+  // Format fertilization summary only when units & bases match cleanly
+  let fertPrimary: string | null = null;
+  let fertSub: string | null = null;
+  if (fertCount > 0) {
+    const units = new Set(fertMeasures.map((m) => `${m.unit}|${m.basis}`));
+    if (fertMeasures.length > 0 && units.size === 1) {
+      const total = Number(fertMeasures.reduce((acc, m) => acc + m.val, 0).toFixed(2));
+      const { unit, basis } = fertMeasures[0];
+      const anyApprox = fertMeasures.some((m) => m.approx);
+      const suffix = basis === 'per_mu' ? ` ${unit}/亩` : basis === 'total' ? ` ${unit} 总量` : ` ${unit}`;
+      fertPrimary = `${anyApprox ? '约 ' : ''}${total}${suffix}`;
+      const partialNote = fertMeasures.length < fertCount ? `（含 ${fertMeasures.length}/${fertCount} 次可计）` : '';
+      fertSub = `${fertCount} 次${fertNames.length ? ` · 含${fertNames.slice(0, 3).join('、')}` : ''}${partialNote}`;
+    } else {
+      fertPrimary = `${fertCount} 次施肥`;
+      fertSub = fertNames.length ? `含${fertNames.slice(0, 3).join('、')}` : null;
+    }
+  }
+
+  // Sort cost items descending by value so biggest drivers appear first
+  costItems.sort((a, b) => (b.midValue ?? -1) - (a.midValue ?? -1));
+
+  let costPrimary: string | null = null;
+  let costSub: string | null = null;
+  if (costCount > 0) {
+    if (costSummedCount > 0) {
+      const isRange = costHighSum > costLowSum;
+      const prefix = costApprox || costSummedCount < costCount ? '约 ' : '';
+      costPrimary = isRange
+        ? `${prefix}${formatCompactYuan(costLowSum)}–${formatCompactYuan(costHighSum)} 元/亩`
+        : `${prefix}${formatCompactYuan(costLowSum)} 元/亩`;
+      costSub =
+        costSummedCount < costCount
+          ? `${costSummedCount}/${costCount} 项亩均成本可计`
+          : `共 ${costCount} 项亩均成本`;
+    } else {
+      costPrimary = `${costCount} 项费用`;
+      costSub = costItems[0] ? `${costItems[0].label} ${costItems[0].displayText}` : null;
+    }
+  }
+
+  return {
+    totalEvents: entries.length,
+    fieldOpCount,
+    economicCount,
+    yieldPrimary,
+    yieldSub,
+    fertCount,
+    fertPrimary,
+    fertSub,
+    protectionCount,
+    protectionTargets,
+    irrigationCount,
+    tillageCount,
+    costCount,
+    costPrimary,
+    costSub,
+    costItems,
+    salePrimary,
+    saleSub,
+  };
 }
 
 function eventIdFromPath(path: string): string | null {
@@ -327,7 +627,7 @@ export function extractAgronomicSnapshot(records: RecordItem[]): AgronomicSnapsh
     const sowingMeta = item.field_meta ?? asRecordObject(asRecordObject(body.metadata).field_meta);
     const facts = new Map(sowingFacts(sowing, sowingMeta).map(fact => [fact.key, fact]));
     const seed = facts.get('seed_quantity');
-    if (seed) seedSummary = `${seed.label}：${seed.text}`;
+    if (seed) seedSummary = seed.label === '播量' ? seed.text : `${seed.label} ${seed.text}`;
     plantingMethod = asCleanString(sowing.planting_method) ?? plantingMethod;
     const tpDate = facts.get('transplanting_date')?.text;
     const sowDate = facts.get('field_sowing_date')?.text;

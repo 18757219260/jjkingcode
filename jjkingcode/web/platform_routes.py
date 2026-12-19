@@ -91,14 +91,8 @@ def route(method: str, path: str, query: str, body: object, *,
         if parts == ["", "api", "skills"] and method == "GET":
             return json_response(skill_catalog(config or {}))
         if parts == ["", "api", "platform", "commands"] and method == "GET":
-            from jjkingcode.web.commands import command_meta
-            meta = command_meta(config or {}, "web")
-            return json_response({
-                "commands": [
-                    {"name": name, "description": desc, "subcommands": list(subs)}
-                    for name, (desc, subs) in sorted(meta.items())
-                ]
-            })
+            from jjkingcode.web.commands import command_catalog
+            return json_response({"commands": command_catalog(config or {})})
         if parts == ["", "api", "platform", "capabilities"] and method == "GET":
             from jjkingcode.tools.bwrap import execution_status
             execution = execution_status()

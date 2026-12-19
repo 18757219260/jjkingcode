@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os
 import codecs
+from collections import deque
 import functools
+import io
 import queue
 import re
 import subprocess
@@ -11,6 +13,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+from jjkingcode.tools.registry import ToolOutcome
 
 
 # Patterns that are *never* allowed, even under permission_mode=accept-all.
@@ -78,7 +82,6 @@ def _process_output(stdout, stderr) -> str:
 
 
 def _close_process_pipes(proc) -> None:
-    import io
     for pipe in (proc.stdout, proc.stderr):
         if pipe is None:
             continue
@@ -100,15 +103,16 @@ def _request_process_stop(proc, terminate_process=None):
     return None
 
 
-def _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop, terminate_process=None):
+def _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop, terminate_process=None, *, keep_tail: bool = True):
     """Drain both pipes with bounded memory while preserving cancellation checks."""
     chunks = queue.Queue(maxsize=32)
     done = threading.Event()
+    tail_cap = 32000
 
     def read_pipe(stream, pipe):
         try:
             while not done.is_set():
-                data = pipe.read1(4096)
+                data = pipe.read1(32768)
                 if not data:
                     break
                 while not done.is_set():
@@ -132,7 +136,8 @@ def _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop,
     for reader in readers:
         reader.start()
     decoders = {name: codecs.getincrementaldecoder("utf-8")("replace") for name in ("stdout", "stderr")}
-    tails = {"stdout": "", "stderr": ""}
+    tail_parts = {"stdout": deque(), "stderr": deque()}
+    tail_lens = {"stdout": 0, "stderr": 0}
     ended, truncated = set(), False
     deadline, stopping_deadline, reason = time.monotonic() + timeout, None, "exited"
     confirmed = True
@@ -156,6 +161,12 @@ def _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop,
                 if callable(on_unconfirmed_stop):
                     on_unconfirmed_stop()
                 break
+            if len(ended) == 2:
+                try:
+                    proc.wait(timeout=0.1)
+                except subprocess.TimeoutExpired:
+                    pass
+                continue
             try:
                 stream, data = chunks.get(timeout=0.1)
             except queue.Empty:
@@ -164,12 +175,26 @@ def _stream_process(proc, timeout, cancel_check, on_output, on_unconfirmed_stop,
             if text:
                 if callable(on_output):
                     on_output(stream, text)
-                combined = tails[stream] + text
-                truncated = truncated or len(combined) > 32000
-                tails[stream] = combined[-32000:]
+                if keep_tail:
+                    if len(text) >= tail_cap:
+                        truncated = truncated or tail_lens[stream] > 0 or len(text) > tail_cap
+                        tail_parts[stream].clear()
+                        tail_parts[stream].append(text[-tail_cap:])
+                        tail_lens[stream] = tail_cap
+                    else:
+                        buf = tail_parts[stream]
+                        buf.append(text)
+                        total = tail_lens[stream] + len(text)
+                        if total > tail_cap:
+                            truncated = True
+                            while buf and total - len(buf[0]) >= tail_cap:
+                                total -= len(buf.popleft())
+                        tail_lens[stream] = total
             if data is None:
                 ended.add(stream)
-        return tails["stdout"], tails["stderr"], {
+        stdout_tail = "".join(tail_parts["stdout"])[-tail_cap:] if keep_tail else ""
+        stderr_tail = "".join(tail_parts["stderr"])[-tail_cap:] if keep_tail else ""
+        return stdout_tail, stderr_tail, {
             "exit_code": proc.poll(), "reason": reason,
             "termination_confirmed": confirmed, "output_truncated": truncated,
         }
@@ -340,19 +365,46 @@ def _grep(
         else:
             cmd += [f"--exclude={name}", f"--exclude-dir={name}"]
     cmd += ["-e", pattern, "--", str(root)]
+    limit = 20_000
+    out = error = pending = ""
+    full = False
+    newlines = io.IncrementalNewlineDecoder(None, translate=True)
+    filter_counts = not use_rg and output_mode == "count"
+
+    def collect(stream, text, final=False):
+        nonlocal out, error, pending, full
+        if stream == "stderr":
+            error = (error + text)[:500]
+            return
+        if full:
+            return
+        text = newlines.decode(text, final=final)
+        if filter_counts:
+            # grep -c emits zero counts, and a pipe read can split a filename.
+            lines = (pending + text).split("\n")
+            pending = "" if final else lines.pop()
+            text = "".join(line + "\n" for line in lines if line and line != "0" and not line.endswith(":0"))
+        if not out:
+            text = text.lstrip()
+        room = limit - len(out)
+        out += text[:room]
+        # A space at the cutoff is significant only if more non-space text follows.
+        full = len(out) == limit and (not out[-1].isspace() or bool(text[room:].strip()))
+
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
-        out = r.stdout.strip()
-        if not use_rg and output_mode == "count":
-            # grep -c lists every file it read; ripgrep only those that match.
-            out = "\n".join(l for l in out.splitlines() if not l.endswith(":0"))
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              start_new_session=sys.platform != "win32") as proc:
+            _, _, outcome = _stream_process(
+                proc, 30, lambda: full, collect, None, lambda p: p.kill(), keep_tail=False,
+            )
+        if outcome["reason"] == "timeout":
+            return ToolOutcome("Error: search timed out after 30s", "error", "grep_timeout")
+        collect("stdout", "", final=True)
         if out:
-            return out[:20000]
-        # Both tools exit 1 for "nothing matched" and 2+ for a real failure
-        # (bad regex, unreadable path, unsupported flag). Reporting the latter
-        # as "No matches found" tells the model the text isn't there.
-        if r.returncode > 1:
-            return f"Error: {cmd[0]} failed: {r.stderr.strip()[:500] or f'exit code {r.returncode}'}"
+            return out if full else out.rstrip()
+        if proc.returncode not in (0, 1):
+            detail = error.strip() or f"exit code {proc.returncode}"
+            return ToolOutcome(f"Error: {cmd[0]} failed: {detail}", "error", "grep_failed", exit_code=proc.returncode)
         return "No matches found"
     except Exception as e:
-        return f"Error: {e}"
+        return ToolOutcome(f"Error: {e}", "error", "grep_failed")

@@ -1160,8 +1160,3 @@ def cleanup_session_checkpoints(session_id: str) -> None:
     path = checkpoints_dir(session_id)
     if path.exists():
         shutil.rmtree(str(path), ignore_errors=True)
-    try:
-        from jjkingcode.checkpoint import store as cp_store
-        cp_store.delete_session_checkpoints(session_id)
-    except Exception:
-        pass

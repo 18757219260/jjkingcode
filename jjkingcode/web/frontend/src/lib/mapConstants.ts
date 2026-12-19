@@ -25,6 +25,7 @@ export function extractAgriPlotId(layer: { id: string; agriPlotId?: string }): s
 
 export function extractFeatureParcelUid(feature?: Feature | null, layerId?: string): string | null {
   if (!feature) return null;
+  if (layerId && !isAgriLayerId(layerId)) return null;
   const props = (feature.properties ?? {}) as Record<string, unknown>;
   if (typeof props.parcel_uid === 'string' && props.parcel_uid.trim()) {
     return props.parcel_uid.trim();

@@ -5,6 +5,8 @@ import { Button } from '@/components/ui/button';
 import { MessageList } from './MessageList';
 import { ChatInputArea } from './ChatInputArea';
 import { AgriDraftCard } from './AgriDraftCard';
+import { GoalBanner } from './GoalBanner';
+import { BtwPopover } from './BtwPopover';
 
 export function ChatArea() {
   const sidebarOpen = useWorkbenchStore((state) => state.sidebarOpen);
@@ -16,6 +18,10 @@ export function ChatArea() {
   const draftWatch = useChatStore((state) => {
     const view = activeSessionId ? state.sessions[activeSessionId] : undefined;
     return `${view?.ready ? 1 : 0}:${view?.draftVersion ?? 0}`;
+  });
+  const goalWatch = useChatStore((state) => {
+    const view = activeSessionId ? state.sessions[activeSessionId] : undefined;
+    return `${view?.resourceVersion ?? 0}:${view?.state?.busy ? 1 : 0}`;
   });
   const busy = useChatStore((state) =>
     activeSessionId ? Boolean(state.sessions[activeSessionId]?.state?.busy) : false,
@@ -47,8 +53,10 @@ export function ChatArea() {
         <span className="hidden sm:inline">工作台</span>
       </Button>
     )}
+    {activeSessionId && <GoalBanner sessionId={activeSessionId} watch={goalWatch} />}
     <MessageList />
     {activeSessionId && <AgriDraftCard key={activeSessionId} sessionId={activeSessionId} watch={draftWatch} busy={busy} />}
+    <BtwPopover />
     <ChatInputArea />
   </section>;
 }

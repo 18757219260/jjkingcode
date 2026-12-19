@@ -12,6 +12,7 @@ from jjkingcode.tools.registry import ToolOutcome
 from jjkingcode.tools.security import _check_path_allowed
 
 _MAX_NOTEBOOK_BYTES = 16 * 1024 * 1024
+_CELL_ID_RE = re.compile(r"cell-(\d+)")
 
 
 class _NotebookError(Exception):
@@ -23,7 +24,7 @@ class _NotebookError(Exception):
 
 def _parse_cell_id(cell_id: str) -> int | None:
     """Convert 'cell-N' shorthand to integer index; return None otherwise."""
-    m = re.fullmatch(r"cell-(\d+)", cell_id)
+    m = _CELL_ID_RE.fullmatch(cell_id)
     return int(m.group(1)) if m else None
 
 

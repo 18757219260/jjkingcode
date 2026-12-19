@@ -105,6 +105,12 @@ function consume(sid: string, event: ServerEvent, ticket: number) {
   if (!current(sid, ticket)) return;
   if (event.session_id !== sid) throw new Error('收到其他对话的消息。');
   patch(sid, (view) => receiveEvent(view, event));
+  if (event.type === 'command_result') {
+    // /model, /thinking, /permissions and /config change session settings shown by the pickers.
+    void import('./useConfigStore')
+      .then(({ useConfigStore }) => useConfigStore.getState().fetchConfig(sid))
+      .catch(() => {});
+  }
   for (const [key, timer] of acknowledgements) {
     if (!useChatStore.getState().sessions[sid]?.outbox[key]) {
       clearTimeout(timer);

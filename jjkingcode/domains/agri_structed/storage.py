@@ -21,6 +21,16 @@ from .db import (
     sha256_hex,
     utc_now_iso,
 )
+from .delta import (
+    DRAFT_SCHEMA_VERSION,
+    apply_profile_patch,
+    capture_base_profile_values,
+    collect_explicit_null_paths,
+    detect_rebase_conflicts,
+    extract_profile_patch,
+    iter_profile_patch_leaves,
+    merge_profile_patch,
+)
 from .schema import RECORD_SCHEMA_VERSION, BasicInfo, SeasonInfo, SourceReference, crop_identity, season_year
 from .spatial_store import SpatialStore
 from .validation import (
@@ -215,14 +225,6 @@ def record_payload(data: Any) -> dict[str, Any]:
     return result
 
 
-def _comparison_key(value: Any):
-    if isinstance(value, dict):
-        return frozenset((key, _comparison_key(child)) for key, child in value.items())
-    if isinstance(value, list):
-        return tuple(map(_comparison_key, value))
-    return value
-
-
 def _area_mismatch_warning(plot_name: str, archive_area: float, reported_area: float) -> dict[str, str]:
     return {
         "field": "basic_info.area_mu",
@@ -231,36 +233,6 @@ def _area_mismatch_warning(plot_name: str, archive_area: float, reported_area: f
             f"本稿暂沿用台账面积 {archive_area:g} 亩，如需更改台账面积请在作季管理中单独更新。"
         ),
     }
-
-
-def _merge(old: Any, new: Any, conflicts: list[dict] | None = None, path: str = "") -> Any:
-    if isinstance(old, dict) and isinstance(new, dict):
-        result = dict(old)
-        for key, value in old.items():
-            if new.get(key) is None:
-                result[key] = copy.deepcopy(value)
-        for key, value in new.items():
-            if value is not None:
-                result[key] = _merge(old.get(key), value, conflicts, f"{path}.{key}".strip("."))
-        return result
-    if isinstance(old, list) and isinstance(new, list):
-        if path == "notes":
-            old_keys = {_comparison_key(item) for item in old}
-            new_keys = {_comparison_key(item) for item in new}
-            if conflicts is not None and old and not old_keys.issubset(new_keys):
-                conflicts.append({
-                    "field": "notes",
-                    "message": f"notes：原备注 {len(old)} 条 → 本次 {len(new)} 条，请核对。",
-                })
-            return copy.deepcopy(new)
-        if not old or not new:
-            return copy.deepcopy(old or new)
-        existing = {_comparison_key(item) for item in old}
-        additions = [item for item in new if _comparison_key(item) not in existing]
-        return copy.deepcopy(old + additions)
-    if conflicts is not None and not path.startswith("metadata.") and meaningful(old) and meaningful(new) and old != new:
-        conflicts.append({"field": path, "message": f"{path}：原值 {old!r} → 本次 {new!r}，请核对。"})
-    return copy.deepcopy(new if new is not None else old)
 
 
 def _sources(rows: list[dict]) -> list[dict]:
@@ -277,6 +249,7 @@ def _sources(rows: list[dict]) -> list[dict]:
 
 
 def _markdown(preview: dict[str, Any]) -> str:
+    """Render a pure-delta review table containing ONLY target summary + this draft's changes."""
     def cell(value: Any) -> str:
         if isinstance(value, bool):
             value = "是" if value else "否"
@@ -291,13 +264,26 @@ def _markdown(preview: dict[str, Any]) -> str:
     def rows(value: dict[str, Any]):
         hidden = {
             "metadata", "event_id", "source_ids", "plot_id", "season_id",
-            "parent_season_id", "related_event_id", "parcel_uids", "rate_tiers", "operation_group", "bounds",
+            "parent_season_id", "related_event_id", "parcel_uids", "rate_tiers",
+            "operation_group", "bounds", "intent", "target_event_id", "base_revision_no",
         }
         for location, path, parent, key in iter_fields(value, skip=hidden):
             if key == "parcel_scope" and parent.get(key) == "unknown":
                 continue
             child, field_meta = parent[key], preview["field_meta"].get(path, {})
             if is_measurement(parent):
+                continue
+            pending_raw_field = (
+                ((location[0] == "sowing_info" and isinstance(key, str) and key.endswith("_date")) or key == "stage")
+                and field_meta.get("raw") and field_meta["raw"] != child and not field_meta.get("issue")
+            )
+            if child is None:
+                if pending_raw_field:
+                    pending = "标准阶段待确定" if key == "stage" else "标准日期待确定"
+                    raw_lbl = field_meta["raw"]
+                    yield f"| {cell(label(location))} | {cell(f'{raw_lbl}（{pending}）')} |"
+                elif field_meta.get("raw") == "用户明确清空" or location[0] in ("season_info", "sowing_info", "tillage_info", "basic_info", "water_management", "extensions"):
+                    yield f"| {cell(label(location))} | （已清空） |"
                 continue
             if is_measurement(child):
                 text = child.get("raw") or f"{child.get('value', '未知')} {child.get('unit') or '单位未知'}"
@@ -334,17 +320,67 @@ def _markdown(preview: dict[str, Any]) -> str:
             yield f"| {cell(label(location))} | {cell(text)} |"
 
     mode = "保存到地块作季档案" if preview["save_mode"] == "assigned" else "保存为待归属记录，不写入任何猜测的地块作季"
-    lines = ["### 农事记录核对（尚未保存）", f"本次保存方式：**{mode}**", "| 项目 | 内容 |", "|---|---|"]
-    lines.extend(rows(without_events(preview["record"])))
-    for event in events_from_record(preview["record"]):
+    ctx = preview.get("context") or {}
+    target_parts = []
+    if ctx.get("plot_name"):
+        target_parts.append(f"地块：{ctx['plot_name']}")
+    if ctx.get("season_label"):
+        target_parts.append(f"作季：{ctx['season_label']}")
+    if ctx.get("crop_type"):
+        crop_disp = {"rice": "水稻", "wheat": "冬小麦" if ctx.get("wheat_type") == "winter" else "春小麦" if ctx.get("wheat_type") == "spring" else "小麦"}.get(ctx["crop_type"], ctx["crop_type"])
+        target_parts.append(f"作物：{crop_disp}")
+    if ctx.get("area_mu") is not None:
+        target_parts.append(f"面积：{ctx['area_mu']:g} 亩")
+    lines = ["### 农事记录核对（尚未保存 · 仅展示本稿增量）", f"本次保存方式：**{mode}**"]
+    if target_parts:
+        lines.append("目标归属：" + " · ".join(target_parts))
+    lines.extend(["| 项目 | 内容 |", "|---|---|"])
+
+    profile_patch = preview.get("profile_patch") or {}
+    if profile_patch:
+        lines.extend(rows(profile_patch))
+    # Also surface raw-only pending sowing dates recorded in field_meta even when normalized date is None
+    patched_sowing = profile_patch.get("sowing_info") if isinstance(profile_patch.get("sowing_info"), dict) else {}
+    for mpath, minfo in (preview.get("field_meta") or {}).items():
+        if (
+            mpath.startswith("sowing_info.")
+            and mpath.endswith("_date")
+            and minfo.get("raw")
+            and minfo.get("raw") != "用户明确清空"
+            and not minfo.get("issue")
+        ):
+            skey = mpath.split(".", 1)[1]
+            if skey not in patched_sowing:
+                raw_lbl = minfo["raw"]
+                lines.append(f"| {cell(label(('sowing_info', skey)))} | {cell(f'{raw_lbl}（标准日期待确定）')} |")
+
+    inherited_set = set(preview.get("inherited_event_ids") or [])
+    suggested_scopes = preview.get("suggested_scopes") or {}
+    intent_labels = {"add": "新增", "supplement": "补充", "correct": "更正"}
+    for event in preview.get("events") or []:
+        eid = event.get("event_id")
         cat_label = EVENT_CATEGORY_LABELS.get(event["category"], LABELS.get(event["category"], event["category"]))
-        lines.append(f"| **{cell(cat_label)}** | {cell(event.get('date') or event.get('date_raw') or '日期未提供')} |")
+        tag = "上轮待保存" if eid in inherited_set else intent_labels.get(event.get("intent", "add"), "新增")
+        lines.append(f"| **{cell(cat_label)}（{tag}）** | {cell(event.get('date') or event.get('date_raw') or '日期未提供')} |")
         lines.extend(rows({key: value for key, value in event.items() if key != "category"}))
+        if eid and eid in suggested_scopes:
+            s_raw = suggested_scopes[eid].get("raw")
+            hint = f"模型建议整季全田（原述：{s_raw}），请在草稿卡确认范围" if s_raw else "模型建议整季全田，请在草稿卡确认范围"
+            lines.append(f"| 作业范围建议 | {cell(hint)} |")
+
     calculations = preview["calculated"]
     for path, value in calculations["measurements"].items():
         basis = {"per_mu": "/亩", "total": "（总量）", "unknown": "（基准未知）"}[value["basis"]]
         approximate = "约" if value.get("precision") == "approximate" else ""
         lines.append(f"| 标准化计算 · {cell(path)} | {approximate}{value['value']:g} {cell(value['unit'])}{basis} |")
+    for eid, metric in calculations.get("event_metrics", {}).items():
+        parts_txt = []
+        if metric.get("rate_per_covered_mu") is not None:
+            parts_txt.append(f"作业面均值 {metric['rate_per_covered_mu']:g} {metric['rate_unit']}")
+        if metric.get("total_value") is not None:
+            parts_txt.append(f"总量 {metric['total_value']:g} {metric['total_unit']}")
+        if parts_txt:
+            lines.append(f"| 投入指标 · {cell(eid)} | {cell('；'.join(parts_txt))} |")
     for event_id, amounts in calculations["nutrients"].items():
         approximate = "约" if preview["field_meta"].get(event_path(event_id, "quantity"), {}).get("precision") == "approximate" else ""
         lines.append(
@@ -352,6 +388,8 @@ def _markdown(preview: dict[str, Any]) -> str:
             + cell("；".join(f"{key}={approximate}{value:g}" for key, value in amounts.items()))
             + " |"
         )
+    if preview.get("notices"):
+        lines.extend(["\n**说明：**", *[f"- {row['message']}" for row in preview["notices"]]])
     if preview["questions"]:
         lines.extend(["\n**可以补充（不回答也能保存当前事实）：**", *[f"- {row['message']}" for row in preview["questions"]]])
     if preview["warnings"]:
@@ -726,7 +764,6 @@ class SQLiteStore:
         season_id = s_row["id"]
         profile_doc = json.loads(prof_row["profile_json"]) if prof_row else {}
         profile_meta = json.loads(prof_row["field_meta_json"]) if prof_row else {}
-        raw_inputs = json.loads(prof_row["raw_inputs_json"]) if prof_row else []
 
         ep_by_event: dict[str, list[dict[str, Any]]] = {}
         for ep in ep_rows:
@@ -734,6 +771,7 @@ class SQLiteStore:
 
         sources_out: list[dict[str, Any]] = []
         src_ids_by_event: dict[str, list[str]] = {}
+        raw_inputs_list: list[str] = []
         for sr in src_rows:
             s_meta = json.loads(sr["metadata_json"] or "{}")
             src_obj = {
@@ -745,9 +783,12 @@ class SQLiteStore:
                 **s_meta,
             }
             sources_out.append(src_obj)
+            if sr["source_type"] == "text" and sr["quote_text"]:
+                raw_inputs_list.append(sr["quote_text"])
             if sr["event_id"]:
                 src_ids_by_event.setdefault(sr["event_id"], []).append(sr["source_id"])
 
+        raw_inputs = list(dict.fromkeys(raw_inputs_list))
         sources_out = _sources(sources_out) if sources_out else []
         eff_mu, eff_src = self._compute_effective_season_area(s_row, recon)
 
@@ -999,6 +1040,176 @@ class SQLiteStore:
 
         raise RecordError("农事记录不存在", code="record_not_found", status=404)
 
+    def _read_season_delta_base(self, conn, season_id: str) -> dict[str, Any] | None:
+        """Read lightweight latest DB state for delta preview/patch/commit without assembling full history."""
+        if conn is None or not season_id:
+            return None
+        s_row = conn.execute(
+            """
+            SELECT s.*, p.name AS plot_name
+            FROM seasons s
+            JOIN plots p ON p.id = s.plot_id
+            WHERE s.id = ? AND s.status != 'voided' AND p.status != 'voided'
+            """,
+            (season_id,),
+        ).fetchone()
+        if s_row is None:
+            return None
+        prof_row = conn.execute("SELECT * FROM season_profiles WHERE season_id = ?", (season_id,)).fetchone()
+        profile_doc = json.loads(prof_row["profile_json"]) if prof_row else {}
+        profile_meta = json.loads(prof_row["field_meta_json"]) if prof_row else {}
+        recon_row = conn.execute("SELECT * FROM v_season_area_reconciliation WHERE season_id = ?", (season_id,)).fetchone()
+        recon = dict(recon_row) if recon_row else {}
+        eff_mu, eff_src = self._compute_effective_season_area(s_row, recon)
+
+        basic_info = {
+            **(profile_doc.get("basic_info") or {}),
+            "plot_id": s_row["plot_id"],
+            "plot_name": s_row["plot_name"],
+        }
+        if eff_mu is not None:
+            basic_info["area_mu"] = eff_mu
+        elif s_row["ledger_area_mu"] is not None:
+            basic_info["area_mu"] = float(s_row["ledger_area_mu"])
+        else:
+            basic_info.pop("area_mu", None)
+
+        season_info = {
+            **(profile_doc.get("season_info") or {}),
+            "season_id": season_id,
+            "season_label": s_row["label"],
+        }
+        for col in (
+            "crop_type", "wheat_type", "crop_year", "season_role", "cropping_system",
+            "variety_name", "parent_season_id", "start_date", "end_date",
+        ):
+            if s_row[col] is not None:
+                season_info[col] = s_row[col]
+            else:
+                season_info.pop(col, None)
+
+        profile = {**profile_doc, "basic_info": basic_info, "season_info": season_info}
+
+        ep_by_event: dict[str, list[str]] = {}
+        for ep in conn.execute(
+            """
+            SELECT ep.event_id, sp.parcel_uid
+            FROM event_parcels ep
+            JOIN season_parcels sp ON sp.season_parcel_id = ep.season_parcel_id
+            WHERE ep.season_id = ?
+            """,
+            (season_id,),
+        ).fetchall():
+            ep_by_event.setdefault(ep["event_id"], []).append(ep["parcel_uid"])
+
+        events_by_id: dict[str, dict[str, Any]] = {}
+        event_metas: dict[str, dict[str, Any]] = {}
+        for er in conn.execute(
+            """
+            SELECT event_id, category, event_date, date_raw, parcel_scope, covered_area_mu,
+                   payload_json, field_meta_json, related_event_id, revision_no, is_voided
+            FROM agri_events
+            WHERE season_id = ? AND is_voided = 0
+            ORDER BY COALESCE(event_date, '9999-99-99') ASC, created_at ASC, rowid ASC
+            """,
+            (season_id,),
+        ).fetchall():
+            eid = er["event_id"]
+            payload = json.loads(er["payload_json"] or "{}")
+            ev_dict: dict[str, Any] = {
+                **payload,
+                "event_id": eid,
+                "category": er["category"],
+                "parcel_scope": er["parcel_scope"],
+                "revision_no": int(er["revision_no"]),
+                "is_voided": int(er["is_voided"]),
+            }
+            if er["event_date"]:
+                ev_dict["date"] = er["event_date"]
+            if er["date_raw"]:
+                ev_dict["date_raw"] = er["date_raw"]
+            if er["covered_area_mu"] is not None:
+                ev_dict["covered_area_mu"] = float(er["covered_area_mu"])
+            p_uids = ep_by_event.get(eid) or payload.get("parcel_uids") or []
+            if p_uids:
+                ev_dict["parcel_uids"] = p_uids
+            if er["related_event_id"]:
+                ev_dict["related_event_id"] = er["related_event_id"]
+            events_by_id[eid] = ev_dict
+            if er["field_meta_json"] and er["field_meta_json"] != "{}":
+                event_metas[eid] = json.loads(er["field_meta_json"])
+
+        confirmed_parcels = [
+            {
+                "parcel_uid": r["parcel_uid"],
+                "name": r["name"] or r["parcel_uid"],
+                "snapshot_area_mu": round(float(r["snapshot_area_mu"]), 4),
+            }
+            for r in conn.execute(
+                """
+                SELECT sp.parcel_uid, p.name, sp.snapshot_area_mu
+                FROM season_parcels sp
+                JOIN parcels p ON p.parcel_uid = sp.parcel_uid
+                WHERE sp.season_id = ? AND sp.superseded_at IS NULL AND sp.membership_role = 'confirmed'
+                ORDER BY p.name ASC, sp.parcel_uid ASC
+                """,
+                (season_id,),
+            ).fetchall()
+        ]
+        confirmed_parcel_map = {item["parcel_uid"]: float(item["snapshot_area_mu"]) for item in confirmed_parcels}
+
+        return {
+            "season_row": dict(s_row),
+            "profile": profile,
+            "profile_meta": profile_meta,
+            "events_by_id": events_by_id,
+            "event_metas": event_metas,
+            "confirmed_parcels": confirmed_parcels,
+            "confirmed_parcel_map": confirmed_parcel_map,
+            "effective_area_mu": eff_mu,
+            "effective_area_source": eff_src,
+            "recon": recon,
+        }
+
+    def season_draft_display(self, season_id: str | None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        """Return latest DB season_info and confirmed parcels for UI display without full aggregate assembly."""
+        if not season_id:
+            return {}, []
+        with self.adb.read_tx() as conn:
+            if conn is None:
+                return {}, []
+            s_row = conn.execute(
+                "SELECT * FROM seasons WHERE id = ? AND status != 'voided'",
+                (season_id,),
+            ).fetchone()
+            if s_row is None:
+                return {}, []
+            s_info: dict[str, Any] = {"season_id": season_id, "season_label": s_row["label"]}
+            for col in (
+                "crop_type", "wheat_type", "crop_year", "season_role", "cropping_system",
+                "variety_name", "parent_season_id", "start_date", "end_date",
+            ):
+                if s_row[col] is not None:
+                    s_info[col] = s_row[col]
+            parcels = [
+                {
+                    "parcel_uid": r["parcel_uid"],
+                    "name": r["name"] or r["parcel_uid"],
+                    "snapshot_area_mu": round(float(r["snapshot_area_mu"]), 4),
+                }
+                for r in conn.execute(
+                    """
+                    SELECT sp.parcel_uid, p.name, sp.snapshot_area_mu
+                    FROM season_parcels sp
+                    JOIN parcels p ON p.parcel_uid = sp.parcel_uid
+                    WHERE sp.season_id = ? AND sp.superseded_at IS NULL AND sp.membership_role = 'confirmed'
+                    ORDER BY p.name ASC, sp.parcel_uid ASC
+                    """,
+                    (season_id,),
+                ).fetchall()
+            ]
+            return s_info, parcels
+
     # ------------------------------------------------------------------
     # Two-phase Agronomic Preview & Patch
     # ------------------------------------------------------------------
@@ -1134,31 +1345,12 @@ class SQLiteStore:
                 season_id or season.get("season_id"),
                 warnings=context_warnings,
             )
-            for key, group, field in pairs:
-                if context.get(key) is not None:
-                    if group.get(field) is None:
-                        prefix = "basic_info" if group is basic else "season_info"
-                        meta.setdefault(
-                            f"{prefix}.{field}",
-                            {"state": "known", "source": "context", "value": context[key], "raw": str(context[key])},
-                        )
-                    group[field] = context[key]
             if season.get("parent_season_id"):
                 parent = next((row for row in state["seasons"] if row["id"] == season["parent_season_id"]), None)
                 if not parent or not pid or parent["plot_id"] != pid:
                     raise RecordError("关联前季不存在或不属于本地块", code="context_conflict", status=409)
 
-            latest_row = None
-            if sid and conn is not None:
-                has_existing = conn.execute(
-                    """
-                    SELECT 1 WHERE EXISTS (SELECT 1 FROM season_profiles WHERE season_id = ?)
-                                OR EXISTS (SELECT 1 FROM agri_events WHERE season_id = ? AND is_voided = 0)
-                    """,
-                    (sid, sid),
-                ).fetchone()
-                if has_existing:
-                    latest_row = self._assemble_season_aggregate(conn, sid)
+            season_base = self._read_season_delta_base(conn, sid) if (sid and conn is not None) else None
 
             base_pending_id = base_preview.get("pending_record_id") if base_preview is not None else None
             base_pending = None
@@ -1170,18 +1362,65 @@ class SQLiteStore:
                 if u_row is not None:
                     base_pending = self._unassigned_row_to_record(u_row)
 
-            # Area context for preview calculations
-            season_state = next((s for s in state["seasons"] if s["id"] == sid), None) if sid else None
-            eff_area_mu = season_state["effective_area_mu"] if season_state else context.get("area_mu")
-            confirmed_parcel_map: dict[str, float] = {}
-            if sid and conn is not None:
-                for sp_r in conn.execute(
-                    "SELECT parcel_uid, snapshot_area_mu FROM season_parcels WHERE season_id = ? AND superseded_at IS NULL AND membership_role = 'confirmed'",
-                    (sid,),
-                ):
-                    confirmed_parcel_map[sp_r["parcel_uid"]] = float(sp_r["snapshot_area_mu"])
+            eff_area_mu = season_base["effective_area_mu"] if season_base else context.get("area_mu")
+            confirmed_parcel_map = season_base["confirmed_parcel_map"] if season_base else {}
 
-        return pid, sid, version, pending, latest_row, base_pending, context_warnings, eff_area_mu, confirmed_parcel_map
+        return pid, sid, version, pending, season_base, base_pending, context_warnings, eff_area_mu, confirmed_parcel_map
+
+    @staticmethod
+    def _check_sowing_harvest_order(
+        effective_profile: dict[str, Any],
+        delta_events: list[dict[str, Any]],
+        db_events_by_id: dict[str, dict[str, Any]] | None = None,
+        *,
+        check_existing_harvests: bool = False,
+    ) -> None:
+        sowing = effective_profile.get("sowing_info") or {}
+        nursery, direct, transplant = (
+            sowing.get("nursery_sowing_date"),
+            sowing.get("field_sowing_date"),
+            sowing.get("transplanting_date"),
+        )
+        if nursery and transplant and transplant < nursery:
+            raise RecordError("移栽日期不能早于育秧落谷日期")
+        established = max((d for d in (nursery, direct, transplant) if d), default=None)
+        if not established:
+            return
+        delta_ids = {ev.get("event_id") for ev in delta_events if ev.get("event_id")}
+        for ev in delta_events:
+            if ev.get("category") == "harvest" and ev.get("date") and ev["date"] < established:
+                raise RecordError("收获日期不能早于本季建植日期")
+        if check_existing_harvests and db_events_by_id:
+            for eid, ev in db_events_by_id.items():
+                if eid not in delta_ids and ev.get("category") == "harvest" and ev.get("date") and ev["date"] < established:
+                    raise RecordError("收获日期不能早于本季建植日期")
+
+    @staticmethod
+    def _build_delta_calc_record(
+        effective_profile: dict[str, Any],
+        profile_patch: dict[str, Any],
+        delta_events: list[dict[str, Any]],
+        meta: dict[str, Any],
+        eff_area_mu: float | None,
+    ) -> dict[str, Any]:
+        """Build a minimal record containing ONLY this draft's profile_patch measurements + delta_events."""
+        basic = dict(profile_patch.get("basic_info") or {})
+        if eff_area_mu is not None:
+            basic["area_mu"] = eff_area_mu
+        eff_season = effective_profile.get("season_info") or {}
+        s_info = dict(profile_patch.get("season_info") or {})
+        for k in ("crop_type", "wheat_type"):
+            if s_info.get(k) is None and eff_season.get(k) is not None:
+                s_info[k] = eff_season[k]
+        calc_base: dict[str, Any] = {
+            "basic_info": basic,
+            "season_info": s_info,
+            "metadata": {"field_meta": meta},
+        }
+        for grp in ("sowing_info", "tillage_info", "water_management", "extensions"):
+            if isinstance(profile_patch.get(grp), dict):
+                calc_base[grp] = {k: v for k, v in profile_patch[grp].items() if v is not None}
+        return record_with_events(calc_base, delta_events)
 
     def preview(
         self,
@@ -1196,6 +1435,8 @@ class SQLiteStore:
         assignment_hint: dict[str, Any] | None = None,
         attachment_versions: dict[str, str] | None = None,
         scope_sources: list[str] | None = None,
+        from_agent: bool = False,
+        retarget: bool = False,
     ) -> dict[str, Any]:
         if not session_id or not isinstance(data, dict):
             raise RecordError("会话及记录对象不能为空", code="invalid_identity")
@@ -1204,6 +1445,7 @@ class SQLiteStore:
             clean_hint = self._validate_assignment_hint(assignment_hint, self.context()["plots"])
         incoming = copy.deepcopy(record_payload(data))
         raw_record = incoming["record"]
+        explicit_null_paths = collect_explicit_null_paths(raw_record)
         meta = validate_field_meta(raw_record.get("metadata", {}).get("field_meta", {}))
         meta.update(validate_field_meta(incoming.get("field_meta", {})))
         raw_record.setdefault("metadata", {})["field_meta"] = meta
@@ -1217,11 +1459,16 @@ class SQLiteStore:
             context["crop_type"], subtype = crop_identity(context["crop_type"])
             if subtype:
                 context.setdefault("wheat_type", subtype)
+        # Preserve original supplied context before DB resolution fills defaults
+        supplied_context_keys = {k for k, v in context.items() if v is not None}
+        raw_basic_supplied = copy.deepcopy(raw_record.get("basic_info", {}))
+        raw_season_supplied = copy.deepcopy(raw_record.get("season_info", {}))
+
         basic = raw_record["basic_info"] = validate_fact_model(
-            BasicInfo, raw_record.get("basic_info", {}), meta, path="basic_info", tolerant=True,
+            BasicInfo, raw_basic_supplied, meta, path="basic_info", tolerant=True,
         )
         season = raw_record["season_info"] = validate_fact_model(
-            SeasonInfo, raw_record.get("season_info", {}), meta, path="season_info", tolerant=True,
+            SeasonInfo, raw_season_supplied, meta, path="season_info", tolerant=True,
         )
         if "area_mu" in context:
             checked_area = validate_fact_model(
@@ -1232,32 +1479,86 @@ class SQLiteStore:
             else:
                 context["area_mu"] = checked_area
 
-        reported_profile = {"basic_info": copy.deepcopy(basic), "season_info": copy.deepcopy(season)}
         (
-            pid, sid, version, pending, latest_row, base_pending,
+            pid, sid, version, pending, season_base, base_pending,
             context_warnings, eff_area_mu, confirmed_parcel_map,
         ) = self._read_preview_snapshot(
             raw_record, incoming, meta, context, plot_id, season_id, record_id, base_preview,
         )
 
-        reference_year = season.get("crop_year") or season_year(context.get("season_label"))
+        db_base_profile = copy.deepcopy(season_base["profile"]) if season_base else {}
+        db_base_profile_meta = copy.deepcopy(season_base["profile_meta"]) if season_base else {}
+        db_events_by_id = copy.deepcopy(season_base["events_by_id"]) if season_base else {}
+        db_event_metas = copy.deepcopy(season_base["event_metas"]) if season_base else {}
+        notices: list[dict[str, str]] = []
+
+        if base_preview is not None:
+            if (
+                base_preview.get("schema_version") != DRAFT_SCHEMA_VERSION
+                or not hmac.compare_digest(str(base_preview.get("digest") or ""), _digest(base_preview))
+                or base_preview.get("session_id") != session_id
+            ):
+                raise RecordError("前轮预览不属于当前会话或结构已过期", code="preview_not_found", status=404)
+            old_sid = base_preview.get("season_id")
+            if not retarget and old_sid and sid and old_sid != sid:
+                raise RecordError("前轮预览的作季已变化，请先确认/放弃旧草稿或显式指定 retarget/start_new", code="draft_target_mismatch", status=409)
+            if not retarget and old_sid and old_sid == sid and int(base_preview.get("base_version", 0)) != version:
+                rebase_conflicts = detect_rebase_conflicts(
+                    draft=base_preview,
+                    latest_profile=db_base_profile,
+                    latest_events_by_id=db_events_by_id,
+                    latest_season=season_base["season_row"] if season_base else {},
+                    latest_eff_area_mu=eff_area_mu,
+                )
+                if rebase_conflicts:
+                    raise RecordError(
+                        "前轮预览所基于的作季已外部更新且存在冲突，请重新核对："
+                        + "；".join(c["message"] for c in rebase_conflicts[:3]),
+                        code="season_conflict",
+                        status=409,
+                        details={"conflicts": rebase_conflicts},
+                    )
+                notices.append({"field": "season", "message": f"目标作季已更新至版本 V{version}，已基于最新档案继承本稿增量。"})
+            if base_pending is not None:
+                pending = base_pending
+
+        reference_year = (
+            season.get("crop_year")
+            or (db_base_profile.get("season_info") or {}).get("crop_year")
+            or season_year(context.get("season_label"))
+        )
         input_events = events_from_record(raw_record, meta)
         index_offset = len(input_events) if "events" in incoming else 0
         input_events.extend(incoming.get("events", []))
+
         input_record = validate_record(
             without_events(raw_record), exclude_unset=True, field_meta=meta, default_year=reference_year, tolerant=True,
         )
-        reported_profile.update({
-            key: value for key, value in input_record.items()
-            if key not in {"basic_info", "season_info", "metadata"}
-        })
+        incoming_profile_patch = extract_profile_patch(input_record, explicit_null_paths=explicit_null_paths)
+
+        # Propagate explicitly supplied context fields (crop_type/wheat_type/area_mu) when not already set in record
+        if "crop_type" in supplied_context_keys and context.get("crop_type") is not None:
+            s_p = incoming_profile_patch.setdefault("season_info", {})
+            if "crop_type" not in s_p:
+                s_p["crop_type"] = context["crop_type"]
+        if "wheat_type" in supplied_context_keys and context.get("wheat_type") is not None:
+            s_p = incoming_profile_patch.setdefault("season_info", {})
+            if "wheat_type" not in s_p:
+                s_p["wheat_type"] = context["wheat_type"]
+        if "area_mu" in supplied_context_keys and context.get("area_mu") is not None and not sid:
+            b_p = incoming_profile_patch.setdefault("basic_info", {})
+            if "area_mu" not in b_p:
+                b_p["area_mu"] = context["area_mu"]
+
         explicit_notes_clear = (
-            "notes" in input_record
-            and input_record.get("notes") == []
-            and bool(latest_row or pending or base_preview is not None)
+            "notes" in incoming_profile_patch
+            and incoming_profile_patch.get("notes") == []
+            and bool(season_base or pending or base_preview is not None)
         )
+        has_explicit_clear = any(val is None for _, val in iter_profile_patch_leaves(incoming_profile_patch))
         if (
-            not meaningful(input_record)
+            not meaningful(incoming_profile_patch)
+            and not has_explicit_clear
             and not explicit_notes_clear
             and not input_events
             and not incoming.get("raw_inputs")
@@ -1265,99 +1566,244 @@ class SQLiteStore:
         ):
             raise RecordError("没有可保存的农事信息", code="empty_confirmation")
 
-        previous = [latest_row] if latest_row else []
-        if pending:
-            previous.append(pending)
-        if base_preview is not None:
-            if base_preview.get("digest") != _digest(base_preview) or base_preview.get("session_id") != session_id:
-                raise RecordError("前轮预览不属于当前会话", code="preview_not_found", status=404)
-            old_context = base_preview.get("context", {})
-            if (
-                any(context.get(key) != value for key, value in old_context.items() if value is not None)
-                or (base_preview.get("season_id") and (base_preview["season_id"] != sid or base_preview.get("base_version") != version))
-            ):
-                raise RecordError("前轮预览的作季已变化，请重新核对", code="preview_changed", status=409)
-            previous.append({"record": base_preview["record"]})
-            if base_pending is not None:
-                pending = base_pending
+        # Compose prior pending/draft profile patches (NEVER pulling another season's history!)
+        prior_patch: dict[str, Any] = {}
+        inherited_meta: dict[str, Any] = {}
+        working_events_map: dict[str, dict[str, Any]] = {}
+        for eid, ev in db_events_by_id.items():
+            working_events_map[eid] = {k: v for k, v in ev.items() if k not in {"revision_no", "is_voided"}}
 
-        profile, old_events, inherited_meta = {}, {}, {}
-        for row in previous:
-            if row.get("resolved_by"):
-                continue
-            row_meta = validate_field_meta(row["record"].get("metadata", {}).get("field_meta", {}))
-            row_events = events_from_record(row["record"], row_meta)
+        if pending is not None and not pending.get("resolved_by"):
+            p_meta = validate_field_meta(pending["record"].get("metadata", {}).get("field_meta", {}))
+            p_events = events_from_record(pending["record"], p_meta)
             try:
-                inherited_meta.update(bind_event_fields(row_meta, row_events))
+                inherited_meta.update(bind_event_fields(p_meta, p_events))
             except ValueError as exc:
                 raise RecordError(str(exc)) from exc
-            profile = _merge(profile, without_events(row["record"]))
-            old_events.update((event["event_id"], event) for event in row_events)
+            p_prof = extract_profile_patch(without_events(pending["record"]))
+            prior_patch = merge_profile_patch(prior_patch, p_prof)
+            for pev in p_events:
+                working_events_map[pev["event_id"]] = pev
 
-        conflicts: list[dict] = []
-        merged = _merge(profile, input_record, conflicts)
+        if base_preview is not None:
+            prior_patch = merge_profile_patch(prior_patch, copy.deepcopy(base_preview.get("profile_patch") or {}))
+            if retarget and base_preview.get("season_id") != sid:
+                # Strip stale identity keys when retargeting an unsaved draft
+                for grp, k in (("basic_info", "plot_id"), ("basic_info", "plot_name"), ("season_info", "season_id"), ("season_info", "season_label")):
+                    if isinstance(prior_patch.get(grp), dict):
+                        prior_patch[grp].pop(k, None)
+                        if not prior_patch[grp]:
+                            prior_patch.pop(grp, None)
+            inherited_meta.update(copy.deepcopy(base_preview.get("field_meta") or {}))
+            for bev in base_preview.get("events") or []:
+                working_events_map[bev["event_id"]] = {
+                    k: v for k, v in bev.items() if k not in {"intent", "target_event_id", "base_revision_no"}
+                }
+
+        # Only pull DB profile meta for paths actually touched by incoming/prior patch
+        conflicts: list[dict[str, Any]] = []
+        profile_patch = merge_profile_patch(prior_patch, incoming_profile_patch, conflicts=conflicts)
+        # Also detect conflicts between incoming_profile_patch and latest DB profile for fields not already conflicting in prior_patch
+        db_conflict_fields = {c["field"] for c in conflicts}
+        db_conflicts: list[dict[str, Any]] = []
+        effective_profile = apply_profile_patch(db_base_profile, profile_patch, conflicts=db_conflicts)
+        for c in db_conflicts:
+            if c["field"] not in db_conflict_fields:
+                # Only warn if incoming actually modified this field (or it differs from DB)
+                conflicts.append(c)
+
+        for p_path, _ in iter_profile_patch_leaves(profile_patch):
+            if p_path in db_base_profile_meta and p_path not in inherited_meta:
+                inherited_meta[p_path] = copy.deepcopy(db_base_profile_meta[p_path])
+        # Carry unresolved profile field issues from DB until resolved by a valid correction
+        for pm_path, pm_info in db_base_profile_meta.items():
+            if pm_info.get("issue") and pm_path not in inherited_meta:
+                inherited_meta[pm_path] = copy.deepcopy(pm_info)
+
+        # Pull DB event field_meta ONLY for target events referenced by supplement/correct
+        for raw_ev in input_events:
+            tid = raw_ev.get("target_event_id") or raw_ev.get("event_id")
+            if isinstance(tid, str) and tid in db_event_metas:
+                for mk, mv in db_event_metas[tid].items():
+                    inherited_meta.setdefault(mk, copy.deepcopy(mv))
+
+        eff_season_info = effective_profile.get("season_info") or {}
         normalized = normalize_events(
             input_events,
             meta,
-            default_year=(merged.get("season_info") or {}).get("crop_year") or reference_year,
-            crop_type=(merged.get("season_info") or {}).get("crop_type"),
-            wheat_type=(merged.get("season_info") or {}).get("wheat_type"),
+            default_year=eff_season_info.get("crop_year") or reference_year,
+            crop_type=eff_season_info.get("crop_type") or context.get("crop_type"),
+            wheat_type=eff_season_info.get("wheat_type") or context.get("wheat_type"),
             index_offset=index_offset,
             inherited_meta=inherited_meta,
             tolerant=True,
         )
-        notices = []
-        if scope_sources is not None:
-            for event in normalized:
-                if event.get("parcel_scope") != "whole_season":
-                    continue
-                path = event_path(event["event_id"], "parcel_scope")
+
+        # Record explicit profile clears in meta
+        for npath in explicit_null_paths:
+            for prev_k in list(meta):
+                if prev_k == npath or prev_k.startswith(npath + "."):
+                    meta.pop(prev_k, None)
+            meta[npath] = {"state": "unknown", "raw": "用户明确清空", "source": "farmer_reported", "value": None}
+
+        # P0-3: Model-proposed whole_season is ALWAYS downgraded to unknown during AgriPreview,
+        # recorded in suggested_scopes for explicit confirmation in AgriDraftCard.
+        suggested_scopes: dict[str, dict[str, Any]] = copy.deepcopy((base_preview or {}).get("suggested_scopes") or {})
+        for event in normalized:
+            eid = event["event_id"]
+            if from_agent and event.get("parcel_scope") == "whole_season":
+                path = event_path(eid, "parcel_scope")
                 quote = meta.get(path, {}).get("raw")
-                if (isinstance(quote, str) and len(quote.strip()) >= 2
-                        and quote.strip() not in (context.get("plot_name") or "")
-                        and any(quote in src for src in scope_sources)):
-                    continue
+                traceable = (
+                    isinstance(quote, str)
+                    and len(quote.strip()) >= 2
+                    and quote.strip() not in (context.get("plot_name") or "")
+                    and bool(scope_sources)
+                    and any(quote in src for src in scope_sources)
+                )
+                suggested_scopes[eid] = {
+                    "parcel_scope": "whole_season",
+                    "raw": quote.strip() if traceable else None,
+                }
                 if event["intent"] == "add":
                     event["parcel_scope"] = "unknown"
                 else:
-                    event.pop("parcel_scope")
+                    event.pop("parcel_scope", None)
                 meta.pop(path, None)
-                notices.append({"field": path, "message": "未找到全田作业原话，不按整季面积扩大本次作业范围。"})
-        resolve_field_issues(reported_profile, meta)
-        all_events, delta, duplicates = merge_events(list(old_events.values()), normalized)
-        final = validate_record(record_with_events(merged, all_events), field_meta=meta, tolerant=True)
-        all_events = events_from_record(final)
-        event_index = {event["event_id"]: event for event in all_events}
-        delta = [{**event_index[event["event_id"]], "intent": event["intent"]} for event in delta]
-        holder = {**final, "events": event_index, "context": context}
+                notices.append({
+                    "field": path,
+                    "message": "模型建议范围为「整季全田」，为防误算暂按「尚不明确」不乘整季面积，请在草稿卡确认作业范围。",
+                })
+            elif not from_agent and event.get("parcel_scope") is not None:
+                suggested_scopes.pop(eid, None)
 
+        resolve_field_issues(incoming_profile_patch, meta)
+
+        # Merge delta events against in-memory working map (for target patching & duplicate detection ONLY)
+        _, new_delta, duplicates = merge_events(list(working_events_map.values()), normalized)
+
+        # Assemble delta_events = new_delta + inherited unsaved events from base_preview (+ pending events if promoting)
+        current_ids = {ev["event_id"] for ev in new_delta}
+        delta_events: list[dict[str, Any]] = list(new_delta)
+        inherited_ids: list[str] = []
+        if base_preview:
+            for prior in base_preview.get("events") or []:
+                eid = prior["event_id"]
+                if eid not in current_ids:
+                    ev_copy = copy.deepcopy(prior)
+                    if retarget and eid not in db_events_by_id:
+                        ev_copy["intent"] = "add"
+                        ev_copy.pop("base_revision_no", None)
+                    inherited_ids.append(eid)
+                    delta_events.append(ev_copy)
+            duplicates.extend(d for d in base_preview.get("possible_duplicates") or [] if d["event_id"] in inherited_ids)
+        if pending is not None and not pending.get("resolved_by"):
+            existing_delta_ids = {ev["event_id"] for ev in delta_events}
+            for pev in events_from_record(pending["record"]):
+                if pev["event_id"] not in existing_delta_ids:
+                    delta_events.append({**pev, "intent": "add"})
+
+        # Validate ONLY effective_profile + delta_events (O(|draft|), never re-validating historical season events!)
+        if pid:
+            effective_profile.setdefault("basic_info", {})["plot_id"] = pid
+        if sid:
+            effective_profile.setdefault("season_info", {})["season_id"] = sid
+        if context.get("plot_name"):
+            effective_profile.setdefault("basic_info", {}).setdefault("plot_name", context["plot_name"])
+        if context.get("season_label"):
+            effective_profile.setdefault("season_info", {}).setdefault("season_label", context["season_label"])
+        if context.get("area_mu") is not None:
+            effective_profile.setdefault("basic_info", {})["area_mu"] = context["area_mu"]
+        if context.get("crop_type") and not effective_profile.get("season_info", {}).get("crop_type"):
+            effective_profile.setdefault("season_info", {})["crop_type"] = context["crop_type"]
+        if context.get("wheat_type") and not effective_profile.get("season_info", {}).get("wheat_type"):
+            effective_profile.setdefault("season_info", {})["wheat_type"] = context["wheat_type"]
+
+        # Preserve intents & base_revision_no across validation
+        intent_by_id = {ev["event_id"]: ev.get("intent", "add") for ev in delta_events}
+        validated_delta_rec = validate_record(
+            record_with_events(effective_profile, [{k: v for k, v in ev.items() if k not in {"intent", "target_event_id", "base_revision_no"}} for ev in delta_events]),
+            field_meta=meta,
+            tolerant=True,
+        )
+        validated_events_map = {ev["event_id"]: ev for ev in events_from_record(validated_delta_rec)}
+        delta_events = []
+        for eid, intent_val in intent_by_id.items():
+            if eid not in validated_events_map:
+                continue
+            ev_out = {**validated_events_map[eid], "intent": intent_val}
+            if eid in db_events_by_id and intent_val in ("supplement", "correct"):
+                ev_out["base_revision_no"] = int(db_events_by_id[eid]["revision_no"])
+            delta_events.append(ev_out)
+
+        # Re-extract validated values back into profile_patch (preserving explicit None clears!)
+        for leaf_path, leaf_val in list(iter_profile_patch_leaves(profile_patch)):
+            if leaf_val is None:
+                continue
+            parts = leaf_path.split(".")
+            cur_val = validated_delta_rec
+            for part in parts:
+                cur_val = cur_val.get(part) if isinstance(cur_val, dict) else None
+            # Update profile_patch leaf to validated normalized form (or drop if rejected by tolerant validation)
+            target_node = profile_patch
+            for part in parts[:-1]:
+                target_node = target_node[part]
+            if cur_val is None:
+                # Tolerant validation popped invalid value and recorded an issue in meta
+                target_node.pop(parts[-1], None)
+            else:
+                target_node[parts[-1]] = copy.deepcopy(cur_val)
+        # Clean empty section dicts in profile_patch
+        for sec in list(profile_patch):
+            if isinstance(profile_patch[sec], dict) and not profile_patch[sec]:
+                profile_patch.pop(sec, None)
+
+        self._check_sowing_harvest_order(
+            validated_delta_rec,
+            delta_events,
+            db_events_by_id,
+            check_existing_harvests=("sowing_info" in profile_patch),
+        )
+
+        # Keep ONLY field_meta for paths touched by this draft (profile_patch, delta_events, or incoming issues/meta)
+        delta_event_ids = {ev["event_id"] for ev in delta_events}
+        profile_patch_paths = {p for p, _ in iter_profile_patch_leaves(profile_patch)}
+        pruned_meta: dict[str, Any] = {}
+        event_index = {ev["event_id"]: ev for ev in delta_events}
+        holder = {**validated_delta_rec, "events": event_index, "context": context}
         for path, info in meta.items():
             parts = path_parts(path)
-            if parts[0] == ("field", "events") and parts[1][1] not in event_index:
-                raise RecordError("字段状态引用的事件不存在", code="event_not_found")
+            if parts[0] == ("field", "events"):
+                if len(parts) < 2 or parts[1][0] != "event":
+                    raise RecordError("事件字段状态必须绑定事件标识", code="event_not_found")
+                if parts[1][1] not in event_index:
+                    # Drop stale historical event meta if not in this draft; reject only if explicitly supplied for nonexistent event
+                    if parts[1][1] not in db_events_by_id:
+                        raise RecordError("字段状态引用的事件不存在", code="event_not_found")
+                    continue
+            else:
+                if path not in profile_patch_paths and not any(path.startswith(p + ".") or p.startswith(path + ".") for p in profile_patch_paths):
+                    if not info.get("issue") and not info.get("raw") and info.get("state") == "known":
+                        continue
             value = field_value(holder, path)
-            if known_field(value):
+            if known_field(value) and path not in explicit_null_paths:
                 if info.get("issue"):
                     issue = info["issue"]
-                    info.clear()
-                    info.update(copy.deepcopy(inherited_meta.get(path, {})))
+                    info = copy.deepcopy(inherited_meta.get(path, {}))
                     info["issue"] = issue
-                info.update(state="known", value=copy.deepcopy(value))
+                info = {**info, "state": "known", "value": copy.deepcopy(value)}
                 if info.get("source") in (None, "unknown"):
                     info["source"] = "farmer_reported"
                 if isinstance(value, dict) and value.get("raw"):
                     info["raw"] = value["raw"]
             elif info.get("state", "known") == "known":
-                info.update(state="unknown", value=None)
-
-        if pid:
-            final["basic_info"]["plot_id"] = pid
-        if sid:
-            final["season_info"]["season_id"] = sid
+                info = {**info, "state": "unknown", "value": None}
+            pruned_meta[path] = info
+        meta = pruned_meta
 
         # Validate selected_parcels against confirmed season parcels if season exists
         event_selected_areas_mu: dict[str, float] = {}
-        for ev in all_events:
+        for ev in delta_events:
             p_uids = ev.get("parcel_uids") or []
             if p_uids:
                 if ev.get("parcel_scope") in (None, "unknown"):
@@ -1384,7 +1830,7 @@ class SQLiteStore:
                 if not question_suppressed(meta, path) and not question_suppressed(meta, f"context.{key}"):
                     assignment_questions.append(question)
 
-        questions = [*assignment_questions, *optional_questions(delta, meta)][:2]
+        questions = [*assignment_questions, *optional_questions(delta_events, meta)][:2]
         warnings = [*context_warnings, *conflicts, *validation_warnings(meta)]
         for path, info in meta.items():
             source = info.get("source")
@@ -1398,18 +1844,23 @@ class SQLiteStore:
             else:
                 notices.append({"field": path, "message": message})
 
+        # Keep ONLY this draft's sources & raw_inputs (NEVER copying historical season sources!)
         event_sources = [{"kind": "structured", "raw": encode(incoming["events"]), "processor": "event_input"}] if incoming.get("events") else []
         if incoming.get("field_meta"):
             event_sources.append({"kind": "structured", "raw": encode(incoming["field_meta"]), "processor": "field_meta_input"})
-        raw_inputs = incoming.get("raw_inputs", [])
-        if not isinstance(raw_inputs, list) or any(not isinstance(text, str) for text in raw_inputs):
+        raw_inputs = list(dict.fromkeys([
+            *(base_preview.get("raw_inputs") or [] if base_preview else []),
+            *(pending.get("raw_inputs") or [] if pending else []),
+            *(incoming.get("raw_inputs") or []),
+        ]))
+        if any(not isinstance(text, str) for text in raw_inputs):
             raise RecordError("原始输入必须为文本数组")
-        raw_inputs = list(dict.fromkeys(raw_inputs))
         if sum(len(text) for text in raw_inputs) > 32 * 1024:
             raise RecordError("原始输入超过32K字符，请拆分记录", code="input_too_large", status=413)
 
         sources = _sources([
-            *(profile.get("metadata") or {}).get("sources", []),
+            *(base_preview.get("sources") or [] if base_preview else []),
+            *(pending.get("sources") or [] if pending else []),
             *raw_record["metadata"].get("sources", []),
             *incoming.get("sources", []),
             *event_sources,
@@ -1419,42 +1870,23 @@ class SQLiteStore:
             source["id"] for source in sources
             if source.get("processor") == "event_input" and any(source["raw"] == value["raw"] for value in event_sources)
         ]
-        for event in delta:
-            event["source_ids"] = list(dict.fromkeys([*event.get("source_ids", []), *current_source_ids]))
-            event_index[event["event_id"]]["source_ids"] = event["source_ids"]
+        for event in delta_events:
+            if event["event_id"] in current_ids:
+                event["source_ids"] = list(dict.fromkeys([*event.get("source_ids", []), *current_source_ids]))
 
-        # 本轮变化与整份待提交变更不同；旧草稿中对已入库事件的修改也必须写入。
-        current_ids = {event["event_id"] for event in delta}
-        inherited_ids = []
         if base_preview:
-            for prior in base_preview["events"]:
-                eid = prior["event_id"]
-                if eid not in current_ids and eid in event_index:
-                    inherited_ids.append(eid)
-                    delta.append({**event_index[eid], "intent": prior.get("intent", "add")})
-            duplicates.extend(d for d in base_preview["possible_duplicates"] if d["event_id"] in inherited_ids)
-            for warning in base_preview["warnings"]:
+            for warning in base_preview.get("warnings") or []:
                 if not warning.get("code") and warning not in warnings:
                     warnings.append(warning)
-        check_sowing = bool(input_record.get("sowing_info") or (base_preview or {}).get("check_sowing"))
-        warnings.extend(agronomy_warnings(final, delta, check_sowing=check_sowing))
-        final = record_with_events(final, all_events)
+
+        check_sowing = bool(profile_patch.get("sowing_info") or (base_preview or {}).get("check_sowing"))
+        warnings.extend(agronomy_warnings(validated_delta_rec, delta_events, check_sowing=check_sowing))
         unknowns = [path for path, value in meta.items() if value.get("state") in {"unknown", "unrecorded", "not_implemented"}]
         mode = "unassigned" if missing else "assigned"
-        final["metadata"].update(
-            schema_version=RECORD_SCHEMA_VERSION,
-            assignment_state=mode,
-            completeness=(
-                "incomplete"
-                if missing or questions or unknowns or any(info.get("issue") for info in meta.values()) or any(not event.get("date") for event in all_events)
-                else "complete"
-            ),
-            field_meta=meta,
-            sources=sources,
-            version=version,
-        )
+
+        delta_calc_record = self._build_delta_calc_record(validated_delta_rec, profile_patch, delta_events, meta, eff_area_mu)
         calc = calculated_view(
-            final,
+            delta_calc_record,
             area_context={
                 "effective_area_mu": eff_area_mu,
                 "event_selected_areas_mu": event_selected_areas_mu,
@@ -1467,7 +1899,12 @@ class SQLiteStore:
         }
         if attachment_versions:
             att_versions.update(attachment_versions)
-        snapshot = {
+
+        base_profile_values = capture_base_profile_values(db_base_profile, profile_patch)
+        kept_evidence = copy.deepcopy(base_preview.get("field_evidence") or []) if base_preview else []
+
+        snapshot: dict[str, Any] = {
+            "schema_version": DRAFT_SCHEMA_VERSION,
             "id": str(uuid.uuid4()),
             "session_id": session_id,
             "status": "preview",
@@ -1478,15 +1915,19 @@ class SQLiteStore:
             "plot_id": pid,
             "season_id": sid,
             "base_version": version,
+            "base_effective_area_mu": eff_area_mu,
             "pending_record_id": pending["id"] if pending else None,
-            "record": final,
-            "events": delta,
+            "profile_patch": profile_patch,
+            "base_profile_values": base_profile_values,
+            "events": delta_events,
             "inherited_event_ids": inherited_ids,
+            "suggested_scopes": {k: v for k, v in suggested_scopes.items() if k in delta_event_ids},
             "notices": notices,
             "check_sowing": check_sowing,
             "context": context,
             "field_meta": meta,
             "sources": sources,
+            "field_evidence": kept_evidence,
             "attachment_versions": att_versions,
             "raw_inputs": raw_inputs,
             "warnings": warnings,
@@ -1585,6 +2026,11 @@ class SQLiteStore:
                 key = "quantity"
             if key not in allowed_fields:
                 raise RecordError(f"包含当前农事类别不支持的字段：{key}", code="invalid_payload")
+            if key == "parcel_scope" and value in ("unknown", "whole_season"):
+                if "parcel_uids" not in patch:
+                    candidate.pop("parcel_uids", None)
+                if "covered_area_mu" not in patch:
+                    candidate.pop("covered_area_mu", None)
             if value is None or value == "":
                 candidate.pop(key, None)
             elif key in ("quantity", "dosage", "water_quantity", "spray_water_quantity", "amount", "unit_price", "reported_revenue"):
@@ -1601,43 +2047,61 @@ class SQLiteStore:
             changed_fields.add(key)
         return changed_fields
 
-    def patch_preview(self, session_id: str, current_preview: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
-        """Apply structured user edits to a staged preview without losing evidence or provenance."""
+    def patch_preview(self, session_id: str, current_preview: dict[str, Any], patch: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """
+        Apply structured user edits to a v2 delta preview.
+
+        Returns `(updated_preview, rebased)`.
+        - Rejects expired drafts (`409 preview_expired`) and missing/stale `expected_digest` (`409 preview_changed`).
+        - Never pulls old season profile on cross-season switches.
+        - On same-season version advance, runs 3-way conflict detection: raises `409 season_conflict` on overlap,
+          or cleanly rebases onto latest DB state and returns `rebased=True` so UI pauses before confirm.
+        """
+        from .evidence import prune_field_evidence
+
         if not isinstance(patch, dict):
             raise RecordError("草稿修改内容必须是对象", code="invalid_payload")
+        if not isinstance(current_preview, dict) or current_preview.get("schema_version") != DRAFT_SCHEMA_VERSION:
+            raise RecordError("草稿结构版本已过期，请重新生成预览", code="preview_changed", status=409)
+        if current_preview.get("session_id") != session_id:
+            raise RecordError("预览不属于当前会话", code="preview_not_found", status=404)
+        if dt.datetime.fromisoformat(current_preview["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
+            raise RecordError("草稿已过期，请重新生成预览或放弃", code="preview_expired", status=409)
+
+        exp_digest = patch.get("expected_digest")
+        if not isinstance(exp_digest, str) or not hmac.compare_digest(str(current_preview.get("digest") or ""), exp_digest):
+            raise RecordError("草稿已更新，请重新核对后再修改", code="preview_changed", status=409)
+
         allowed_keys = {
             "assignment_mode", "plot_id", "plot_name", "area_mu",
             "season_id", "season_label", "crop_type", "wheat_type", "variety_name",
             "start_date", "end_date",
-            "events", "acknowledged_warnings", "acknowledged_duplicates", "expected_digest",
+            "events", "expected_digest",
         }
-        if "expected_digest" in patch and patch["expected_digest"] != current_preview.get("digest"):
-            raise RecordError("草稿已更新，请重新核对后再修改", code="preview_changed", status=409)
         unknown_keys = set(patch) - allowed_keys
         if unknown_keys:
             raise RecordError(f"草稿修改包含未知字段：{', '.join(sorted(unknown_keys))}", code="invalid_payload")
-        if current_preview.get("session_id") != session_id:
-            raise RecordError("预览不属于当前会话", code="preview_not_found", status=404)
 
         meta = validate_field_meta(copy.deepcopy(current_preview.get("field_meta") or {}))
         context = copy.deepcopy(current_preview.get("context") or {})
         sources = copy.deepcopy(current_preview.get("sources") or [])
-        old_record = copy.deepcopy(current_preview["record"])
-        basic = copy.deepcopy(old_record.get("basic_info") or {})
-        season_info = copy.deepcopy(old_record.get("season_info") or {})
+        profile_patch = copy.deepcopy(current_preview.get("profile_patch") or {})
+        suggested_scopes = copy.deepcopy(current_preview.get("suggested_scopes") or {})
+        edited_paths: set[str] = set()
 
         if "area_mu" in patch:
             raw_area = patch["area_mu"]
+            edited_paths.add("basic_info.area_mu")
             if raw_area in (None, ""):
                 context.pop("area_mu", None)
-                basic.pop("area_mu", None)
+                profile_patch.setdefault("basic_info", {})["area_mu"] = None
             else:
                 try:
                     checked_area = BasicInfo.model_validate({"area_mu": raw_area}).area_mu
                 except ValueError as exc:
                     raise RecordError(f"地块面积无效：{exc}", code="invalid_payload") from exc
                 context["area_mu"] = checked_area
-                basic["area_mu"] = checked_area
+                profile_patch.setdefault("basic_info", {})["area_mu"] = checked_area
 
         if "crop_type" in patch or "wheat_type" in patch:
             req_crop = patch.get("crop_type") if "crop_type" in patch else context.get("crop_type")
@@ -1645,54 +2109,71 @@ class SQLiteStore:
                 None if ("crop_type" in patch and patch.get("crop_type") != "wheat") else context.get("wheat_type")
             )
             base_crop, base_subtype, _ = self._normalize_crop(req_crop, req_sub)
-            if base_crop is None:
-                context.pop("crop_type", None)
-                season_info.pop("crop_type", None)
-            else:
-                context["crop_type"] = base_crop
-                season_info["crop_type"] = base_crop
-            if base_subtype is None:
-                context.pop("wheat_type", None)
-                season_info.pop("wheat_type", None)
-            else:
-                context["wheat_type"] = base_subtype
-                season_info["wheat_type"] = base_subtype
+            s_patch = profile_patch.setdefault("season_info", {})
+            if "crop_type" in patch:
+                edited_paths.add("season_info.crop_type")
+                if base_crop is None:
+                    context.pop("crop_type", None)
+                    s_patch["crop_type"] = None
+                else:
+                    context["crop_type"] = base_crop
+                    s_patch["crop_type"] = base_crop
+            if "wheat_type" in patch or (base_crop != "wheat" and "crop_type" in patch):
+                edited_paths.add("season_info.wheat_type")
+                if base_subtype is None:
+                    context.pop("wheat_type", None)
+                    s_patch["wheat_type"] = None
+                else:
+                    context["wheat_type"] = base_subtype
+                    s_patch["wheat_type"] = base_subtype
 
         if "variety_name" in patch:
             raw_var = patch["variety_name"]
+            edited_paths.add("season_info.variety_name")
+            s_patch = profile_patch.setdefault("season_info", {})
             if raw_var in (None, ""):
-                season_info.pop("variety_name", None)
+                s_patch["variety_name"] = None
+                meta["season_info.variety_name"] = {"state": "unknown", "raw": "用户明确清空", "source": "manual_draft", "value": None}
             elif isinstance(raw_var, str):
                 clean_var = raw_var.strip()
                 if clean_var:
-                    season_info["variety_name"] = clean_var
+                    s_patch["variety_name"] = clean_var
+                    meta["season_info.variety_name"] = {"state": "known", "value": clean_var, "source": "manual_draft"}
                 else:
-                    season_info.pop("variety_name", None)
+                    s_patch["variety_name"] = None
+                    meta["season_info.variety_name"] = {"state": "unknown", "raw": "用户明确清空", "source": "manual_draft", "value": None}
             else:
                 raise RecordError("作物品种必须是文本", code="invalid_payload")
 
         for dkey in ("start_date", "end_date"):
             if dkey in patch:
                 raw_d = patch[dkey]
+                edited_paths.add(f"season_info.{dkey}")
+                s_patch = profile_patch.setdefault("season_info", {})
                 if raw_d in (None, ""):
-                    season_info.pop(dkey, None)
+                    s_patch[dkey] = None
+                    meta[f"season_info.{dkey}"] = {"state": "unknown", "raw": "用户明确清空", "source": "manual_draft", "value": None}
                 elif isinstance(raw_d, str) and raw_d.strip():
                     cleaned_d = raw_d.strip()
                     try:
                         dt.date.fromisoformat(cleaned_d)
                     except ValueError as exc:
                         raise RecordError(f"作季日期须为 YYYY-MM-DD（{dkey}）", code="invalid_payload") from exc
-                    season_info[dkey] = cleaned_d
+                    s_patch[dkey] = cleaned_d
+                    meta[f"season_info.{dkey}"] = {"state": "known", "value": cleaned_d, "source": "manual_draft"}
                 else:
                     raise RecordError(f"作季日期须为 YYYY-MM-DD（{dkey}）", code="invalid_payload")
-        if season_info.get("start_date") and season_info.get("end_date") and season_info["end_date"] < season_info["start_date"]:
-            raise RecordError("作季结束日期不能早于开始日期", code="invalid_payload")
 
         mode_val = patch.get("assignment_mode")
         if mode_val is not None and mode_val not in {"existing_plot", "new_plot", "unassigned"}:
             raise RecordError("归属方式必须是 existing_plot / new_plot / unassigned", code="invalid_payload")
 
         area_warnings: list[dict] = []
+        notices: list[dict] = list(current_preview.get("notices") or [])
+        rebased = False
+        old_season_id = current_preview.get("season_id")
+        old_plot_id = current_preview.get("plot_id")
+
         with self.adb.read_tx() as conn:
             state = self._read_context_conn(conn)
             if mode_val is None:
@@ -1709,26 +2190,18 @@ class SQLiteStore:
             version = 0
             missing = []
             if mode_val == "unassigned":
-                basic.pop("plot_id", None)
-                season_info.pop("season_id", None)
                 if "plot_name" in patch:
                     pn = patch["plot_name"]
                     if pn in (None, "") or not str(pn).strip():
                         context.pop("plot_name", None)
-                        basic.pop("plot_name", None)
                     else:
-                        clean_pn = str(pn).strip()
-                        context["plot_name"] = clean_pn
-                        basic["plot_name"] = clean_pn
+                        context["plot_name"] = str(pn).strip()
                 if "season_label" in patch:
                     sl = patch["season_label"]
                     if sl in (None, "") or not str(sl).strip():
                         context.pop("season_label", None)
-                        season_info.pop("season_label", None)
                     else:
-                        clean_sl = str(sl).strip()
-                        context["season_label"] = clean_sl
-                        season_info["season_label"] = clean_sl
+                        context["season_label"] = str(sl).strip()
                 save_mode = "unassigned"
                 missing = [{"field": "context.plot_name", "message": "暂不关联地块，将保存为待归属记录。", "required_for_archive": True}]
             elif mode_val == "existing_plot":
@@ -1744,8 +2217,6 @@ class SQLiteStore:
                     raise RecordError("所选地块不存在", code="plot_not_found", status=404)
                 pid = plot["id"]
                 context["plot_name"] = plot["name"]
-                basic["plot_id"] = pid
-                basic["plot_name"] = plot["name"]
 
                 req_sid = patch.get("season_id")
                 season = None
@@ -1753,8 +2224,18 @@ class SQLiteStore:
                     season = next((s for s in state["seasons"] if s["id"] == req_sid and s["plot_id"] == pid), None)
                     if season is None:
                         raise RecordError("作季不存在或不属于所选地块", code="season_not_found", status=404)
-                else:
+                elif "season_id" in patch and req_sid in (None, "", "__new__"):
                     raw_slabel = patch["season_label"] if "season_label" in patch else context.get("season_label")
+                    clean_slabel = raw_slabel.strip() if isinstance(raw_slabel, str) and raw_slabel.strip() else "未分作季"
+                    season = next((s for s in state["seasons"] if s["plot_id"] == pid and s["label"] == clean_slabel), None)
+                elif "season_label" in patch:
+                    raw_slabel = patch["season_label"]
+                    clean_slabel = raw_slabel.strip() if isinstance(raw_slabel, str) and raw_slabel.strip() else "未分作季"
+                    season = next((s for s in state["seasons"] if s["plot_id"] == pid and s["label"] == clean_slabel), None)
+                elif old_season_id and pid == old_plot_id:
+                    season = next((s for s in state["seasons"] if s["id"] == old_season_id and s["plot_id"] == pid), None)
+                else:
+                    raw_slabel = context.get("season_label")
                     clean_slabel = raw_slabel.strip() if isinstance(raw_slabel, str) and raw_slabel.strip() else "未分作季"
                     season = next((s for s in state["seasons"] if s["plot_id"] == pid and s["label"] == clean_slabel), None)
 
@@ -1764,34 +2245,31 @@ class SQLiteStore:
                     if reported_area is not None and not math.isclose(reported_area, archive_area, rel_tol=1e-9):
                         area_warnings.append(_area_mismatch_warning(plot["name"], archive_area, reported_area))
                     context["area_mu"] = archive_area
-                    basic["area_mu"] = archive_area
 
                 if season is not None:
                     if season.get("status") in ("locked", "archived"):
                         raise RecordError(f"作季「{season['label']}」已封存，无法归入或修改", code="season_locked", status=409)
                     old_crop = season.get("crop_type")
                     old_sub = season.get("wheat_type")
-                    new_crop = context.get("crop_type")
-                    new_sub = context.get("wheat_type")
-                    if (old_crop and new_crop and old_crop != new_crop) or (old_sub and new_sub and old_sub != new_sub):
+                    s_patch_crop = (profile_patch.get("season_info") or {}).get("crop_type")
+                    s_patch_sub = (profile_patch.get("season_info") or {}).get("wheat_type")
+                    check_crop = s_patch_crop if "crop_type" in patch else (s_patch_crop if season["id"] == old_season_id else None)
+                    check_sub = s_patch_sub if "wheat_type" in patch else (s_patch_sub if season["id"] == old_season_id else None)
+                    if (old_crop and check_crop and old_crop != check_crop) or (old_sub and check_sub and old_sub != check_sub):
                         raise RecordError("作物类型与所选作季档案冲突", code="season_conflict", status=409)
-                    if old_crop and not new_crop:
+                    if old_crop:
                         context["crop_type"] = old_crop
-                        season_info["crop_type"] = old_crop
-                    if old_sub and not new_sub:
+                    if old_sub:
                         context["wheat_type"] = old_sub
-                        season_info["wheat_type"] = old_sub
+                    elif old_crop == "rice":
+                        context.pop("wheat_type", None)
                     sid = season["id"]
                     version = int(season["version"])
                     context["season_label"] = season["label"]
-                    season_info["season_label"] = season["label"]
-                    season_info["season_id"] = sid
                 else:
                     raw_slabel = patch["season_label"] if "season_label" in patch else context.get("season_label")
                     clean_slabel = raw_slabel.strip() if isinstance(raw_slabel, str) and raw_slabel.strip() else "未分作季"
                     context["season_label"] = clean_slabel
-                    season_info["season_label"] = clean_slabel
-                    season_info.pop("season_id", None)
                 save_mode = "assigned"
             else:  # new_plot
                 raw_pname = patch["plot_name"] if "plot_name" in patch else context.get("plot_name")
@@ -1801,55 +2279,64 @@ class SQLiteStore:
                 if any(p["name"] == clean_pname for p in state["plots"]):
                     raise RecordError(f"地块「{clean_pname}」已存在，请切换为关联已有地块", code="context_conflict", status=409)
                 context["plot_name"] = clean_pname
-                basic["plot_name"] = clean_pname
-                basic.pop("plot_id", None)
-                season_info.pop("season_id", None)
                 raw_slabel = patch["season_label"] if "season_label" in patch else context.get("season_label")
                 clean_slabel = raw_slabel.strip() if isinstance(raw_slabel, str) and raw_slabel.strip() else "未分作季"
                 context["season_label"] = clean_slabel
-                season_info["season_label"] = clean_slabel
                 save_mode = "assigned"
 
             if save_mode == "assigned" and not context.get("crop_type"):
                 missing.append({"field": "context.crop_type", "message": "作季尚未设定具体作物类型（可先归档为未分作季，后续随时补充）。", "required_for_archive": False})
 
-            old_season_id = current_preview.get("season_id")
-            base_events_map: dict[str, dict] = {}
-            profile_base = without_events(old_record)
-            if sid and sid != old_season_id and conn is not None:
-                has_target = conn.execute(
-                    "SELECT 1 WHERE EXISTS (SELECT 1 FROM season_profiles WHERE season_id=?) OR EXISTS (SELECT 1 FROM agri_events WHERE season_id=? AND is_voided=0)",
-                    (sid, sid),
-                ).fetchone()
-                if has_target:
-                    target_agg = self._assemble_season_aggregate(conn, sid)
-                    t_meta = validate_field_meta(copy.deepcopy((target_agg["record"].get("metadata") or {}).get("field_meta") or {}))
-                    for tev in events_from_record(target_agg["record"], t_meta):
-                        base_events_map[tev["event_id"]] = tev
-                    meta.update({k: v for k, v in t_meta.items() if k not in meta})
-                    profile_base = _merge(without_events(target_agg["record"]), profile_base)
-            elif sid and sid == old_season_id:
-                for oev in events_from_record(old_record):
-                    base_events_map[oev["event_id"]] = oev
+            season_base = self._read_season_delta_base(conn, sid) if (sid and conn is not None) else None
+            db_base_profile = copy.deepcopy(season_base["profile"]) if season_base else {}
+            db_events_by_id = copy.deepcopy(season_base["events_by_id"]) if season_base else {}
+            confirmed_parcel_map = season_base["confirmed_parcel_map"] if season_base else {}
+            eff_area_mu: float | None = (
+                season_base["effective_area_mu"]
+                if (season_base and season_base["effective_area_mu"] is not None)
+                else (float(context["area_mu"]) if context.get("area_mu") is not None else None)
+            )
+            eff_area_source: str | None = season_base["effective_area_source"] if season_base else None
 
-            eff_area_mu: float | None = float(context["area_mu"]) if context.get("area_mu") is not None else None
-            eff_area_source: str | None = None
-            confirmed_parcel_map: dict[str, float] = {}
-            if sid and conn is not None:
-                s_area_row = conn.execute("SELECT * FROM seasons WHERE id = ?", (sid,)).fetchone()
-                recon_area_row = conn.execute("SELECT * FROM v_season_area_reconciliation WHERE season_id = ?", (sid,)).fetchone()
-                if s_area_row is not None:
-                    calc_mu, calc_src = self._compute_effective_season_area(s_area_row, dict(recon_area_row) if recon_area_row else {})
-                    if calc_mu is not None:
-                        eff_area_mu = calc_mu
-                        eff_area_source = calc_src
-                confirmed_parcel_map = {
-                    r["parcel_uid"]: float(r["snapshot_area_mu"])
-                    for r in conn.execute(
-                        "SELECT parcel_uid, snapshot_area_mu FROM season_parcels WHERE season_id = ? AND superseded_at IS NULL AND membership_role = 'confirmed'",
-                        (sid,),
-                    ).fetchall()
-                }
+            # Target switched: NEVER carry source season's identity/stale profile into target season!
+            switched_target = (sid != old_season_id) or (pid != old_plot_id)
+            if switched_target:
+                for grp, k in (("basic_info", "plot_id"), ("basic_info", "plot_name"), ("basic_info", "area_mu"), ("season_info", "season_id"), ("season_info", "season_label")):
+                    if grp == "basic_info" and k == "area_mu" and "area_mu" in patch:
+                        continue
+                    if isinstance(profile_patch.get(grp), dict):
+                        profile_patch[grp].pop(k, None)
+                        if not profile_patch[grp]:
+                            profile_patch.pop(grp, None)
+                if sid and isinstance(profile_patch.get("season_info"), dict):
+                    # If target season already defines crop/wheat and user didn't explicitly edit it in this PATCH,
+                    # don't let old season's auto-copied crop overwrite or conflict.
+                    if "crop_type" not in patch and season_base and season_base["season_row"].get("crop_type"):
+                        profile_patch["season_info"].pop("crop_type", None)
+                    if "wheat_type" not in patch and season_base and season_base["season_row"].get("wheat_type"):
+                        profile_patch["season_info"].pop("wheat_type", None)
+                    if not profile_patch["season_info"]:
+                        profile_patch.pop("season_info", None)
+            elif sid and sid == old_season_id and int(current_preview.get("base_version", 0)) != version:
+                rebase_conflicts = detect_rebase_conflicts(
+                    draft=current_preview,
+                    latest_profile=db_base_profile,
+                    latest_events_by_id=db_events_by_id,
+                    latest_season=season_base["season_row"] if season_base else {},
+                    latest_eff_area_mu=eff_area_mu,
+                )
+                if rebase_conflicts:
+                    raise RecordError(
+                        "目标作季已在其他位置更新且与当前草稿存在冲突，请重新核对："
+                        + "；".join(c["message"] for c in rebase_conflicts[:3]),
+                        code="season_conflict",
+                        status=409,
+                        details={"conflicts": rebase_conflicts},
+                    )
+                rebased = True
+                rebase_msg = f"目标作季已更新至版本 V{version}，已保留最新档案并重新核对本稿增量，请再次确认后保存。"
+                if not any(n.get("message") == rebase_msg for n in notices):
+                    notices.append({"field": "season", "message": rebase_msg})
 
         current_delta = copy.deepcopy(current_preview.get("events") or [])
         delta_by_id = {ev["event_id"]: ev for ev in current_delta if ev.get("event_id")}
@@ -1867,19 +2354,27 @@ class SQLiteStore:
                 if item.get("deleted") is True:
                     if isinstance(eid, str) and eid:
                         seen_ids.add(eid)
-                        base_events_map.pop(eid, None)
+                        suggested_scopes.pop(eid, None)
                         prefix = f'events[{json.dumps(eid, ensure_ascii=False)}]'
                         meta = {k: v for k, v in meta.items() if k != prefix and not k.startswith(prefix + ".")}
                     continue
 
-                existing_ev = (delta_by_id.get(eid) or base_events_map.get(eid)) if isinstance(eid, str) and eid else None
+                existing_ev = (delta_by_id.get(eid) or db_events_by_id.get(eid)) if isinstance(eid, str) and eid else None
                 if existing_ev is not None:
                     seen_ids.add(eid)
                     old_cat = existing_ev["category"]
                     new_cat = str(item.get("category") or old_cat)
                     if new_cat not in SECTIONS:
                         raise RecordError(f"无效的农事类别：{new_cat}", code="invalid_payload")
-                    intent = existing_ev.get("intent", "correct") if save_mode == "assigned" else "add"
+                    in_target_db = bool(sid and eid in db_events_by_id)
+                    if save_mode != "assigned" or not in_target_db:
+                        intent = existing_ev.get("intent", "add") if (not switched_target and eid in delta_by_id) else "add"
+                    else:
+                        intent = existing_ev.get("intent", "correct")
+                        if intent == "add":
+                            intent = "correct"
+                    base_rev_no = int(db_events_by_id[eid]["revision_no"]) if in_target_db else None
+
                     if new_cat != old_cat:
                         common_keep = {
                             k: existing_ev[k]
@@ -1896,19 +2391,25 @@ class SQLiteStore:
                             allowed_after_cat.add("cost_category")
                         meta = {
                             k: v for k, v in meta.items()
-                            if not k.startswith(prefix + ".") or k[len(prefix) + 1 :].split("[")[0].split(".")[0] in allowed_after_cat
+                            if not k.startswith(prefix + ".") or k[len(prefix) + 1:].split("[")[0].split(".")[0] in allowed_after_cat
                         }
                     else:
-                        candidate = {k: v for k, v in existing_ev.items() if k not in ("intent", "target_event_id")}
+                        candidate = {k: v for k, v in existing_ev.items() if k not in ("intent", "target_event_id", "base_revision_no", "revision_no", "is_voided")}
                     changed = self._apply_event_patch(candidate, item, new_cat)
+                    if "parcel_scope" in changed:
+                        suggested_scopes.pop(eid, None)
                     for fname in changed:
                         fpath = event_path(eid, fname)
+                        edited_paths.add(fpath)
                         val = candidate.get(fname)
                         if known_field(val):
                             meta[fpath] = {"state": "known", "value": copy.deepcopy(val), "source": "manual_draft"}
                         else:
                             meta.pop(fpath, None)
-                    next_delta.append({**candidate, "intent": intent})
+                    ev_entry = {**candidate, "intent": intent}
+                    if base_rev_no is not None and intent in ("supplement", "correct"):
+                        ev_entry["base_revision_no"] = base_rev_no
+                    next_delta.append(ev_entry)
                 else:
                     new_cat = str(item.get("category") or "")
                     if new_cat not in SECTIONS:
@@ -1919,6 +2420,7 @@ class SQLiteStore:
                     changed = self._apply_event_patch(candidate, item, new_cat)
                     for fname in changed:
                         fpath = event_path(new_eid, fname)
+                        edited_paths.add(fpath)
                         val = candidate.get(fname)
                         if known_field(val):
                             meta[fpath] = {"state": "known", "value": copy.deepcopy(val), "source": "manual_draft"}
@@ -1927,7 +2429,7 @@ class SQLiteStore:
             for old_ev in current_delta:
                 oeid = old_ev.get("event_id")
                 if oeid and oeid not in seen_ids:
-                    base_events_map.pop(oeid, None)
+                    suggested_scopes.pop(oeid, None)
                     prefix = f'events[{json.dumps(oeid, ensure_ascii=False)}]'
                     meta = {k: v for k, v in meta.items() if k != prefix and not k.startswith(prefix + ".")}
             current_delta = next_delta
@@ -1937,34 +2439,79 @@ class SQLiteStore:
                 ev_copy = copy.deepcopy(old_ev)
                 ev_copy.pop("target_event_id", None)
                 oeid = ev_copy.get("event_id")
-                if save_mode != "assigned" or oeid not in base_events_map:
+                if save_mode != "assigned" or oeid not in db_events_by_id:
                     ev_copy["intent"] = "add"
+                    ev_copy.pop("base_revision_no", None)
+                elif ev_copy.get("intent") in ("supplement", "correct"):
+                    ev_copy["base_revision_no"] = int(db_events_by_id[oeid]["revision_no"])
                 reconciled_delta.append(ev_copy)
             current_delta = reconciled_delta
 
-        for d_ev in current_delta:
-            base_events_map[d_ev["event_id"]] = {k: v for k, v in d_ev.items() if k != "intent"}
+        # Overlay profile_patch onto latest DB profile ONLY in memory for strict validation
+        effective_profile = apply_profile_patch(db_base_profile, profile_patch)
+        if pid:
+            effective_profile.setdefault("basic_info", {})["plot_id"] = pid
+        else:
+            (effective_profile.get("basic_info") or {}).pop("plot_id", None)
+        if context.get("plot_name"):
+            effective_profile.setdefault("basic_info", {})["plot_name"] = context["plot_name"]
+        if context.get("area_mu") is not None:
+            effective_profile.setdefault("basic_info", {})["area_mu"] = context["area_mu"]
+        if sid:
+            effective_profile.setdefault("season_info", {})["season_id"] = sid
+        else:
+            (effective_profile.get("season_info") or {}).pop("season_id", None)
+        if context.get("season_label"):
+            effective_profile.setdefault("season_info", {})["season_label"] = context["season_label"]
+        if context.get("crop_type") and "crop_type" not in (profile_patch.get("season_info") or {}):
+            effective_profile.setdefault("season_info", {})["crop_type"] = context["crop_type"]
+        if context.get("wheat_type") and "wheat_type" not in (profile_patch.get("season_info") or {}):
+            effective_profile.setdefault("season_info", {})["wheat_type"] = context["wheat_type"]
 
-        all_merged_events = list(base_events_map.values())
-        profile_base["basic_info"] = basic
-        profile_base["season_info"] = season_info
-        ref_year = season_info.get("crop_year") or season_year(context.get("season_label"))
-        final = validate_record(
-            record_with_events(profile_base, all_merged_events),
+        eff_season_info = effective_profile.get("season_info") or {}
+        if eff_season_info.get("start_date") and eff_season_info.get("end_date") and eff_season_info["end_date"] < eff_season_info["start_date"]:
+            raise RecordError("作季结束日期不能早于开始日期", code="invalid_payload")
+
+        ref_year = eff_season_info.get("crop_year") or season_year(context.get("season_label"))
+        meta_by_id = {d["event_id"]: (d.get("intent", "add"), d.get("base_revision_no")) for d in current_delta}
+        validated_rec = validate_record(
+            record_with_events(
+                effective_profile,
+                [{k: v for k, v in d.items() if k not in {"intent", "target_event_id", "base_revision_no"}} for d in current_delta],
+            ),
             field_meta=meta,
             default_year=ref_year,
             tolerant=False,
         )
-        validated_all = events_from_record(final)
-        val_by_id = {ev["event_id"]: ev for ev in validated_all}
-        final_delta = [{**val_by_id[d["event_id"]], "intent": d.get("intent", "add")} for d in current_delta if d["event_id"] in val_by_id]
+        val_by_id = {ev["event_id"]: ev for ev in events_from_record(validated_rec)}
+        final_delta: list[dict[str, Any]] = []
+        for d in current_delta:
+            eid = d["event_id"]
+            if eid not in val_by_id:
+                continue
+            intent_val, base_rev = meta_by_id[eid]
+            row = {**val_by_id[eid], "intent": intent_val}
+            if base_rev is not None and intent_val in ("supplement", "correct"):
+                row["base_revision_no"] = base_rev
+            final_delta.append(row)
 
-        new_ids = {d["event_id"] for d in final_delta if d.get("intent") == "add"}
+        self._check_sowing_harvest_order(
+            validated_rec,
+            final_delta,
+            db_events_by_id,
+            check_existing_harvests=("sowing_info" in profile_patch),
+        )
+
+        # Duplicate check against existing DB events + within delta
         from .validation import event_signature
+        delta_ids = {d["event_id"] for d in final_delta}
         prior_sig_map: dict[str, dict] = {}
-        for ev in validated_all:
-            if ev["event_id"] not in new_ids:
+        for eid, ev in db_events_by_id.items():
+            if eid not in delta_ids:
                 prior_sig_map.setdefault(event_signature(ev), ev)
+        for d in final_delta:
+            if d.get("intent") != "add":
+                prior_sig_map.setdefault(event_signature(d), d)
         duplicates: list[dict] = []
         for d in final_delta:
             if d.get("intent") == "add":
@@ -1976,7 +2523,7 @@ class SQLiteStore:
 
         event_selected_areas_mu: dict[str, float] = {}
         if sid:
-            for ev in validated_all:
+            for ev in final_delta:
                 p_uids = ev.get("parcel_uids") or []
                 if p_uids:
                     unconfirmed = [u for u in p_uids if u not in confirmed_parcel_map]
@@ -1995,59 +2542,89 @@ class SQLiteStore:
         unknowns = [path for path, val in meta.items() if val.get("state") in {"unknown", "unrecorded", "not_implemented"}]
         questions = optional_questions(final_delta, meta)[:2]
         warnings = [*area_warnings, *validation_warnings(meta)]
-        warnings.extend(agronomy_warnings(final, final_delta, check_sowing=current_preview.get("check_sowing", False)))
-        for warning in current_preview["warnings"]:
+        warnings.extend(agronomy_warnings(validated_rec, final_delta, check_sowing=current_preview.get("check_sowing", False)))
+        for warning in current_preview.get("warnings") or []:
             if not warning.get("code") and warning not in warnings:
                 warnings.append(warning)
-        final["metadata"].update(
-            schema_version=RECORD_SCHEMA_VERSION,
-            assignment_state=save_mode,
-            completeness=(
-                "incomplete"
-                if missing or questions or unknowns or any(info.get("issue") for info in meta.values()) or any(not ev.get("date") for ev in validated_all)
-                else "complete"
-            ),
-            field_meta=meta,
-            sources=sources,
-            version=version,
+
+        delta_calc_record = self._build_delta_calc_record(validated_rec, profile_patch, final_delta, meta, eff_area_mu)
+        calc = calculated_view(
+            delta_calc_record,
+            area_context={
+                "effective_area_mu": eff_area_mu,
+                **({"effective_area_source": eff_area_source} if eff_area_source else {}),
+                "event_selected_areas_mu": event_selected_areas_mu,
+            },
         )
+        base_profile_values = capture_base_profile_values(db_base_profile, profile_patch)
+        pruned_evidence = prune_field_evidence(
+            current_preview.get("field_evidence"),
+            valid_event_ids=delta_ids,
+            edited_paths=edited_paths,
+        )
+        kept_inherited = [eid for eid in (current_preview.get("inherited_event_ids") or []) if eid in delta_ids]
 
         updated = {
             **copy.deepcopy(current_preview),
+            "schema_version": DRAFT_SCHEMA_VERSION,
             "save_mode": save_mode,
             "plot_id": pid,
             "season_id": sid,
             "base_version": version,
-            "record": final,
+            "base_effective_area_mu": eff_area_mu,
+            "profile_patch": profile_patch,
+            "base_profile_values": base_profile_values,
             "events": final_delta,
+            "inherited_event_ids": kept_inherited,
+            "suggested_scopes": {k: v for k, v in suggested_scopes.items() if k in delta_ids},
+            "notices": notices,
             "context": context,
             "field_meta": meta,
             "sources": sources,
+            "field_evidence": pruned_evidence,
             "warnings": warnings,
             "missing_fields": missing,
             "questions": questions,
             "unknown_fields": unknowns,
             "possible_duplicates": duplicates,
-            "calculated": calculated_view(
-                final,
-                area_context={
-                    "effective_area_mu": eff_area_mu,
-                    **({"effective_area_source": eff_area_source} if eff_area_source else {}),
-                    "event_selected_areas_mu": event_selected_areas_mu,
-                },
-            ),
-            "expires_at": (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=PREVIEW_SECONDS)).isoformat(),
+            "calculated": calc,
         }
         updated["digest"] = _digest(updated)
         updated["markdown"] = _markdown(updated)
-        return updated
+        return updated, rebased
 
     # ------------------------------------------------------------------
     # Idempotent Commit & Normalized Persistence
     # ------------------------------------------------------------------
 
+    def saved_draft_receipt(self, session_id: str, draft_id: str | None, digest: str | None = None) -> dict[str, Any] | None:
+        """O(1) crash-recovery receipt lookup directly from commit_batches without reassembling season history."""
+        if not draft_id:
+            return None
+        with self.adb.read_tx() as conn:
+            if conn is None:
+                return None
+            cb = conn.execute(
+                "SELECT session_id, plan_digest, reverted_at, receipt_json, plot_id, season_id FROM commit_batches WHERE plan_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if cb is None or cb["session_id"] != session_id:
+                return None
+            if digest is not None and cb["plan_digest"] and not hmac.compare_digest(cb["plan_digest"], digest):
+                raise RecordError("相同草稿编号摘要冲突，拒绝重复提交", code="preview_changed", status=409)
+            if cb["reverted_at"] is not None:
+                raise RecordError("该农事草稿提交已被回滚，请重新预览生成新草稿", code="draft_already_reverted", status=409)
+            receipt = json.loads(cb["receipt_json"] or "{}")
+            return {
+                "status": "saved",
+                "record_id": receipt.get("record_id") or cb["season_id"],
+                "plot_id": receipt["plot_id"] if "plot_id" in receipt else cb["plot_id"],
+                "season_id": receipt["season_id"] if "season_id" in receipt else cb["season_id"],
+                "save_mode": receipt.get("save_mode") or ("assigned" if cb["season_id"] else "unassigned"),
+            }
+
     def saved_draft(self, session_id: str, draft_id: str | None, digest: str | None = None) -> dict[str, Any] | None:
-        """Recover committed record receipt across crashes via ux_commit_batches_plan_id."""
+        """Recover committed record aggregate across crashes via ux_commit_batches_plan_id."""
         if not draft_id:
             return None
         with self.adb.read_tx() as conn:
@@ -2079,14 +2656,17 @@ class SQLiteStore:
     ) -> dict[str, Any]:
         if confirmed is not True:
             raise RecordError("必须由用户明确确认后才能保存", code="confirmation_required")
-        if not isinstance(preview, dict) or preview.get("digest") != _digest(preview):
+        if (
+            not isinstance(preview, dict)
+            or preview.get("schema_version") != DRAFT_SCHEMA_VERSION
+            or not hmac.compare_digest(str(preview.get("digest") or ""), _digest(preview))
+        ):
             raise RecordError("预览内容已变化，请重新核对", code="preview_changed", status=409)
         if preview.get("session_id") != session_id:
             raise RecordError("预览不属于当前会话", code="preview_not_found", status=404)
         if dt.datetime.fromisoformat(preview["expires_at"]) <= dt.datetime.now(dt.timezone.utc):
             raise RecordError("预览已过期，请重新核对", code="preview_expired", status=409)
 
-        record = validate_record(preview["record"])
         if preview["warnings"] and acknowledge_warnings is not True:
             raise RecordError("存在修改冲突或警告，请明确核对", code="warnings_unacknowledged")
         if preview["possible_duplicates"] and allow_duplicate is not True:
@@ -2096,6 +2676,11 @@ class SQLiteStore:
         plan_id = str(preview["id"])
         plan_digest = str(preview["digest"])
         assigned = preview["save_mode"] == "assigned"
+        profile_patch = preview.get("profile_patch") or {}
+        delta_events = preview.get("events") or []
+        turn_meta = preview.get("field_meta") or {}
+        turn_sources = preview.get("sources") or []
+        turn_raw_inputs = preview.get("raw_inputs") or []
         committed_sid: str | None = None
         result_doc: dict[str, Any] | None = None
 
@@ -2130,8 +2715,32 @@ class SQLiteStore:
             conf_digest = sha256_hex(f"{session_id}:{plan_id}:{plan_digest}".encode("utf-8"))
 
             if not assigned:
+                unassigned_profile = apply_profile_patch({}, profile_patch)
+                ctx = preview.get("context") or {}
+                if ctx.get("plot_name"):
+                    unassigned_profile.setdefault("basic_info", {})["plot_name"] = ctx["plot_name"]
+                if ctx.get("area_mu") is not None:
+                    unassigned_profile.setdefault("basic_info", {})["area_mu"] = ctx["area_mu"]
+                if ctx.get("season_label"):
+                    unassigned_profile.setdefault("season_info", {})["season_label"] = ctx["season_label"]
+                if ctx.get("crop_type"):
+                    unassigned_profile.setdefault("season_info", {})["crop_type"] = ctx["crop_type"]
+                if ctx.get("wheat_type"):
+                    unassigned_profile.setdefault("season_info", {})["wheat_type"] = ctx["wheat_type"]
+                clean_evs = [{k: v for k, v in ev.items() if k not in {"intent", "target_event_id", "base_revision_no"}} for ev in delta_events]
+                record = validate_record(record_with_events(unassigned_profile, clean_evs), field_meta=copy.deepcopy(turn_meta))
                 new_pending_id = f"pend_{uuid.uuid4().hex}"
-                record["metadata"].update(record_id=new_pending_id, created_at=now, updated_at=now, version=1)
+                record["metadata"].update(
+                    record_id=new_pending_id,
+                    schema_version=RECORD_SCHEMA_VERSION,
+                    assignment_state="unassigned",
+                    completeness="incomplete",
+                    field_meta=turn_meta,
+                    sources=turn_sources,
+                    created_at=now,
+                    updated_at=now,
+                    version=1,
+                )
                 payload = {
                     "schema_version": RECORD_SCHEMA_VERSION,
                     "record": record,
@@ -2158,7 +2767,7 @@ class SQLiteStore:
                     """,
                     (
                         new_pending_id, plan_id, encode(payload),
-                        encode(preview["sources"]), encode(preview["raw_inputs"]),
+                        encode(turn_sources), encode(turn_raw_inputs),
                         commit_id, now,
                     ),
                 )
@@ -2177,7 +2786,9 @@ class SQLiteStore:
             ctx = preview["context"]
             pid = preview.get("plot_id")
             sid = preview.get("season_id")
-            area = record["basic_info"].get("area_mu")
+            b_patch = profile_patch.get("basic_info") if isinstance(profile_patch.get("basic_info"), dict) else {}
+            s_patch = profile_patch.get("season_info") if isinstance(profile_patch.get("season_info"), dict) else {}
+            area = b_patch["area_mu"] if "area_mu" in b_patch else ctx.get("area_mu")
 
             plot_row = conn.execute(
                 "SELECT * FROM plots WHERE name = ? AND status = 'active'",
@@ -2214,9 +2825,35 @@ class SQLiteStore:
             if season_row and season_row["status"] in ("locked", "archived"):
                 raise RecordError("目标作季已结季封存，禁止写入", code="season_locked", status=409)
 
-            s_info = record["season_info"]
-            crop = s_info.get("crop_type")
-            subtype = s_info.get("wheat_type")
+            # Read latest DB profile inside write_tx and apply ONLY profile_patch (zero stale snapshot overwrite!)
+            existing_prof_row = conn.execute("SELECT * FROM season_profiles WHERE season_id = ?", (season_row["id"],)).fetchone() if season_row else None
+            latest_profile = json.loads(existing_prof_row["profile_json"]) if existing_prof_row else {}
+            latest_profile_meta = json.loads(existing_prof_row["field_meta_json"]) if existing_prof_row else {}
+            if season_row is not None:
+                latest_s_info = latest_profile.setdefault("season_info", {})
+                for col in (
+                    "crop_type", "wheat_type", "crop_year", "season_role", "cropping_system",
+                    "variety_name", "parent_season_id", "start_date", "end_date",
+                ):
+                    if season_row[col] is not None:
+                        latest_s_info[col] = season_row[col]
+                    else:
+                        latest_s_info.pop(col, None)
+
+            merged_profile = apply_profile_patch(latest_profile, profile_patch)
+            merged_profile.setdefault("basic_info", {})["plot_id"] = pid
+            merged_profile["basic_info"]["plot_name"] = ctx["plot_name"]
+            if area is not None:
+                merged_profile["basic_info"]["area_mu"] = area
+            merged_s_info = merged_profile.setdefault("season_info", {})
+            merged_s_info["season_label"] = ctx["season_label"]
+            if "crop_type" not in s_patch and ctx.get("crop_type") and merged_s_info.get("crop_type") is None:
+                merged_s_info["crop_type"] = ctx["crop_type"]
+            if "wheat_type" not in s_patch and ctx.get("wheat_type") and merged_s_info.get("wheat_type") is None:
+                merged_s_info["wheat_type"] = ctx["wheat_type"]
+
+            crop = merged_s_info.get("crop_type")
+            subtype = merged_s_info.get("wheat_type")
             if season_row:
                 if (season_row["crop_type"] and crop and season_row["crop_type"] != crop) or (
                     season_row["wheat_type"] and subtype and season_row["wheat_type"] != subtype
@@ -2224,6 +2861,26 @@ class SQLiteStore:
                     raise RecordError("作季作物与既有档案冲突", code="season_conflict", status=409)
                 if season_row["ledger_area_mu"] is not None and area is not None and not math.isclose(float(season_row["ledger_area_mu"]), float(area), rel_tol=1e-9):
                     raise RecordError("作季台账面积已变化，请重新预览", code="context_conflict", status=409)
+
+            clean_delta_evs = [{k: v for k, v in ev.items() if k not in {"intent", "target_event_id", "base_revision_no"}} for ev in delta_events]
+            merged_commit_meta = copy.deepcopy(latest_profile_meta)
+            for p_path, p_val in iter_profile_patch_leaves(profile_patch):
+                if p_val is None:
+                    merged_commit_meta.pop(p_path, None)
+            merged_commit_meta.update(copy.deepcopy(turn_meta))
+            validated_commit_rec = validate_record(
+                record_with_events(merged_profile, clean_delta_evs),
+                field_meta=merged_commit_meta,
+            )
+            if season_row is not None and "sowing_info" in profile_patch:
+                existing_harvests = {
+                    r["event_id"]: {"event_id": r["event_id"], "category": "harvest", "date": r["event_date"]}
+                    for r in conn.execute(
+                        "SELECT event_id, event_date FROM agri_events WHERE season_id = ? AND is_voided = 0 AND category = 'harvest' AND event_date IS NOT NULL",
+                        (season_row["id"],),
+                    ).fetchall()
+                }
+                self._check_sowing_harvest_order(validated_commit_rec, delta_events, existing_harvests, check_existing_harvests=True)
 
             # Insert commit_batches parent row first so child FKs resolve cleanly
             target_sid = season_row["id"] if season_row else str(uuid.uuid4())
@@ -2249,6 +2906,7 @@ class SQLiteStore:
                 if after_p != plot_before:
                     self._rec_mut(conn, commit_id, "plots", pid, "update", plot_before, after_p)
 
+            s_info_val = validated_commit_rec["season_info"]
             season_before = dict(season_row) if season_row else None
             if season_row is None:
                 sid = target_sid
@@ -2265,17 +2923,16 @@ class SQLiteStore:
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ledger_first', 'open', 1, ?, ?)
                     """,
                     (
-                        sid, pid, ctx["season_label"], crop, subtype,
-                        s_info.get("crop_year") or season_year(ctx["season_label"]),
-                        s_info.get("season_role"), s_info.get("cropping_system"),
-                        s_info.get("variety_name"), s_info.get("parent_season_id"),
-                        s_info.get("start_date"), s_info.get("end_date"),
+                        sid, pid, ctx["season_label"], s_info_val.get("crop_type"), s_info_val.get("wheat_type"),
+                        s_info_val.get("crop_year") or season_year(ctx["season_label"]),
+                        s_info_val.get("season_role"), s_info_val.get("cropping_system"),
+                        s_info_val.get("variety_name"), s_info_val.get("parent_season_id"),
+                        s_info_val.get("start_date"), s_info_val.get("end_date"),
                         init_area, area_src, now, now,
                     ),
                 )
                 after_s = dict(conn.execute("SELECT * FROM seasons WHERE id = ?", (sid,)).fetchone())
                 self._rec_mut(conn, commit_id, "seasons", sid, "insert", None, after_s)
-                # Auto-initialize farm pool parcels into new open season bindings if parcels already exist
                 self.spatial.initialize_season_bindings_from_farm_pool(
                     conn, commit_id=commit_id, season_id=sid, plot_id=pid, now=now,
                 )
@@ -2284,18 +2941,26 @@ class SQLiteStore:
                 new_ver = int(season_row["version"]) + 1
                 new_ledger = season_row["ledger_area_mu"] if season_row["ledger_area_mu"] is not None else area
                 new_area_src = season_row["area_source"] or ("commit_reported" if area is not None else None)
+
+                def _col_val(col: str, fallback=None):
+                    if col in s_patch:
+                        return s_info_val.get(col)  # explicit None clears column to NULL!
+                    if season_row[col] is not None:
+                        return season_row[col]
+                    return s_info_val.get(col) if s_info_val.get(col) is not None else fallback
+
                 conn.execute(
                     """
                     UPDATE seasons
-                    SET crop_type = COALESCE(crop_type, ?),
-                        wheat_type = COALESCE(wheat_type, ?),
-                        crop_year = COALESCE(crop_year, ?),
-                        season_role = COALESCE(?, season_role),
-                        cropping_system = COALESCE(?, cropping_system),
-                        variety_name = COALESCE(?, variety_name),
-                        parent_season_id = COALESCE(?, parent_season_id),
-                        start_date = COALESCE(start_date, ?),
-                        end_date = COALESCE(end_date, ?),
+                    SET crop_type = ?,
+                        wheat_type = ?,
+                        crop_year = ?,
+                        season_role = ?,
+                        cropping_system = ?,
+                        variety_name = ?,
+                        parent_season_id = ?,
+                        start_date = ?,
+                        end_date = ?,
                         ledger_area_mu = ?,
                         area_source = ?,
                         version = ?,
@@ -2303,10 +2968,15 @@ class SQLiteStore:
                     WHERE id = ?
                     """,
                     (
-                        crop, subtype, s_info.get("crop_year") or season_year(ctx["season_label"]),
-                        s_info.get("season_role"), s_info.get("cropping_system"),
-                        s_info.get("variety_name"), s_info.get("parent_season_id"),
-                        s_info.get("start_date"), s_info.get("end_date"),
+                        _col_val("crop_type"),
+                        _col_val("wheat_type"),
+                        _col_val("crop_year", season_year(ctx["season_label"])),
+                        _col_val("season_role"),
+                        _col_val("cropping_system"),
+                        _col_val("variety_name"),
+                        _col_val("parent_season_id"),
+                        _col_val("start_date"),
+                        _col_val("end_date"),
                         new_ledger, new_area_src, new_ver, now, sid,
                     ),
                 )
@@ -2315,18 +2985,53 @@ class SQLiteStore:
 
             conn.execute("UPDATE commit_batches SET season_id = ? WHERE commit_id = ?", (sid, commit_id))
 
-            # Persist normalized season_profiles + agri_events + event_parcels + event_sources
+            validated_commit_rec["basic_info"]["plot_id"] = pid
+            validated_commit_rec["season_info"]["season_id"] = sid
+            resolved_crop_year = s_info_val.get("crop_year") or season_year(ctx["season_label"])
+            if resolved_crop_year is not None and validated_commit_rec["season_info"].get("crop_year") is None:
+                validated_commit_rec["season_info"]["crop_year"] = resolved_crop_year
+            delta_eids_list = [ev["event_id"] for ev in delta_events if ev.get("event_id")]
+            if delta_eids_list:
+                ph_d = ",".join("?" for _ in delta_eids_list)
+                has_undated_db = conn.execute(
+                    f"SELECT 1 FROM agri_events WHERE season_id = ? AND is_voided = 0 AND event_date IS NULL AND event_id NOT IN ({ph_d}) LIMIT 1",
+                    [sid, *delta_eids_list],
+                ).fetchone() is not None
+            else:
+                has_undated_db = conn.execute(
+                    "SELECT 1 FROM agri_events WHERE season_id = ? AND is_voided = 0 AND event_date IS NULL LIMIT 1",
+                    (sid,),
+                ).fetchone() is not None
+            has_undated_delta = any(not ev.get("date") for ev in delta_events)
+            has_issues_or_unknowns = bool(
+                preview.get("missing_fields")
+                or preview.get("questions")
+                or preview.get("unknown_fields")
+                or any(info.get("issue") for info in merged_commit_meta.values())
+                or has_undated_db
+                or has_undated_delta
+            )
+            validated_commit_rec["metadata"].update(
+                schema_version=RECORD_SCHEMA_VERSION,
+                assignment_state="assigned",
+                completeness="incomplete" if has_issues_or_unknowns else "complete",
+                field_meta=merged_commit_meta,
+                version=new_ver,
+            )
+
+            # Persist ONLY changed season_profiles + delta events + deduplicated turn sources (O(|delta|)!)
             recon_cached = self._persist_normalized_season_state(
                 conn,
                 commit_id=commit_id,
                 plot_id=pid,
                 season_id=sid,
-                final_record=record,
-                delta_events=preview["events"],
-                all_meta=preview["field_meta"],
-                sources=preview["sources"],
-                raw_inputs=preview["raw_inputs"],
+                final_record=validated_commit_rec,
+                delta_events=delta_events,
+                all_meta=merged_commit_meta,
+                sources=turn_sources,
+                raw_inputs=turn_raw_inputs,
                 now=now,
+                update_profile=True,
             )
 
             if pending_before is not None:
@@ -2381,34 +3086,40 @@ class SQLiteStore:
             else:
                 profile_meta[fpath] = finfo
 
+        # Eliminate O(n^2) history growth:
+        # - raw_inputs are persisted ONCE in event_sources(source_type='text'), NOT duplicated in season_profiles.raw_inputs_json.
+        # - season_profiles UPDATE + commit_mutations row are written ONLY when profile_json/field_meta_json/completeness changed!
         prev_prof = conn.execute("SELECT * FROM season_profiles WHERE season_id = ?", (season_id,)).fetchone()
         if prev_prof is None or update_profile:
             prof_clean = without_events(final_record)
             prof_clean.pop("metadata", None)
             completeness = (final_record.get("metadata") or {}).get("completeness") or "incomplete"
-            merged_raw_inputs = list(dict.fromkeys([
-                *(json.loads(prev_prof["raw_inputs_json"]) if prev_prof else []),
-                *raw_inputs,
-            ]))
+            new_prof_json = encode(prof_clean)
+            new_meta_json = encode(profile_meta)
             if prev_prof is None:
                 conn.execute(
                     """
                     INSERT INTO season_profiles(season_id, profile_json, field_meta_json, raw_inputs_json, completeness, version, updated_at)
-                    VALUES (?, ?, ?, ?, ?, 1, ?)
+                    VALUES (?, ?, ?, '[]', ?, 1, ?)
                     """,
-                    (season_id, encode(prof_clean), encode(profile_meta), encode(merged_raw_inputs), completeness, now),
+                    (season_id, new_prof_json, new_meta_json, completeness, now),
                 )
                 after_prof = dict(conn.execute("SELECT * FROM season_profiles WHERE season_id = ?", (season_id,)).fetchone())
                 self._rec_mut(conn, commit_id, "season_profiles", season_id, "insert", None, after_prof)
-            else:
+            elif (
+                prev_prof["profile_json"] != new_prof_json
+                or prev_prof["field_meta_json"] != new_meta_json
+                or prev_prof["completeness"] != completeness
+                or prev_prof["raw_inputs_json"] != "[]"
+            ):
                 before_prof = dict(prev_prof)
                 conn.execute(
                     """
                     UPDATE season_profiles
-                    SET profile_json = ?, field_meta_json = ?, raw_inputs_json = ?, completeness = ?, version = version + 1, updated_at = ?
+                    SET profile_json = ?, field_meta_json = ?, raw_inputs_json = '[]', completeness = ?, version = version + 1, updated_at = ?
                     WHERE season_id = ?
                     """,
-                    (encode(prof_clean), encode(profile_meta), encode(merged_raw_inputs), completeness, now, season_id),
+                    (new_prof_json, new_meta_json, completeness, now, season_id),
                 )
                 after_prof = dict(conn.execute("SELECT * FROM season_profiles WHERE season_id = ?", (season_id,)).fetchone())
                 self._rec_mut(conn, commit_id, "season_profiles", season_id, "update", before_prof, after_prof)
@@ -2427,20 +3138,28 @@ class SQLiteStore:
         ):
             confirmed_sp_by_uid[sp_r["parcel_uid"]] = dict(sp_r)
 
-        # 3. Upsert delta events into agri_events + event_parcels
+        # 3. Upsert ONLY delta events into agri_events + event_parcels (O(|delta|) DB queries!)
         all_validated_events = {ev["event_id"]: ev for ev in events_from_record(final_record)}
-        existing_ev_by_id = {
-            r["event_id"]: dict(r)
-            for r in conn.execute("SELECT * FROM agri_events WHERE season_id = ?", (season_id,)).fetchall()
-        }
-        existing_ep_by_event: dict[str, list[str]] = {}
-        for ep_r in conn.execute(
-            "SELECT event_id, season_parcel_id FROM event_parcels WHERE season_id = ? ORDER BY season_parcel_id",
-            (season_id,),
-        ).fetchall():
-            existing_ep_by_event.setdefault(ep_r["event_id"], []).append(ep_r["season_parcel_id"])
-
         delta_by_eid = {d["event_id"]: d for d in delta_events if d.get("event_id")}
+        candidate_eids = sorted(set(delta_by_eid.keys()) | set(all_validated_events.keys()))
+
+        existing_ev_by_id: dict[str, dict[str, Any]] = {}
+        existing_ep_by_event: dict[str, list[str]] = {}
+        if candidate_eids:
+            for start in range(0, len(candidate_eids), 500):
+                chunk = candidate_eids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"SELECT * FROM agri_events WHERE season_id = ? AND event_id IN ({ph})",
+                    [season_id, *chunk],
+                ).fetchall():
+                    existing_ev_by_id[r["event_id"]] = dict(r)
+                for ep_r in conn.execute(
+                    f"SELECT event_id, season_parcel_id FROM event_parcels WHERE season_id = ? AND event_id IN ({ph}) ORDER BY season_parcel_id",
+                    [season_id, *chunk],
+                ).fetchall():
+                    existing_ep_by_event.setdefault(ep_r["event_id"], []).append(ep_r["season_parcel_id"])
+
         events_to_persist: list[dict[str, Any]] = list(delta_events)
         for eid, full_ev in all_validated_events.items():
             if eid not in delta_by_eid and eid not in existing_ev_by_id:
@@ -2514,7 +3233,6 @@ class SQLiteStore:
 
             prev_ev = existing_ev_by_id.get(eid)
             if prev_ev is None and eid in cross_season_eids:
-                # Event ID existed in another season (e.g. draft target season switched); mint a distinct PK for this season
                 old_prefix = f'events[{json.dumps(eid, ensure_ascii=False)}]'
                 eid = str(uuid.uuid4())
                 new_prefix = f'events[{json.dumps(eid, ensure_ascii=False)}]'
@@ -2527,7 +3245,6 @@ class SQLiteStore:
                 frz_src = "selected_confirmed_parcels"
                 frz_pol = "selected_parcels"
             elif prev_ev is not None and prev_ev["frozen_area_mu"] is not None and d_ev.get("intent") == "supplement":
-                # Supplementing notes/period on an existing event preserves its original committed denominator
                 frz_mu = float(prev_ev["frozen_area_mu"])
                 frz_src = prev_ev["frozen_area_source"]
                 frz_pol = prev_ev["frozen_area_policy"]
@@ -2538,7 +3255,7 @@ class SQLiteStore:
 
             payload_body = {
                 k: v for k, v in ev.items()
-                if k not in {"event_id", "category", "intent", "target_event_id"}
+                if k not in {"event_id", "category", "intent", "target_event_id", "base_revision_no"}
             }
             rel_eid = ev.get("related_event_id")
             if rel_eid and rel_eid not in valid_related_eids:
@@ -2665,30 +3382,34 @@ class SQLiteStore:
                 existing_ev_by_id[eid] = {k: v for k, v in after_ev.items() if k != "_bound_season_parcel_ids"}
                 self._rec_mut(conn, commit_id, "agri_events", eid, "update", before_ev, after_ev)
 
-        # 4. Persist deduplicated event_sources (batch preload checks)
-        existing_src_ids = {
-            r[0] for r in conn.execute("SELECT source_id FROM event_sources WHERE season_id = ?", (season_id,)).fetchall()
-        }
+        # 4. Persist deduplicated turn sources + raw_inputs into event_sources (O(|turn_sources|))
+        all_sources_to_check = _sources([
+            *sources,
+            *[{"kind": "text", "raw": text} for text in raw_inputs if isinstance(text, str) and text],
+        ])
         cand_src_entries: list[tuple[dict[str, Any], str]] = []
-        check_global_src_ids: list[str] = []
+        cand_ids_for_season: list[str] = []
         check_att_ids: list[str] = []
-        for src in sources:
+        for src in all_sources_to_check:
             src_id = src.get("id") or f"esrc_{uuid.uuid4().hex}"
             cand_src_entries.append((src, src_id))
-            if src_id not in existing_src_ids and src.get("id"):
-                check_global_src_ids.append(src_id)
+            cand_ids_for_season.append(src_id)
+            cand_ids_for_season.append(f"{season_id}:{src_id}")
             if src.get("attachment_id"):
                 check_att_ids.append(src["attachment_id"])
 
+        existing_src_ids: set[str] = set()
         global_src_collisions: set[str] = set()
-        if check_global_src_ids:
-            uniq_sids = sorted(set(check_global_src_ids))
-            for start in range(0, len(uniq_sids), 500):
-                chunk = uniq_sids[start : start + 500]
+        if cand_ids_for_season:
+            uniq_all_sids = sorted(set(cand_ids_for_season))
+            for start in range(0, len(uniq_all_sids), 500):
+                chunk = uniq_all_sids[start : start + 500]
                 ph = ",".join("?" for _ in chunk)
-                global_src_collisions.update(
-                    r[0] for r in conn.execute(f"SELECT source_id FROM event_sources WHERE source_id IN ({ph})", chunk).fetchall()
-                )
+                for r in conn.execute(f"SELECT source_id, season_id FROM event_sources WHERE source_id IN ({ph})", chunk).fetchall():
+                    if r["season_id"] == season_id:
+                        existing_src_ids.add(r["source_id"])
+                    else:
+                        global_src_collisions.add(r["source_id"])
 
         valid_att_ids: set[str] = set()
         if check_att_ids:
@@ -2704,7 +3425,6 @@ class SQLiteStore:
         for src, src_id in cand_src_entries:
             if src_id in existing_src_ids:
                 continue
-            # Ensure deterministic unique PK per season
             scoped_src_id = f"{season_id}:{src_id}" if src_id in global_src_collisions else src_id
             if scoped_src_id in existing_src_ids:
                 continue
@@ -3843,7 +4563,7 @@ class SQLiteStore:
                 combined_meta.update(agg["field_meta"])
                 for ev in events_from_record(agg["record"], copy.deepcopy(combined_meta)):
                     prior_events[ev["event_id"]] = ev
-                profile = _merge(profile, without_events(agg["record"]))
+                profile = without_events(agg["record"])
                 combined_sources.extend(agg["sources"])
 
             moved_events: list[dict] = []
@@ -4513,3 +5233,43 @@ class SQLiteStore:
         reverted.reverse()
         skipped.reverse()
         return {"reverted": reverted, "skipped": skipped}
+
+    def undo_commit_by_id(self, commit_id: str) -> dict[str, Any]:
+        """Undo a single committed agri/parcel batch by commit_id without physical deletion."""
+        clean_id = str(commit_id or "").strip()
+        if not clean_id:
+            raise RecordError("缺少有效的提交编号 commit_id", code="invalid_payload", status=400)
+        if not self.db_path.is_file():
+            raise RecordError("农事数据库尚未初始化", code="not_found", status=404)
+        self._ensure_initialized()
+        with self.adb.read_tx() as conn:
+            row = conn.execute(
+                "SELECT commit_id, session_id, kind, plot_id, season_id, summary, reverted_at FROM commit_batches WHERE commit_id = ?",
+                (clean_id,),
+            ).fetchone()
+        if row is None:
+            raise RecordError("未找到对应的操作提交记录", code="not_found", status=404)
+        if row["reverted_at"]:
+            return {
+                "status": "already_reverted",
+                "commit_id": clean_id,
+                "plot_id": row["plot_id"],
+                "summary": row["summary"],
+                "reverted": [],
+            }
+        sid = row["session_id"] or "web_workbench"
+        result = self.undo_commits(sid, record_ids=[clean_id])
+        if result["skipped"]:
+            first = result["skipped"][0]
+            raise RecordError(
+                first.get("conflict_reason") or "该操作之后存在后续修改，无法直接撤回",
+                code=first.get("conflict_code") or "undo_conflict",
+                status=409,
+            )
+        return {
+            "status": "undone",
+            "commit_id": clean_id,
+            "plot_id": row["plot_id"],
+            "summary": row["summary"],
+            "reverted": result["reverted"],
+        }

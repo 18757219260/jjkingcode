@@ -19,6 +19,15 @@ class RequestBudget:
     def __init__(self, model, system, messages, tools, config):
         self.model, self.system, self.messages, self.tools, self.config = model, system, messages, tools, config
         self.response_started = False
+        self.metrics = None
+
+    def finish_metrics(self, result=None, status='interrupted'):
+        metrics, self.metrics = self.metrics, None
+        if metrics is not None:
+            try:
+                metrics.finish(result, status)
+            except Exception:
+                pass  # Optional diagnostics must never alter a paid request's outcome.
 
     def start(self, kwargs, *, output_key="max_tokens", options=False):
         cancel = self.config.get("_cancel_check")
@@ -42,6 +51,14 @@ class RequestBudget:
 
         source[output_key] = int(maximum)
         self.response_started = False
+        writer = self.config.get('_trace_writer')
+        if writer is not None:
+            self.finish_metrics(status='retried')
+            try:
+                from jjkingcode.core.request_metrics import RequestMetrics
+                self.metrics = RequestMetrics(self, kwargs, writer)
+            except Exception:
+                self.metrics = None
 
 
 def accounted_adapter(provider):
@@ -93,12 +110,16 @@ def accounted_adapter(provider):
                 for event in func(*bound.args, **bound.kwargs):
                     if isinstance(event, AssistantTurn):
                         completed = True
+                        tracker.finish_metrics(event)
                     else:
                         tracker.response_started = True
+                        if tracker.metrics is not None and getattr(event, 'text', ''):
+                            tracker.metrics.first_token()
                     yield event
                 if not completed:
                     raise PartialResponseError("模型响应未完成，未自动重播。")
             except Exception as error:
+                tracker.finish_metrics(status='failed')
                 if tracker.response_started and not isinstance(error, quota.QuotaExceeded):
                     from jjkingcode.tools.error_classifier import classify
 
@@ -107,6 +128,8 @@ def accounted_adapter(provider):
                         service_failure=classify(error).counts_for_circuit,
                     ) from None
                 raise
+            finally:
+                tracker.finish_metrics()
 
         return wrapped
 

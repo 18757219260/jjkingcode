@@ -127,6 +127,24 @@ def _execute_edit_action(
     return {"mode": "committed", "receipt": receipt, "plan": summary}
 
 
+def _attach_playable_flags(draft: dict[str, Any] | None, sid: str) -> None:
+    if not draft or draft.get("status") != "preview":
+        return
+    info: dict[str, dict[str, Any]] = {}
+    media = get_attachments()
+    for evidence in draft.get("field_evidence") or []:
+        aid = evidence["attachment_id"]
+        if aid not in info:
+            try:
+                info[aid] = media.metadata(aid)["attachment"]
+            except MediaError:
+                info[aid] = {}
+        evidence["playable"] = (
+            info[aid].get("session_id") == sid
+            and info[aid].get("content_type", "").startswith(("audio/", "video/"))
+        )
+
+
 def _draft(method, tail, values, body, get_session_config):
     sid = _valid_id(tail[1])
     config = get_session_config(sid) if sid else None
@@ -134,50 +152,34 @@ def _draft(method, tail, values, body, get_session_config):
         return _error(404, "会话不存在")
     if method == "GET" and len(tail) == 2:
         draft = agent_tools.draft_review(sid)
-        if draft and draft["status"] == "preview":
-            info = {}
-            media = get_attachments()
-            for evidence in draft["field_evidence"]:
-                aid = evidence["attachment_id"]
-                if aid not in info:
-                    try:
-                        info[aid] = media.metadata(aid)["attachment"]
-                    except MediaError:
-                        info[aid] = {}
-                evidence["playable"] = (
-                    info[aid].get("session_id") == sid
-                    and info[aid].get("content_type", "").startswith(("audio/", "video/"))
-                )
+        _attach_playable_flags(draft, sid)
         return _json_response({"draft": draft})
     if method == "PATCH" and len(tail) == 3:
         if not isinstance(body, dict):
             return _error(400, "请求体必须是 JSON 对象")
         if config.get("permission_mode") == "plan":
             return _error(403, "当前会话不允许修改农事草稿")
+        exp_digest = body.get("expected_digest")
+        if not isinstance(exp_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", exp_digest):
+            return _error(400, "修改草稿须提供精确版本摘要 expected_digest")
         identifier = _valid_id(tail[2])
         if not identifier:
             return _error(404, "草稿不存在")
         updated = agent_tools.patch_draft(sid, identifier, body)
-        if updated and updated["status"] == "preview":
-            info = {}
-            media = get_attachments()
-            for evidence in updated["field_evidence"]:
-                aid = evidence["attachment_id"]
-                if aid not in info:
-                    try:
-                        info[aid] = media.metadata(aid)["attachment"]
-                    except MediaError:
-                        info[aid] = {}
-                evidence["playable"] = (
-                    info[aid].get("session_id") == sid
-                    and info[aid].get("content_type", "").startswith(("audio/", "video/"))
-                )
+        _attach_playable_flags(updated, sid)
         return _json_response({"draft": updated})
     if method == "DELETE" and len(tail) == 3:
+        if config.get("permission_mode") == "plan":
+            return _error(403, "当前会话不允许放弃农事草稿")
         identifier = _valid_id(tail[2])
         if not identifier:
             return _error(404, "草稿不存在")
-        return _json_response(agent_tools.discard_draft(sid, identifier))
+        exp_digest = values.get("expected_digest", [None])[0]
+        if exp_digest is None and isinstance(body, dict):
+            exp_digest = body.get("expected_digest")
+        if not isinstance(exp_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", exp_digest):
+            return _error(400, "放弃草稿须提供精确版本摘要 expected_digest")
+        return _json_response(agent_tools.discard_draft(sid, identifier, expected_digest=exp_digest))
     if method == "POST" and len(tail) == 4 and tail[3] == "confirm":
         if (
             not isinstance(body, dict)
@@ -246,6 +248,33 @@ def _handle_plot_parcels(method: str, plot_id: str, sub: list[str], values: dict
                 offset=offset,
             )
         )
+
+    # DELETE /api/agri/plots/{plot_id}/parcels — clear/unbind ALL active boundaries of this plot (NEVER archives the plot or agri records!)
+    if method == "DELETE" and not sub:
+        season_id = body.get("season_id") if isinstance(body, dict) else values.get("season_id", [None])[0]
+        session_id = body.get("session_id") if isinstance(body, dict) else values.get("session_id", [None])[0]
+        active_page = store.spatial.query_parcels(
+            plot_id=plot_id,
+            include_retired=False,
+            include_geometry=False,
+            limit=5000,
+            offset=0,
+        )
+        active_uids = [str(it["parcel_uid"]) for it in active_page.get("items", []) if it.get("parcel_uid")]
+        if not active_uids:
+            return _json_response({"mode": "committed", "retired_count": 0, "receipt": None})
+        res = _execute_edit_action(
+            store,
+            plot_id=plot_id,
+            action="archive",
+            targets=active_uids,
+            payload={},
+            season_id=season_id,
+            session_id=session_id,
+            preview_only=False,
+            acknowledge_warnings=True,
+        )
+        return _json_response({**res, "retired_count": len(active_uids)})
 
     # POST /api/agri/plots/{plot_id}/parcels/inspect
     if method == "POST" and sub == ["inspect"]:
@@ -468,6 +497,7 @@ def _handle_plot_parcels(method: str, plot_id: str, sub: list[str], values: dict
         if len(sub) == 1 and method == "DELETE":
             ack = bool(body.get("acknowledge_warnings", False)) if isinstance(body, dict) else False
             season_id = body.get("season_id") if isinstance(body, dict) else values.get("season_id", [None])[0]
+            session_id = body.get("session_id") if isinstance(body, dict) else values.get("session_id", [None])[0]
             res = _execute_edit_action(
                 store,
                 plot_id=plot_id,
@@ -475,6 +505,7 @@ def _handle_plot_parcels(method: str, plot_id: str, sub: list[str], values: dict
                 targets=[parcel_uid],
                 payload={},
                 season_id=season_id,
+                session_id=session_id,
                 preview_only=False,
                 acknowledge_warnings=ack,
             )
@@ -516,6 +547,21 @@ def _handle_plot_parcels(method: str, plot_id: str, sub: list[str], values: dict
             )
             return _json_response(res)
 
+        if len(sub) == 2 and sub[1] == "revert-version" and method == "POST":
+            payload = body if isinstance(body, dict) else {}
+            res = _execute_edit_action(
+                store,
+                plot_id=plot_id,
+                action="revert_to_version",
+                targets=[parcel_uid],
+                payload=payload,
+                season_id=payload.get("season_id"),
+                session_id=payload.get("session_id"),
+                preview_only=bool(payload.get("preview_only", False)),
+                acknowledge_warnings=bool(payload.get("acknowledge_warnings", True)),
+            )
+            return _json_response(res)
+
     return _error(404, "空间田块接口不存在")
 
 
@@ -530,6 +576,14 @@ def route(method: str, path: str, query: str, body: object, *, get_session_confi
     try:
         if len(tail) >= 2 and tail[0] == "drafts":
             return _draft(method, tail, values, body, get_session_config)
+
+        # Single-commit non-destructive undo (supports map Ctrl+Z for parcel edit/split/merge/delete/rename)
+        if method == "POST" and len(tail) == 3 and tail[0] == "commits" and tail[2] == "undo":
+            commit_id = _valid_id(tail[1])
+            if not commit_id:
+                return _error(404, "提交记录不存在")
+            store = SQLiteStore()
+            return _json_response(store.undo_commit_by_id(commit_id))
 
         # Aggregated map sync endpoint: 1 HTTP call -> clean per-parcel FeatureCollection + plots list (zero farm area broadcast!)
         if method == "GET" and tail == ["parcels"]:

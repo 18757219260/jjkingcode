@@ -108,15 +108,10 @@ namespaces = false
 "jjkingcode.domains.agri_structed.tools" = ["data/districts_local.json", "data/varieties.json"]
 jjkingcode = [
     "prompts/**/*.md",
-    "agent_templates/**/*.md",
     "web/README.md",
-    "web/favicon.ico",
-    "web/favicon.png",
     "web/static/favicon.ico",
     "web/static/favicon.png",
     "web/static/jj_hero.png",
-    "web/static/jj.png",
-    "web/static/jj_raw.png",
     "web/static/**/LICENSE*",
     "web/static/**/NOTICE*",
     "web/dist/**/*",

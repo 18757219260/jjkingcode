@@ -9,6 +9,7 @@ import codecs
 import csv
 import difflib
 import hashlib
+import heapq
 import io
 import os
 import stat
@@ -69,6 +70,8 @@ _TEXT_CHARS = bytearray({7, 8, 9, 10, 12, 13, 27} | set(range(0x20, 0x100)) - {0
 # ── File System & Diff Helpers ────────────────────────────────────────────
 
 def generate_unified_diff(old: str, new: str, filename: str, context_lines: int = 3) -> str:
+    if old == new:
+        return ""
     old_lines = old.splitlines(keepends=True)
     new_lines = new.splitlines(keepends=True)
     diff = difflib.unified_diff(
@@ -138,23 +141,49 @@ def _is_binary_bytes(chunk: bytes) -> bool:
 
 # ── Bounded Line-Numbered Text Slicer ─────────────────────────────────────
 
-def _read_logical_line(handle, capture_bytes: int | None, scan_remaining: int):
+def _skip_lines(handle, count: int, budget: int) -> tuple[int, bool]:
+    """Return bytes skipped and whether the scan budget cut a line short."""
+    scanned = 0
+    while scanned < budget:
+        block = handle.read(min(_LINE_SCAN_BYTES, budget - scanned))
+        if not block:
+            break
+        # A CR on the block boundary may be the first half of CRLF.
+        if block.endswith(b"\r") and scanned + len(block) < budget:
+            following = handle.read(1)
+            if following == b"\n":
+                block += following
+            elif following:
+                handle.seek(-1, 1)
+        breaks = block.count(b"\n")
+        if b"\r" in block:
+            breaks += block.count(b"\r") - block.count(b"\r\n")
+        if breaks >= count:
+            end = sum(map(len, islice(block.splitlines(keepends=True), count)))
+            scanned += end
+            handle.seek(scanned)
+            return scanned, scanned == budget and block[end - 1] == 13
+        count -= breaks
+        scanned += len(block)
+        if scanned == budget:
+            return scanned, not block.endswith(b"\n")
+    return scanned, False
+
+
+def _read_logical_line(handle, capture_bytes: int, scan_remaining: int):
     """Read one newline-preserving binary line with strict byte budgets."""
     chunks: list[bytes] = []
-    captured = 0
     scanned = 0
 
     while True:
         remaining = scan_remaining - scanned
         if remaining <= 0:
             return b"".join(chunks), False, False, scanned, False, True
+        capture_remaining = capture_bytes - scanned
+        if capture_remaining <= 0:
+            return b"".join(chunks), False, False, scanned, True, False
 
-        request_bytes = min(_LINE_SCAN_BYTES, remaining)
-        if capture_bytes is not None:
-            capture_remaining = capture_bytes - captured
-            if capture_remaining <= 0:
-                return b"".join(chunks), False, False, scanned, True, False
-            request_bytes = min(request_bytes, capture_remaining)
+        request_bytes = min(_LINE_SCAN_BYTES, remaining, capture_remaining)
         piece = handle.readline(request_bytes)
         if not piece:
             return b"".join(chunks), scanned > 0, True, scanned, False, False
@@ -165,35 +194,28 @@ def _read_logical_line(handle, capture_bytes: int | None, scan_remaining: int):
         if cr_index >= 0 and not probe_cr and piece[cr_index + 1] != 10:
             handle.seek(cr_index + 1 - len(piece), 1)
             piece = piece[:cr_index + 1]
-        if capture_bytes is not None:
-            chunks.append(piece)
-            captured += len(piece)
+        chunks.append(piece)
         scanned += len(piece)
 
         if cr_index >= 0 or piece.endswith(b"\n"):
             if probe_cr:
-                can_probe = (
-                    scanned < scan_remaining
-                    and (capture_bytes is None or captured < capture_bytes)
-                )
+                can_probe = scanned < min(scan_remaining, capture_bytes)
                 if can_probe:
                     next_byte = handle.read(1)
                     if next_byte == b"\n":
-                        if capture_bytes is not None:
-                            chunks.append(next_byte)
+                        chunks.append(next_byte)
                         scanned += 1
-                        captured += 1
                     elif next_byte:
                         handle.seek(-1, 1)
                 else:
                     return (
                         b"".join(chunks), False, False, scanned,
-                        capture_bytes is not None and captured >= capture_bytes,
+                        scanned >= capture_bytes,
                         scanned >= scan_remaining,
                     )
             return b"".join(chunks), True, False, scanned, False, False
 
-        if capture_bytes is not None and captured >= capture_bytes:
+        if scanned >= capture_bytes:
             return b"".join(chunks), False, False, scanned, True, False
         if scanned >= scan_remaining:
             return b"".join(chunks), False, False, scanned, False, True
@@ -231,7 +253,6 @@ def _read_text_slice(
         source_bytes = 0
         scanned_bytes = 0
         rendered_chars = 0
-        line_no = 0
         source_budget_hit = False
         scan_budget_hit = False
         output_budget_hit = False
@@ -257,7 +278,10 @@ def _read_text_slice(
                     return _actionable_binary_error(p)
                 handle.seek(0)
 
-            while True:
+            if start and (line_limit is None or line_limit > 0):
+                scanned_bytes, scan_budget_hit = _skip_lines(handle, start, scan_limit)
+
+            while not scan_budget_hit:
                 if line_limit is not None and rendered_lines >= line_limit:
                     break
                 if source_bytes >= byte_limit:
@@ -269,23 +293,7 @@ def _read_text_slice(
                     scan_budget_hit = True
                     break
 
-                if line_no < start:
-                    _, ended, eof, consumed, _, scan_hit = _read_logical_line(
-                        handle, None, scan_limit - scanned_bytes,
-                    )
-                    scanned_bytes += consumed
-                    if not ended:
-                        if scan_hit:
-                            scan_budget_hit = True
-                        if eof or scan_budget_hit:
-                            break
-                    else:
-                        line_no += 1
-                    if eof:
-                        break
-                    continue
-
-                prefix = f"{line_no + 1:6}\t"
+                prefix = f"{start + rendered_lines + 1:6}\t"
                 output_room = output_limit - rendered_chars
                 if output_room <= len(prefix):
                     output_budget_hit = True
@@ -320,7 +328,6 @@ def _read_text_slice(
                     output_budget_hit = True
                     break
 
-                line_no += 1
                 source_bytes += len(raw)
                 rendered.append(formatted)
                 rendered_chars += formatted_len
@@ -417,9 +424,9 @@ def inspect_shapefile(
 ) -> str:
     """Inspect GIS vector datasets (SHP, GeoPackage, GeoJSON)."""
     from jjkingcode.tools.vector import inspect_vector
-    from jjkingcode.tools.security import _check_path_allowed
+    from jjkingcode.tools.security import make_path_checker
 
-    checker = (lambda p: _check_path_allowed(str(p), config)) if config is not None else None
+    checker = make_path_checker(config, read_only=True).check_path if config is not None else None
     result = inspect_vector(path, options=vector, limit=limit,
                             max_output_chars=max_output_chars, check_path=checker)
     if result.error:
@@ -477,6 +484,11 @@ def _format_table(
     return "\n".join(lines)
 
 
+_MISSING_TABLE_TOKENS = frozenset({"nan", "null", "none", "na", "#n/a"})
+_DATE_COL_KEYWORDS = ("date", "time", "day", "year", "month")
+_FLOAT_START_CHARS = frozenset("0123456789+-.iI")
+
+
 def _compute_table_stats(rows: list[list], title: str, total_rows: int | None = None, *, has_more: bool = False) -> str:
     """Compute column-level summary statistics for tabular data."""
     if not rows:
@@ -502,47 +514,110 @@ def _compute_table_stats(rows: list[list], title: str, total_rows: int | None = 
     ]
 
     for j, col_name in enumerate(headers):
-        vals = [r[j] if j < len(r) else "" for r in data_rows]
-        non_empty = [
-            v for v in vals
-            if v is not None and str(v).strip() != "" and str(v).lower() not in ("nan", "null", "none", "na", "#n/a")
-        ]
-        missing_count = n_data_rows - len(non_empty)
+        col_lower = col_name.lower()
+        is_date_hint = any(k in col_lower for k in _DATE_COL_KEYWORDS)
 
-        is_date_col = any(k in col_name.lower() for k in ("date", "time", "day", "year", "month")) and len(non_empty) > 0
-        if is_date_col:
-            first_v = str(non_empty[0]).strip()
-            last_v = str(non_empty[-1]).strip()
+        if is_date_hint:
+            non_empty_count = 0
+            first_v = ""
+            last_v = ""
+            for r in data_rows:
+                if j >= len(r):
+                    continue
+                v = r[j]
+                if v is None:
+                    continue
+                sv = v if isinstance(v, str) else str(v)
+                stripped = sv.strip()
+                if not stripped:
+                    continue
+                if len(stripped) <= 4 and stripped.lower() in _MISSING_TABLE_TOKENS:
+                    continue
+                if non_empty_count == 0:
+                    first_v = stripped
+                last_v = stripped
+                non_empty_count += 1
+            if non_empty_count > 0:
+                lines.append(
+                    f"- `{col_name}` (temporal/date): span: {first_v} -> {last_v}, "
+                    f"non-null: {non_empty_count:,}, missing: {n_data_rows - non_empty_count:,}"
+                )
+                continue
             lines.append(
-                f"- `{col_name}` (temporal/date): span: {first_v} -> {last_v}, "
-                f"non-null: {len(non_empty):,}, missing: {missing_count:,}"
+                f"- `{col_name}` (text/cat): 0 unique, "
+                f"samples: [], non-null: 0, missing: {n_data_rows:,}"
             )
             continue
 
-        num_vals = []
-        for v in non_empty:
-            try:
-                num_vals.append(float(v))
-            except ValueError:
-                pass
+        non_empty = []
+        for r in data_rows:
+            if j >= len(r):
+                continue
+            v = r[j]
+            if v is None:
+                continue
+            sv = v if isinstance(v, str) else str(v)
+            stripped = sv.strip()
+            if not stripped:
+                continue
+            if len(stripped) <= 4 and stripped.lower() in _MISSING_TABLE_TOKENS:
+                continue
+            non_empty.append(v)
 
-        if len(num_vals) >= len(non_empty) * 0.7 and len(num_vals) > 0:
-            vmin = min(num_vals)
-            vmax = max(num_vals)
-            vmean = sum(num_vals) / len(num_vals)
-            lines.append(
-                f"- `{col_name}` (numeric): min: {vmin:.4g}, max: {vmax:.4g}, "
-                f"mean: {vmean:.4g}, non-null: {len(non_empty):,}, missing: {missing_count:,}"
-            )
-        else:
-            unique = dict.fromkeys(non_empty)
-            unique_count = len(unique)
-            sample_top = islice(unique, 3)
-            sample_str = ", ".join(f"'{s}'" for s in sample_top)
-            lines.append(
-                f"- `{col_name}` (text/cat): {unique_count:,} unique, "
-                f"samples: [{sample_str}], non-null: {len(non_empty):,}, missing: {missing_count:,}"
-            )
+        n_non_empty = len(non_empty)
+        missing_count = n_data_rows - n_non_empty
+
+        if n_non_empty > 0:
+            threshold = n_non_empty * 0.7
+            num_count = 0
+            failures = 0
+            vmin = float("inf")
+            vmax = float("-inf")
+            vsum = 0.0
+            possible = True
+            for v in non_empty:
+                if type(v) is int or type(v) is float:
+                    fv = float(v)
+                else:
+                    sv = v if isinstance(v, str) else str(v)
+                    lead = sv.lstrip()
+                    ch = lead[0]
+                    if ch not in _FLOAT_START_CHARS and ord(ch) <= 127:
+                        failures += 1
+                        if n_non_empty - failures < threshold:
+                            possible = False
+                            break
+                        continue
+                    try:
+                        fv = float(sv)
+                    except ValueError:
+                        failures += 1
+                        if n_non_empty - failures < threshold:
+                            possible = False
+                            break
+                        continue
+                num_count += 1
+                if fv < vmin:
+                    vmin = fv
+                if fv > vmax:
+                    vmax = fv
+                vsum += fv
+
+            if possible and num_count >= threshold and num_count > 0:
+                vmean = vsum / num_count
+                lines.append(
+                    f"- `{col_name}` (numeric): min: {vmin:.4g}, max: {vmax:.4g}, "
+                    f"mean: {vmean:.4g}, non-null: {n_non_empty:,}, missing: {missing_count:,}"
+                )
+                continue
+
+        unique = dict.fromkeys(non_empty)
+        unique_count = len(unique)
+        sample_str = ", ".join(f"'{s}'" for s in islice(unique, 3))
+        lines.append(
+            f"- `{col_name}` (text/cat): {unique_count:,} unique, "
+            f"samples: [{sample_str}], non-null: {n_non_empty:,}, missing: {missing_count:,}"
+        )
 
     return "\n".join(lines)
 
@@ -812,7 +887,7 @@ def vision_readiness(config: dict | None = None) -> dict:
             "connection": "unverified"}
 
 
-def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> bytes:
+def _normalize_to_pil(data: bytes, *, allowed_formats: set[str] | None = None):
     from PIL import Image
     from jjkingcode.common.media import MediaError
     max_image_bytes = 32 * 1024 * 1024
@@ -828,8 +903,20 @@ def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> 
                 normalized = image.convert("RGB")
                 normalized.info.clear()
                 normalized.thumbnail((4096, 4096))
-                output = io.BytesIO()
-                normalized.save(output, format="PNG")
+                return normalized
+    except MediaError:
+        raise
+    except Exception as exc:
+        raise MediaError("图片损坏、格式不符或像素超限", code="invalid_image") from exc
+
+
+def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> bytes:
+    from jjkingcode.common.media import MediaError
+    max_image_bytes = 32 * 1024 * 1024
+    normalized = _normalize_to_pil(data, allowed_formats=allowed_formats)
+    try:
+        output = io.BytesIO()
+        normalized.save(output, format="PNG")
         result = output.getvalue()
         if len(result) > max_image_bytes:
             raise MediaError("转换后的图片超过32MB，请缩小图片", code="image_too_large", status=413)
@@ -838,6 +925,8 @@ def normalize_image(data: bytes, *, allowed_formats: set[str] | None = None) -> 
         raise
     except Exception as exc:
         raise MediaError("图片损坏、格式不符或像素超限", code="invalid_image") from exc
+    finally:
+        normalized.close()
 
 
 def understand_image(data: bytes, config: dict) -> dict:
@@ -873,13 +962,17 @@ def ocr_image_bytes(image_bytes: bytes, lang: str = "eng") -> str:
     """Best-effort local OCR, never a cloud fallback or visual description."""
     try:
         import pytesseract
-        from PIL import Image
 
-        png = normalize_image(image_bytes)
-        with Image.open(io.BytesIO(png)) as image:
+        image = _normalize_to_pil(image_bytes)
+        try:
             return pytesseract.image_to_string(image, lang=lang, timeout=15).strip()
+        finally:
+            image.close()
     except Exception:
         return ""
+
+
+_DEFAULT_OCR_IMAGE_BYTES = ocr_image_bytes
 
 
 def _read_image(params: dict, config: dict) -> str:
@@ -896,22 +989,36 @@ def _read_image(params: dict, config: dict) -> str:
     from jjkingcode.common.media import MediaError
     from jjkingcode.core.image_capabilities import image_input_support
 
+    mode = params.get("mode", "both")
+    native_vision = mode != "ocr" and image_input_support(config, with_tools=True) is True
     try:
         with p.open("rb") as source:
-            png = normalize_image(source.read(32 * 1024 * 1024 + 1))
+            raw_bytes = source.read(32 * 1024 * 1024 + 1)
+        if native_vision:
+            png = normalize_image(raw_bytes)
+            return ToolOutcome(f"已载入 {p.name}，图片将在本轮交给当前模型。",
+                               meta={"_native_image": base64.b64encode(png).decode("ascii")})
+        normalized_img = _normalize_to_pil(raw_bytes)
     except MediaError as exc:
         return ToolOutcome(exc.message, "error", exc.code)
     except (ImportError, OSError):
         return ToolOutcome("无法打开图片或未安装本地解码依赖。", "error", "image_not_ready")
 
-    mode = params.get("mode", "both")
-    if mode != "ocr" and image_input_support(config, with_tools=True) is True:
-        return ToolOutcome(f"已载入 {p.name}，图片将在本轮交给当前模型。",
-                           meta={"_native_image": base64.b64encode(png).decode("ascii")})
-    if mode == "visual":
-        return ToolOutcome("当前模型的图像与工具联合输入能力未确认。请切换模型；不会改用其他云服务。",
-                           "error", "image_input_unavailable")
-    text = ocr_image_bytes(png, params.get("language") or "chi_sim+eng")
+    try:
+        if mode == "visual":
+            return ToolOutcome("当前模型的图像与工具联合输入能力未确认。请切换模型；不会改用其他云服务。",
+                               "error", "image_input_unavailable")
+        lang = params.get("language") or "chi_sim+eng"
+        if ocr_image_bytes is _DEFAULT_OCR_IMAGE_BYTES:
+            try:
+                import pytesseract
+                text = pytesseract.image_to_string(normalized_img, lang=lang, timeout=15).strip()
+            except Exception:
+                text = ""
+        else:
+            text = ocr_image_bytes(raw_bytes, lang)
+    finally:
+        normalized_img.close()
     if not text:
         return ToolOutcome("本地 OCR 未取得文字（也可能缺少 OCR 或语言包）。原图未发送到其他服务。",
                            "error", "ocr_not_ready")
@@ -1220,10 +1327,7 @@ def _maybe_redirect_to_summarize(text: str, file_path: str, config: dict) -> str
     declared_ctx = get_context_limit(model, config) or 32768
     safe_ctx = min(declared_ctx, 30000)
 
-    if _is_cjk_heavy(text):
-        estimated_tokens = len(text)
-    else:
-        estimated_tokens = _estimate_text_tokens(text)
+    estimated_tokens = _estimate_text_tokens(text)
 
     safe_tool_result_tokens = int((safe_ctx - 6000) * 0.7)
     if estimated_tokens <= safe_tool_result_tokens:
@@ -1554,14 +1658,21 @@ def _summarize_ndarray(name: str, arr, *, np) -> list[str]:
         lines.append("  stats: (empty array)")
         return lines
 
-    flat = arr.reshape(-1)
     sampled = False
     if arr.size > 1_000_000:
         step = max(1, arr.size // 200_000)
-        sample = np.asarray(flat[::step])
+        # ravel(order='K') stays a zero-copy view on Fortran-contiguous mmap arrays.
+        sample = np.asarray(arr.ravel(order="K")[::step])
         sampled = True
+        preview_n = min(16, arr.size)
+        if arr.flags["C_CONTIGUOUS"] or arr.ndim <= 1:
+            preview_slice = arr.reshape(-1)[:preview_n]
+        else:
+            preview_slice = arr[np.unravel_index(np.arange(preview_n), arr.shape)]
     else:
+        flat = arr.reshape(-1)
         sample = np.asarray(flat)
+        preview_slice = flat[:16]
 
     if np.issubdtype(arr.dtype, np.number) and not np.issubdtype(arr.dtype, np.complexfloating):
         sample_f = sample.astype(np.float64, copy=False)
@@ -1583,7 +1694,7 @@ def _summarize_ndarray(name: str, arr, *, np) -> list[str]:
         lines.append(f"  stats ({scope_tag}): True={true_count:,}, False={sample.size - true_count:,}")
 
     preview_items = []
-    for v in flat[:16]:
+    for v in preview_slice:
         py_v = v.item() if hasattr(v, "item") else v
         preview_items.append(repr(py_v))
     suffix = ", ..." if arr.size > 16 else ""
@@ -1638,18 +1749,23 @@ def _route_numpy(p: Path, /, *, max_output_chars: int = _DEFAULT_READ_MAX_OUTPUT
         with np.load(str(p), allow_pickle=False) as archive:
             keys = list(archive.files)
             lines = [f"NumPy Archive (.npz): {p.name} ({size_bytes:,} bytes, {len(keys)} arrays)"]
+            total_chars = len(lines[0]) + 1
             for key in keys[:50]:
                 try:
                     arr = archive[key]
                 except ValueError as exc:
                     if "pickle" in str(exc).lower() or "object arrays" in str(exc).lower():
-                        lines.append(f"- `{key}`: [blocked: contains Python object/pickle data (allow_pickle=False)]")
-                        continue
-                    lines.append(f"- `{key}`: [error: {type(exc).__name__}: {exc}]")
+                        msg = f"- `{key}`: [blocked: contains Python object/pickle data (allow_pickle=False)]"
+                    else:
+                        msg = f"- `{key}`: [error: {type(exc).__name__}: {exc}]"
+                    lines.append(msg)
+                    total_chars += len(msg) + 1
                     continue
-                lines.extend(_summarize_ndarray(key, arr, np=np))
+                added = _summarize_ndarray(key, arr, np=np)
                 del arr
-                if sum(len(line) + 1 for line in lines) > cap:
+                lines.extend(added)
+                total_chars += sum(len(line) + 1 for line in added)
+                if total_chars > cap:
                     lines.append("... [output truncated to protect context budget]")
                     break
             if len(keys) > 50:
@@ -2135,7 +2251,7 @@ def _route_structured_summary(
                 data = json.loads(text)
                 if isinstance(data, dict):
                     parts.append(f"Root type: object ({len(data)} top-level keys)")
-                    key_lines = [f"  - {k}: {type(v).__name__}" for k, v in list(data.items())[:30]]
+                    key_lines = [f"  - {k}: {type(v).__name__}" for k, v in islice(data.items(), 30)]
                     if key_lines:
                         parts.append("Top-level keys:\n" + "\n".join(key_lines))
                 elif isinstance(data, list):
@@ -2148,7 +2264,7 @@ def _route_structured_summary(
                             sample_keys.update(item.keys())
                     parts.append(f"Root type: array ({len(data)} elements; sampled element types: {elem_types})")
                     if sample_keys:
-                        parts.append("Sample object keys: " + ", ".join(sorted(sample_keys)[:30]))
+                        parts.append("Sample object keys: " + ", ".join(heapq.nsmallest(30, sample_keys)))
                 else:
                     parts.append(f"Root type: {type(data).__name__}")
             except Exception:
@@ -2158,7 +2274,7 @@ def _route_structured_summary(
                 import yaml
                 data = yaml.safe_load(text)
                 if isinstance(data, dict):
-                    parts.append(f"Root type: mapping ({len(data)} top-level keys: {', '.join(map(str, list(data.keys())[:30]))})")
+                    parts.append(f"Root type: mapping ({len(data)} top-level keys: {', '.join(map(str, islice(data, 30)))})")
                 elif isinstance(data, list):
                     parts.append(f"Root type: sequence ({len(data)} items)")
                 elif data is not None:
@@ -2171,27 +2287,25 @@ def _route_structured_summary(
                 child_counts: dict[str, int] = {}
                 for child in root:
                     child_counts[child.tag] = child_counts.get(child.tag, 0) + 1
-                parts.append(f"Root element: <{root.tag}> ({len(list(root))} direct children)")
+                parts.append(f"Root element: <{root.tag}> ({len(root)} direct children)")
                 if child_counts:
-                    parts.append("Direct child tags: " + ", ".join(f"<{k}> x{v}" for k, v in list(child_counts.items())[:25]))
+                    parts.append("Direct child tags: " + ", ".join(f"<{k}> x{v}" for k, v in islice(child_counts.items(), 25)))
             except Exception:
                 pass
         elif ext == ".sql":
             stmt_counts: dict[str, int] = {}
-            for m in re.finditer(r"^\s*(CREATE|INSERT|SELECT|UPDATE|DELETE|ALTER|DROP|WITH)\b", text, re.IGNORECASE | re.MULTILINE):
+            for m in re.finditer(r"^[^\S\n]*(CREATE|INSERT|SELECT|UPDATE|DELETE|ALTER|DROP|WITH)\b", text, re.IGNORECASE | re.MULTILINE):
                 kw = m.group(1).upper()
                 stmt_counts[kw] = stmt_counts.get(kw, 0) + 1
             if stmt_counts:
                 parts.append("SQL statements detected: " + ", ".join(f"{k}: {v}" for k, v in sorted(stmt_counts.items())))
 
-        preview_lines = text.splitlines()[:25]
+        cap = max(1, int(max_output_chars or _DEFAULT_READ_MAX_OUTPUT_CHARS))
+        # Joining 25 CRLF lines with LF can remove up to 25 characters.
+        preview_lines = text[:cap + 25].splitlines()[:25]
         if preview_lines:
             parts.append("Preview (first 25 lines):\n" + "\n".join(preview_lines))
-        out = "\n\n".join(parts)
-        cap = max(1, int(max_output_chars or _DEFAULT_READ_MAX_OUTPUT_CHARS))
-        if len(out) > cap:
-            out = out[:cap]
-        return out
+        return "\n\n".join(parts)[:cap]
     except Exception as e:
         return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
 
@@ -2289,7 +2403,9 @@ def _edit(file_path: str, old_string: str, new_string: str, replace_all: bool = 
 def _compile_glob_regex(pattern: str):
     """Compile a relative POSIX glob pattern (supporting **) into a regex."""
     import re
-    norm = pattern.replace("\\", "/").lstrip("./")
+    norm = pattern.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
     if not norm:
         return None
     i, n = 0, len(norm)
@@ -2337,12 +2453,13 @@ def _compile_glob_regex(pattern: str):
 
 
 def _glob(pattern: str, path: str = None, cwd: str = None, config: dict | None = None) -> str:
-    from jjkingcode.tools.security import _check_path_allowed
+    from jjkingcode.tools.security import _is_secret_name, make_path_checker
 
     base = Path(path) if path else (Path(cwd) if cwd else Path.cwd())
     try:
-        if config is not None:
-            denied = _check_path_allowed(str(base), config, read_only=True)
+        checker = make_path_checker(config, read_only=True) if config is not None else None
+        if checker is not None:
+            denied = checker.check_path(base)
             if denied:
                 return ToolOutcome(denied, "error", "permission_denied")
 
@@ -2356,41 +2473,116 @@ def _glob(pattern: str, path: str = None, cwd: str = None, config: dict | None =
             and "**" in norm_pat
         )
 
-        matches: list[Path] = []
-        if use_pruned_walk:
-            rx = _compile_glob_regex(norm_pat)
-            if rx is not None:
-                base_str = str(base)
-                for dirpath, dirnames, filenames in os.walk(base_str, topdown=True, followlinks=False):
-                    dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
-                    rel_dir = os.path.relpath(dirpath, base_str)
-                    rel_prefix = "" if rel_dir == "." else rel_dir.replace(os.sep, "/") + "/"
-                    for fname in sorted(filenames):
-                        rel_file = rel_prefix + fname
-                        if rx.match(rel_file):
-                            candidate = Path(dirpath) / fname
-                            if config is not None and _check_path_allowed(str(candidate), config, read_only=True):
-                                continue
-                            matches.append(candidate)
-            else:
-                use_pruned_walk = False
+        rx = _compile_glob_regex(norm_pat) if use_pruned_walk else None
+        if rx is not None:
+            clean_pat = norm_pat
+            while clean_pat.startswith("./"):
+                clean_pat = clean_pat[2:]
 
-        if not use_pruned_walk:
-            for m in base.glob(pattern):
+            prefix_parts: list[str] = []
+            for seg in clean_pat.split("/"):
+                if not seg or seg == "." or any(ch in seg for ch in "*?["):
+                    break
+                prefix_parts.append(seg)
+
+            walk_root = base
+            for seg in prefix_parts:
+                if seg in skip_dirs:
+                    return "No files matched"
+                walk_root = walk_root / seg
+                if walk_root.is_symlink() or not walk_root.is_dir():
+                    return "No files matched"
+
+            leaf_pat = clean_pat[clean_pat.rfind("/") + 1:]
+            last_meta = max(leaf_pat.rfind("*"), leaf_pat.rfind("?"), leaf_pat.rfind("]"), leaf_pat.rfind("["))
+            req_suffix = leaf_pat[last_meta + 1:] if last_meta >= 0 else leaf_pat
+
+            start_prefix = "/".join(prefix_parts) + "/" if prefix_parts else ""
+            resolved_start = walk_root.resolve()
+            if checker is not None and checker.dir_fully_denied(resolved_start):
+                return "No files matched"
+            start_clean = True if checker is None else checker.dir_is_clean_root(resolved_start)
+            check_env = checker is not None and not checker.no_sandbox
+
+            matches: list[Path] = []
+            limit = 500
+            normcase = os.path.normcase
+            # Stack items: (directory, resolved_dir, rel_prefix, is_clean_dir)
+            # Visiting files and subdirs interleaved in normcase-sorted order emits
+            # Path objects in strictly ascending PurePath order, allowing early exit at 500.
+            def walk_sorted(directory: Path, resolved_dir: Path, rel_prefix: str, is_clean: bool) -> bool:
                 try:
-                    rel_parts = m.relative_to(base).parts
-                except ValueError:
-                    rel_parts = m.parts
-                if skip_dirs and any(part in skip_dirs for part in rel_parts):
-                    continue
-                if config is not None and _check_path_allowed(str(m), config, read_only=True):
-                    continue
-                matches.append(m)
+                    with os.scandir(directory) as it:
+                        entries = sorted(it, key=lambda e: normcase(e.name))
+                except OSError:
+                    return False
 
-        matches.sort()
-        if not matches:
-            return "No files matched"
-        return "\n".join(str(m) for m in matches[:500])
+                for entry in entries:
+                    name = entry.name
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=True)
+                    except OSError:
+                        is_dir = False
+                    if is_dir:
+                        if name in skip_dirs:
+                            continue
+                        try:
+                            if entry.is_symlink():
+                                continue
+                        except OSError:
+                            continue
+                        sub_dir = directory / name
+                        sub_resolved = resolved_dir / name
+                        if not is_clean and checker is not None:
+                            if checker.dir_fully_denied(sub_resolved):
+                                continue
+                            sub_clean = checker.dir_is_clean_root(sub_resolved)
+                        else:
+                            sub_clean = True
+                        if walk_sorted(sub_dir, sub_resolved, rel_prefix + name + "/", sub_clean):
+                            return True
+                    else:
+                        if req_suffix and not name.endswith(req_suffix):
+                            continue
+                        if not rx.match(rel_prefix + name):
+                            continue
+                        candidate = directory / name
+                        if checker is not None:
+                            try:
+                                is_link = entry.is_symlink()
+                            except OSError:
+                                is_link = True
+                            if is_link:
+                                if checker.check_path(candidate):
+                                    continue
+                            elif is_clean:
+                                if check_env and _is_secret_name(name.lower()):
+                                    continue
+                            else:
+                                if checker.check_resolved(resolved_dir / name, str(candidate)):
+                                    continue
+                        matches.append(candidate)
+                        if len(matches) >= limit:
+                            return True
+                return False
+
+            walk_sorted(walk_root, resolved_start, start_prefix, start_clean)
+            return "\n".join(map(str, matches)) or "No files matched"
+
+        def fallback_candidates():
+            for candidate in base.glob(pattern):
+                try:
+                    rel_parts = candidate.relative_to(base).parts
+                except ValueError:
+                    rel_parts = candidate.parts
+                if skip_dirs and not skip_dirs.isdisjoint(rel_parts):
+                    continue
+                if checker is not None and checker.check_path(candidate):
+                    continue
+                yield candidate
+
+        matches = heapq.nsmallest(500, fallback_candidates())
+        return "\n".join(map(str, matches)) or "No files matched"
     except Exception as e:
         return ToolOutcome(f"Error: {e}", "error", "filesystem_error")
 

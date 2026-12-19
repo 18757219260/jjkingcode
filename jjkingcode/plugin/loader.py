@@ -18,6 +18,8 @@ from .types import PluginEntry, PluginManifest, PluginScope
 _stage_lock = threading.Lock()
 _stage_home = None
 _staged: dict[project_trust.Approval, Path] = {}
+_tool_sync_lock = threading.RLock()
+_registered_plugin_tools: list = []
 
 
 def _stage(snapshot: project_trust.PluginSnapshot) -> Path:
@@ -123,28 +125,43 @@ def register_plugin_tools(scope: PluginScope | None = None, *, project_root: Pat
     """
     from jjkingcode.tools.registry import register_tool
     count = 0
-    for entry in load_all_plugins(scope, project_root=project_root):
-        if not entry.manifest or not entry.manifest.tools:
-            continue
-        for module_name in entry.manifest.tools:
-            mod = _import_plugin_module(entry, module_name)
-            if mod is None:
+    with _tool_sync_lock:
+        for entry in load_all_plugins(scope, project_root=project_root):
+            if not entry.manifest or not entry.manifest.tools:
                 continue
-            # Register each ToolDef exported by the module
-            if hasattr(mod, "TOOL_DEFS"):
-                for tdef in mod.TOOL_DEFS:
-                    if entry.approval:
-                        tdef = replace(tdef, func=_guard_tool(tdef.func, entry.approval), cacheable=False)
-                    register_tool(tdef)
-                    count += 1
+            for module_name in entry.manifest.tools:
+                mod = _import_plugin_module(entry, module_name)
+                if mod is None:
+                    continue
+                # Register each ToolDef exported by the module
+                if hasattr(mod, "TOOL_DEFS"):
+                    for tdef in mod.TOOL_DEFS:
+                        if entry.approval:
+                            tdef = replace(tdef, func=_guard_tool(tdef.func, entry.approval), cacheable=False)
+                        register_tool(tdef)
+                        _registered_plugin_tools.append(tdef)
+                        count += 1
     return count
+
+
+def sync_plugin_tools(scope: PluginScope | None = None, *, project_root: Path | str | None = None) -> int:
+    """Unregister previously registered plugin tools and re-register currently enabled ones."""
+    from jjkingcode.tools.registry import unregister_tool
+    with _tool_sync_lock:
+        for old in _registered_plugin_tools:
+            try:
+                unregister_tool(old.name, expected=old)
+            except Exception:
+                pass
+        _registered_plugin_tools.clear()
+        return register_plugin_tools(scope, project_root=project_root)
 
 
 def _guard_tool(handler, approval):
     def invoke(*args, **kwargs):
         if not approval.current():
             from jjkingcode.tools.registry import ToolOutcome
-            return ToolOutcome('Project plugin changed or is not approved. Review it in the local terminal.',
+            return ToolOutcome('Project plugin changed or is not approved. Review and approve its current fingerprint before execution.',
                                'denied', 'project_trust_required')
         return handler(*args, **kwargs)
     return invoke

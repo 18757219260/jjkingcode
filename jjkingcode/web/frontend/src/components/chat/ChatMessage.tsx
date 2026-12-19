@@ -1,12 +1,23 @@
 import { memo, useState } from 'react';
-import { Check, Copy, Undo2 } from 'lucide-react';
+import { ArrowRightCircle, Check, Copy, Terminal, Undo2 } from 'lucide-react';
 import type { TurnDoneData } from '@/generated/protocol';
-import type { ChatMessage as Message } from '@/store/useChatStore';
+import { useChatStore, type ChatMessage as Message } from '@/store/useChatStore';
+import { useSessionStore } from '@/store/useSessionStore';
 import { parsePersistedMessageId } from '@/lib/rollback';
 import { ThinkingBlock } from './ThinkingBlock';
 import { MarkdownContent } from './MarkdownContent';
 import { ToolCallCard } from './ToolCallCard';
 import { Button } from '@/components/ui/button';
+
+const HANDOFF_RE = /<!--\s*HANDOFF_SUMMARY_START\s*-->([\s\S]*?)<!--\s*HANDOFF_SUMMARY_END\s*-->/;
+
+function extractHandoffSummary(content: string): { display: string; handoff: string | null } {
+  const match = HANDOFF_RE.exec(content);
+  if (!match) return { display: content, handoff: null };
+  const handoff = match[1].trim();
+  const display = content.replace(/<!--\s*HANDOFF_SUMMARY_(?:START|END)\s*-->/g, '').trim();
+  return { display, handoff: handoff || null };
+}
 
 function TokenUsage({ usage }: { usage: TurnDoneData }) {
   const uncached = usage.input_tokens ?? 0;
@@ -46,6 +57,7 @@ export const ChatMessage = memo(function ChatMessage({
   showThinking = true,
   canRollback = false,
   onRollback,
+  commandLabel,
 }: {
   message: Message;
   isStreaming?: boolean;
@@ -53,12 +65,32 @@ export const ChatMessage = memo(function ChatMessage({
   showThinking?: boolean;
   canRollback?: boolean;
   onRollback?: (message: Message) => void;
+  /** Set when this message is the output of a slash command, e.g. "/model". */
+  commandLabel?: string;
 }) {
   const [copied, setCopied] = useState(false);
-  const hasContent = message.content.trim().length > 0;
+  const [handingOff, setHandingOff] = useState(false);
+  const { display: displayContent, handoff } = extractHandoffSummary(message.content);
+  const hasContent = displayContent.trim().length > 0;
   const copyContent = async () => {
-    try { await navigator.clipboard.writeText(message.content); setCopied(true); setTimeout(() => setCopied(false), 2000); }
+    try { await navigator.clipboard.writeText(displayContent); setCopied(true); setTimeout(() => setCopied(false), 2000); }
     catch { setCopied(false); }
+  };
+  const startHandoffSession = async () => {
+    if (!handoff || handingOff) return;
+    setHandingOff(true);
+    try {
+      const createdId = await useSessionStore.getState().createSession('交接续接对话');
+      if (createdId) {
+        useSessionStore.getState().setActiveSessionId(createdId);
+        useChatStore.getState().connectSession(createdId);
+        useChatStore.getState().setDraft(
+          `以下是上一会话的交接摘要，请在此基础上继续推进：\n\n${handoff}`,
+        );
+      }
+    } finally {
+      setHandingOff(false);
+    }
   };
   if (message.role === 'user') {
     const rollbackable = Boolean(onRollback) && parsePersistedMessageId(message.id) !== null;
@@ -90,11 +122,43 @@ export const ChatMessage = memo(function ChatMessage({
       </article>
     );
   }
+  if (commandLabel && hasContent) {
+    return <article className="msg assistant group/msg min-w-0 space-y-1.5" data-message-id={message.id} data-command-output={commandLabel}>
+      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+        <Terminal className="size-3.5" />
+        <span>命令输出</span>
+        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground/80">{commandLabel}</span>
+      </div>
+      <div className="bubble command-output overflow-x-auto rounded-lg border border-border/80 bg-card px-4 py-3 shadow-[0_1px_2px_rgba(25,24,21,0.03)]">
+        <MarkdownContent content={message.content} compact />
+      </div>
+      <div className="flex items-center gap-2 text-xs text-muted-foreground transition-opacity duration-150 md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100">
+        <Button variant="ghost" size="icon-xs" className="text-muted-foreground hover:text-foreground" aria-label="复制回复" title="复制回复" onClick={copyContent}>
+          {copied ? <Check className="text-agri" /> : <Copy />}
+        </Button>
+      </div>
+    </article>;
+  }
   return <article className={`msg assistant group/msg min-w-0 space-y-2${continuation ? ' -mt-4' : ''}`} data-message-id={message.id}>
     {!continuation && message.role === 'system' && <div className="text-xs font-medium text-muted-foreground">系统</div>}
     {showThinking && message.thinking && <ThinkingBlock thinking={message.thinking} isStreaming={isStreaming} />}
     {message.tool_calls.map((tool) => <ToolCallCard key={tool.tool_call_id} tool={tool} />)}
-    {hasContent && <div className="bubble"><MarkdownContent content={message.content} /></div>}
+    {hasContent && <div className="bubble"><MarkdownContent content={displayContent} /></div>}
+    {!isStreaming && handoff && (
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-seal/30 bg-seal/[0.04] px-3.5 py-2.5 text-xs">
+        <span className="text-foreground/85">已生成结构化交接摘要，可直接开启新会话继续工作。</span>
+        <Button
+          type="button"
+          size="sm"
+          disabled={handingOff}
+          className="ink-primary-btn h-7 gap-1.5 text-xs"
+          onClick={() => void startHandoffSession()}
+        >
+          <ArrowRightCircle className="size-3.5" />
+          {handingOff ? '正在创建…' : '基于此交接新建对话'}
+        </Button>
+      </div>
+    )}
     {!isStreaming && (hasContent || message.usage) && (
       <div className={`flex items-start gap-2 text-xs text-muted-foreground transition-opacity duration-150 ${message.usage ? 'opacity-80 group-hover/msg:opacity-100' : 'md:opacity-0 md:group-hover/msg:opacity-100 md:group-focus-within/msg:opacity-100'}`}>
         {hasContent && (

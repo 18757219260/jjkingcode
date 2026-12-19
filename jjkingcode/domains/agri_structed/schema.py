@@ -139,7 +139,7 @@ def standard_measurement(value: dict | None, *, area_mu: float | None = None) ->
     amount = nonnegative(value["value"]) * factor
     unit = {"mass": "kg", "volume": "L", "water": "mm", "money": "元", "water_volume": "m³"}[dimension]
     basis = value.get("basis", "unknown")
-    if basis == "total" and area_mu is not None and area_mu > 0:
+    if basis == "total" and dimension != "water" and area_mu is not None and area_mu > 0:
         amount /= area_mu
         basis = "per_mu"
     if dimension == "water_volume" and basis == "per_mu":

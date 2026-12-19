@@ -26,8 +26,8 @@ AgriRecord (由 seasons + season_profiles + agri_events + event_parcels + event_
 
 ### `EventCommon` 通用字段（含空间作业范围与局部/分档投入）
 - 基础时间与证据：`event_id`【自】、`date`（`YYYY-MM-DD`）、`date_raw`（时间原述）、`end_date`、`growth_stage`、`notes`、`source_ids[]`【自】。
-- **四态空间作业范围 `parcel_scope`**（默认 `'unknown'`，**严禁在未确认全田作业时默认填 `'whole_season'`**）：
-  - `'whole_season'`：农户明确表达整季全部田块统一作业；
+- **四态空间作业范围 `parcel_scope`**（默认 `'unknown'`，**`AgriPreview` 传入 `'whole_season'` 时后端一律先降级为 `'unknown'` 并记入 `suggested_scopes`，仅在用户在网页草稿卡显式确认后才按整季面积折算**）：
+  - `'whole_season'`：经用户明确确认整季全部田块统一作业；
   - `'selected_parcels'`：明确指定了若干已确认实种田块 `parcel_uids: ["pcl_..."]`（若仅在选中田块的部分面积作业，可同时填写 `covered_area_mu`）；
   - `'partial_area'`：明确是局部补施/局部防治/局部受灾/局部收获并给出 `covered_area_mu`（如“东边 80 亩弱苗补追 5 kg/亩”），但未绑定具体田块；
   - `'unknown'`：未指明作业范围或仅记得购买/施用总量（如“撒了 20 袋尿素，具体几亩记不清”）。系统只统计已知总量，**绝不乘整场面积**。
@@ -62,7 +62,7 @@ AgriRecord (由 seasons + season_profiles + agri_events + event_parcels + event_
 | 生育阶段标准词表（`phenology_records[].stage`） | **水稻**：出苗、三叶、移栽返青、分蘖、拔节、孕穗、破口、始穗、齐穗、扬花、灌浆、成熟；**小麦**：出苗、三叶、分蘖、越冬、返青、起身、拔节、孕穗、抽穗、扬花、灌浆、成熟 |
 | 收获、测产、含水量 | `harvest_records[]`（局部实收面积可填 `harvested_area_mu` / `covered_area_mu`） |
 | 机收费/育秧费/插秧费/飞防费；售价/卖价 | `economics_info`：`cost_records[]`（`amount` 为支出，`unit_price` 为采购或服务单价，`related_event_id` 关联作业）；`sales_records[]`（`unit_price` 与 `reported_revenue` 严禁混填） |
-| 计量换算保留规则 | `斤/市斤=0.5kg`，`两=0.05kg`，`公分/厘米=cm`，`一市寸=10/3cm`，`方=m³`；`袋/瓶/包` 原样保留；含“约/大概/左右”标 `field_meta.precision="approximate"` |
+| 计量换算保留规则 | `斤/市斤=0.5kg`，`两=0.05kg`，`公分/厘米=cm`，`一市寸=10/3cm`，`方=m³`；`袋/瓶/包` 原样保留；含“约/大概/左右”标 `field_meta.precision="approximate"`。灌水水深（`cm`/`mm`/`寸`）天然为面平均强度量，无需口述“每亩”；`event_metrics` 与导出 Parquet 区分 `total_unit`（`kg`/`L`/`元`/`m³`）与 `rate_unit`（`kg/亩`/`L/亩`/`元/亩`/`mm`，按 `1 m³/亩 = 1.5 mm` 双向换算） |
 
 ### 口述到事实
 
@@ -79,9 +79,9 @@ AgriRecord (由 seasons + season_profiles + agri_events + event_parcels + event_
 {"data":{"record":{"season_info":{"crop_type":"rice"}},"events":[{"category":"fertilization","fertilizer_name":"尿素","parcel_scope":"whole_season","quantity":{"value":30,"unit":"斤","basis":"per_mu"}}]},"raw_inputs":["全部田都撒了尿素，每亩三十斤"],"field_meta":{"events[0].parcel_scope":{"raw":"全部田都撒了尿素"},"events[0].quantity":{"raw":"每亩三十斤"}}}
 ```
 
-- 全田依据要能从本轮原话或已核验附件逐字定位。地名里的“50亩”、作季面积、购买或销售量均不是覆盖依据；不确定时省略范围，不为通过核对编造引文。
+- 全田建议可附 `field_meta.events[i].parcel_scope.raw` 引用本轮原话供用户在草稿卡核对，但 `AgriPreview` 不会自动按整季面积乘算；切目标地块/作季须显式传 `retarget=true`（仅迁移未保存增量）或 `start_new=true`（放弃旧草稿）。
 - 转写材料用外层 `attachment_ids`，`field_meta` 引用未经改写的连续回答，给出足以区分同名作业的上下文。标准值与原话分存，例如 `"sowing_info.field_sowing_date":{"raw":"十一月十五号左右","precision":"approximate"}`。完整日期有明确年份时填 `date`，不能确定到日时保留 `date_raw`，回复只依据预览结果。
-- 更正只传变化字段：`{"data":{"events":[{"category":"cost","intent":"correct","target_event_id":"替换为实际事件ID","unit_price":{"value":85,"unit":"元/亩"}}]}}`。从 `AgriRead(action="pending", fields=["id","events"])` 的 `preview.events` 或已保存事件取 ID，不用预览编号代替。
+- 更正只传变化字段：`{"data":{"events":[{"category":"cost","intent":"correct","target_event_id":"替换为实际事件ID","unit_price":{"value":85,"unit":"元/亩"}}]}}`。从 `AgriRead(action="pending", fields=["id","events"])` 的 `preview.events` 或已保存事件取 ID，不用预览编号代替。明确清空已有档案字段传 `null`。
 
 
 - **载荷结构**：`data={record, events, field_meta, sources}`，另传 `raw_inputs` 与可选 `assignment_hint`。`events[]` 每条都是扁平事件，业务字段与 `category`、`intent`（`add` / `supplement` / `correct`）同级。`category` 只取 `tillage`、`fertilization`、`irrigation`、`protection`、`observation`、`phenology`、`harvest`、`cost`、`sale`；同一事件只传一次。

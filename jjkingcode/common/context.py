@@ -15,8 +15,7 @@ separately and appended.
 
 Callers outside this module should only touch ``build_system_prompt``.
 The helper functions (``get_git_info``, ``get_claude_md``,
-``get_platform_hints``) are exposed for tests and for REPL commands
-that want to show individual context blocks (e.g. ``/doctor``).
+``get_platform_hints``) are exposed for tests and Web diagnostics.
 """
 from __future__ import annotations
 
@@ -34,7 +33,7 @@ from jjkingcode.prompts import pick_base_prompt, load_fragment
 
 # Short-TTL caches: each turn rebuilds the system prompt, and shelling out to
 # git + re-reading CLAUDE.md every turn is a measurable chunk of latency in
-# long REPL sessions. Numbers are deliberately conservative.
+# long Web sessions. Numbers are deliberately conservative.
 _GIT_CACHE_TTL = 30.0   # seconds — long enough to span a tool batch
 _CLAUDE_MD_TTL = 10.0   # seconds — short so user edits to CLAUDE.md show up quickly
 
@@ -172,11 +171,11 @@ def get_claude_md(cwd: Path | str | None = None) -> str:
             break
         p = parent
 
-    # Print warnings to stderr so user sees them
+    # Log prompt-injection warnings without terminal ANSI escape codes.
     if warnings:
-        import sys
+        from jjkingcode.common import logging_utils as _log
         for w in warnings:
-            print(f"\033[33m{w}\033[0m", file=sys.stderr)
+            _log.warn("context_prompt_injection_warning", warning=w)
 
     if not content_parts:
         result = ""
@@ -245,14 +244,13 @@ def _render_plan_fragment(config: dict) -> str:
 
 def _render_active_tool_surface(config: dict) -> str:
     """Describe exactly the tools executable this turn."""
-    from jjkingcode.tools.registry import get_active_tool_names
+    from jjkingcode.tools.registry import compute_active_tools
 
-    disabled = config.get("disabled_tools") or ()
-    if not isinstance(disabled, (list, tuple, set, frozenset)):
-        disabled = ()
     names = config.get("_active_tool_names")
-    if names is None:
-        names = get_active_tool_names(disabled_tools=disabled)
+    if config.get("no_tools"):
+        names = ()
+    elif names is None:
+        _, names = compute_active_tools(config)
     visible = ", ".join(f"`{name}`" for name in sorted(names)) or "(none)"
     planning_hint = ""
     if {"EnterPlanMode", "ExitPlanMode"} <= set(names):
@@ -273,10 +271,10 @@ def _render_active_tool_surface(config: dict) -> str:
 
 
 def _render_commands_block(config: dict | None = None) -> str:
-    """Describe the enabled slash commands for this session's interface."""
+    """Describe the enabled Web slash commands for this session."""
     from jjkingcode.web.commands import command_meta
     cfg = config or {}
-    meta = command_meta(cfg, cfg.get("_command_surface", "web"))
+    meta = command_meta(cfg)
     if not meta:
         return ""
     lines = [
@@ -292,16 +290,43 @@ def _render_commands_block(config: dict | None = None) -> str:
     return "\n".join(lines)
 
 
-def build_system_prompt(config: dict | None = None) -> str:
-    """Build the full system prompt for the current session.
+def _render_goal_block(config: dict | None = None) -> str:
+    """Inject active long-running session goal instructions when present."""
+    goal = (config or {}).get("session_goal")
+    if not isinstance(goal, dict) or goal.get("status") != "active":
+        return ""
+    text = str(goal.get("text") or "").strip()
+    if not text:
+        return ""
+    used = int(goal.get("auto_turns_used") or 0)
+    limit = int(goal.get("max_auto_turns") or 5)
+    return (
+        "# Active Session Goal\n"
+        f"- Goal: {text}\n"
+        f"- Auto-continuation progress: {used}/{limit} automatic turns used.\n"
+        "- Work systematically toward satisfying and verifying this goal (use TaskCreate/TaskUpdate to track steps when helpful).\n"
+        "- When the goal is completely finished and verified, include the exact marker `[GOAL_COMPLETED]` at the end of your final response so the workbench marks the goal completed.\n"
+        "- If you are blocked on missing external information or user approval, ask clearly via `AskUserQuestion` or explain the blocker instead of emitting `[GOAL_COMPLETED]`."
+    )
 
-    Structure (top → bottom):
+
+def build_system_prompt(
+    config: dict | None = None,
+    *,
+    extra_static_blocks: tuple[str, ...] | list[str] = (),
+) -> str:
+    """Build the full system prompt ordered static-first for prefix caching.
+
+    Structure (top → bottom, static prefix before volatile tail):
         1. Provider-selected base prompt (``prompts/base/<provider>.md``)
-        2. Per-run environment block (date, cwd, platform, git, CLAUDE.md)
-        3. Live slash-command index (so the model can answer
-           "what can you do?" without confabulating)
-        4. Memory index (if any memories exist)
-        5. Plan-mode fragment (if ``permission_mode == "plan"``)
+        2. Live slash-command index
+        3. Caller-supplied static blocks (e.g. Web workspace & installed skills)
+        4. Active tool surface (varies across inline Skills)
+        5. Memory index (if any memories exist)
+        6. Per-run environment block (date, cwd, platform, git, CLAUDE.md)
+           — starts with ``\n# Environment\n``, marking the cache boundary
+        7. Plan-mode fragment (if ``permission_mode == "plan"``)
+        8. Active session goal block (turn counter updates across turns)
     """
     # Resolve provider lazily to avoid circular imports at module load.
     from jjkingcode.core.providers import detect_provider
@@ -314,22 +339,29 @@ def build_system_prompt(config: dict | None = None) -> str:
     # picked them up later, which is wrong for non-Claude families.
     provider = detect_provider(model_id) if model_id else ""
 
-    parts: list[str] = [
-        pick_base_prompt(provider, model_id),
-        _render_active_tool_surface(cfg),
-        _render_env_block(cfg),
-    ]
+    parts = [pick_base_prompt(provider, model_id)]
 
     cmds_block = _render_commands_block(cfg)
     if cmds_block:
         parts.append(cmds_block)
 
+    for block in extra_static_blocks:
+        if block and block.strip():
+            parts.append(block.strip())
+
+    parts.append(_render_active_tool_surface(cfg))
     memory_ctx = get_memory_context(config=cfg)
     if memory_ctx:
         parts.append(f"# Memory\nYour persistent memories:\n{memory_ctx}")
 
+    parts.append(_render_env_block(cfg))
+
     if cfg.get("permission_mode") == "plan":
         parts.append(_render_plan_fragment(cfg))
+
+    goal_block = _render_goal_block(cfg)
+    if goal_block:
+        parts.append(goal_block)
 
     # Collapse any trailing whitespace on each part so the "\n\n"
     # separator produces a consistent two-newline gap regardless of how

@@ -285,6 +285,12 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
                       导出 Markdown
                     </a>
                   </DropdownMenuItem>
+                  <DropdownMenuItem asChild>
+                    <a href={`/api/sessions/${encodeURIComponent(item.id)}/export?format=zip`} download>
+                      <Download />
+                      导出 ZIP 归档
+                    </a>
+                  </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem variant="destructive" onSelect={() => setRemoval({ kind: 'sessions', ids: [item.id] })}>
                     <Trash2 />
@@ -671,7 +677,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
           title={active ? (config ? providerHealth.tooltip : '正在读取当前模型配置…') : '未选择对话，点击打开设置'}
           onClick={() => {
             if (!active || !config || providerHealth.openSettingsOnClick || !savedProvider) {
-              workbench.setSettingsOpen(true);
+              workbench.openSettings('basic');
               return;
             }
             void checkProvider(active, savedProvider, { force: true });
@@ -721,7 +727,7 @@ export function Sidebar({ onCloseMobile }: { onCloseMobile?: () => void }) {
         }}>
           {dark ? <Sun className="size-3.5" /> : <Moon className="size-3.5" />}
         </Button>
-        <Button variant="ghost" size="icon-sm" className="h-7 w-7" aria-label="设置" title="设置" onClick={() => workbench.setSettingsOpen(true)}>
+        <Button variant="ghost" size="icon-sm" className="h-7 w-7" aria-label="设置" title="设置" onClick={() => workbench.openSettings('basic')}>
           <Settings className="size-3.5" />
         </Button>
       </div>

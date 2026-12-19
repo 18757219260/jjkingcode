@@ -202,6 +202,30 @@ def snip_old_tool_results(
 
 # ── Layer 2: Auto-compact ─────────────────────────────────────────────────
 
+def _trim_completed_reads(messages: list, active: frozenset, protected_turns: int = 6) -> list:
+    """On a tool-set transition, keep recent evidence and every write/approval receipt."""
+    result = list(messages)
+    recent = 0
+    seen = set()
+    for index in range(len(messages) - 1, -1, -1):
+        msg = messages[index]
+        if msg.get('role') == 'assistant':
+            recent += 1
+        if msg.get('role') != 'tool' or msg.get('name') not in ('Read', 'Glob', 'Grep'):
+            continue
+        text = msg.get('content')
+        if msg.get('_tool_status') != 'success' or not isinstance(text, str) or len(text) < 1000:
+            continue
+        key = (msg['name'], text)
+        if recent >= protected_turns and key in seen:
+            result[index] = {**msg, 'content': '[Duplicate output snipped; identical to later ' + msg['name'] + ' result.]'}
+        elif recent >= protected_turns and len(text) > 6000 and msg['name'] in active:
+            result[index] = {**msg, 'content': _truncate_tool_content(text, 3000) + '\n[Recheck the source for omitted details.]'}
+        else:
+            seen.add(key)
+    return result
+
+
 def _is_tool_result(message: dict) -> bool:
     role = message.get('role')
     blocks = message.get('content')
@@ -640,6 +664,7 @@ def _text_prefix(messages: list) -> bool:
 def remember_prompt_usage(state, config: dict, system, tools, messages: list, response) -> None:
     """Remember the exact text prefix measured by a native provider response."""
     state._compaction_usage = None
+    state._previous_tools = frozenset(t['name'] for t in tools or () if isinstance(t, dict) and 'name' in t)
     try:
         key = _request_key(config, system, tools, state=state)
         if key is None or not _text_prefix(messages):
@@ -770,12 +795,21 @@ def maybe_compact(state, config: dict, *, system_prompt=None, tool_schemas=(), f
         return False
     # Only change the cached prefix between tasks, and only for sizable savings.
     early_snip = not force and prompt_tokens <= threshold
-    if early_snip and not (
-        prompt_tokens - overhead >= 32_000 and state.messages
-        and state.messages[-1].get('role') == 'user'
-        and isinstance(state.messages[-1].get('content'), str)
-    ):
-        return False
+    if early_snip:
+        if focus or not state.messages or state.messages[-1].get('role') != 'user' or not isinstance(state.messages[-1].get('content'), str):
+            return False
+        previous = getattr(state, '_previous_tools', None)
+        active = frozenset(t['name'] for t in tool_schemas or () if isinstance(t, dict) and 'name' in t)
+        if previous is not None and previous != active and prompt_tokens - overhead >= 8_000:
+            trimmed = _trim_completed_reads(state.messages, active)
+            if estimate_tokens(state.messages) - estimate_tokens(trimmed) >= 3_000:
+                _check_cancel(config)
+                state.messages = trimmed
+                state._compaction_usage = None
+                state._compaction_seq = int(getattr(state, '_compaction_seq', 0)) + 1
+                return True
+        if prompt_tokens - overhead < 32_000:
+            return False
 
     before = estimate_tokens(state.messages)
     calibration_delta = max(0, prompt_tokens - (overhead + before))

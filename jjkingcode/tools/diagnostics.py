@@ -9,18 +9,21 @@ from pathlib import Path
 from jjkingcode.tools.shell import _bash_subprocess_env
 
 
+_EXT_TO_LANG = {
+    ".py":   "python",
+    ".js":   "javascript",
+    ".mjs":  "javascript",
+    ".cjs":  "javascript",
+    ".ts":   "typescript",
+    ".tsx":  "typescript",
+    ".sh":   "shellscript",
+    ".bash": "shellscript",
+    ".zsh":  "shellscript",
+}
+
+
 def _detect_language(file_path: str) -> str:
-    return {
-        ".py":   "python",
-        ".js":   "javascript",
-        ".mjs":  "javascript",
-        ".cjs":  "javascript",
-        ".ts":   "typescript",
-        ".tsx":  "typescript",
-        ".sh":   "shellscript",
-        ".bash": "shellscript",
-        ".zsh":  "shellscript",
-    }.get(Path(file_path).suffix.lower(), "unknown")
+    return _EXT_TO_LANG.get(Path(file_path).suffix.lower(), "unknown")
 
 
 def _run_quietly(cmd: list[str], cwd: str | None = None,

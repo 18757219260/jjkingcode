@@ -22,28 +22,27 @@ RASTER_OPTIONS_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "description": (
-        "Raster display recipe. Auto uses explicit RGB metadata, otherwise a labeled single-band "
-        "preview; never guesses sensor band order or NDVI. Inspect metadata first."
+        "Inspect metadata first. Auto: explicit RGB or labeled single band; never infer band order or NDVI."
     ),
     "properties": {
         "view": {"type": "string", "enum": ["auto", "metadata", "rgb", "gray", "index", "categorical"]},
         "bands": {
             "type": "array", "minItems": 1, "maxItems": 3,
             "items": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "string"}]},
-            "description": "One band, or three bands in R,G,B order. Use 1-based FILE positions or exact unique descriptions/common_name/band_name. Sensor band labels (e.g. B04, Red) are not necessarily file band positions.",
+            "description": "One or RGB: 1-based file positions (not sensor numbers) or unique descriptions/common_name/band_name.",
         },
         "range": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
-                  "description": "Fixed shared [low, high] AFTER calibration/transform. Required for index; reuse across dates."},
+                  "description": "Shared post-transform [low,high]; required for index. Reuse across dates."},
         "percentiles": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2,
-                        "description": "Robust display bounds, default [2,98]; not cloud removal. Mutually exclusive with range."},
+                        "description": "Default [2,98]; not cloud masking. Excludes range."},
         "stretch": {"type": "string", "enum": ["shared", "per_channel"],
-                    "description": "RGB percentile mode: 'shared' (default, preserves inter-band ratio) or 'per_channel' (independent per channel for false-color or imbalanced scenes). Mutually exclusive with range."},
+                    "description": "RGB: shared (default, preserves ratios) or independent per_channel. Excludes range."},
         "gamma": {"type": "number", "exclusiveMinimum": 0,
-                  "description": "Display output = normalized ** (1/gamma), default 1. Not for categorical data."},
+                  "description": "normalized ** (1/gamma); default 1. Not categorical."},
         "calibration": {"type": "string", "enum": ["metadata", "none"],
-                        "description": "Apply stored scale/offset (default), or explicitly use raw values. Missing calibration is not inferred."},
+                        "description": "Stored scale/offset by default; none=raw. Never infer."},
         "transform": {"type": "string", "enum": ["linear", "power_db", "amplitude_db"],
-                      "description": "Single-band only for dB: 10*log10(power) or 20*log10(amplitude); nonpositive values masked. Already-dB data uses linear."},
+                      "description": "dB: single positive band, 10log10(power) or 20log10(amplitude). Already dB: linear."},
         "mask": {
             "type": "object", "additionalProperties": False,
             "properties": {
@@ -51,7 +50,7 @@ RASTER_OPTIONS_SCHEMA = {
                 "valid_values": {"type": "array", "minItems": 1, "maxItems": 256, "items": {"type": "number"}},
             },
             "required": ["band", "valid_values"],
-            "description": "Optional same-grid quality band in THIS file, with explicit valid raw values. No QA-bit decoding or external-mask alignment.",
+            "description": "Same-file QA band and valid raw values; no bit decoding or alignment.",
         },
     },
 }

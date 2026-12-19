@@ -61,7 +61,7 @@ def _agent_tool(params: dict, config: dict) -> str:
     depth = config.get("_depth", 0)
 
     # Preserve the parent's effective tool surface as an upper bound for spawn().
-    _EXCLUDE_SUBAGENT_KEYS = {"_depth", "_system_prompt", "_cancel_check"}
+    _EXCLUDE_SUBAGENT_KEYS = {"_depth", "_system_prompt", "_cancel_check", "_on_subagent_event"}
     eff_config = {k: v for k, v in config.items() if k not in _EXCLUDE_SUBAGENT_KEYS}
     if model_override:
         from jjkingcode.core.providers import resolve_subagent_model
@@ -81,6 +81,16 @@ def _agent_tool(params: dict, config: dict) -> str:
     from jjkingcode.core import runtime
     parent_state = config.get("_parent_state") or runtime.get_ctx(config).agent_state
 
+    # A front end may observe the child's progress under this Agent call's id.
+    relay = config.get("_on_subagent_event")
+    parent_call_id = config.get("_tool_call_id", "")
+    on_event = None
+    if callable(relay) and parent_call_id:
+        resolved_type = subagent_type or "general-purpose"
+
+        def on_event(task, event):
+            relay(parent_call_id, task, event, resolved_type)
+
     task = mgr.spawn(
         prompt, eff_config, system_prompt,
         depth=depth,
@@ -90,6 +100,7 @@ def _agent_tool(params: dict, config: dict) -> str:
         parent_state=parent_state,
         context=context,
         tools=tools,
+        on_event=on_event,
     )
 
     if task.status == "failed":
@@ -192,73 +203,57 @@ register_tool(ToolDef(
     schema={
         "name": "Agent",
         "description": (
-            "Spawn a sub-agent to handle a task autonomously. The sub-agent runs in a "
-            "separate thread with its own conversation history. Supports specialized agent "
-            "types (coder, reviewer, tester, or custom from .jjkingcode/agents/), "
-            "isolated git worktrees for parallel work, and background execution.\n\n"
-            "When using isolation='worktree', the agent gets its own git branch and "
-            "working copy — ideal for parallel coding tasks that shouldn't interfere."
+            "Spawn a specialized sub-agent with separate history and thread, optionally in an isolated Git worktree."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "Task description for the sub-agent",
+                    "description": "Self-contained task",
                 },
                 "subagent_type": {
                     "type": "string",
                     "description": (
-                        "Specialized agent type: 'general-purpose', 'coder', 'reviewer', "
-                        "'tester', or any custom type. "
-                        "Use ListAgentTypes to see all available types."
+                        "general-purpose, coder, reviewer, tester or custom; see ListAgentTypes."
                     ),
                 },
                 "name": {
                     "type": "string",
                     "description": (
-                        "Human-readable name for this agent instance. "
-                        "Makes it addressable via SendMessage while running in background."
+                        "Background address for SendMessage."
                     ),
                 },
                 "model": {
                     "type": "string",
                     "description": (
-                        "Optional model override. Omit to inherit the active model; "
-                        "pass 'fast' (or 'haiku') to use the lightweight model of the currently selected provider; "
-                        "or pass a configured 'provider/model' ID. Unconfigured providers automatically fall back to the active provider."
+                        "Inherit unless fast/haiku (provider lightweight) or provider/model; unavailable providers fall back."
                     ),
                 },
                 "wait": {
                     "type": "boolean",
                     "description": (
-                        "Block until complete (default: true). "
-                        "Set false to run in background."
+                        "Default true; false runs in background."
                     ),
                 },
                 "isolation": {
                     "type": "string",
                     "enum": ["worktree"],
                     "description": (
-                        "'worktree' creates a temporary git worktree so the agent works "
-                        "on an isolated copy of the repo. Changes stay on a separate branch "
-                        "and can be reviewed/merged after completion."
+                        "Temporary checkout on a separate branch."
                     ),
                 },
                 "context": {
                     "type": "object",
                     "description": (
-                        "Structured domain/planning context (e.g. PlanningContext JSON, "
-                        "crop model feedback, or agricultural task metadata) to pass to the sub-agent."
+                        "Structured task, planning or domain data."
                     ),
                 },
                 "tools": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": (
-                        "Optional tool list for this sub-agent run (e.g. ['Read', 'AgriPreview']). "
-                        "Only narrows tools already allowed by the parent and the agent type. "
-                        "An empty list disables all tools."
+                        "Narrow parent/type permissions; [] disables tools."
                     ),
                 },
             },

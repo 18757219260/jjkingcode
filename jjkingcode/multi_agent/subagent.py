@@ -182,6 +182,12 @@ def get_agent_definition(name: str, *, project_root: Path | str | None = None) -
 
 # ── SubAgentTask ───────────────────────────────────────────────────────────
 
+@dataclass(frozen=True)
+class SubAgentStatus:
+    """Lifecycle notification passed to a spawn() ``on_event`` observer."""
+    status: str                   # running | completed | failed | cancelled
+
+
 @dataclass
 class SubAgentTask:
     """Represents a sub-agent task with lifecycle tracking."""
@@ -368,6 +374,7 @@ class SubAgentManager:
         tools: Optional[list[str]] = None,
         permission_handler: Optional[Callable[[Any], bool]] = None,
         result_extractor: Optional[Callable[[str], Any]] = None,
+        on_event: Optional[Callable[["SubAgentTask", Any], None]] = None,
     ) -> SubAgentTask:
         """Spawn a new sub-agent task.
 
@@ -386,6 +393,9 @@ class SubAgentManager:
             permission_handler:  trusted human approval callback for calls that require a decision.
                                  Without it, such requests are denied.
             result_extractor:    optional callable to parse final text into structured data
+            on_event:            optional observer called with (task, event) for every native
+                                 agent event and for SubAgentStatus lifecycle changes. It runs
+                                 on the worker thread; exceptions are ignored.
 
         Returns:
             SubAgentTask tracking the spawned work.
@@ -473,6 +483,14 @@ class SubAgentManager:
 
         denials: dict[str, str] = {}
 
+        def _notify(event):
+            if on_event is None:
+                return
+            try:
+                on_event(task, event)
+            except Exception:
+                pass
+
         def _handle_event(event):
             from jjkingcode.core.agent import PermissionRequest, QuotaPause, RunFailure
             from jjkingcode.core.quota import QuotaExceeded
@@ -504,6 +522,7 @@ class SubAgentManager:
         def _run():
             from jjkingcode.core.agent import AgentState
             task.status = "running"
+            _notify(SubAgentStatus("running"))
             final_status = "failed"
             acquired_global = False
             if self._global_semaphore is not None:
@@ -520,6 +539,7 @@ class SubAgentManager:
                             if task._cancel_flag:
                                 break
                             _handle_event(event)
+                            _notify(event)
 
                 run_prompt(prompt)
                 if task._cancel_flag:
@@ -596,6 +616,7 @@ class SubAgentManager:
                 with self._state_lock:
                     task._accepting_messages = False
                     task.status = final_status
+                _notify(SubAgentStatus(final_status))
 
         pool = self._get_pool_for_depth(depth)
         task._future = pool.submit(_run)

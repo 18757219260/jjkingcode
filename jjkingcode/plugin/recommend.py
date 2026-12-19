@@ -14,63 +14,63 @@ BUILTIN_MARKETPLACE: list[dict] = [
     # ── Agricultural & Scientific Agent Tools ───────────────────────────
     {
         "name": "crop-model-sim",
-        "description": "WOFOST / PCSE crop growth simulation and parameter calibration",
-        "tags": ["crop", "wofost", "pcse", "simulation", "agriculture", "yield", "growth"],
+        "description": "WOFOST / PCSE 作物生长模拟与参数率定（示例索引）",
+        "tags": ["crop", "wofost", "pcse", "simulation", "agriculture", "yield", "growth", "水稻", "作物", "模型", "模拟", "农学", "产量"],
         "source": "",
     },
     {
         "name": "remote-sensing-spatial",
-        "description": "GeoTIFF, NDVI raster calculation, and agricultural shapefile analysis",
-        "tags": ["remote-sensing", "raster", "gis", "geotiff", "ndvi", "shapefile", "satellite"],
+        "description": "GeoTIFF、NDVI 栅格计算与农田矢量分析（示例索引）",
+        "tags": ["remote-sensing", "raster", "gis", "geotiff", "ndvi", "shapefile", "satellite", "遥感", "栅格", "矢量", "地块", "卫星", "地图"],
         "source": "",
     },
     {
         "name": "agri-survey-speech",
-        "description": "Colloquial oral farming log extraction and field survey speech transcription",
-        "tags": ["speech", "audio", "farmer", "dialect", "survey", "oral", "field-survey"],
+        "description": "口语化农事记录抽取与田间调研语音转写（示例索引）",
+        "tags": ["speech", "audio", "farmer", "dialect", "survey", "oral", "field-survey", "语音", "方言", "调研", "农事", "录音"],
         "source": "",
     },
     # ── General Developer Tools ─────────────────────────────────────────
     {
         "name": "git-tools",
-        "description": "Extra git helpers: log graph, blame, bisect",
-        "tags": ["git", "vcs", "version control", "diff", "blame"],
+        "description": "Git 辅助工具：日志图谱、blame 与 bisect（示例索引）",
+        "tags": ["git", "vcs", "version control", "diff", "blame", "版本控制"],
         "source": "",
     },
     {
         "name": "python-linter",
-        "description": "Run ruff/mypy/black on Python files",
-        "tags": ["python", "lint", "format", "type check", "mypy", "ruff", "black"],
+        "description": "对 Python 代码运行 ruff / mypy / black 检查（示例索引）",
+        "tags": ["python", "lint", "format", "type check", "mypy", "ruff", "black", "代码检查"],
         "source": "",
     },
     {
         "name": "web-scraper",
-        "description": "Advanced web scraping with JavaScript rendering",
-        "tags": ["web", "scrape", "html", "browser", "playwright", "selenium"],
+        "description": "支持 JS 渲染的网页抓取与解析工具（示例索引）",
+        "tags": ["web", "scrape", "html", "browser", "playwright", "selenium", "爬虫", "网页"],
         "source": "",
     },
     {
         "name": "sql-tools",
-        "description": "Query and inspect SQL databases (SQLite, Postgres, MySQL)",
-        "tags": ["sql", "database", "db", "sqlite", "postgres", "mysql", "query"],
+        "description": "查询与检查 SQLite / Postgres / MySQL 数据库（示例索引）",
+        "tags": ["sql", "database", "db", "sqlite", "postgres", "mysql", "query", "数据库", "查询"],
         "source": "",
     },
     {
         "name": "test-runner",
-        "description": "Run pytest/unittest and parse results",
-        "tags": ["test", "pytest", "unittest", "coverage", "tdd"],
+        "description": "运行 pytest / unittest 并解析测试结果（示例索引）",
+        "tags": ["test", "pytest", "unittest", "coverage", "tdd", "测试", "单元测试"],
         "source": "",
     },
     {
         "name": "diagram-tools",
-        "description": "Generate Mermaid / PlantUML diagrams",
-        "tags": ["diagram", "mermaid", "plantuml", "uml", "flowchart", "architecture"],
+        "description": "生成 Mermaid / PlantUML 流程图与架构图（示例索引）",
+        "tags": ["diagram", "mermaid", "plantuml", "uml", "flowchart", "architecture", "图表", "流程图", "架构图"],
         "source": "",
     },
     {
         "name": "aws-tools",
-        "description": "AWS CLI wrapper tools (S3, EC2, Lambda, CloudWatch)",
-        "tags": ["aws", "cloud", "s3", "ec2", "lambda", "cloudwatch", "iam"],
+        "description": "AWS CLI 封装（S3、EC2、Lambda、CloudWatch）（示例索引）",
+        "tags": ["aws", "cloud", "s3", "ec2", "lambda", "cloudwatch", "iam", "云服务"],
         "source": "",
     },
 ]
@@ -128,8 +128,25 @@ class PluginRecommendation:
 
 
 def _tokenize(text: str) -> set[str]:
-    """Lower-case word tokens from text."""
-    return set(re.findall(r"\b[a-z0-9_\-]+\b", text.lower()))
+    """Lower-case word tokens (ASCII words + CJK segments) from text."""
+    lowered = text.lower()
+    tokens = set(re.findall(r"[a-z0-9_\-]+", lowered))
+    for seg in re.findall(r"[\u4e00-\u9fff]+", lowered):
+        tokens.add(seg)
+        if len(seg) >= 2:
+            for i in range(len(seg) - 1):
+                tokens.add(seg[i : i + 2])
+    return tokens
+
+
+def has_custom_marketplace() -> bool:
+    """Return True if a custom runtime or local marketplace.json file is configured."""
+    if _CUSTOM_MARKETPLACE:
+        return True
+    return any(
+        path.is_file()
+        for path in (Path.cwd() / ".jjkingcode" / "marketplace.json", Path.home() / ".jjkingcode" / "marketplace.json")
+    )
 
 
 def _score_against_context(

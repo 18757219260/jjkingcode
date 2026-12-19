@@ -1,7 +1,5 @@
 include pyproject.toml setup.py README.md jjkingcode/web/README.md
-include jjkingcode/web/favicon.ico jjkingcode/web/favicon.png
 recursive-include jjkingcode/prompts *.md
-recursive-include jjkingcode/agent_templates *.md
 include jjkingcode/domains/agri_structed/SKILL.md
 recursive-include jjkingcode/domains/agri_structed/references *.md
 include jjkingcode/domains/agri_structed/tools/data/districts_local.json

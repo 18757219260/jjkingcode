@@ -5,6 +5,12 @@ import { parsePersistedMessageId, type RollbackOptions, type RollbackPreview } f
 import { useActiveChat, type ChatMessage as ChatMessageType } from '@/store/useChatStore';
 import { useConfigStore } from '@/store/useConfigStore';
 
+/** Label for a slash-command output card: the full first line, so `/mcp list` is not shown as `/mcp`. */
+function commandLine(text: string): string {
+  const line = text.trim().split('\n', 1)[0].replace(/\s+/g, ' ');
+  return line.length > 40 ? `${line.slice(0, 39)}…` : line;
+}
+
 function useRafThrottled<T>(value: T): T {
   const [shown, setShown] = useState(value);
   const latest = useRef(value);
@@ -198,6 +204,9 @@ export function MessageList() {
           <ChatMessage
             message={message}
             continuation={message.role === 'assistant' && index > 0 && chat.messages[index - 1].role === 'assistant'}
+            commandLabel={message.role !== 'user' && index > 0 && chat.messages[index - 1].role === 'user'
+              && chat.messages[index - 1].content.startsWith('/') && !message.tool_calls.length
+              ? commandLine(chat.messages[index - 1].content) : undefined}
             showThinking={showThinking}
             canRollback={!chat.busy && !chat.submitting}
             onRollback={message.role === 'user' ? openRollback : undefined}

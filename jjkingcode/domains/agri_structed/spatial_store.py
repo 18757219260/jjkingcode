@@ -260,7 +260,7 @@ class SpatialStore:
                 "FROM parcels p",
                 "JOIN plots pl ON pl.id = p.plot_id",
             ]
-            where = ["pl.status != 'voided'"]
+            where = ["pl.status != 'voided'"] if include_retired else ["pl.status NOT IN ('voided', 'archived')"]
 
             if season_id:
                 joins.append(
@@ -628,6 +628,10 @@ class SpatialStore:
                 (plot_id,),
             ).fetchall()
 
+            global_existing_uids = {
+                str(r[0]) for r in conn.execute("SELECT parcel_uid FROM parcels").fetchall()
+            }
+
             season_bindings: dict[str, dict[str, Any]] = {}
             if season_id:
                 sp_rows = conn.execute(
@@ -988,7 +992,12 @@ class SpatialStore:
             inc_clean = items[idx]["cleaned"]
             inc_props = normalized_props_list[idx]
             raw_uid = str(inc_props.get("parcel_uid") or "").strip()
-            new_uid = raw_uid if (raw_uid and raw_uid.startswith("pcl_") and raw_uid not in existing_by_uid) else f"pcl_{uuid.uuid4().hex[:16]}"
+            new_uid = (
+                raw_uid
+                if (raw_uid and raw_uid.startswith("pcl_") and raw_uid not in global_existing_uids)
+                else f"pcl_{uuid.uuid4().hex[:16]}"
+            )
+            global_existing_uids.add(new_uid)
             desired_role = str(inc_props.get("pool_status") or inc_props.get("membership_role") or default_status)
             if desired_role not in ("candidate", "confirmed", "excluded"):
                 desired_role = default_status
@@ -1238,7 +1247,7 @@ class SpatialStore:
         payload = payload or {}
         allowed_actions = {
             "set_status", "rename", "archive", "update_geometry",
-            "update_amap_vertices", "clip_overlap", "split", "merge", "revert_to_survey",
+            "update_amap_vertices", "clip_overlap", "split", "merge", "revert_to_survey", "revert_to_version",
         }
         if action not in allowed_actions:
             raise AgriStorageError(f"不支持的空间编辑动作：{action}", code="invalid_edit_action")
@@ -1256,7 +1265,7 @@ class SpatialStore:
         needs_overlap_check = not (
             action in ("rename", "archive") or (action == "set_status" and new_role != "confirmed")
         )
-        needs_base_versions = action in ("update_geometry", "update_amap_vertices", "clip_overlap", "revert_to_survey")
+        needs_base_versions = action in ("update_geometry", "update_amap_vertices", "clip_overlap", "revert_to_survey", "revert_to_version")
 
         self.db.ensure_initialized()
         with self.db.read_tx() as conn:
@@ -1313,6 +1322,21 @@ class SpatialStore:
                     bph = ",".join("?" for _ in base_ids)
                     for brow in conn.execute(f"SELECT version_id, geom_wkb FROM parcel_versions WHERE version_id IN ({bph})", base_ids):
                         base_versions[brow["version_id"]] = bytes(brow["geom_wkb"])
+
+            revert_target_version: dict[str, Any] | None = None
+            if action == "revert_to_version":
+                if len(targets) != 1:
+                    raise AgriStorageError("恢复历史版本一次仅限 1 块田", code="single_target_required")
+                req_vid = str(payload.get("version_id") or "").strip()
+                if not req_vid:
+                    raise AgriStorageError("请指定要恢复的目标版本 version_id", code="missing_version_id")
+                v_row = conn.execute(
+                    "SELECT * FROM parcel_versions WHERE version_id = ? AND parcel_uid = ?",
+                    (req_vid, targets[0]),
+                ).fetchone()
+                if v_row is None:
+                    raise AgriStorageError("指定的历史版本不存在或不属于该田块", code="version_not_found", status=404)
+                revert_target_version = dict(v_row)
 
         warnings: list[dict[str, Any]] = []
         operations: list[dict[str, Any]] = []
@@ -1516,6 +1540,45 @@ class SpatialStore:
                 "drift_from_base_m": 0.0,
                 "membership_role": sim_roles.get(uid, t["default_role"]),
                 "change_reason": payload.get("change_reason") or "一键回退至原始实测 WGS-84 边界",
+            })
+
+        elif action == "revert_to_version":
+            assert revert_target_version is not None
+            uid = targets[0]
+            t = target_map[uid]
+            if revert_target_version["version_id"] == t["version_id"]:
+                raise AgriStorageError("当前已是该历史版本，无需恢复", code="already_current_version", status=400)
+            rev_poly = shapely.from_wkb(bytes(revert_target_version["geom_wkb"]))
+            cleaned = clean_parcel_geometry(rev_poly, already_wgs84=True)
+            drift_m = None
+            base_vid = t["base_survey_version_id"]
+            if base_vid and base_vid in base_versions:
+                base_poly = shapely.from_wkb(base_versions[base_vid])
+                drift_m = round(compute_metric_hausdorff_m(base_poly, cleaned.geom), 3)
+            sim_polys[uid] = cleaned.geom
+            operations.append({
+                "op": "update_geometry",
+                "parcel_uid": uid,
+                "base_version_id": t["version_id"],
+                "expected_version_no": int(t["version_no"]),
+                "expected_revision_no": int(t["revision_no"]),
+                "name": t["name"],
+                "geom_wkb_b64": base64.b64encode(cleaned.geom_wkb).decode("ascii"),
+                "geom_sha256": cleaned.geom_sha256,
+                "bbox": list(cleaned.bbox),
+                "area_m2": cleaned.area_m2,
+                "area_mu": cleaned.area_mu,
+                "vertex_count": cleaned.vertex_count,
+                "qa_flag": cleaned.qa_flag,
+                "coord_source_grade": str(revert_target_version.get("coord_source_grade") or "web_wgs84_edit"),
+                "change_source": (
+                    "revert_to_survey"
+                    if (base_vid and revert_target_version["version_id"] == base_vid)
+                    else "web_wgs84_edit"
+                ),
+                "drift_from_base_m": drift_m,
+                "membership_role": sim_roles.get(uid, t["default_role"]),
+                "change_reason": payload.get("change_reason") or f"恢复至第 {revert_target_version['version_no']} 版边界",
             })
 
         elif action == "split":

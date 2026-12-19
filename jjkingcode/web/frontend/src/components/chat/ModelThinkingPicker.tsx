@@ -7,6 +7,7 @@ import {
   type ThinkingCapabilityView,
 } from '@/store/useConfigStore';
 import { useWorkbenchStore } from '@/store/useWorkbenchStore';
+import { shortModelName, useConfiguredModelGroups } from './configuredModels';
 
 export type { ReasoningEffort };
 
@@ -23,31 +24,6 @@ const EFFORT_META: Record<
   xhigh: { label: '极高', desc: '长程复杂推理' },
   max: { label: '最大', desc: '最高推理强度' },
 };
-
-const PROVIDER_TITLES: Record<string, string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  gemini: 'Google Gemini',
-  deepseek: 'DeepSeek',
-  qwen: 'Qwen 通义',
-  kimi: 'Kimi',
-  minimax: 'MiniMax',
-  zhipu: '智谱 GLM',
-  openrouter: 'OpenRouter',
-  nim: 'NVIDIA NIM',
-  litellm: 'LiteLLM',
-  ollama: 'Ollama 本地',
-  lmstudio: 'LM Studio',
-  requesty: 'Requesty',
-  runcrate: 'Runcrate',
-  custom: '自定义模型',
-};
-
-function shortModelName(modelId: string | undefined): string {
-  if (!modelId) return '选择模型';
-  const idx = modelId.indexOf('/');
-  return idx >= 0 ? modelId.slice(idx + 1) : modelId;
-}
 
 function effortLabel(level: ReasoningEffort | null | undefined): string {
   if (!level) return '';
@@ -77,8 +53,7 @@ export function ModelThinkingPicker() {
   const chat = useActiveChat();
   const sid = chat.activeSessionId;
   const config = useConfigStore((state) => (sid ? state.bySession[sid] : undefined));
-  const models = useConfigStore((state) => state.models);
-  const catalogues = useConfigStore((state) => state.catalogues);
+  const { groups: providerGroups, currentModel } = useConfiguredModelGroups(sid);
 
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<'root' | 'model' | 'effort'>('root');
@@ -86,80 +61,7 @@ export function ModelThinkingPicker() {
   const [updating, setUpdating] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const currentModel = config?.model ?? '';
   const capability = config?.thinking_capability;
-
-  const providerGroups = useMemo(() => {
-    const groups: Array<{ provider: string; label: string; models: string[] }> = [];
-    const seenProviders = new Set<string>();
-
-    for (const info of models) {
-      const configured =
-        (info.configured_in_app ?? info.has_api_key) ||
-        config?.api_keys_configured?.[info.provider] === true;
-      if (!configured) continue;
-
-      const catKey = sid ? `${sid}:${info.provider}` : '';
-      const catModels = (catKey && catalogues[catKey]?.models.map((m) => m.id)) || [];
-      const list = Array.from(
-        new Set([
-          ...info.models.map((m) => (m.includes('/') ? m : `${info.provider}/${m}`)),
-          ...catModels.map((m) =>
-            m.startsWith(`${info.provider}/`) ? m : `${info.provider}/${m}`,
-          ),
-        ]),
-      );
-      if (list.length > 0) {
-        seenProviders.add(info.provider);
-        groups.push({
-          provider: info.provider,
-          label: PROVIDER_TITLES[info.provider] ?? info.provider,
-          models: list,
-        });
-      }
-    }
-
-    // Also include configured gateway catalogues or custom active model when provider has key configured
-    for (const gw of ['requesty', 'runcrate'] as const) {
-      if (seenProviders.has(gw)) continue;
-      if (config?.api_keys_configured?.[gw] !== true) continue;
-      const catKey = sid ? `${sid}:${gw}` : '';
-      const catModels = (catKey && catalogues[catKey]?.models.map((m) => m.id)) || [];
-      if (catModels.length > 0) {
-        seenProviders.add(gw);
-        groups.push({
-          provider: gw,
-          label: PROVIDER_TITLES[gw] ?? gw,
-          models: catModels.map((m) => (m.startsWith(`${gw}/`) ? m : `${gw}/${m}`)),
-        });
-      }
-    }
-
-    const currentProv = currentModel.includes('/') ? currentModel.split('/', 1)[0] : '';
-    const currentProvConfigured = Boolean(
-      currentProv &&
-      (models.some(
-        (m) =>
-          m.provider === currentProv &&
-          ((m.configured_in_app ?? m.has_api_key) || config?.api_keys_configured?.[currentProv] === true),
-      ) ||
-        config?.api_keys_configured?.[currentProv] === true),
-    );
-    if (
-      currentModel &&
-      currentProvConfigured &&
-      !groups.some((g) => g.models.includes(currentModel))
-    ) {
-      const prov = currentProv || 'custom';
-      groups.unshift({
-        provider: prov,
-        label: PROVIDER_TITLES[prov] ?? prov,
-        models: [currentModel],
-      });
-    }
-
-    return groups;
-  }, [models, catalogues, config?.api_keys_configured, sid, currentModel]);
 
   const hasConfiguredModel = Boolean(
     currentModel &&
@@ -320,7 +222,7 @@ export function ModelThinkingPicker() {
                   className="text-muted-foreground hover:text-foreground cursor-pointer"
                   onClick={() => {
                     setOpen(false);
-                    useWorkbenchStore.getState().setSettingsOpen(true);
+                    useWorkbenchStore.getState().openSettings('basic');
                   }}
                 >
                   <Settings2 className="size-3.5" />
@@ -378,7 +280,7 @@ export function ModelThinkingPicker() {
                 className="flex w-full items-center justify-center gap-1 rounded-lg border-t pt-1.5 pb-0.5 text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
                 onClick={() => {
                   setOpen(false);
-                  useWorkbenchStore.getState().setSettingsOpen(true);
+                  useWorkbenchStore.getState().openSettings('basic');
                 }}
               >
                 <Sparkles className="size-3" />

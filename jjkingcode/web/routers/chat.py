@@ -62,6 +62,10 @@ class ProviderCheckReq(PublicModel):
     provider: str = Field(min_length=1, max_length=40)
 
 
+class BtwReq(PublicModel):
+    question: str = Field(min_length=1, max_length=8000)
+
+
 def slash_events(bridge: ChatSessionBridge, snapshot: dict, completed_cursor: int | None):
     try:
         yield "data: " + json.dumps(snapshot, ensure_ascii=False) + "\n\n"
@@ -175,6 +179,20 @@ def check_provider(body: ProviderCheckReq, request: Request):
         return check_provider_connectivity(body.provider, dict(chat.config))
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/api/sessions/{sid}/btw")
+def post_btw(sid: Identifier, body: BtwReq, request: Request):
+    """Concurrent ephemeral side question; never mutates conversation history or blocks active runs."""
+    chat = owned_chat(sid, request)
+    try:
+        return chat.ask_btw(body.question)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except MediaError:
+        raise
+    except Exception as exc:
+        raise HTTPException(502, f"侧问请求失败：{str(exc)[:300]}") from exc
 
 
 @router.websocket("/ws")

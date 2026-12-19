@@ -51,6 +51,19 @@ def _metadata(event_type: str, data: dict) -> dict:
             clean[key] = _identifier(data[key])
     if event_type == "turn/start":
         clean["input_chars"] = int(_number(data.get("input_chars", len(data.get("input", "")))))
+    elif event_type == 'request/header':
+        from jjkingcode.core.request_metrics import COUNTS, SECTIONS
+        clean.update({key: _number(data[key]) for key in COUNTS if key in data})
+        if 'skill' in data:
+            clean['skill'] = _identifier(data['skill'])
+        if data.get('status') in ('completed', 'failed', 'retried', 'interrupted'):
+            clean['status'] = data['status']
+        for key in ('tools_hash', 'system_hash'):
+            if isinstance(data.get(key), str) and re.fullmatch('[0-9a-f]{24}', data[key]):
+                clean[key] = data[key]
+        if isinstance(data.get('sections'), dict):
+            clean['sections'] = {key: value for key, value in data['sections'].items()
+                                 if key in SECTIONS and isinstance(value, str) and re.fullmatch('[0-9a-f]{24}', value)}
     elif event_type == "assistant/message":
         clean["output_chars"] = int(_number(data.get("output_chars", len(data.get("content", "")))))
         usage = data.get("usage")
@@ -215,6 +228,12 @@ class TraceWriter:
             self._last_turn = max(getattr(self, "_last_turn", 0), turn)
         return self.emit("turn/start", {"turn": turn, "input_chars": len(input_text)})
 
+    def exchange_prefix(self, signature):
+        with self._lock:
+            previous = getattr(self, '_prefix', ((), (), ()))
+            self._prefix = signature
+            return previous
+
     def request_header(self, turn: int, step: int, model: str, system: str,
                        tools: list[str], config: dict | None = None) -> dict:
         return self.emit("request/header", {"turn": turn, "step": step, "model": model})
@@ -358,6 +377,19 @@ class TraceWriter:
                 approvals[data.get("id", "")] = rec
             elif kind == "request/header":
                 rec.update(lane=1, kind="context", title="Model Request")
+                if 'tool_count' in data:
+                    summary = [(data.get('skill') or 'default')[:50], f"{data['tool_count']} tools",
+                               f"system {data.get('system_chars', 0)} / tools {data.get('tools_chars', 0)} chars",
+                               f"shared history {data.get('shared_messages', 0)} msgs"]
+                    if 'ttft_ms' in data:
+                        summary.append(f"TTFT {data['ttft_ms']} ms")
+                    if 'cache_hit_pct' in data:
+                        summary.append(f"cache {data['cache_hit_pct']}%")
+                    if 'estimated_cny' in data:
+                        summary.append(f"≈¥{data['estimated_cny']:.5f}")
+                    rec.update(summary=' · '.join(summary)[:256], duration_ms=data.get('duration_ms', 0),
+                               started_at=max(0, stamp - int(data.get('duration_ms', 0))),
+                               is_error=data.get('status') in ('failed', 'interrupted'))
             elif kind == "compaction/summary":
                 rec.update(lane=1, kind="compaction", title="Context Compaction")
             turn["records"].append(rec)

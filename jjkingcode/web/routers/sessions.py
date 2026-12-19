@@ -162,7 +162,18 @@ def move_session(sid: Identifier, body: FolderMoveReq):
 
 
 @router.get("/api/sessions/{sid}/export")
-def export_session(sid: Identifier):
+def export_session(sid: Identifier, format: str = Query(default="md")):
+    if format == "zip":
+        archive = api.export_chat_session_zip(sid)
+        if archive is None:
+            raise HTTPException(404, "session not found")
+        return Response(
+            archive,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="chat-{sid}.zip"'},
+        )
+    if format != "md":
+        raise HTTPException(400, "format must be md or zip")
     content = api.export_chat_session_markdown(sid)
     if content is None:
         raise HTTPException(404, "session not found")

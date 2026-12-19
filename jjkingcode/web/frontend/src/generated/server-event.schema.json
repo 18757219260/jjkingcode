@@ -2572,6 +2572,227 @@
       "title": "StatusEvent",
       "type": "object"
     },
+    "SubagentEventData": {
+      "additionalProperties": false,
+      "properties": {
+        "subagent": {
+          "$ref": "#/$defs/SubagentView"
+        },
+        "tool_call_id": {
+          "title": "Tool Call Id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool_call_id",
+        "subagent"
+      ],
+      "title": "SubagentEventData",
+      "type": "object"
+    },
+    "SubagentEventEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/SubagentEventData"
+        },
+        "event_cursor": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Event Cursor"
+        },
+        "event_stream": {
+          "title": "Event Stream",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Id"
+        },
+        "run_sequence": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Run Sequence"
+        },
+        "session_id": {
+          "title": "Session Id",
+          "type": "string"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "number"
+        },
+        "type": {
+          "const": "subagent_event",
+          "default": "subagent_event",
+          "title": "Type",
+          "type": "string"
+        },
+        "version": {
+          "const": "1.0.0",
+          "default": "1.0.0",
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "ts",
+        "session_id",
+        "event_stream",
+        "event_cursor",
+        "run_id",
+        "run_sequence",
+        "type",
+        "data"
+      ],
+      "title": "SubagentEventEvent",
+      "type": "object"
+    },
+    "SubagentStep": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "status": {
+          "default": "running",
+          "enum": [
+            "running",
+            "done",
+            "denied",
+            "stopped",
+            "error"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "summary": {
+          "default": "",
+          "title": "Summary",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "summary",
+        "status"
+      ],
+      "title": "SubagentStep",
+      "type": "object"
+    },
+    "SubagentView": {
+      "additionalProperties": false,
+      "description": "Bounded live view of a child agent started by one Agent tool call.",
+      "properties": {
+        "agent_type": {
+          "default": "general-purpose",
+          "title": "Agent Type",
+          "type": "string"
+        },
+        "hidden_steps": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Hidden Steps",
+          "type": "integer"
+        },
+        "input_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Input Tokens",
+          "type": "integer"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "output_tokens": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Output Tokens",
+          "type": "integer"
+        },
+        "status": {
+          "default": "pending",
+          "enum": [
+            "pending",
+            "running",
+            "completed",
+            "failed",
+            "cancelled"
+          ],
+          "title": "Status",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/SubagentStep"
+          },
+          "maxItems": 200,
+          "title": "Steps",
+          "type": "array"
+        },
+        "task_id": {
+          "title": "Task Id",
+          "type": "string"
+        },
+        "text": {
+          "default": "",
+          "title": "Text",
+          "type": "string"
+        },
+        "turns": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Turns",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "task_id",
+        "name",
+        "agent_type",
+        "status",
+        "steps",
+        "hidden_steps",
+        "text",
+        "input_tokens",
+        "output_tokens",
+        "turns"
+      ],
+      "title": "SubagentView",
+      "type": "object"
+    },
     "TextChunkData": {
       "additionalProperties": false,
       "properties": {
@@ -2814,6 +3035,17 @@
           ],
           "title": "Status",
           "type": "string"
+        },
+        "subagent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SubagentView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "tool_call_id": {
           "title": "Tool Call Id",
@@ -3812,6 +4044,9 @@
     },
     {
       "$ref": "#/$defs/UserInteractionEvent"
+    },
+    {
+      "$ref": "#/$defs/SubagentEventEvent"
     }
   ]
 }

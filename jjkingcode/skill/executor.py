@@ -87,7 +87,35 @@ def execute_skill(
     if skill.context == "fork":
         yield from _execute_forked(skill, message, config, system_prompt)
     else:
+        message = _inline_input(skill, args, message, state, config)
         yield from _execute_inline(message, state, config, system_prompt)
+
+
+def _inline_input(skill, args, full, state, config):
+    """Reuse instructions only for a verified reply in the same live run chain."""
+    run_id = config.get('_web_run_id')
+    if not run_id or skill.arguments:
+        return full
+    import hashlib
+
+    def digest(text):
+        return hashlib.sha256((text or '').encode()).digest()
+
+    origin = config.get('_interaction_origin_run')
+    identity = (skill_fingerprint(skill), skill.file_path, digest(config.get('_interaction_task_prompt')))
+    previous = getattr(state, '_inline_anchor', None)
+    if previous and origin and previous[:2] == (origin, identity):
+        index, fingerprint = previous[2:]
+        candidate = state.messages[index] if index < len(state.messages) else {}
+        anchor = candidate.get('content')
+        if candidate.get('role') == 'user' and isinstance(anchor, str) and digest(anchor) == fingerprint:
+            delta = f'[Continue Skill: {skill.name}]\n{args}'
+            if len(delta) < len(full):
+                config['_inline_fallback'] = (anchor, full)
+                state._inline_anchor = (run_id, identity, index, fingerprint)
+                return delta
+    state._inline_anchor = (run_id, identity, len(state.messages), digest(full))
+    return full
 
 
 def _execute_inline(message: str, state, config: dict, system_prompt: str) -> Generator:

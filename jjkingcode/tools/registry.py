@@ -199,6 +199,16 @@ def get_all_tools() -> List[ToolDef]:
         return list(_registry.values())
 
 
+def tool_input_schema(model) -> dict:
+    """Omit UI titles from Pydantic schemas, never properties named 'title'."""
+    schema = model.model_json_schema()
+    for node in (schema, *schema.get("$defs", {}).values()):
+        node.pop("title", None)
+        for field in node.get("properties", {}).values():
+            field.pop("title", None)
+    return schema
+
+
 def get_tool_schemas(
     *, disabled_tools: Iterable[str] | None = None, config: dict | None = None,
 ) -> List[Dict[str, Any]]:
@@ -219,6 +229,32 @@ def get_active_tool_names(*, disabled_tools: Iterable[str] | None = None) -> Fro
     """Return registered names not explicitly disabled, before per-run availability checks."""
     disabled = set(disabled_tools or ())
     return frozenset(tool.name for tool in get_all_tools() if tool.name not in disabled)
+
+
+# Put shared schemas before mode-specific ones, regardless of plugin registration order.
+_SHARED_ORDER = {name: i for i, name in enumerate(('Read', 'AskUserQuestion', 'Glob', 'Grep'))}
+
+
+def compute_active_tools(config: dict | None) -> tuple[List[Dict[str, Any]], FrozenSet[str]]:
+    """Return (schemas, names) for tools actually callable under config."""
+    cfg = config or {}
+    if cfg.get("no_tools"):
+        return [], frozenset()
+    disabled_tools = cfg.get("disabled_tools") or ()
+    if not isinstance(disabled_tools, (list, tuple, set, frozenset)):
+        disabled_tools = ()
+    active_tool_schemas = get_tool_schemas(disabled_tools=disabled_tools, config=cfg)
+    allowed_tools = cfg.get("_allowed_tools")
+    if allowed_tools is not None:
+        allowed_names = (
+            set(allowed_tools)
+            if isinstance(allowed_tools, (list, tuple, set, frozenset))
+            and all(isinstance(name, str) for name in allowed_tools)
+            else set()
+        )
+        active_tool_schemas = [s for s in active_tool_schemas if s["name"] in allowed_names]
+    active_tool_schemas.sort(key=lambda s: (_SHARED_ORDER.get(s['name'], len(_SHARED_ORDER)), s['name']))
+    return active_tool_schemas, frozenset(s["name"] for s in active_tool_schemas)
 
 
 def intersect_tool_limits(*limits) -> Optional[List[str]]:
@@ -357,8 +393,6 @@ def execute_tool_outcome(
 
     from jjkingcode.core import runtime
     ctx = runtime.get_ctx(config) if config else None
-    with _pending_images_lock:
-        prev_images = list(getattr(ctx, "pending_images", [])) if ctx else []
 
     # Result caching is strictly decoupled from permissions (read_only).
     # Only tools that are both read_only and explicitly cacheable are cached.
@@ -401,6 +435,8 @@ def execute_tool_outcome(
         if mutates_state:
             clear_tool_cache()
 
+    with _pending_images_lock:
+        image_count = len(getattr(ctx, "pending_images", ())) if ctx else 0
     try:
         result = tool.func(params, config)
     except Exception as e:
@@ -430,9 +466,9 @@ def execute_tool_outcome(
     if "_attached_images" not in outcome.meta:
         with _pending_images_lock:
             curr_images = getattr(ctx, "pending_images", []) if ctx else []
-            new_images = curr_images[len(prev_images):]
+            new_images = curr_images[image_count:]
             if new_images:
-                outcome.meta["_attached_images"] = list(new_images)
+                outcome.meta["_attached_images"] = new_images
     raw_content = outcome.content
     is_truncated = outcome.truncated or len(raw_content) > output_cap
     call_id = outcome.meta.get("retained_output_call_id")

@@ -329,6 +329,17 @@ _PRIMARY_QTY_FIELD = {
     "sale": "reported_revenue",
 }
 _STD_UNIT_MAP = {"mass": "kg", "volume": "L", "water": "mm", "money": "元", "water_volume": "m³"}
+_UNIT_PAIR_MAP = {
+    "mass": ("kg", "kg/亩"),
+    "volume": ("L", "L/亩"),
+    "money": ("元", "元/亩"),
+    "water_volume": ("m³", "mm"),
+    "water": ("m³", "mm"),
+}
+_EVENT_MEASUREMENT_KEYS = frozenset({
+    "quantity", "water_quantity", "dosage", "spray_water_quantity",
+    "amount", "unit_price", "reported_revenue",
+})
 
 
 def _reconcile_event_rate_tiers(record: dict) -> None:
@@ -665,6 +676,8 @@ def event_signature(event: dict) -> str:
 
 
 def _patch(old, new, *, correct=False, path=""):
+    from .delta import merge_measurement
+
     result = copy.deepcopy(old)
     for key, value in new.items():
         if key in CONTROLS or key == "event_id":
@@ -672,16 +685,16 @@ def _patch(old, new, *, correct=False, path=""):
         previous = result.get(key)
         if key == "source_ids":
             result[key] = list(dict.fromkeys([*(previous or []), *(value or [])]))
+        elif key in _EVENT_MEASUREMENT_KEYS and (is_measurement(previous) or is_measurement(value) or isinstance(value, dict) or value is None):
+            merged_m = merge_measurement(
+                previous if isinstance(previous, dict) else None,
+                value,
+                intent="correct" if correct else "supplement",
+                path=f"{path}{key}",
+            )
+            result[key] = merged_m
         elif isinstance(value, dict) and isinstance(previous, dict):
             result[key] = _patch(previous, value, correct=correct, path=f"{path}{key}.")
-            if correct and is_measurement(previous):
-                # 新值不能继续引用旧数值的口述，否则二次校验会剔除整个计量字段。
-                if "raw" not in value:
-                    result[key].pop("raw", None)
-                if value.get("bounds") is not None:
-                    result[key].pop("value", None)
-                elif value.get("value") is not None:
-                    result[key].pop("bounds", None)
         elif key == "date_raw" and new.get("date") is not None:
             result[key] = copy.deepcopy(value)
         elif key == "notes" and previous and value and not correct:
@@ -799,7 +812,7 @@ def optional_questions(events: list[dict], field_meta: dict) -> list[dict]:
             if isinstance(quantity, dict) and meaningful(quantity):
                 if not quantity.get("unit"):
                     ask(eid, f"{key}.unit", "这个用量的单位是什么？不明确时先保留原述。")
-                elif quantity.get("basis", "unknown") == "unknown":
+                elif quantity.get("basis", "unknown") == "unknown" and unit_factor(quantity.get("unit"))[0] != "water":
                     ask(eid, f"{key}.basis", "这个数量是每亩用量还是本次总量？不回答也能保存，暂不计算亩用量。")
     return questions
 
@@ -862,10 +875,8 @@ def calculated_view(record: dict, *, area_context: dict[str, Any] | None = None)
 
             if scope == "selected_parcels":
                 target_mu = sel_mu if sel_mu is not None else frozen_mu
-            elif scope == "whole_season":
-                target_mu = season_eff_area if season_eff_area is not None else frozen_mu
             else:
-                # partial_area or unknown: reference target area for diluted display only, NEVER for multiplying per_mu!
+                # whole_season uses season target area; partial_area/unknown use it for diluted display only, NEVER multiplying per_mu.
                 target_mu = season_eff_area if season_eff_area is not None else frozen_mu
 
             # Determine safe area for standard_measurement conversion of each measurement field in the event
@@ -913,7 +924,20 @@ def calculated_view(record: dict, *, area_context: dict[str, Any] | None = None)
                     rate_target: float | None = None
                     frozen_total_val: float | None = None
 
-                    if basis == "total":
+                    if dim == "water":
+                        # 水深（mm/cm/寸）本质上是面平均强度量，不依赖口述“每亩”；
+                        # 1 mm × 1 亩 (2000/3 m²) = 2/3 m³，等效水深与总体积双向换算。
+                        rate_covered = base_val
+                        if covered_mu and covered_mu > 0:
+                            total_val = base_val * (2.0 / 3.0) * float(covered_mu)
+                            frozen_total_val = total_val
+                            if target_mu and target_mu > 0:
+                                rate_target = (total_val / float(target_mu)) * 1.5
+                        elif scope in ("selected_parcels", "whole_season") and target_mu and target_mu > 0:
+                            total_val = base_val * (2.0 / 3.0) * float(target_mu)
+                            frozen_total_val = base_val * (2.0 / 3.0) * float(frozen_mu) if frozen_mu else total_val
+                            rate_target = base_val
+                    elif basis == "total":
                         total_val = base_val
                         frozen_total_val = base_val
                         if covered_mu and covered_mu > 0:
@@ -929,11 +953,7 @@ def calculated_view(record: dict, *, area_context: dict[str, Any] | None = None)
                             frozen_total_val = total_val
                             if target_mu and target_mu > 0:
                                 rate_target = total_val / float(target_mu)
-                        elif scope == "selected_parcels" and target_mu and target_mu > 0:
-                            total_val = base_val * float(target_mu)
-                            frozen_total_val = base_val * float(frozen_mu) if frozen_mu else total_val
-                            rate_target = base_val
-                        elif scope == "whole_season" and target_mu and target_mu > 0:
+                        elif scope in ("selected_parcels", "whole_season") and target_mu and target_mu > 0:
                             total_val = base_val * float(target_mu)
                             frozen_total_val = base_val * float(frozen_mu) if frozen_mu else total_val
                             rate_target = base_val
@@ -948,9 +968,11 @@ def calculated_view(record: dict, *, area_context: dict[str, Any] | None = None)
                         if rate_target is not None:
                             rate_target *= 1.5
 
+                    total_unit, rate_unit = _UNIT_PAIR_MAP[dim]
                     metric_entry: dict[str, Any] = {
                         "parcel_scope": scope,
-                        "unit": "mm" if (dim == "water_volume" and basis == "per_mu") else base_unit,
+                        "total_unit": total_unit,
+                        "rate_unit": rate_unit,
                         "covered_area_mu": round(float(covered_mu), 4) if covered_mu else None,
                         "target_area_mu": round(float(target_mu), 4) if target_mu else None,
                         "frozen_area_mu": round(float(frozen_mu), 4) if frozen_mu else None,
@@ -980,8 +1002,6 @@ def calculated_view(record: dict, *, area_context: dict[str, Any] | None = None)
                             total_n_kg += n_tot
                             total_p2o5_kg += p_tot
                             total_k2o_kg += k_tot
-                        else:
-                            has_unquantified_fert = True
                         if rate_target is not None:
                             metric_entry["nutrients_per_target_mu"] = {
                                 "n_kg_per_mu": round(rate_target * n_pct, 4),

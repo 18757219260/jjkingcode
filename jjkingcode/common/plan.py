@@ -1,4 +1,4 @@
-"""Plan mode lifecycle management shared across CLI commands and LLM tools."""
+"""Plan mode lifecycle management shared across Web routes, commands, and LLM tools."""
 from __future__ import annotations
 
 from pathlib import Path

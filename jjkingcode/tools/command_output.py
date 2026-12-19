@@ -6,26 +6,36 @@ from contextvars import ContextVar
 import logging
 
 _MAX_OUTPUT = 64 * 1024
-_output: ContextVar[list[str] | None] = ContextVar("command_output", default=None)
+_TRUNCATED_MARKER = "\n[命令输出已截断]\n"
+_output: ContextVar[list | None] = ContextVar("command_output", default=None)
 
 
 def emit(*values, sep: str = " ", end: str = "\n") -> None:
-    text = sep.join(str(value) for value in values) + end
-    parts = _output.get()
-    if parts is None:
+    state = _output.get()
+    if state is None:
+        text = sep.join(str(value) for value in values) + end
         logging.getLogger("jjkingcode.commands").info("%s", text.rstrip())
-    else:
-        remaining = _MAX_OUTPUT - sum(map(len, parts))
-        if remaining > 0:
-            parts.append(text[:remaining])
-            if len(text) > remaining:
-                parts.append("\n[命令输出已截断]\n")
+        return
+    parts, used = state
+    if not parts:
+        used = 0
+    remaining = _MAX_OUTPUT - used
+    if remaining <= 0:
+        return
+    text = sep.join(str(value) for value in values) + end
+    chunk = text[:remaining]
+    parts.append(chunk)
+    used += len(chunk)
+    if len(text) > remaining:
+        parts.append(_TRUNCATED_MARKER)
+        used += len(_TRUNCATED_MARKER)
+    state[1] = used
 
 
 @contextmanager
 def collect_output():
     parts: list[str] = []
-    token = _output.set(parts)
+    token = _output.set([parts, 0])
     try:
         yield parts
     finally:

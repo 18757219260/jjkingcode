@@ -9,6 +9,7 @@ import { AMAP_SATELLITE_DATA_ZOOMS, MAX_MAP_ZOOM, resolveAgriParcelStyle } from 
 import type { LatLngBoundsExpression } from 'leaflet';
 import { computeBoundsCenterAndZoom, computeFeatureLabelPoint, computeGeoJsonCenterAndZoom, displayGeometry, formatPolygonCanvasLabel, gcjToWgs, wgsToGcj } from '@/lib/mapCoordinates';
 import { appendDrawingPoint, drawingProperties, finishDrawing, isPathSelfIntersecting, isPolygonSelfIntersecting, minimumPoints, popDrawingPoint, type MapMode } from '@/lib/mapDrawing';
+import { isOpenRingSelfIntersecting } from '@/lib/parcelGeometryEdit';
 import { ErrorNotice, display, downloadBlob } from '@/components/Feedback';
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -274,6 +275,9 @@ export function AmapMapViewer({
   const srCoordinatesRef = useRef<HTMLParagraphElement>(null);
   const [mode, setMode] = useState<MapMode>(initialState?.mode ?? 'pan'), modeRef = useRef<MapMode>(initialState?.mode ?? 'pan');
   const [points, setPoints] = useState<Position[]>(initialState?.points ?? []), pointsRef = useRef<Position[]>(initialState?.points ?? []);
+  const undonePointsRef = useRef<Position[]>([]);
+  const editingParcelRef = useRef(editingParcel);
+  editingParcelRef.current = editingParcel;
   const lastEmittedPointsRef = useRef<Position[] | undefined>(initialState?.points);
   const [geometry, setGeometry] = useState<Geometry | null>(initialState?.geometry ?? null);
   const pointsApproximate = useRef(initialState?.pointsApproximate ?? false), geometryApproximate = useRef(initialState?.geometryApproximate ?? false);
@@ -337,12 +341,31 @@ export function AmapMapViewer({
   };
   const popVertex = () => {
     hideLiveGuides();
+    if (pointsRef.current.length > 0) {
+      const removed = pointsRef.current[pointsRef.current.length - 1];
+      undonePointsRef.current = [...undonePointsRef.current, removed];
+    }
     if (pointsRef.current.length > 1) {
       const next = popDrawingPoint(pointsRef.current);
       updatePoints(next);
       reportError(null);
     } else if (pointsRef.current.length === 1) {
       updatePoints([], false);
+      reportError(null);
+    }
+  };
+  const redoVertex = () => {
+    if (undonePointsRef.current.length === 0) return;
+    hideLiveGuides();
+    const restored = undonePointsRef.current[undonePointsRef.current.length - 1];
+    undonePointsRef.current = undonePointsRef.current.slice(0, -1);
+    const next = appendDrawingPoint(modeRef.current, pointsRef.current, restored);
+    updatePoints(next, true);
+    if (modeRef.current === 'path' && isPathSelfIntersecting(next)) {
+      reportError('折线不能交叉，请调整或撤回顶点。');
+    } else if (modeRef.current === 'polygon' && isPolygonSelfIntersecting(next)) {
+      reportError('边界不能交叉，请调整或撤回顶点。');
+    } else {
       reportError(null);
     }
   };
@@ -360,6 +383,7 @@ export function AmapMapViewer({
     if (value) {
       const approximate = pointsApproximate.current;
       geometryApproximate.current = approximate;
+      undonePointsRef.current = [];
       setGeometry(value);
       changeMode('pan');
       reportError(null);
@@ -368,6 +392,7 @@ export function AmapMapViewer({
   };
   const clear = () => {
     hideLiveGuides();
+    undonePointsRef.current = [];
     updatePoints([]); geometryApproximate.current = false; setGeometry(null); reportError(null);
   };
   const zoomIn = () => {
@@ -384,7 +409,7 @@ export function AmapMapViewer({
   };
   useEffect(() => {
     if (actionRef) {
-      actionRef.current = { fit, finish, clear, setMode: changeMode, popVertex, zoomIn, zoomOut };
+      actionRef.current = { fit, finish, clear, setMode: changeMode, popVertex, redoVertex, zoomIn, zoomOut };
     }
     return () => { if (actionRef) actionRef.current = null; };
   }, [engine, mode, points, geometry]);
@@ -714,6 +739,14 @@ export function AmapMapViewer({
         const handled = new WeakSet<Event>();
         capture.current = (event: AmapEvent) => {
           if (modeRef.current === 'pan') {
+            if (editingParcelRef.current && !editingParcelRef.current.hideHandles) {
+              const origin = event.originEvent;
+              const hitFeature = Boolean(origin && handledOriginEvents.current.has(origin));
+              if (!hitFeature) {
+                editingParcelRef.current.onSelectVertex?.(null);
+              }
+              return;
+            }
             if (event.lnglat && onRasterClickRef.current) {
               try {
                 const wgs = gcjToWgs([event.lnglat.getLng(), event.lnglat.getLat()]);
@@ -772,6 +805,7 @@ export function AmapMapViewer({
 
           try {
             const point = gcjToWgs([event.lnglat.getLng(), event.lnglat.getLat()]);
+            undonePointsRef.current = [];
             const next = appendDrawingPoint(modeRef.current, pointsRef.current, point);
             updatePoints(next, true);
             if (modeRef.current === 'rectangle' && next.length >= 2) {
@@ -1079,21 +1113,29 @@ export function AmapMapViewer({
     };
   }, [engine, overlapHighlights]);
 
-  // Single-parcel GCJ-02 incremental vertex editor handles (mounted ONLY for the 1 edited parcel)
+  // Single-parcel live GCJ-02 vertex editor handles (mounted ONLY for the 1 edited parcel)
+  const editingParcelUid = editingParcel?.parcelUid ?? null;
+  const editingVertices = editingParcel?.vertices ?? null;
+  const editingSelectedIdx = editingParcel?.selectedVertexIdx ?? null;
+  const editingHideHandles = Boolean(editingParcel?.hideHandles);
+
   useEffect(() => {
     if (!engine || !engine.isActive() || (engine.map as any)?.destroyed) return;
-    if (!editingParcel || editingParcel.vertices.length < 3 || typeof (engine.sdk as any).Marker !== 'function') return;
+    if (!editingParcelUid || !editingVertices || editingVertices.length < 3 || typeof (engine.sdk as any).Marker !== 'function') return;
     const { sdk, map } = engine;
     const created: AmapOverlay[] = [];
-    const verts = editingParcel.vertices;
+    const verts = editingVertices;
+    const liveCoords: [number, number][] = verts.map((v) => [v.coord[0], v.coord[1]]);
+    const initialCrossing = isOpenRingSelfIntersecting(liveCoords);
 
+    let poly: any = null;
     if (typeof (sdk as any).Polygon === 'function') {
-      const poly = new (sdk as any).Polygon({
-        path: verts.map((v) => v.coord),
-        strokeColor: '#d97706',
-        fillColor: '#f59e0b',
+      poly = new (sdk as any).Polygon({
+        path: liveCoords,
+        strokeColor: editingHideHandles ? '#2d6a4f' : initialCrossing ? '#dc2626' : '#2d6a4f',
+        fillColor: editingHideHandles ? '#2d6a4f' : initialCrossing ? '#ef4444' : '#2d6a4f',
         strokeWeight: 2.5,
-        fillOpacity: 0.2,
+        fillOpacity: editingHideHandles ? 0.12 : 0.16,
         strokeStyle: 'dashed',
         zIndex: 150,
         bubble: true,
@@ -1101,57 +1143,149 @@ export function AmapMapViewer({
       created.push(poly);
     }
 
+    if (editingHideHandles) {
+      if (created.length) map.add(created);
+      return () => {
+        try { if (engine.isActive() && !(map as any)?.destroyed && created.length) map.remove(created); } catch { /* ignore */ }
+        created.forEach((it) => { try { (it as any).destroy?.(); } catch { /* ignore */ } });
+      };
+    }
+
+    let rafId: number | null = null;
+    const schedulePreview = (coords: [number, number][]) => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        editingParcelRef.current?.onLivePreview?.(coords);
+      });
+    };
+
+    const syncPolyVisual = (coords: [number, number][]) => {
+      try {
+        poly?.setPath?.(coords);
+        const crossing = isOpenRingSelfIntersecting(coords);
+        poly?.setOptions?.({
+          strokeColor: crossing ? '#dc2626' : '#2d6a4f',
+          fillColor: crossing ? '#ef4444' : '#2d6a4f',
+        });
+      } catch { /* ignore */ }
+    };
+
+    const readLngLat = (ev: any, marker: any, fallback: [number, number]): [number, number] => {
+      const pos = ev?.lnglat ?? marker?.getPosition?.();
+      const lng = typeof pos?.getLng === 'function' ? pos.getLng() : Number(pos?.lng ?? fallback[0]);
+      const lat = typeof pos?.getLat === 'function' ? pos.getLat() : Number(pos?.lat ?? fallback[1]);
+      return Number.isFinite(lng) && Number.isFinite(lat) ? [lng, lat] : fallback;
+    };
+
+    const isDense = verts.length > 80;
+    const midMarkers: any[] = [];
+
+    if (!isDense) {
+      verts.forEach((v, idx) => {
+        const next = verts[(idx + 1) % verts.length];
+        const midLng = Number(((v.coord[0] + next.coord[0]) * 0.5).toFixed(7));
+        const midLat = Number(((v.coord[1] + next.coord[1]) * 0.5).toFixed(7));
+        const midWrap = document.createElement('div');
+        midWrap.title = '拖拽拉出新顶点，或单击此处插入顶点';
+        midWrap.style.cssText = 'width:22px;height:22px;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%);cursor:copy;';
+        const midDot = document.createElement('span');
+        midDot.style.cssText = 'width:10px;height:10px;border-radius:50%;background:rgba(45,106,79,0.8);border:1.5px solid #ffffff;box-shadow:0 1px 3px rgba(0,0,0,0.3);display:block;';
+        midWrap.appendChild(midDot);
+        const midM = new (sdk as any).Marker({
+          position: [midLng, midLat],
+          content: midWrap,
+          draggable: true,
+          zIndex: 170,
+        }) as any;
+        let midDragged = false;
+        midM.on('dragstart', () => {
+          midDragged = true;
+        });
+        midM.on('dragging', (ev: any) => {
+          const pt = readLngLat(ev, midM, [midLng, midLat]);
+          const preview: [number, number][] = [
+            ...liveCoords.slice(0, idx + 1),
+            pt,
+            ...liveCoords.slice(idx + 1),
+          ];
+          syncPolyVisual(preview);
+          schedulePreview(preview);
+        });
+        midM.on('dragend', (ev: any) => {
+          const pt = readLngLat(ev, midM, [midLng, midLat]);
+          editingParcelRef.current?.onInsertVertex(idx, [Number(pt[0].toFixed(7)), Number(pt[1].toFixed(7))]);
+        });
+        midM.on('click', (ev: any) => {
+          const origin = ev?.originEvent ?? ev?.originalEvent;
+          if (origin) handledOriginEvents.current.add(origin);
+          if (!midDragged) {
+            editingParcelRef.current?.onInsertVertex(idx, [midLng, midLat]);
+          }
+          midDragged = false;
+        });
+        midMarkers.push(midM);
+        created.push(midM);
+      });
+    }
+
     verts.forEach((v, idx) => {
-      const dot = document.createElement('div');
-      dot.title = '拖拽微调顶点（高德 GCJ-02 增量编辑）；右键或 Alt+点击删除顶点';
-      dot.style.cssText = `width:12px;height:12px;border-radius:50%;background:${v.modified ? '#ea580c' : '#ffffff'};border:2.5px solid #d97706;box-shadow:0 1px 4px rgba(0,0,0,0.35);transform:translate(-50%,-50%);cursor:grab;`;
+      const isSelected = editingSelectedIdx === idx;
+      const dotBg = isSelected ? '#b63b2e' : v.modified ? '#b45309' : '#ffffff';
+      const dotBorder = isSelected ? '#ffffff' : v.modified ? '#ffffff' : '#2d6a4f';
+      const dotSize = isSelected ? 14 : isDense ? 8 : 13;
+      const dotBorderWidth = isDense && !isSelected ? 1.5 : 2.5;
+      const dotRing = isSelected ? '0 0 0 2.5px rgba(182,59,46,0.45), 0 2px 6px rgba(0,0,0,0.35)' : '0 1px 3px rgba(0,0,0,0.3)';
+      const wrap = document.createElement('div');
+      wrap.title = '拖拽调整顶点；单击选中后按 Delete 删除；右键直接删除';
+      wrap.style.cssText = `width:${isDense ? 16 : 24}px;height:${isDense ? 16 : 24}px;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%);cursor:grab;`;
+      const dot = document.createElement('span');
+      dot.style.cssText = `width:${dotSize}px;height:${dotSize}px;border-radius:50%;background:${dotBg};border:${dotBorderWidth}px solid ${dotBorder};box-shadow:${dotRing};display:block;`;
+      wrap.appendChild(dot);
       const m = new (sdk as any).Marker({
         position: v.coord,
-        content: dot,
+        content: wrap,
         draggable: true,
-        zIndex: 180,
-      }) as AmapOverlay;
+        zIndex: isSelected ? 190 : 180,
+      }) as any;
+      m.on('dragging', (ev: any) => {
+        const pt = readLngLat(ev, m, v.coord);
+        liveCoords[idx] = pt;
+        const n = liveCoords.length;
+        const nextPt = liveCoords[(idx + 1) % n];
+        const prevIdx = (idx - 1 + n) % n;
+        const prevPt = liveCoords[prevIdx];
+        midMarkers[idx]?.setPosition?.([(pt[0] + nextPt[0]) * 0.5, (pt[1] + nextPt[1]) * 0.5]);
+        midMarkers[prevIdx]?.setPosition?.([(prevPt[0] + pt[0]) * 0.5, (prevPt[1] + pt[1]) * 0.5]);
+        syncPolyVisual(liveCoords);
+        schedulePreview(liveCoords.slice());
+      });
       m.on('dragend', (ev: any) => {
-        const pos = ev?.lnglat ?? (m as any).getPosition?.();
-        const lng = typeof pos?.getLng === 'function' ? pos.getLng() : Number(pos?.lng ?? v.coord[0]);
-        const lat = typeof pos?.getLat === 'function' ? pos.getLat() : Number(pos?.lat ?? v.coord[1]);
-        if (Number.isFinite(lng) && Number.isFinite(lat)) {
-          editingParcel.onMoveVertex(idx, [Number(lng.toFixed(7)), Number(lat.toFixed(7))]);
-        }
+        const pt = readLngLat(ev, m, v.coord);
+        editingParcelRef.current?.onMoveVertex(idx, [Number(pt[0].toFixed(7)), Number(pt[1].toFixed(7))]);
       });
       m.on('rightclick', () => {
-        if (verts.length > 3) editingParcel.onDeleteVertex(idx);
+        if (verts.length > 3) editingParcelRef.current?.onDeleteVertex(idx);
       });
       m.on('click', (ev: any) => {
+        const origin = ev?.originEvent ?? ev?.originalEvent;
+        if (origin) handledOriginEvents.current.add(origin);
         if ((ev?.originEvent?.altKey || ev?.originalEvent?.altKey) && verts.length > 3) {
-          editingParcel.onDeleteVertex(idx);
+          editingParcelRef.current?.onDeleteVertex(idx);
+          return;
         }
+        editingParcelRef.current?.onSelectVertex?.(idx);
       });
       created.push(m);
-
-      const next = verts[(idx + 1) % verts.length];
-      const midLng = Number(((v.coord[0] + next.coord[0]) * 0.5).toFixed(7));
-      const midLat = Number(((v.coord[1] + next.coord[1]) * 0.5).toFixed(7));
-      const midDot = document.createElement('div');
-      midDot.title = '点击插入新顶点';
-      midDot.style.cssText = 'width:9px;height:9px;border-radius:50%;background:rgba(245,158,11,0.85);border:1.5px solid #ffffff;box-shadow:0 1px 3px rgba(0,0,0,0.3);transform:translate(-50%,-50%);cursor:copy;';
-      const midM = new (sdk as any).Marker({
-        position: [midLng, midLat],
-        content: midDot,
-        zIndex: 170,
-      }) as AmapOverlay;
-      midM.on('click', () => {
-        editingParcel.onInsertVertex(idx, [midLng, midLat]);
-      });
-      created.push(midM);
     });
 
     if (created.length) map.add(created);
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       try { if (engine.isActive() && !(map as any)?.destroyed && created.length) map.remove(created); } catch { /* ignore */ }
       created.forEach((it) => { try { (it as any).destroy?.(); } catch { /* ignore */ } });
     };
-  }, [engine, editingParcel]);
+  }, [engine, editingParcelUid, editingVertices, editingSelectedIdx, editingHideHandles]);
 
   const lastFittedBoundsRef = useRef<string>('');
   useEffect(() => {
@@ -1323,6 +1457,7 @@ export function AmapMapViewer({
   const changeMode = (value: MapMode) => {
     modeRef.current = value;
     setMode(value);
+    undonePointsRef.current = [];
     updatePoints([]);
     hideLiveGuides();
     engine?.map.setStatus({ doubleClickZoom: value === 'pan' });

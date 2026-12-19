@@ -98,7 +98,6 @@ class Task:
     def one_line(
         self,
         resolved_ids: set[str] | None = None,
-        colorize: bool = False,
     ) -> str:
         owner_str = f" ({self.owner})" if self.owner else ""
         pending_blockers = [
@@ -109,19 +108,4 @@ class Task:
             f" [blocked by #{', #'.join(pending_blockers)}]"
             if pending_blockers else ""
         )
-        if not colorize:
-            return f"#{self.id} [{self.status.value}] {self.status_icon()} {self.subject}{owner_str}{blocked_str}"
-
-        status_colors = {
-            TaskStatus.PENDING:     "\033[2m",   # dim
-            TaskStatus.IN_PROGRESS: "\033[36m",  # cyan
-            TaskStatus.COMPLETED:   "\033[32m",  # green
-            TaskStatus.CANCELLED:   "\033[31m",  # red
-        }
-        dim = "\033[2m"
-        yellow = "\033[33m"
-        reset = "\033[0m"
-        sc = status_colors.get(self.status, dim)
-        c_owner = f" {dim}({self.owner}){reset}" if self.owner else ""
-        c_blocked = f" {yellow}[blocked by #{', #'.join(pending_blockers)}]{reset}" if pending_blockers else ""
-        return f"  #{self.id} {sc}{self.status_icon()} {self.status.value}{reset} {self.subject}{c_owner}{c_blocked}"
+        return f"#{self.id} [{self.status.value}] {self.status_icon()} {self.subject}{owner_str}{blocked_str}"

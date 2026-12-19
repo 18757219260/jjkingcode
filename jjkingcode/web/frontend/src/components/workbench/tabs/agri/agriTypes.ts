@@ -59,6 +59,7 @@ export interface SeasonItem {
   label: string;
   crop_type: string | null;
   wheat_type?: string | null;
+  variety_name?: string | null;
   start_date?: string | null;
   end_date?: string | null;
   version: number;

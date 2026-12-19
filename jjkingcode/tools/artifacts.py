@@ -5,7 +5,9 @@ import json
 import re
 
 from jjkingcode.common.media import MediaError
-from jjkingcode.tools.registry import ToolDef, ToolOutcome, register_tool
+from jjkingcode.tools.registry import ToolDef, ToolOutcome, register_tool, tool_input_schema
+
+_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 
 
 def _publish_batch(request, config: dict) -> ToolOutcome:
@@ -27,7 +29,7 @@ def _publish_batch(request, config: dict) -> ToolOutcome:
             actions = [action for action in (item.actions or available) if action in available]
             artifacts.append({"index": index, "id": published["id"], "actions": actions or ["download"]})
         except MediaError as exc:
-            code = exc.code if isinstance(exc.code, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", exc.code) else "artifact_unavailable"
+            code = exc.code if isinstance(exc.code, str) and _ERROR_CODE_RE.fullmatch(exc.code) else "artifact_unavailable"
             errors.append({"index": index, "code": code})
             if code in {"run_stopping", "run_not_active"}:
                 errors.extend({"index": remaining, "code": "not_executed"}
@@ -79,7 +81,7 @@ def register_artifact_tools() -> None:
     }, "required": ["file_path"], "additionalProperties": False}
     try:
         from jjkingcode.web.artifact_protocol import PublicationRequest
-        schema = PublicationRequest.model_json_schema()
+        schema = tool_input_schema(PublicationRequest)
     except ImportError:
         pass
     register_tool(ToolDef(
@@ -87,27 +89,20 @@ def register_artifact_tools() -> None:
         schema={
             "name": "PublishArtifact",
             "description": (
-                "Publish completed output files from the current Web run workspace. "
-                "Provide either one relative file_path with optional title, or items (1-20 files) with an optional collection title. "
-                "Each item has file_path, optional title, group (display heading only), and actions ['preview','download'] or a subset. "
-                "Use optional scope_key (e.g. project:q2) to file results within the current project. "
-                "Provenance may contain public input labels, input_versions and processing parameters only; never include secrets or private URLs. "
-                "Batch items inherit scope_key and provenance unless overridden. "
-                "Array order controls presentation; each item represents an actual file. "
-                "Single-file success returns status=published and a real id; batch returns version=1, status=published|partial|error, "
-                "artifacts [{index,id,actions}] and errors [{index,code}]. Indices refer to items; keep successes and retry only failed items. "
-                "The server limits actions to available preview/download capabilities, offering download for unsupported previews. "
-                "Supports CSV, text/JSON, PNG/JPEG, safe static HTML, GeoJSON, "
+                "Publish completed Web workspace files, not business records. Use relative file_path or 1–20 ordered items. "
+                "Group is display-only. Items inherit project scope_key and provenance unless overridden. "
+                "Only public input labels, input_versions and parameters; never secrets or private URLs. "
+                "Report returned IDs. For partial batches match artifacts/errors by index and retry failures only. "
+                "Preview/download actions depend on server support; download fallback. CSV, text/JSON, PNG/JPEG, safe HTML, GeoJSON "
                 "and chart JSON: {type:'chart',chart_type:'line'|'bar'|'scatter',title:'...',"
                 "x:[...],series:[{name:'...',values:[...]}]}. "
                 "Also supports declarative .viz JSON, e.g. {kind:'viz.gis.map',version:1,payload:{layers:"
                 "[{id:'points',type:'vector',source:{type:'file',file_path:'points.geojson'}}]}}. "
                 "Write dependencies inside this run first; publication freezes them with hashes. "
                 "Use viz.chart for the chart payload above; no executable options or arbitrary URLs. "
-                "PDF page text and XLSX tables are bounded local previews. GeoTIFF/TIFF files can be published as raster assets with Rasterio metadata, Leaflet XYZ rendering, and raw/scale-offset pixel lookup; rasterio is optional, unknown CRS is never guessed, and AMap does not overlay raster tiles. "
-                "For a .viz raster layer, copy map_rendering from Read's raster report into rendering to reproduce its resolved gray or RGB display (including float rasters). Use the same self-contained TIFF; legacy rgb still requires integer bands. "
-                "Report successful publication using the returned real artifact ids. "
-                "Publishing is separate from a Skill's business record persistence."
+                "Bounded PDF/XLSX previews. GeoTIFF/TIFF: optional Rasterio metadata, Leaflet XYZ, raw/calibrated pixels. "
+                "Never guess CRS; no AMap raster overlay. For .viz copy Read's map_rendering into rendering for the same "
+                "self-contained TIFF (gray/RGB, including floats); legacy rgb needs integer bands."
             ),
             "input_schema": schema,
         },

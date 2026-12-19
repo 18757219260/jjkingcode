@@ -9,10 +9,6 @@ DEFAULT_MODEL = "ollama/gemma4:e4b"
 
 CONFIG_DIR        = Path.home() / ".jjkingcode"
 CONFIG_FILE       = CONFIG_DIR  / "config.json"
-HISTORY_FILE      = CONFIG_DIR  / "input_history.txt"
-SESSIONS_DIR      = CONFIG_DIR  / "sessions"
-DAILY_DIR         = SESSIONS_DIR / "daily"       # daily/YYYY-MM-DD/session_*.json
-SESSION_HIST_FILE = SESSIONS_DIR / "history.json" # master: all sessions ever
 
 
 def get_default_model(config: dict | None = None) -> str:
@@ -64,20 +60,6 @@ DEFAULTS = {
     # (.git/, .github/, .env) still prompt. Set False to review every write.
     "auto_create_files": True,
     "voice_coding_keyterms": False,
-    "optional_features": [],    # proactive | theme
-    # Render a Markdown `---` separator as a full-width horizontal rule.
-    # Models use `---` freely to divide sections, and the rule then lands
-    # mid-turn — between two tool-summary lines, say — where it reads like
-    # the app drew a divider rather than the answer containing one. Off by
-    # default; the surrounding blank line already separates the sections.
-    "markdown_rules":   False,
-    # /resume repaints the loaded conversation so a resumed session looks
-    # resumed, instead of restoring it invisibly and leaving you talking to
-    # something that remembers a conversation you can't see. Set False to
-    # restore silently; resume_replay_limit caps how many messages are
-    # painted (0 = all) so a very long session doesn't flood the terminal.
-    "resume_replay":       True,
-    "resume_replay_limit": 40,
     # Tri-state: None = unset (use provider default), True = ON, False = explicit OFF.
     # The explicit-OFF state matters for DeepSeek v4 where the server default
     # is ON; providers.py only injects the disable toggle when value is False.
@@ -105,34 +87,18 @@ DEFAULTS = {
     "max_tool_cache_output":    12_000,
     "max_agent_depth":  3,
     "max_concurrent_agents": 3,
-    "session_daily_limit":   10000,    # max sessions kept per day in daily/
-    "session_history_limit": 100000,  # max sessions kept in history.json
-    # ── Workspaces ──────────────────────────────────────────────────────────
-    # workspace_auto: when True, the CLI chdirs into a workspace under
-    #   ~/.jjkingcode/workspaces on startup. Default False so launching in a
-    #   project directory keeps operating on that directory (opt-in isolation).
-    "workspace_auto":    False,
-    # workspace_default: the workspace entered at startup when workspace_auto is
-    #   on. null → fall back to workspace_last, then "workspace1". Set via
-    #   `/workspace default <name>`; NOT overwritten by `/workspace switch`.
-    "workspace_default": None,
-    # workspace_last: the most recently switched-to workspace (updated by
-    #   `/workspace switch`). Used as the startup fallback when no default is set.
-    "workspace_last":    None,
     # ── Security settings ──────────────────────────────────────────────────
     # allowed_root: restrict file operations (Read/Write/Edit/Glob/Grep) to this
-    # directory tree.  null = unrestricted (CLI default).  Set to the project
+    # directory tree.  null = unrestricted.  Set to the project
     # root in production deployments to prevent path traversal.
     "allowed_root": None,
     # shell_policy: controls Bash tool execution.
-    #   "allow"   — execute freely (CLI default)
+    #   "allow"   — execute freely
     #   "log"     — execute but write every command to stderr with session_id
     #   "deny"    — block all Bash execution
     "shell_policy": "allow",
     # ── Structured logging ─────────────────────────────────────────────────
     # log_level: "off" | "error" | "warn" | "info" | "debug"
-    #   Default "warn" keeps the interactive CLI quiet; set to "info" on
-    #   production servers to capture every API call, retry, and quota event.
     "log_level": "warn",
     # log_file: absolute path or null.  null → stderr (only warn/error visible
     #   at default level).  Point to a file in production for persistent logs.
@@ -165,19 +131,6 @@ DEFAULTS = {
     "auto_fanout_threshold":                0.4,   # fraction of ctx_window
     "auto_fanout_max_subagents":            5,
     "auto_fanout_chunk_overlap_tokens":     200,
-    # ── Autonomous-agent stagnation detection ─────────────────────────────
-    # Stop the iteration loop in agent_runner if the model emits the same
-    # summary text N iterations in a row (e.g. "task complete" repeated).
-    # 0 disables. 3 catches the common "model declares done; template
-    # politely asks again" case without false-positives on slowly-progressing
-    # multi-day work where consecutive iterations may produce similar status
-    # updates.
-    "auto_agent_dup_summary_limit":         3,
-    # RFC 0002 F-4: run agent_runner as a subprocess under daemon
-    # supervision instead of an in-process thread. Off by default so
-    # REPL behaviour is unchanged; daemon code paths can opt in
-    # explicitly. The JJKINGCODE_ENABLE_F4 env var also enables it.
-    "agent_runner_subprocess":              False,
     # Per-provider API keys (optional; env vars take priority)
     # "anthropic_api_key": "sk-ant-..."
     # "openai_api_key":    "sk-..."
@@ -266,7 +219,6 @@ def _write_config_atomic(data: dict) -> None:
 
 def load_config() -> dict:
     CONFIG_DIR.mkdir(exist_ok=True)
-    SESSIONS_DIR.mkdir(exist_ok=True)
     cfg = copy.deepcopy(DEFAULTS)
     saved_config: dict = {}
     if CONFIG_FILE.exists():

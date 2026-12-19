@@ -178,31 +178,24 @@ register_tool(ToolDef(
     schema={
         "name": "MemorySave",
         "description": (
-            "Save a persistent memory entry as a markdown file with frontmatter. "
-            "Use for information that should persist across conversations: "
-            "user preferences, feedback/corrections, project context, or external references. "
-            "Do NOT save: code patterns, architecture, git history, or task state.\n\n"
-            "For feedback/project memories, structure content as: "
-            "rule/fact, then **Why:** and **How to apply:** lines."
+            "Persist cross-session preferences, corrections, project facts or references; not code, architecture, Git or task state."
         ),
         "input_schema": {
             "type": "object",
             "properties": {
                 "name": {
                     "type": "string",
-                    "description": "Human-readable name (becomes the filename slug)",
+                    "description": "Filename slug",
                 },
                 "type": {
                     "type": "string",
                     "description": (
-                        "Memory type. Common types: 'user' (preferences/role), 'feedback' (guidance on how to work), "
-                        "'project' (ongoing work/decisions), 'reference' (external system pointers), "
-                        "'reflexion' (cross-session trial reflections or seasonal outcomes), or arbitrary domain type."
+                        "user, feedback, project, reference, reflexion (trial/season outcomes) or domain type."
                     ),
                 },
                 "description": {
                     "type": "string",
-                    "description": "Short one-line description (used for relevance decisions — be specific)",
+                    "description": "One specific line for retrieval",
                 },
                 "content": {
                     "type": "string",
@@ -212,30 +205,26 @@ register_tool(ToolDef(
                     "type": "string",
                     "enum": ["user", "project"],
                     "description": (
-                        "'user' (default) = ~/.jjkingcode/memory/ shared across projects; "
-                        "'project' = .jjkingcode/memory/ local to this project"
+                        "Shared user (default) or project-local."
                     ),
                 },
                 "confidence": {
                     "type": "number",
                     "description": (
-                        "Reliability score 0.0–1.0. Default 1.0 = explicit user statement. "
-                        "Use ~0.8 for inferred preferences, ~0.6 for uncertain facts."
+                        "0–1; explicit 1 (default), inferred ~0.8, uncertain ~0.6."
                     ),
                 },
                 "source": {
                     "type": "string",
                     "enum": ["user", "model", "tool"],
                     "description": (
-                        "Origin of this memory: 'user' (default, explicit statement), "
-                        "'model' (inferred by AI), 'tool' (from tool output)."
+                        "Explicit user (default), model inference or tool output."
                     ),
                 },
                 "conflict_group": {
                     "type": "string",
                     "description": (
-                        "Optional tag grouping related or potentially conflicting memories "
-                        "(e.g. 'writing_style'). Helps with conflict resolution."
+                        "Group potential conflicts, e.g. writing_style."
                     ),
                 },
             },
